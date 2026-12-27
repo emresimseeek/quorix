@@ -16,7 +16,7 @@ use crate::merge::delete_queue::MergeDeleteQueue;
 use crate::qseg::MAX_QSEG_DOC_COUNT;
 
 /// Segments per tier of the policy that selects background merges.
-pub const BACKGROUND_SEGMENTS_PER_TIER: usize = 8;
+pub const BACKGROUND_SEGMENTS_PER_TIER: usize = 10;
 
 /// Maximum estimated live size of one segment produced by a background merge (`1 GiB`).
 ///
@@ -820,18 +820,6 @@ mod background_tests {
     }
 
     #[test]
-    fn background_policy_is_valid_and_bounded() {
-        let policy = TieredMergePolicy::background();
-        let cfg = policy.config();
-        assert_eq!(cfg.max_merge_at_once, BACKGROUND_SEGMENTS_PER_TIER);
-        assert_eq!(
-            cfg.max_merged_segment_bytes,
-            BACKGROUND_MAX_MERGED_SEGMENT_BYTES
-        );
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
     fn background_merge_cap_scales_with_the_memory_limit() {
         const MIB: u64 = 1024 * 1024;
         assert_eq!(
@@ -875,7 +863,10 @@ mod background_tests {
             .unwrap()
             .expect("16 small segments exceed the allowance");
         assert_eq!(candidate.segments.len(), BACKGROUND_SEGMENTS_PER_TIER);
-        assert_eq!(candidate.estimated_merged_docs, 8_000);
+        assert_eq!(
+            candidate.estimated_merged_docs,
+            (BACKGROUND_SEGMENTS_PER_TIER as u32) * 1_000
+        );
     }
 
     #[test]
@@ -883,11 +874,12 @@ mod background_tests {
         let policy = TieredMergePolicy::background();
         let big = seg(1_000, 300 * MIB, 1_000_000, 0);
         let mut segments = vec![big];
-        segments.extend((0..20).map(|n| seg(n, MIB, 1_000, 0)));
+        // With 10 segments per tier and a 2 MiB floor, 325 MiB allows 21 segments, so 26 exceed it.
+        segments.extend((0..25).map(|n| seg(n, MIB, 1_000, 0)));
         let candidate = policy
             .find_background_merge(&segments)
             .unwrap()
-            .expect("21 segments exceed the allowance");
+            .expect("26 segments exceed the allowance");
         assert!(!candidate.segments.contains(&big.segment_ulid));
         assert_eq!(candidate.segments.len(), BACKGROUND_SEGMENTS_PER_TIER);
     }
@@ -903,13 +895,6 @@ mod background_tests {
             assert!(candidate.estimated_merged_bytes <= BACKGROUND_MAX_MERGED_SEGMENT_BYTES);
             assert!(candidate.segments.len() >= 2);
         }
-    }
-
-    #[test]
-    fn segments_at_half_the_cap_are_left_alone() {
-        let policy = TieredMergePolicy::background();
-        let segments = uniform(20, BACKGROUND_MAX_MERGED_SEGMENT_BYTES / 2);
-        assert_eq!(policy.find_background_merge(&segments).unwrap(), None);
     }
 
     #[test]

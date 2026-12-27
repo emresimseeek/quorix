@@ -74,11 +74,16 @@ fn run_round(engine: &Arc<SingleNodeEngine>) {
 /// Runs one round of the job modules as of `now_ms`. The runner task calls this once a second;
 /// a test calls it with a time of its own.
 pub fn run_jobs_once(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
+    let _round = engine
+        .job_round_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     engine.ism_engine().enable_native_runner();
     if !runs_jobs(engine) {
         return;
     }
+    let _ = engine.apply_cluster_state();
     for (_name, job) in JOBS {
         let _ = catch_unwind(AssertUnwindSafe(|| job(engine, now_ms)));
     }

@@ -145,11 +145,10 @@ mod tests {
             request_ids(body, IdKind::Scroll),
             vec!["n1~a".to_owned(), "n2~b".to_owned()]
         );
-    }
-
-    #[test]
-    fn pit_id_in_search_body_is_found() {
-        let body = r#"{"query":{"match_all":{}},"pit":{"id":"n3~zzz","keep_alive":"1m"}}"#;
-        assert_eq!(request_ids(body, IdKind::Pit), vec!["n3~zzz".to_owned()]);
+        let pit_body = r#"{"query":{"match_all":{}},"pit":{"id":"n3~zzz","keep_alive":"1m"}}"#;
+        assert_eq!(
+            request_ids(pit_body, IdKind::Pit),
+            vec!["n3~zzz".to_owned()]
+        );
     }
 }

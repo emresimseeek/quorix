@@ -160,6 +160,7 @@ struct MemIoState {
     next_fsync_error: Mutex<Option<QuorixError>>,
     next_file_fsync_error: Mutex<Option<(Option<String>, QuorixError)>>,
     next_rename_error: Mutex<Option<QuorixError>>,
+    next_remove_error: Mutex<Option<QuorixError>>,
     write_gate: Mutex<Option<WriteGate>>,
 }
 
@@ -261,6 +262,7 @@ impl MemStorageIo {
                 next_fsync_error: Mutex::new(None),
                 next_file_fsync_error: Mutex::new(None),
                 next_rename_error: Mutex::new(None),
+                next_remove_error: Mutex::new(None),
                 write_gate: Mutex::new(None),
             }),
         }
@@ -311,6 +313,10 @@ impl MemStorageIo {
 
     pub(crate) fn fail_next_fsync_dir(&self, err: QuorixError) {
         *self.state.next_fsync_error.lock().expect("fsync dir err") = Some(err);
+    }
+
+    pub(crate) fn fail_next_remove_file(&self, err: QuorixError) {
+        *self.state.next_remove_error.lock().expect("remove err") = Some(err);
     }
 
     pub(crate) fn mutate_file_bytes(&self, path: &Path, f: impl FnOnce(&mut Vec<u8>)) -> bool {
@@ -459,6 +465,15 @@ impl StorageIo for MemStorageIo {
     }
 
     async fn remove_file(&self, path: &Path) -> QuorixResult<()> {
+        if let Some(err) = self
+            .state
+            .next_remove_error
+            .lock()
+            .expect("remove err mutex")
+            .take()
+        {
+            return Err(err);
+        }
         let mut map = self.state.files.lock().expect("files mutex");
         map.remove(path).ok_or_else(|| QuorixError::Io {
             reason: format!("remove target missing: {}", path.display()),

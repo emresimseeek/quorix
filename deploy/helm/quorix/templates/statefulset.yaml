@@ -124,6 +124,13 @@ spec:
               containerPort: {{ .Values.cluster.controlPort }}
               protocol: TCP
             {{- end }}
+          # The node answers only after it has recovered its data; the other probes wait for that.
+          startupProbe:
+            exec:
+              command: {{ $healthCmd | toJson }}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
           livenessProbe:
             exec:
               command: {{ $healthCmd | toJson }}

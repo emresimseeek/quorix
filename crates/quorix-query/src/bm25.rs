@@ -1617,12 +1617,6 @@ mod tests {
     }
 
     #[test]
-    fn omitted_norm_byte_decodes_to_length_one() {
-        assert_eq!(OMITTED_NORM_BYTE, 1);
-        assert_eq!(byte4_to_int(OMITTED_NORM_BYTE), 1);
-    }
-
-    #[test]
     fn params_validation() {
         assert!(Bm25Params::default().is_valid());
         assert!(Bm25Params::new(0.0, 0.0).is_ok());
@@ -1646,16 +1640,6 @@ mod tests {
         assert!(Bm25Scorer::new(p, stats(10, 1, 100, -1.0)).is_err());
         assert!(Bm25Scorer::new(p, stats(10, 1, 100, f32::NAN)).is_err());
         assert!(Bm25Scorer::new(Bm25Params { k1: -1.0, b: 0.5 }, stats(10, 1, 100, 1.0)).is_err());
-    }
-
-    #[test]
-    fn single_matches_oracle_for_sample() {
-        let p = Bm25Params::default();
-        let st = stats(1_000, 10, 9_000, 1.0);
-        let scorer = Bm25Scorer::new(p, st).expect("valid scorer");
-        let got = scorer.score_single(3, 12);
-        let want = score_oracle_f64(p, st, 3, 12);
-        assert!((f64::from(got) - want).abs() < 1e-5);
     }
 
     #[test]

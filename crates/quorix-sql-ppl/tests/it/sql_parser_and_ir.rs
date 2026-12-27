@@ -368,3 +368,22 @@ fn reports_syntax_and_semantic_error_envelopes_with_line_col() {
     }
     let _ = Literal::Float(-150.0);
 }
+
+#[test]
+fn long_chains_are_parsed_up_to_a_limit() {
+    for chain in ["n=1 AND ", "n=1 OR ", "1 + ", "'a' || "] {
+        let query = |terms: usize| format!("SELECT * FROM d WHERE {}n=1", chain.repeat(terms));
+        parse_sql(&query(500)).unwrap_or_else(|e| panic!("500 times {chain:?}: {}", e.reason));
+        let err = parse_sql(&query(20_000)).expect_err("20,000 terms");
+        assert_eq!(err.kind, SqlErrorKind::SyntaxCheckException, "{chain:?}");
+    }
+    let union = |n: usize| {
+        format!(
+            "{}SELECT id FROM d",
+            "SELECT id FROM d UNION ALL ".repeat(n)
+        )
+    };
+    assert!(parse_sql(&union(200)).is_ok());
+    assert!(parse_sql(&union(20_000)).is_err());
+    assert!(parse_sql(&format!("SELECT a{} FROM d", " IS NULL".repeat(20_000))).is_err());
+}

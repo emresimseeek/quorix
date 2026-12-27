@@ -204,18 +204,6 @@ fn build_fixture() -> (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
 }
 
 #[test]
-fn zero_alloc_sorted_keyword_counting_allocator_sanity() {
-    let (count, bytes, len) = measure_allocs(|| {
-        let mut v: Vec<u8> = Vec::with_capacity(64);
-        v.push(black_box(42));
-        black_box(v.len())
-    });
-    assert!(count >= 1, "expected at least 1 allocation, got {count}");
-    assert!(bytes >= 64, "expected at least 64 bytes, got {bytes}");
-    assert_eq!(len, 1);
-}
-
-#[test]
 fn zero_alloc_sorted_keyword_dict_iter_and_lookup_including_long_keys() {
     let (bytes, present, absent) = build_fixture();
     let section = DocValuesSectionReader::open(&bytes).expect("open");

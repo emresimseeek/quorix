@@ -33,6 +33,15 @@ pub const DEFAULT_MAX_ACTIVE_DWPTS: usize = 8;
 /// Smallest DWPT buffer that a flush requested by the node budget alone may seal (`256 KiB`).
 const NODE_FLUSH_MIN_BYTES: usize = 256 * 1024;
 
+/// Maximum documents indexed during one DWPT checkout inside [`DwptBatch`].
+const BATCH_MAX_DOCS: usize = 64;
+
+/// Maximum buffered byte growth during one DWPT checkout inside [`DwptBatch`].
+const BATCH_MAX_DELTA_BYTES: usize = 4 * 1024 * 1024;
+
+/// Local byte growth threshold before flushing accounting to shared atomics inside [`DwptBatch`].
+const BATCH_COMMIT_DELTA_BYTES: usize = 1024 * 1024;
+
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Write-buffer memory shared by all [`DwptPool`]s of a node.
@@ -46,6 +55,7 @@ pub struct NodeWriteBudget {
     limit: usize,
     flush_threshold: usize,
     buffered: AtomicUsize,
+    active: AtomicUsize,
 }
 
 impl NodeWriteBudget {
@@ -57,6 +67,7 @@ impl NodeWriteBudget {
             limit,
             flush_threshold: ((limit as f64) * DEFAULT_FLUSH_THRESHOLD_RATIO) as usize,
             buffered: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
         })
     }
 
@@ -66,12 +77,19 @@ impl NodeWriteBudget {
         self.limit
     }
 
-    /// Returns the bytes currently buffered by all pools that share this budget.
+    /// Returns the bytes currently buffered (active plus flushing) by all pools sharing this budget.
     #[must_use]
     pub fn buffered(&self) -> usize {
         self.buffered.load(Ordering::Acquire)
     }
 
+    /// Returns only active (non-flushing) bytes across all pools sharing this budget.
+    #[must_use]
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     fn over_flush_threshold(&self) -> bool {
         self.buffered() >= self.flush_threshold
     }
@@ -83,6 +101,14 @@ impl NodeWriteBudget {
         } else {
             self.buffered
                 .fetch_sub(previous - current, Ordering::AcqRel);
+        }
+    }
+
+    fn adjust_active(&self, previous: usize, current: usize) {
+        if current >= previous {
+            self.active.fetch_add(current - previous, Ordering::AcqRel);
+        } else {
+            self.active.fetch_sub(previous - current, Ordering::AcqRel);
         }
     }
 }
@@ -348,6 +374,8 @@ pub struct DwptPoolStats {
     pub doc_lock_acquisitions: u64,
     /// Automatic flushes triggered by the 80% threshold or `max_docs_per_dwpt`.
     pub auto_flushes: u64,
+    /// Post-write auto-flushes that failed and left their buffer retained for retry.
+    pub auto_flush_failures: u64,
     /// Manual flushes triggered by `refresh()` or `refresh_to_storage()`.
     pub manual_refreshes: u64,
     /// Current tracked buffered bytes across active DWPTs and in-flight flushes.
@@ -373,11 +401,14 @@ struct PoolState {
     /// Sequence number floors of the sealed buffers that are being flushed and of the deletes
     /// that are in progress.
     inflight_floors: Vec<i64>,
-    /// Lowest floor of the sealed buffers whose flush failed (`i64::MAX` when none did). Their
-    /// documents are gone from memory but acknowledged and only in the WAL, so the floor stays
-    /// for the lifetime of the pool: no commit claims them as covered until a restart replays
-    /// them.
+    /// Lowest floor of any sealed buffer that was lost without being kept in `failed_sealed`
+    /// (`i64::MAX` when none was lost).
     lost_flush_floor: i64,
+    /// Sealed buffers whose flush failed. They stay in memory for realtime reads,
+    /// `unflushed_floor`, and memory accounting, and are retried before new buffers are sealed.
+    failed_sealed: Vec<DwptBuffer>,
+    /// Error message from the most recent failed flush currently retained in `failed_sealed`.
+    last_failed_flush_error: Option<String>,
     /// Set while a refresh establishes its cut: new checkouts and deletes wait on `pool_cv`
     /// until it is cleared (see [`DwptPool::refresh_with_cut`]).
     barrier: bool,
@@ -398,11 +429,17 @@ impl PoolState {
         }
     }
 
+    /// Registers an in-flight buffer without adding it to `sealed_since_cut` (used when retrying
+    /// an already-failed buffer whose operations predate the last cut).
+    fn note_inflight(&mut self, segment: SegmentUlid, floor: i64) {
+        self.inflight_floors.push(floor);
+        self.in_flight_segments.push(segment);
+    }
+
     /// Registers a buffer that was just sealed, under the lock that sealed it, so no observer
     /// sees its documents neither in a slot nor in flight.
     fn note_sealed(&mut self, segment: SegmentUlid, floor: i64) {
-        self.inflight_floors.push(floor);
-        self.in_flight_segments.push(segment);
+        self.note_inflight(segment, floor);
         self.sealed_since_cut.push((segment, floor));
     }
 
@@ -431,13 +468,20 @@ pub struct DwptPool {
     default_analyzer: Arc<Analyzer>,
     field_analyzers: Vec<(FieldId, String, Arc<Analyzer>)>,
     disabled_doc_values: Mutex<Vec<FieldId>>,
+    disabled_indexed: Mutex<Vec<FieldId>>,
+    skip_term_dict_fields: Mutex<Vec<FieldId>>,
     text_options: Mutex<Vec<(FieldId, TextFieldOptions)>>,
     pool_state: Mutex<PoolState>,
     pool_cv: Condvar,
+    /// Number of refreshes waiting for or holding the cut barrier; lets [`DwptBatch`] yield
+    /// between documents without polling `pool_state`.
+    barrier_waiters: AtomicUsize,
     active_buffered_bytes: AtomicUsize,
     flushing_bytes: AtomicUsize,
     /// `active + flushing` bytes this pool last reported to the node budget.
     node_reported_bytes: AtomicUsize,
+    /// `active` (non-flushing) bytes this pool last reported to the node budget.
+    node_reported_active: AtomicUsize,
     /// Write requests that are running (see [`DwptPool::begin_write`]).
     active_writes: AtomicUsize,
     peak_buffered_bytes: AtomicUsize,
@@ -448,6 +492,7 @@ pub struct DwptPool {
     /// Sequence numbers consumed by failed writes, waiting to be recorded as no-ops.
     burned_seq_nos: Mutex<Vec<SeqNo>>,
     auto_flushes: AtomicU64,
+    auto_flush_failures: AtomicU64,
     manual_refreshes: AtomicU64,
 }
 
@@ -530,6 +575,8 @@ impl DwptPool {
             default_analyzer,
             field_analyzers: Vec::new(),
             disabled_doc_values: Mutex::new(Vec::new()),
+            disabled_indexed: Mutex::new(Vec::new()),
+            skip_term_dict_fields: Mutex::new(Vec::new()),
             text_options: Mutex::new(Vec::new()),
             pool_state: Mutex::new(PoolState {
                 checked_out_floors: vec![i64::MAX; slots.len()],
@@ -538,15 +585,19 @@ impl DwptPool {
                 in_flight_flushes: 0,
                 inflight_floors: Vec::new(),
                 lost_flush_floor: i64::MAX,
+                failed_sealed: Vec::new(),
+                last_failed_flush_error: None,
                 barrier: false,
                 running_ops: 0,
                 in_flight_segments: Vec::new(),
                 sealed_since_cut: Vec::new(),
             }),
             pool_cv: Condvar::new(),
+            barrier_waiters: AtomicUsize::new(0),
             active_buffered_bytes: AtomicUsize::new(0),
             flushing_bytes: AtomicUsize::new(0),
             node_reported_bytes: AtomicUsize::new(0),
+            node_reported_active: AtomicUsize::new(0),
             active_writes: AtomicUsize::new(0),
             peak_buffered_bytes: AtomicUsize::new(0),
             docs_indexed: AtomicU64::new(0),
@@ -555,6 +606,7 @@ impl DwptPool {
             doc_lock_acquisitions: AtomicU64::new(0),
             burned_seq_nos: Mutex::new(Vec::new()),
             auto_flushes: AtomicU64::new(0),
+            auto_flush_failures: AtomicU64::new(0),
             manual_refreshes: AtomicU64::new(0),
         })
     }
@@ -615,6 +667,58 @@ impl DwptPool {
         }
     }
 
+    /// Configures whether `field_id` is indexed on newly created and currently idle
+    /// [`DwptBuffer`]s.
+    pub fn set_field_indexed(&self, field_id: FieldId, enabled: bool) {
+        {
+            let mut disabled = self
+                .disabled_indexed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if enabled {
+                disabled.retain(|id| *id != field_id);
+            } else if !disabled.contains(&field_id) {
+                disabled.push(field_id);
+            }
+        }
+        let mut state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for slot in &mut state.slots {
+            if let DwptSlot::Idle(buf) = slot {
+                buf.set_field_indexed(field_id, enabled);
+            }
+        }
+    }
+
+    /// Configures whether keyword-backed `field_id` skips `TermDictArena` when doc values are
+    /// enabled on newly created and currently idle [`DwptBuffer`]s.
+    pub fn set_field_skip_term_dict(&self, field_id: FieldId, skip: bool) {
+        {
+            let mut skipped = self
+                .skip_term_dict_fields
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if skip {
+                if !skipped.contains(&field_id) {
+                    skipped.push(field_id);
+                }
+            } else {
+                skipped.retain(|id| *id != field_id);
+            }
+        }
+        let mut state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for slot in &mut state.slots {
+            if let DwptSlot::Idle(buf) = slot {
+                buf.set_field_skip_term_dict(field_id, skip);
+            }
+        }
+    }
+
     /// Configures the indexing options of the text field `field_id` on newly created and
     /// currently idle [`DwptBuffer`]s.
     pub fn set_field_text_options(&self, field_id: FieldId, options: &TextFieldOptions) {
@@ -637,6 +741,36 @@ impl DwptPool {
                 buf.set_field_text_options(field_id, options.clone());
             }
         }
+    }
+
+    /// Opens a reusable DWPT checkout for indexing a sequence of documents from one worker.
+    ///
+    /// Reduces `pool_state` lock acquisitions and `Condvar::notify_all()` calls while yielding
+    /// between documents whenever a refresh barrier, contention on `doc_locks`, or a flush limit
+    /// arises.
+    #[must_use]
+    pub fn begin_batch(&self) -> DwptBatch<'_> {
+        DwptBatch {
+            pool: self,
+            checkout: None,
+            docs_in_checkout: 0,
+            delta_in_checkout: 0,
+            uncommitted_delta: 0,
+        }
+    }
+
+    fn record_buffered_delta(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let new_active = self
+            .active_buffered_bytes
+            .fetch_add(delta, Ordering::AcqRel)
+            + delta;
+        let new_total = new_active.saturating_add(self.flushing_bytes.load(Ordering::Acquire));
+        self.peak_buffered_bytes
+            .fetch_max(new_total, Ordering::AcqRel);
+        self.report_to_node_budget(new_active, new_total);
     }
 
     /// Generates a unique [`FlakeId`] eligible for the lock-free Auto-ID fast-path.
@@ -698,6 +832,8 @@ impl DwptPool {
         let own = self.min_threshold_flush_bytes();
         if active >= self.flush_threshold_bytes {
             own
+        } else if let Some(budget) = &self.config.node_budget {
+            own.min((budget.limit() / 16).max(1))
         } else {
             own.min(NODE_FLUSH_MIN_BYTES)
         }
@@ -716,6 +852,7 @@ impl DwptPool {
             auto_id_fast_path_ops: self.auto_id_fast_path_ops.load(Ordering::Acquire),
             doc_lock_acquisitions: self.doc_lock_acquisitions.load(Ordering::Acquire),
             auto_flushes: self.auto_flushes.load(Ordering::Acquire),
+            auto_flush_failures: self.auto_flush_failures.load(Ordering::Acquire),
             manual_refreshes: self.manual_refreshes.load(Ordering::Acquire),
             total_buffered_bytes: self.total_buffered_bytes(),
             peak_buffered_bytes: self.peak_buffered_bytes.load(Ordering::Acquire),
@@ -737,6 +874,117 @@ impl DwptPool {
                 DwptSlot::CheckedOut => 0,
             })
             .collect()
+    }
+
+    /// Returns `(doc_count, estimated_bytes)` summed across all currently idle DWPT buffers and
+    /// any sealed buffers retained after a failed flush.
+    #[must_use]
+    pub fn unflushed_docs_and_bytes(&self) -> (usize, usize) {
+        let state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut docs = 0usize;
+        let mut bytes = 0usize;
+        for slot in &state.slots {
+            if let DwptSlot::Idle(buf) = slot {
+                docs = docs.saturating_add(buf.doc_count() as usize);
+                bytes = bytes.saturating_add(buf.estimated_bytes());
+            }
+        }
+        for buf in &state.failed_sealed {
+            docs = docs.saturating_add(buf.doc_count() as usize);
+            bytes = bytes.saturating_add(buf.estimated_bytes());
+        }
+        (docs, bytes)
+    }
+
+    /// Reads the raw `_source` bytes of `(id, seq_no)` directly from an active DWPT buffer or a
+    /// sealed buffer retained after a failed flush, waiting briefly if a writer holds a buffer
+    /// checked out or a flush is in flight.
+    ///
+    /// Returns `None` once the entry is no longer an unflushed live write at `seq_no` (for
+    /// example after a flush attached it to a segment) so the caller can re-check the version map.
+    #[must_use]
+    pub fn read_unflushed_source(&self, id: &str, seq_no: SeqNo) -> Option<Vec<u8>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            let mut any_busy = state.in_flight_flushes > 0;
+            for slot in &state.slots {
+                match slot {
+                    DwptSlot::Idle(buf) => {
+                        for (doc_id_str, entry) in buf.primary_ids().iter().rev() {
+                            if entry.seq_no == seq_no && doc_id_str == id {
+                                return buf
+                                    .stored_sources()
+                                    .raw_source(entry.doc_id)
+                                    .map(<[u8]>::to_vec);
+                            }
+                        }
+                    }
+                    DwptSlot::CheckedOut => {
+                        any_busy = true;
+                    }
+                }
+            }
+            for buf in state.failed_sealed.iter().rev() {
+                for (doc_id_str, entry) in buf.primary_ids().iter().rev() {
+                    if entry.seq_no == seq_no && doc_id_str == id {
+                        return buf
+                            .stored_sources()
+                            .raw_source(entry.doc_id)
+                            .map(<[u8]>::to_vec);
+                    }
+                }
+            }
+            let still_unflushed = self.live_version_map.get(id).is_some_and(|entry| {
+                !entry.deleted && entry.segment_ulid.is_none() && entry.seq_no == seq_no
+            });
+            if !still_unflushed || !any_busy {
+                return None;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let wait = (deadline - now).min(std::time::Duration::from_millis(5));
+            let (next, _) = self
+                .pool_cv
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+    }
+
+    /// Invokes `f(id, seq_no, raw_source)` for every document stored in idle DWPT buffers and
+    /// sealed buffers retained after a failed flush.
+    pub fn collect_unflushed_sources(&self, mut f: impl FnMut(String, i64, Vec<u8>)) {
+        let state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for buf in &state.failed_sealed {
+            let stored = buf.stored_sources();
+            for (id, entry) in buf.primary_ids() {
+                if let Some(raw) = stored.raw_source(entry.doc_id) {
+                    f(id.clone(), entry.seq_no.as_i64(), raw.to_vec());
+                }
+            }
+        }
+        for slot in &state.slots {
+            if let DwptSlot::Idle(buf) = slot {
+                let stored = buf.stored_sources();
+                for (id, entry) in buf.primary_ids() {
+                    if let Some(raw) = stored.raw_source(entry.doc_id) {
+                        f(id.clone(), entry.seq_no.as_i64(), raw.to_vec());
+                    }
+                }
+            }
+        }
     }
 
     /// Indexes `doc` through the lock-free per-thread DWPT write path, triggering automatic flush
@@ -928,9 +1176,28 @@ impl DwptPool {
         };
 
         // Ensure backpressure bounds peak RAM strictly under `indexing_buffer_bytes`.
-        let (pre_flushed, mut auto_flushed_bytes) = self.apply_backpressure_if_needed()?;
+        let (mut pre_flushed, mut auto_flushed_bytes) = self.apply_backpressure_if_needed()?;
 
         let mut checkout = self.checkout_dwpt();
+        let extra_src = doc.raw_source.len().saturating_add(1).saturating_add(
+            nested_children
+                .iter()
+                .map(|(s, _, _)| s.len().saturating_add(1))
+                .sum::<usize>(),
+        );
+        if checkout
+            .buffer_mut()
+            .would_overflow_source_growth(extra_src, self.flush_threshold_bytes)
+        {
+            let full_slot = checkout.slot_idx();
+            drop(checkout);
+            if let Some(info) = self.flush_slot_if_non_empty(full_slot)? {
+                self.auto_flushes.fetch_add(1, Ordering::Relaxed);
+                auto_flushed_bytes = auto_flushed_bytes.saturating_add(info.qseg_bytes_len);
+                pre_flushed = Some(info);
+            }
+            checkout = self.checkout_dwpt();
+        }
         let dwpt = checkout.buffer_mut();
         dwpt.validate_document(doc)?;
 
@@ -1004,7 +1271,12 @@ impl DwptPool {
 
         let before_bytes = dwpt.estimated_bytes();
         let doc_res = if nested_children.is_empty() {
-            dwpt.index_document(doc, committed.seq_no, committed.version)
+            dwpt.index_document_validated_owned_id(
+                doc,
+                id_string.clone(),
+                committed.seq_no,
+                committed.version,
+            )
         } else {
             dwpt.index_document_with_nested_children(
                 doc,
@@ -1017,15 +1289,7 @@ impl DwptPool {
             Ok(_doc_id) => {
                 let after_bytes = dwpt.estimated_bytes();
                 let delta = after_bytes.saturating_sub(before_bytes);
-                let new_active = self
-                    .active_buffered_bytes
-                    .fetch_add(delta, Ordering::AcqRel)
-                    + delta;
-                let new_total =
-                    new_active.saturating_add(self.flushing_bytes.load(Ordering::Acquire));
-                self.peak_buffered_bytes
-                    .fetch_max(new_total, Ordering::AcqRel);
-                self.report_to_node_budget(new_total);
+                self.record_buffered_delta(delta);
                 self.docs_indexed.fetch_add(1, Ordering::Relaxed);
                 self.live_version_map
                     .mark_seq_no_completed(committed.seq_no);
@@ -1051,19 +1315,35 @@ impl DwptPool {
         drop(_doc_lock);
 
         let mut auto_flushed = pre_flushed;
-        if hit_doc_limit && let Some(info) = self.flush_slot_if_non_empty(slot_idx)? {
-            self.auto_flushes.fetch_add(1, Ordering::Relaxed);
-            auto_flushed_bytes = auto_flushed_bytes.saturating_add(info.qseg_bytes_len);
-            auto_flushed = Some(info);
-        }
-
-        while self.active_buffered_bytes.load(Ordering::Acquire) >= self.flush_threshold_bytes {
-            match self.flush_largest_internal(true)? {
-                Some(info) => {
+        let mut flush_failed = false;
+        if hit_doc_limit {
+            match self.flush_slot_if_non_empty(slot_idx) {
+                Ok(Some(info)) => {
+                    self.auto_flushes.fetch_add(1, Ordering::Relaxed);
                     auto_flushed_bytes = auto_flushed_bytes.saturating_add(info.qseg_bytes_len);
                     auto_flushed = Some(info);
                 }
-                None => break,
+                Ok(None) => {}
+                Err(err) => {
+                    self.record_post_write_flush_error(&err);
+                    flush_failed = true;
+                }
+            }
+        }
+
+        if !flush_failed {
+            while self.active_buffered_bytes.load(Ordering::Acquire) >= self.flush_threshold_bytes {
+                match self.flush_largest_internal(true) {
+                    Ok(Some(info)) => {
+                        auto_flushed_bytes = auto_flushed_bytes.saturating_add(info.qseg_bytes_len);
+                        auto_flushed = Some(info);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        self.record_post_write_flush_error(&err);
+                        break;
+                    }
+                }
             }
         }
 
@@ -1197,12 +1477,16 @@ impl DwptPool {
         for in_flight in &state.inflight_floors {
             floor = floor.min(*in_flight);
         }
+        for buf in &state.failed_sealed {
+            floor = floor.min(buf.seq_no_floor());
+        }
         floor.min(state.lost_flush_floor)
     }
 
-    /// Returns the floor below the documents of a failed flush (see [`PoolState`]), or `None`
-    /// when no flush of this pool failed. While it is set, acknowledged writes exist only in the
-    /// WAL and the shard has to be restarted (or failed) to get them back into a segment.
+    /// Returns the floor below any sealed buffer that was lost without being retained for retry
+    /// (see [`PoolState::lost_flush_floor`]), or `None` when none was lost. Failed flushes keep
+    /// their buffers in memory and hold [`Self::unflushed_floor`] / [`Self::settled_seq_no`] down
+    /// until a later flush succeeds.
     pub fn lost_flush_floor(&self) -> Option<i64> {
         let state = self
             .pool_state
@@ -1256,7 +1540,67 @@ impl DwptPool {
             .clone()
     }
 
-    /// Whether any buffer holds a document, or a buffer is checked out or being flushed.
+    /// ULIDs of the segments currently recorded in [`Self::sealed_since_cut`].
+    #[must_use]
+    pub fn sealed_since_cut_ulids(&self) -> std::collections::HashSet<SegmentUlid> {
+        self.pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sealed_since_cut
+            .iter()
+            .map(|&(ulid, _)| ulid)
+            .collect()
+    }
+
+    /// Returns `true` when `segments` mixes entries sealed after the last cut with entries
+    /// from before it, so an unregistered merge cannot combine them across a refresh cut.
+    #[must_use]
+    pub fn mixes_sealed_since_cut(&self, segments: &[SegmentUlid]) -> bool {
+        let state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.sealed_since_cut.is_empty() {
+            return false;
+        }
+        let mut saw_post = false;
+        let mut saw_pre = false;
+        for ulid in segments {
+            if state.sealed_since_cut.iter().any(|&(u, _)| u == *ulid) {
+                saw_post = true;
+            } else {
+                saw_pre = true;
+            }
+            if saw_post && saw_pre {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Transfers post-cut holdback and the lowest sequence-number floor from `retired` onto the
+    /// merged segment `replacement` when an unregistered merge replaces post-cut segments.
+    pub fn replace_sealed_since_cut(&self, retired: &[SegmentUlid], replacement: SegmentUlid) {
+        let mut state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut min_floor: Option<i64> = None;
+        state.sealed_since_cut.retain(|&(ulid, floor)| {
+            if retired.contains(&ulid) {
+                min_floor = Some(min_floor.map_or(floor, |cur| cur.min(floor)));
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(floor) = min_floor {
+            state.sealed_since_cut.push((replacement, floor));
+        }
+    }
+
+    /// Whether any buffer holds a document, or a buffer is checked out, retained after a failed
+    /// flush, or being flushed.
     #[must_use]
     pub fn has_unflushed_documents(&self) -> bool {
         let state = self
@@ -1264,6 +1608,7 @@ impl DwptPool {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         !state.in_flight_segments.is_empty()
+            || !state.failed_sealed.is_empty()
             || state.slots.iter().any(|slot| match slot {
                 DwptSlot::Idle(buf) => !buf.is_empty(),
                 DwptSlot::CheckedOut => true,
@@ -1282,9 +1627,25 @@ impl DwptPool {
     /// Buffers sealed after the cut are not part of this refresh (see
     /// [`Self::sealed_since_cut`]).
     pub fn refresh_with_cut(&self) -> QuorixResult<(Vec<FlushedSegmentInfo>, u64)> {
-        let (to_flush, awaiting, generation) = self.cut();
+        let (failed_to_retry, to_flush, awaiting, generation) = self.cut();
 
-        let flushed = if to_flush.len() > 1 && !cfg!(miri) {
+        let mut flushed = Vec::with_capacity(failed_to_retry.len() + to_flush.len());
+        // Retry retained failed buffers sequentially first so a still-broken disk fails once
+        // without spawning parallel flush workers for newly sealed buffers.
+        let mut failed_iter = failed_to_retry.into_iter();
+        while let Some(sealed) = failed_iter.next() {
+            match self.execute_sealed_flush(sealed) {
+                Ok(info) => flushed.push(info),
+                Err(err) => {
+                    for remaining in failed_iter.chain(to_flush) {
+                        self.restore_failed_sealed(remaining, None);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if to_flush.len() > 1 && !cfg!(miri) {
             let results: Vec<QuorixResult<FlushedSegmentInfo>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = to_flush
                     .into_iter()
@@ -1302,11 +1663,10 @@ impl DwptPool {
                     })
                     .collect()
             });
-            let mut out = Vec::with_capacity(results.len());
             let mut first_err: Option<QuorixError> = None;
             for res in results {
                 match res {
-                    Ok(info) => out.push(info),
+                    Ok(info) => flushed.push(info),
                     Err(err) => {
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -1317,28 +1677,20 @@ impl DwptPool {
             if let Some(err) = first_err {
                 return Err(err);
             }
-            out
         } else {
-            let mut out = Vec::with_capacity(to_flush.len());
             let mut iter = to_flush.into_iter();
             while let Some(sealed) = iter.next() {
                 match self.execute_sealed_flush(sealed) {
-                    Ok(info) => out.push(info),
+                    Ok(info) => flushed.push(info),
                     Err(err) => {
                         for remaining in iter {
-                            self.release_flush_accounting(
-                                remaining.estimated_bytes(),
-                                remaining.seq_no_floor(),
-                                remaining.segment_ulid(),
-                                true,
-                            );
+                            self.restore_failed_sealed(remaining, None);
                         }
                         return Err(err);
                     }
                 }
             }
-            out
-        };
+        }
 
         // The flushes other threads had in flight at the cut hold operations before it too.
         {
@@ -1355,6 +1707,24 @@ impl DwptPool {
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
+            // If an in-flight flush from before the cut failed and returned to `failed_sealed`,
+            // fail the refresh before purging superseded-version records that it still needs.
+            let awaiting_failed = awaiting.iter().any(|segment| {
+                state
+                    .failed_sealed
+                    .iter()
+                    .any(|buf| buf.segment_ulid() == *segment)
+            });
+            if awaiting_failed {
+                let reason = state
+                    .last_failed_flush_error
+                    .clone()
+                    .unwrap_or_else(|| "an in-flight flush before the cut failed".to_owned());
+                return Err(QuorixError::Io {
+                    reason,
+                    caused_by: None,
+                });
+            }
         }
         // Every flush that started before the cut has attached its documents: a superseded
         // version of an operation up to the cut that is still recorded belongs to a buffer
@@ -1366,15 +1736,18 @@ impl DwptPool {
         Ok((flushed, generation))
     }
 
-    /// Waits for the writers to leave the buffers, seals every non-empty buffer and captures the
-    /// NRT generation, all while new checkouts and deletes wait. Returns the sealed buffers, the
-    /// segments whose flush was in flight already and the generation of the cut.
+    /// Waits for the writers to leave the buffers, drains retained failed buffers, seals every
+    /// non-empty buffer, and captures the NRT generation, all while new checkouts and deletes wait.
+    /// Returns the failed buffers to retry, the newly sealed buffers, the segments whose flush was
+    /// in flight already, and the generation of the cut.
     ///
     /// The barrier lasts for the indexing time of one document: a checkout covers a single
     /// document and a running delete a single version-map update. It is released on every path.
     /// Callers must not hold a checkout, and the writers must not wait for anything the caller
     /// holds while they hold one.
-    fn cut(&self) -> (Vec<DwptBuffer>, Vec<SegmentUlid>, u64) {
+    fn cut(&self) -> (Vec<DwptBuffer>, Vec<DwptBuffer>, Vec<SegmentUlid>, u64) {
+        self.barrier_waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter = BarrierWaiterGuard { pool: self };
         {
             let mut state = self
                 .pool_state
@@ -1405,6 +1778,7 @@ impl DwptPool {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         let awaiting = state.in_flight_segments.clone();
+        let failed = self.take_all_failed_sealed(&mut state);
         let mut sealed = Vec::new();
         while let Some((_idx, buf)) = self.take_largest_idle_non_empty(&mut state, None) {
             state.in_flight_flushes += 1;
@@ -1413,11 +1787,12 @@ impl DwptPool {
         let generation = self.live_version_map.bump_nrt_generation();
         state.sealed_since_cut.clear();
         drop(state);
-        (sealed, awaiting, generation)
+        (failed, sealed, awaiting, generation)
     }
 
-    /// Async NRT refresh writing every idle non-empty DWPT directly to disk via [`StorageIo`] and
-    /// pooled 4KB-aligned [`AlignedBuf`](quorix_storage::AlignedBuf) chunks.
+    /// Async NRT refresh writing every retained failed buffer and idle non-empty DWPT directly to
+    /// disk via [`StorageIo`] and pooled 4KB-aligned [`AlignedBuf`](quorix_storage::AlignedBuf)
+    /// chunks.
     pub async fn refresh_to_storage<S: StorageIo>(
         &self,
         io: &S,
@@ -1425,37 +1800,48 @@ impl DwptPool {
         dir: &Path,
     ) -> QuorixResult<Vec<FlushedSegmentInfo>> {
         let sink = QsegFlushSink::in_memory();
-        let mut flushed = Vec::new();
-        loop {
-            let sealed = {
-                let mut state = self
-                    .pool_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match self.take_largest_idle_non_empty(&mut state, None) {
-                    Some((_idx, buf)) => {
-                        state.in_flight_flushes += 1;
-                        buf
-                    }
-                    None => break,
+        // Wrap every drained buffer in its own guard immediately so dropping this future mid-await
+        // restores every remaining buffer instead of stranding its in-flight registration.
+        let guards: Vec<InFlightFlushGuard<'_>> = {
+            let mut state = self
+                .pool_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut out = self.take_all_failed_sealed(&mut state);
+            while let Some((_idx, buf)) = self.take_largest_idle_non_empty(&mut state, None) {
+                state.in_flight_flushes += 1;
+                out.push(buf);
+            }
+            out.into_iter()
+                .map(|sealed| InFlightFlushGuard {
+                    pool: self,
+                    sealed_bytes: sealed.estimated_bytes(),
+                    floor: sealed.seq_no_floor(),
+                    segment: sealed.segment_ulid(),
+                    sealed: Some(sealed),
+                    last_error: None,
+                    completed: false,
+                })
+                .collect()
+        };
+        let mut flushed = Vec::with_capacity(guards.len());
+        for mut guard in guards {
+            let info = match sink
+                .flush_dwpt_to_storage(guard.buffer(), io, buf_pool, dir)
+                .await
+            {
+                Ok(info) => info,
+                Err(err) => {
+                    guard.record_error(&err);
+                    return Err(err);
                 }
             };
-            let sealed_bytes = sealed.estimated_bytes();
-            let guard = InFlightFlushGuard {
-                pool: self,
-                sealed_bytes,
-                floor: sealed.seq_no_floor(),
-                segment: sealed.segment_ulid(),
-                completed: false,
-            };
-            let flushed_docs: Vec<(String, SeqNo, u32)> = sealed
+            let flushed_docs: Vec<(String, SeqNo, u32)> = guard
+                .buffer()
                 .primary_ids()
                 .iter()
                 .map(|(id, entry)| (id.clone(), entry.seq_no, entry.doc_id))
                 .collect();
-            let info = sink
-                .flush_dwpt_to_storage(sealed, io, buf_pool, dir)
-                .await?;
             self.live_version_map
                 .attach_flushed_segment(info.segment_ulid, &flushed_docs);
             guard.finish();
@@ -1493,7 +1879,9 @@ impl DwptPool {
                 if !over_threshold && !over_hard_limit {
                     break;
                 }
-                if over_threshold
+                if let Some(buf) = self.take_failed_sealed_one(&mut state) {
+                    Some(buf)
+                } else if over_threshold
                     && let Some((_idx, buf)) = self
                         .take_largest_idle_non_empty(&mut state, Some(self.flush_min_bytes(active)))
                 {
@@ -1545,12 +1933,16 @@ impl DwptPool {
             {
                 return Ok(None);
             }
-            match self.take_largest_idle_non_empty(&mut state, min_bytes) {
-                Some((_idx, buf)) => {
-                    state.in_flight_flushes += 1;
-                    buf
+            if let Some(buf) = self.take_failed_sealed_one(&mut state) {
+                buf
+            } else {
+                match self.take_largest_idle_non_empty(&mut state, min_bytes) {
+                    Some((_idx, buf)) => {
+                        state.in_flight_flushes += 1;
+                        buf
+                    }
+                    None => return Ok(None),
                 }
-                None => return Ok(None),
             }
         };
         let info = self.execute_sealed_flush(sealed)?;
@@ -1588,35 +1980,71 @@ impl DwptPool {
     }
 
     fn execute_sealed_flush(&self, sealed: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
-        let sealed_bytes = sealed.estimated_bytes();
-        let guard = InFlightFlushGuard {
+        let mut guard = InFlightFlushGuard {
             pool: self,
-            sealed_bytes,
+            sealed_bytes: sealed.estimated_bytes(),
             floor: sealed.seq_no_floor(),
             segment: sealed.segment_ulid(),
+            sealed: Some(sealed),
+            last_error: None,
             completed: false,
         };
-        let flushed_docs: Vec<(String, SeqNo, u32)> = sealed
-            .primary_ids()
-            .iter()
-            .map(|(id, entry)| (id.clone(), entry.seq_no, entry.doc_id))
-            .collect();
-        let info = self.flush_sink.flush_dwpt(sealed)?;
-        let flushed_docs = match &info.doc_remap {
-            Some(remap) => flushed_docs
-                .into_iter()
-                .filter_map(|(id, seq_no, doc_id)| {
-                    let doc_id = remap.get(doc_id as usize).copied().unwrap_or(doc_id);
-                    (doc_id != crate::merge::DELETED_DOC_ID).then_some((id, seq_no, doc_id))
-                })
-                .collect(),
-            None => flushed_docs,
+        let info = match self.flush_sink.flush_dwpt(guard.buffer()) {
+            Ok(info) => info,
+            Err(err) => {
+                guard.record_error(&err);
+                return Err(err);
+            }
+        };
+        let flushed_docs: Vec<(String, SeqNo, u32)> = {
+            let raw = guard
+                .buffer()
+                .primary_ids()
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.seq_no, entry.doc_id));
+            match &info.doc_remap {
+                Some(remap) => raw
+                    .filter_map(|(id, seq_no, doc_id)| {
+                        let doc_id = remap.get(doc_id as usize).copied().unwrap_or(doc_id);
+                        (doc_id != crate::merge::DELETED_DOC_ID).then_some((id, seq_no, doc_id))
+                    })
+                    .collect(),
+                None => raw.collect(),
+            }
         };
         self.live_version_map
             .attach_flushed_segment(info.segment_ulid, &flushed_docs);
         self.flush_sink.segment_attached(info.segment_ulid);
         guard.finish();
         Ok(info)
+    }
+
+    fn take_all_failed_sealed(&self, state: &mut PoolState) -> Vec<DwptBuffer> {
+        if state.failed_sealed.is_empty() {
+            return Vec::new();
+        }
+        let bufs = std::mem::take(&mut state.failed_sealed);
+        state.last_failed_flush_error = None;
+        for buf in &bufs {
+            self.move_active_to_flushing(buf.estimated_bytes());
+            state.in_flight_flushes += 1;
+            state.note_inflight(buf.segment_ulid(), buf.seq_no_floor());
+        }
+        bufs
+    }
+
+    fn take_failed_sealed_one(&self, state: &mut PoolState) -> Option<DwptBuffer> {
+        if state.failed_sealed.is_empty() {
+            return None;
+        }
+        let buf = state.failed_sealed.remove(0);
+        if state.failed_sealed.is_empty() {
+            state.last_failed_flush_error = None;
+        }
+        self.move_active_to_flushing(buf.estimated_bytes());
+        state.in_flight_flushes += 1;
+        state.note_inflight(buf.segment_ulid(), buf.seq_no_floor());
+        Some(buf)
     }
 
     fn take_largest_idle_non_empty(
@@ -1672,10 +2100,12 @@ impl DwptPool {
 
     fn move_active_to_flushing(&self, sealed_bytes: usize) {
         // Add to flushing first so `active + flushing` never transiently under-counts.
-        self.flushing_bytes
-            .fetch_add(sealed_bytes, Ordering::AcqRel);
+        let new_flushing = self
+            .flushing_bytes
+            .fetch_add(sealed_bytes, Ordering::AcqRel)
+            .saturating_add(sealed_bytes);
         let mut prev = self.active_buffered_bytes.load(Ordering::Acquire);
-        loop {
+        let new_active = loop {
             let next = prev.saturating_sub(sealed_bytes);
             match self.active_buffered_bytes.compare_exchange_weak(
                 prev,
@@ -1683,10 +2113,33 @@ impl DwptPool {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => break next,
                 Err(observed) => prev = observed,
             }
-        }
+        };
+        self.report_to_node_budget(new_active, new_active.saturating_add(new_flushing));
+    }
+
+    fn move_flushing_to_active(&self, sealed_bytes: usize) {
+        // Add to active first so `active + flushing` never transiently under-counts.
+        let new_active = self
+            .active_buffered_bytes
+            .fetch_add(sealed_bytes, Ordering::AcqRel)
+            .saturating_add(sealed_bytes);
+        let mut prev = self.flushing_bytes.load(Ordering::Acquire);
+        let new_flushing = loop {
+            let next = prev.saturating_sub(sealed_bytes);
+            match self.flushing_bytes.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(observed) => prev = observed,
+            }
+        };
+        self.report_to_node_budget(new_active, new_active.saturating_add(new_flushing));
     }
 
     fn new_empty_dwpt(&self) -> DwptBuffer {
@@ -1714,6 +2167,24 @@ impl DwptPool {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for &field_id in disabled.iter() {
                 dwpt.set_field_doc_values(field_id, false);
+            }
+        }
+        {
+            let disabled = self
+                .disabled_indexed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for &field_id in disabled.iter() {
+                dwpt.set_field_indexed(field_id, false);
+            }
+        }
+        {
+            let skipped = self
+                .skip_term_dict_fields
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for &field_id in skipped.iter() {
+                dwpt.set_field_skip_term_dict(field_id, true);
             }
         }
         {
@@ -1857,6 +2328,37 @@ impl DwptPool {
         }
     }
 
+    /// Returns a failed sealed buffer to `failed_sealed`, moving its bytes back to
+    /// `active_buffered_bytes` so memory accounting, `node_budget`, and `unflushed_floor` stay
+    /// accurate until a later flush succeeds.
+    fn restore_failed_sealed(&self, sealed: DwptBuffer, error: Option<String>) {
+        let sealed_bytes = sealed.estimated_bytes();
+        let floor = sealed.seq_no_floor();
+        let segment = sealed.segment_ulid();
+        self.move_flushing_to_active(sealed_bytes);
+        let mut state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.in_flight_flushes = state.in_flight_flushes.saturating_sub(1);
+        state.release_sealed(segment, floor);
+        state.failed_sealed.push(sealed);
+        if let Some(reason) = error {
+            state.last_failed_flush_error = Some(reason);
+        }
+        self.pool_cv.notify_all();
+    }
+
+    /// Records a post-write auto-flush error without failing the already-buffered document.
+    fn record_post_write_flush_error(&self, err: &QuorixError) {
+        self.auto_flush_failures.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "component=dwpt_pool event=post_write_auto_flush_failed index={} shard={} error={err}",
+            self.config.index_name,
+            self.config.shard_id.as_u32()
+        );
+    }
+
     /// Ends the accounting of one sealed buffer. `lost` is `true` when the buffer was dropped
     /// without a flushed segment: its floor then stays in the pool (see
     /// [`PoolState::lost_flush_floor`]).
@@ -1868,7 +2370,7 @@ impl DwptPool {
         lost: bool,
     ) {
         let mut prev = self.flushing_bytes.load(Ordering::Acquire);
-        loop {
+        let next = loop {
             let next = prev.saturating_sub(sealed_bytes);
             match self.flushing_bytes.compare_exchange_weak(
                 prev,
@@ -1876,15 +2378,12 @@ impl DwptPool {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => break next,
                 Err(observed) => prev = observed,
             }
-        }
-        self.report_to_node_budget(
-            self.active_buffered_bytes
-                .load(Ordering::Acquire)
-                .saturating_add(self.flushing_bytes.load(Ordering::Acquire)),
-        );
+        };
+        let active = self.active_buffered_bytes.load(Ordering::Acquire);
+        self.report_to_node_budget(active, active.saturating_add(next));
         let mut state = self
             .pool_state
             .lock()
@@ -1897,31 +2396,282 @@ impl DwptPool {
         self.pool_cv.notify_all();
     }
 
-    /// Tells the node budget (if any) how many bytes this pool buffers now. The pool keeps what
-    /// it reported last, so concurrent reports add up to the exact current total.
-    fn report_to_node_budget(&self, total: usize) {
+    /// Tells the node budget (if any) how many active and total bytes this pool buffers now.
+    /// Each pool keeps what it reported last, so concurrent reports add up to the current total.
+    fn report_to_node_budget(&self, active: usize, total: usize) {
         if let Some(budget) = &self.config.node_budget {
+            let prev_active = self.node_reported_active.swap(active, Ordering::AcqRel);
+            budget.adjust_active(prev_active, active);
             let previous = self.node_reported_bytes.swap(total, Ordering::AcqRel);
             budget.adjust(previous, total);
         }
     }
 
-    /// Whether the node budget asks writers to flush and this pool holds enough bytes for a
-    /// flush to matter. A pool below that size cannot lower the node total by a useful amount,
-    /// so flushing it on every write while other pools hold the budget would only produce one
-    /// tiny segment per write.
+    /// Whether the node budget asks writers to flush and this pool holds enough active bytes for
+    /// a flush to matter. Only non-flushing active bytes count against the cooperative threshold:
+    /// counting in-flight flushes causes large-document pools (e.g. long text articles) to emit
+    /// one-document segments while an earlier flush is still writing to disk.
     fn node_wants_flush(&self) -> bool {
+        self.node_wants_flush_with(0)
+    }
+
+    fn node_wants_flush_with(&self, extra_active: usize) -> bool {
         self.config.node_budget.as_ref().is_some_and(|budget| {
-            budget.over_flush_threshold()
-                && self.active_buffered_bytes.load(Ordering::Acquire)
-                    >= NODE_FLUSH_MIN_BYTES.min(budget.limit() / 16).max(1)
+            let active = self
+                .active_buffered_bytes
+                .load(Ordering::Acquire)
+                .saturating_add(extra_active);
+            let min_pool_active = (budget.limit() / 16)
+                .min(self.flush_threshold_bytes / 2)
+                .max(1);
+            budget.active().saturating_add(extra_active) >= budget.flush_threshold
+                && active >= min_pool_active
         })
+    }
+}
+
+/// Holds one checked-out [`DwptBuffer`] across a short batch of documents on a single worker.
+///
+/// The lock order matches single-document indexing: `doc_locks` is never blocked on while a
+/// checkout is held. If `try_lock` sees contention on a stripe, the checkout is released first.
+pub struct DwptBatch<'a> {
+    pool: &'a DwptPool,
+    checkout: Option<CheckoutGuard<'a>>,
+    docs_in_checkout: usize,
+    delta_in_checkout: usize,
+    uncommitted_delta: usize,
+}
+
+impl DwptBatch<'_> {
+    fn commit_uncommitted(&mut self) {
+        let delta = std::mem::take(&mut self.uncommitted_delta);
+        self.pool.record_buffered_delta(delta);
+    }
+
+    fn release_checkout(&mut self) {
+        self.commit_uncommitted();
+        self.checkout = None;
+        self.docs_in_checkout = 0;
+        self.delta_in_checkout = 0;
+    }
+
+    /// Indexes one document through this batch's reusable DWPT checkout.
+    pub fn index_document(&mut self, doc: &DwptDocument<'_>) -> QuorixResult<IndexOpResult> {
+        let id_len = doc.id.with_str(str::len);
+        if id_len > MAX_DOC_ID_BYTES {
+            let id = doc.id.to_id_string();
+            return Err(QuorixError::ActionRequestValidation {
+                reason: format!(
+                    "Validation Failed: 1: id [{id}] is too long, must be no longer than {MAX_DOC_ID_BYTES} bytes but was: {id_len};"
+                ),
+            });
+        }
+
+        let is_auto_fast_path = doc.id.is_auto_generated() && !doc.concurrency.has_precondition();
+        let id_string = doc.id.to_id_string();
+
+        let mut pre_flushed = None;
+        let mut auto_flushed_bytes = 0u64;
+        if self.checkout.is_some() {
+            let barrier = self.pool.barrier_waiters.load(Ordering::Acquire) > 0;
+            let active_est = self
+                .pool
+                .active_buffered_bytes
+                .load(Ordering::Acquire)
+                .saturating_add(self.uncommitted_delta);
+            let total_est =
+                active_est.saturating_add(self.pool.flushing_bytes.load(Ordering::Acquire));
+            let need_backpressure = active_est >= self.pool.flush_threshold_bytes
+                || total_est >= self.pool.config.indexing_buffer_bytes
+                || self.pool.node_wants_flush_with(self.uncommitted_delta);
+            if barrier || need_backpressure {
+                self.release_checkout();
+                if need_backpressure {
+                    let (pf, afb) = self.pool.apply_backpressure_if_needed()?;
+                    pre_flushed = pf;
+                    auto_flushed_bytes = afb;
+                }
+            }
+        }
+
+        let mut presence = Presence::Unknown;
+        let _doc_lock = if is_auto_fast_path {
+            None
+        } else {
+            let guard = if self.checkout.is_some() {
+                if let Some(guard) = self.pool.doc_locks.try_lock(&id_string) {
+                    guard
+                } else {
+                    self.release_checkout();
+                    self.pool.doc_locks.lock(&id_string)
+                }
+            } else {
+                self.pool.doc_locks.lock(&id_string)
+            };
+            self.pool
+                .doc_lock_acquisitions
+                .fetch_add(1, Ordering::Relaxed);
+            let (_, _, probed) = self.pool.live_version_map.validate_write_probe(
+                &id_string,
+                doc.op_type,
+                doc.concurrency,
+            )?;
+            presence = probed;
+            Some(guard)
+        };
+
+        if self.checkout.is_none() {
+            let (pf, afb) = self.pool.apply_backpressure_if_needed()?;
+            if pf.is_some() {
+                pre_flushed = pf;
+            }
+            auto_flushed_bytes = auto_flushed_bytes.saturating_add(afb);
+            self.checkout = Some(self.pool.checkout_dwpt());
+        }
+
+        let extra_src = doc.raw_source.len().saturating_add(1);
+        let overflow_slot = self.checkout.as_mut().and_then(|c| {
+            c.buffer_mut()
+                .would_overflow_source_growth(extra_src, self.pool.flush_threshold_bytes)
+                .then(|| c.slot_idx())
+        });
+        if let Some(full_slot) = overflow_slot {
+            self.release_checkout();
+            if let Some(info) = self.pool.flush_slot_if_non_empty(full_slot)? {
+                self.pool.auto_flushes.fetch_add(1, Ordering::Relaxed);
+                auto_flushed_bytes = auto_flushed_bytes.saturating_add(info.qseg_bytes_len);
+                pre_flushed = Some(info);
+            }
+            self.checkout = Some(self.pool.checkout_dwpt());
+        }
+
+        let (slot_idx, doc_res, delta, hit_doc_limit, committed) = {
+            let checkout = self.checkout.as_mut().expect("checkout initialized above");
+            let slot_idx = checkout.slot_idx();
+            let dwpt = checkout.buffer_mut();
+            dwpt.validate_document(doc)?;
+
+            let committed = if is_auto_fast_path {
+                self.pool
+                    .auto_id_fast_path_ops
+                    .fetch_add(1, Ordering::Relaxed);
+                self.pool
+                    .live_version_map
+                    .commit_auto_generated(id_string.clone(), doc.primary_term)?
+            } else {
+                self.pool.live_version_map.commit_write_hinted(
+                    &id_string,
+                    doc.op_type,
+                    doc.concurrency,
+                    doc.primary_term,
+                    presence,
+                )?
+            };
+
+            let before_bytes = dwpt.estimated_bytes();
+            let res = dwpt.index_document_validated_owned_id(
+                doc,
+                id_string.clone(),
+                committed.seq_no,
+                committed.version,
+            );
+            let delta = dwpt.estimated_bytes().saturating_sub(before_bytes);
+            let hit_doc_limit = dwpt.doc_count() >= self.pool.config.max_docs_per_dwpt;
+            (slot_idx, res, delta, hit_doc_limit, committed)
+        };
+
+        match doc_res {
+            Ok(_doc_id) => {
+                self.uncommitted_delta = self.uncommitted_delta.saturating_add(delta);
+                self.delta_in_checkout = self.delta_in_checkout.saturating_add(delta);
+                self.docs_in_checkout += 1;
+                self.pool.docs_indexed.fetch_add(1, Ordering::Relaxed);
+                self.pool
+                    .live_version_map
+                    .mark_seq_no_completed(committed.seq_no);
+                if self.uncommitted_delta >= BATCH_COMMIT_DELTA_BYTES {
+                    self.commit_uncommitted();
+                }
+            }
+            Err(err) => {
+                self.pool.burn_seq_no(committed.seq_no);
+                self.release_checkout();
+                drop(_doc_lock);
+                return Err(err);
+            }
+        }
+
+        let barrier = self.pool.barrier_waiters.load(Ordering::Acquire) > 0;
+        let over_batch = self.docs_in_checkout >= BATCH_MAX_DOCS
+            || self.delta_in_checkout >= BATCH_MAX_DELTA_BYTES;
+        let active_est = self
+            .pool
+            .active_buffered_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.uncommitted_delta);
+        let need_flush = hit_doc_limit || active_est >= self.pool.flush_threshold_bytes;
+        let mut auto_flushed = pre_flushed;
+
+        if barrier || over_batch || need_flush {
+            self.release_checkout();
+            drop(_doc_lock);
+            let mut flush_failed = false;
+            if hit_doc_limit {
+                match self.pool.flush_slot_if_non_empty(slot_idx) {
+                    Ok(Some(info)) => {
+                        self.pool.auto_flushes.fetch_add(1, Ordering::Relaxed);
+                        auto_flushed_bytes = auto_flushed_bytes.saturating_add(info.qseg_bytes_len);
+                        auto_flushed = Some(info);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.pool.record_post_write_flush_error(&err);
+                        flush_failed = true;
+                    }
+                }
+            }
+            if !flush_failed {
+                while self.pool.active_buffered_bytes.load(Ordering::Acquire)
+                    >= self.pool.flush_threshold_bytes
+                {
+                    match self.pool.flush_largest_internal(true) {
+                        Ok(Some(info)) => {
+                            auto_flushed_bytes =
+                                auto_flushed_bytes.saturating_add(info.qseg_bytes_len);
+                            auto_flushed = Some(info);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            self.pool.record_post_write_flush_error(&err);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(IndexOpResult {
+            id: id_string,
+            seq_no: committed.seq_no,
+            primary_term: committed.primary_term,
+            version: committed.version,
+            result: committed.result,
+            auto_flushed,
+            auto_flushed_bytes,
+            stale: false,
+        })
+    }
+}
+
+impl Drop for DwptBatch<'_> {
+    fn drop(&mut self) {
+        self.release_checkout();
     }
 }
 
 impl Drop for DwptPool {
     fn drop(&mut self) {
-        self.report_to_node_budget(0);
+        self.report_to_node_budget(0, 0);
     }
 }
 
@@ -1988,6 +2738,17 @@ impl Drop for OpFloorGuard<'_> {
     }
 }
 
+/// Decrements `barrier_waiters` on every path out of [`DwptPool::cut`].
+struct BarrierWaiterGuard<'a> {
+    pool: &'a DwptPool,
+}
+
+impl Drop for BarrierWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.barrier_waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Clears the refresh barrier when dropped, on every path out of [`DwptPool::cut`].
 struct BarrierGuard<'a> {
     pool: &'a DwptPool,
@@ -2010,12 +2771,26 @@ struct InFlightFlushGuard<'a> {
     sealed_bytes: usize,
     floor: i64,
     segment: SegmentUlid,
+    sealed: Option<DwptBuffer>,
+    last_error: Option<String>,
     completed: bool,
 }
 
 impl InFlightFlushGuard<'_> {
+    #[inline]
+    fn buffer(&self) -> &DwptBuffer {
+        self.sealed
+            .as_ref()
+            .expect("in-flight sealed buffer present")
+    }
+
+    fn record_error(&mut self, err: &QuorixError) {
+        self.last_error = Some(err.to_string());
+    }
+
     fn finish(mut self) {
         self.completed = true;
+        drop(self.sealed.take());
         self.pool
             .release_flush_accounting(self.sealed_bytes, self.floor, self.segment, false);
     }
@@ -2024,9 +2799,18 @@ impl InFlightFlushGuard<'_> {
 impl Drop for InFlightFlushGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            // The buffer was consumed by a flush that did not complete.
-            self.pool
-                .release_flush_accounting(self.sealed_bytes, self.floor, self.segment, true);
+            if let Some(sealed) = self.sealed.take() {
+                self.pool
+                    .restore_failed_sealed(sealed, self.last_error.take());
+            } else {
+                // Defensive fallback if the buffer was somehow taken without completing.
+                self.pool.release_flush_accounting(
+                    self.sealed_bytes,
+                    self.floor,
+                    self.segment,
+                    true,
+                );
+            }
         }
     }
 }
@@ -2468,7 +3252,7 @@ mod tests {
     struct FailingSink;
 
     impl DwptFlushSink for FailingSink {
-        fn flush_dwpt(&self, _dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
+        fn flush_dwpt(&self, _dwpt: &DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
             Err(QuorixError::Internal {
                 reason: "simulated flush failure".to_owned(),
                 caused_by: None,
@@ -2495,15 +3279,354 @@ mod tests {
         index_filler(&pool, "b", 64);
         assert_eq!(pool.lost_flush_floor(), None);
         assert!(pool.refresh().is_err(), "the sink fails");
-        // The buffer with seq 0 and 1 is gone from memory but only in the WAL.
-        assert_eq!(pool.lost_flush_floor(), Some(-1));
+        // The buffer with seq 0 and 1 is retained in memory, not lost, and still pins the floor.
+        assert_eq!(pool.lost_flush_floor(), None);
         assert_eq!(pool.settled_seq_no(), -1);
+        assert!(pool.active_buffered_bytes() > 0);
+        assert_eq!(pool.flushing_bytes(), 0);
         index_filler(&pool, "c", 64);
         assert!(pool.refresh().is_err(), "the sink still fails");
         assert_eq!(
             pool.settled_seq_no(),
             -1,
-            "later flushes do not lift the floor of the lost documents"
+            "later flushes do not lift the floor of the retained failed buffer"
+        );
+    }
+
+    type FlushHook = Arc<dyn Fn(SegmentUlid) + Send + Sync>;
+
+    struct ToggleFailSink {
+        inner: QsegFlushSink,
+        fail: std::sync::atomic::AtomicBool,
+        fail_ulid: Mutex<Option<SegmentUlid>>,
+        on_flush: Mutex<Option<FlushHook>>,
+    }
+
+    impl ToggleFailSink {
+        fn new(fail: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner: QsegFlushSink::in_memory(),
+                fail: std::sync::atomic::AtomicBool::new(fail),
+                fail_ulid: Mutex::new(None),
+                on_flush: Mutex::new(None),
+            })
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, Ordering::Release);
+        }
+
+        fn set_fail_ulid(&self, ulid: Option<SegmentUlid>) {
+            *self.fail_ulid.lock().unwrap_or_else(|p| p.into_inner()) = ulid;
+        }
+
+        fn set_on_flush(&self, hook: impl Fn(SegmentUlid) + Send + Sync + 'static) {
+            *self.on_flush.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(hook));
+        }
+
+        fn clear_on_flush(&self) {
+            *self.on_flush.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    impl DwptFlushSink for ToggleFailSink {
+        fn flush_dwpt(&self, dwpt: &DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
+            let ulid = dwpt.segment_ulid();
+            let hook = self
+                .on_flush
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(f) = hook {
+                f(ulid);
+            }
+            let targeted = self
+                .fail_ulid
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|target| target == ulid);
+            if self.fail.load(Ordering::Acquire) || targeted {
+                return Err(QuorixError::Io {
+                    reason: "injected flush failure".to_owned(),
+                    caused_by: None,
+                });
+            }
+            self.inner.flush_dwpt(dwpt)
+        }
+    }
+
+    #[test]
+    fn failed_flush_retains_buffer_for_reads_and_retries_on_next_refresh() {
+        let cfg = DwptPoolConfig::new("logs", ShardId::new(0), 32 * 1024 * 1024)
+            .with_max_active_dwpts(2)
+            .with_doc_lock_stripes(64)
+            .with_version_map_shards(16);
+        let sink = ToggleFailSink::new(true);
+        let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let pool = DwptPool::with_clock_and_rng(
+            cfg,
+            Arc::clone(&sink) as Arc<dyn DwptFlushSink>,
+            clock,
+            Box::new(SimRng::from_seed(11)),
+            Box::new(SimRng::from_seed(22)),
+        )
+        .expect("pool");
+
+        let a = pool
+            .index_document(&user_doc("a", br#"{"n":1}"#))
+            .expect("index a");
+        let b = pool
+            .index_document(&user_doc("b", br#"{"n":2}"#))
+            .expect("index b");
+
+        // Fail twice in a row.
+        assert!(pool.refresh_with_cut().is_err());
+        assert!(pool.refresh_with_cut().is_err());
+        assert!(pool.has_unflushed_documents());
+        assert_eq!(pool.unflushed_docs_and_bytes().0, 2);
+        assert!(pool.active_buffered_bytes() > 0);
+        assert_eq!(pool.flushing_bytes(), 0);
+        assert_eq!(pool.settled_seq_no(), -1);
+        assert_eq!(
+            pool.read_unflushed_source("a", a.seq_no).as_deref(),
+            Some(br#"{"n":1}"#.as_slice())
+        );
+        assert_eq!(
+            pool.read_unflushed_source("b", b.seq_no).as_deref(),
+            Some(br#"{"n":2}"#.as_slice())
+        );
+        let mut collected = Vec::new();
+        pool.collect_unflushed_sources(|id, seq, _| collected.push((id, seq)));
+        collected.sort();
+        assert_eq!(
+            collected,
+            vec![
+                ("a".to_owned(), a.seq_no.as_i64()),
+                ("b".to_owned(), b.seq_no.as_i64()),
+            ]
+        );
+
+        sink.set_fail(false);
+        let (flushed, _) = pool.refresh_with_cut().expect("recovery refresh");
+        assert_eq!(flushed.len(), 1);
+        assert!(!pool.has_unflushed_documents());
+        assert_eq!(pool.unflushed_docs_and_bytes(), (0, 0));
+        assert_eq!(pool.active_buffered_bytes(), 0);
+        assert_eq!(pool.flushing_bytes(), 0);
+        assert_eq!(pool.settled_seq_no(), b.seq_no.as_i64());
+        assert_eq!(sink.inner.flushed_count(), 1);
+    }
+
+    #[test]
+    fn delete_and_update_of_doc_in_kept_buffer_converge_without_resurrection() {
+        let cfg = DwptPoolConfig::new("logs", ShardId::new(0), 32 * 1024 * 1024)
+            .with_max_active_dwpts(1)
+            .with_doc_lock_stripes(64)
+            .with_version_map_shards(16);
+        let sink = ToggleFailSink::new(true);
+        let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let pool = DwptPool::with_clock_and_rng(
+            cfg,
+            Arc::clone(&sink) as Arc<dyn DwptFlushSink>,
+            clock,
+            Box::new(SimRng::from_seed(31)),
+            Box::new(SimRng::from_seed(32)),
+        )
+        .expect("pool");
+
+        pool.index_document(&user_doc("keep", br#"{"v":1}"#))
+            .expect("keep");
+        let upd_v1 = pool
+            .index_document(&user_doc("upd", br#"{"v":1}"#))
+            .expect("upd v1");
+        pool.index_document(&user_doc("del", br#"{"v":1}"#))
+            .expect("del v1");
+        assert!(pool.refresh_with_cut().is_err());
+
+        let upd_v2 = pool
+            .index_document(&user_doc("upd", br#"{"v":2}"#))
+            .expect("upd v2");
+        let del_res = pool
+            .delete_document("del", PrimaryTerm::INITIAL, ConcurrencyCheck::None)
+            .expect("delete del");
+        let vmap = pool.live_version_map();
+        assert!(vmap.get("del").expect("del entry").deleted);
+        assert_eq!(vmap.get("upd").expect("upd entry").seq_no, upd_v2.seq_no);
+        assert_eq!(
+            pool.read_unflushed_source("upd", upd_v2.seq_no).as_deref(),
+            Some(br#"{"v":2}"#.as_slice())
+        );
+        assert_eq!(
+            pool.prune_deleted(0),
+            0,
+            "retained failed buffer pins unflushed_floor so delete tombstones are not pruned"
+        );
+
+        sink.set_fail(false);
+        let (flushed, generation) = pool.refresh_with_cut().expect("recovery refresh");
+        assert_eq!(flushed.len(), 2);
+        let tombstones = vmap.drain_tombstones_through(generation);
+        assert_eq!(
+            tombstones.len(),
+            2,
+            "both superseded upd v1 and deleted del v1 must emit tombstones"
+        );
+        assert_eq!(vmap.superseded_len(), 0);
+        assert_eq!(vmap.get("upd").expect("upd live").seq_no, upd_v2.seq_no);
+        assert_ne!(upd_v1.seq_no, upd_v2.seq_no);
+        assert!(vmap.get("del").expect("del dead").deleted);
+        assert_eq!(pool.settled_seq_no(), del_res.seq_no.as_i64());
+    }
+
+    #[test]
+    fn backpressure_and_node_budget_count_kept_buffer_and_fail_without_hanging() {
+        let budget = NodeWriteBudget::new(64 * 1024);
+        let cfg = DwptPoolConfig::new("logs", ShardId::new(0), 64 * 1024)
+            .with_max_active_dwpts(1)
+            .with_doc_lock_stripes(64)
+            .with_version_map_shards(16)
+            .with_node_budget(Arc::clone(&budget));
+        let sink = ToggleFailSink::new(true);
+        let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let pool = DwptPool::with_clock_and_rng(
+            cfg,
+            Arc::clone(&sink) as Arc<dyn DwptFlushSink>,
+            clock,
+            Box::new(SimRng::from_seed(41)),
+            Box::new(SimRng::from_seed(42)),
+        )
+        .expect("pool");
+
+        let filler = vec![b'a'; 24 * 1024];
+        let src = format!(r#"{{"p":"{}"}}"#, std::str::from_utf8(&filler).unwrap());
+        pool.index_document(&user_doc("d1", src.as_bytes()))
+            .expect("d1 fits below threshold");
+        assert!(pool.refresh_with_cut().is_err());
+        let kept = pool.active_buffered_bytes();
+        assert!(kept > 0);
+        assert_eq!(pool.flushing_bytes(), 0);
+        assert_eq!(budget.buffered(), kept);
+        assert_eq!(budget.active(), kept);
+
+        // Next writes push past threshold and must error immediately instead of hanging or
+        // letting buffers grow unboundedly.
+        let mut saw_err = false;
+        for i in 2..10 {
+            if pool
+                .index_document(&user_doc(&format!("d{i}"), src.as_bytes()))
+                .is_err()
+            {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_err,
+            "writer must receive an error when kept buffer exceeds budget"
+        );
+        assert_eq!(pool.flushing_bytes(), 0);
+        assert_eq!(budget.buffered(), pool.active_buffered_bytes());
+
+        sink.set_fail(false);
+        pool.index_document(&user_doc("after", b"{}"))
+            .expect("writer succeeds once sink recovers");
+        pool.refresh_with_cut().expect("final refresh");
+        assert_eq!(budget.buffered(), 0);
+        assert_eq!(pool.active_buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn awaiting_failed_flush_fails_refresh_without_purging_superseded() {
+        let cfg = DwptPoolConfig::new("logs", ShardId::new(0), 32 * 1024 * 1024)
+            .with_max_active_dwpts(2)
+            .with_doc_lock_stripes(64)
+            .with_version_map_shards(16);
+        let sink = ToggleFailSink::new(false);
+        let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let pool = Arc::new(
+            DwptPool::with_clock_and_rng(
+                cfg,
+                Arc::clone(&sink) as Arc<dyn DwptFlushSink>,
+                clock,
+                Box::new(SimRng::from_seed(51)),
+                Box::new(SimRng::from_seed(52)),
+            )
+            .expect("pool"),
+        );
+
+        pool.index_document(&user_doc("x", br#"{"v":1}"#))
+            .expect("v1");
+        let v1_ulid = pool
+            .pool_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .slots
+            .iter()
+            .find_map(|s| match s {
+                DwptSlot::Idle(buf) if !buf.is_empty() => Some(buf.segment_ulid()),
+                _ => None,
+            })
+            .expect("v1 buffer");
+        sink.set_fail_ulid(Some(v1_ulid));
+
+        let (v1_started_tx, v1_started_rx) = std::sync::mpsc::channel();
+        let (v2_flushing_tx, v2_flushing_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rel = Arc::clone(&release_rx);
+        sink.set_on_flush(move |ulid| {
+            if ulid == v1_ulid {
+                v1_started_tx.send(()).ok();
+                rel.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("release");
+            } else {
+                v2_flushing_tx.send(()).ok();
+            }
+        });
+
+        let flusher_pool = Arc::clone(&pool);
+        let flusher = std::thread::spawn(move || flusher_pool.flush_largest());
+        v1_started_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("v1 flush started");
+
+        // Overwrite x while v1's flush is in flight, then start refresh_with_cut so v2 flushes
+        // successfully and the refresher waits for v1.
+        let v2 = pool
+            .index_document(&user_doc("x", br#"{"v":2}"#))
+            .expect("v2");
+        assert_eq!(pool.live_version_map().superseded_len(), 1);
+        let refresh_pool = Arc::clone(&pool);
+        let refresher = std::thread::spawn(move || refresh_pool.refresh_with_cut());
+        v2_flushing_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("v2 flush ran inside refresh_with_cut");
+
+        // Let v1 fail while refresher awaits it (or immediately afterwards; either way v1 is in
+        // `awaiting` and fails).
+        release_tx.send(()).ok();
+        assert!(flusher.join().expect("flusher").is_err());
+        assert!(
+            refresher.join().expect("refresher").is_err(),
+            "refresh must fail when an awaiting flush failed"
+        );
+        assert_eq!(
+            pool.live_version_map().superseded_len(),
+            1,
+            "superseded record for v1 must stay until v1 actually flushes"
+        );
+
+        sink.clear_on_flush();
+        sink.set_fail_ulid(None);
+        let (_, generation) = pool.refresh_with_cut().expect("recovery refresh");
+        let tombstones = pool.live_version_map().drain_tombstones_through(generation);
+        assert_eq!(tombstones.len(), 1);
+        assert_eq!(pool.live_version_map().superseded_len(), 0);
+        assert_eq!(
+            pool.live_version_map().get("x").expect("x").seq_no,
+            v2.seq_no
         );
     }
 
@@ -2540,5 +3663,78 @@ mod tests {
             0,
             "a flush of the small buffer cannot relieve the node budget"
         );
+    }
+
+    #[test]
+    fn node_budget_ignores_flushing_bytes_for_cooperative_auto_flush() {
+        let budget = NodeWriteBudget::new(16 * 1024 * 1024);
+        let (pool, _sink) = pool_with_budget("texts", &budget, 64 * 1024 * 1024);
+        // Simulate an in-flight flush that alone exceeds the node's 80% flush threshold.
+        let flushing = 14 * 1024 * 1024;
+        pool.flushing_bytes.store(flushing, Ordering::Release);
+        pool.report_to_node_budget(0, flushing);
+        assert!(budget.over_flush_threshold());
+        assert_eq!(budget.active(), 0);
+
+        // Even writes well above the old 256 KiB floor and 1 MiB (limit/16) floor must not
+        // emit small segments while active bytes stay below the flush threshold.
+        for i in 0..4 {
+            index_filler(&pool, &format!("t-{i}"), 512 * 1024);
+        }
+        assert_eq!(
+            pool.stats().auto_flushes,
+            0,
+            "in-flight flushing bytes must not trigger one-doc cooperative flushes"
+        );
+        pool.flushing_bytes.store(0, Ordering::Release);
+        pool.report_to_node_budget(pool.active_buffered_bytes(), pool.active_buffered_bytes());
+    }
+
+    #[test]
+    fn post_write_auto_flush_failure_does_not_fail_buffered_writes() {
+        let cfg = DwptPoolConfig::new("logs", ShardId::new(0), 32 * 1024 * 1024)
+            .with_max_active_dwpts(1)
+            .with_max_docs_per_dwpt(1)
+            .with_doc_lock_stripes(64)
+            .with_version_map_shards(16);
+        let sink = ToggleFailSink::new(true);
+        let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let pool = DwptPool::with_clock_and_rng(
+            cfg,
+            Arc::clone(&sink) as Arc<dyn DwptFlushSink>,
+            clock,
+            Box::new(SimRng::from_seed(71)),
+            Box::new(SimRng::from_seed(72)),
+        )
+        .expect("pool");
+
+        // Single-doc write triggers max_docs_per_dwpt auto-flush after buffering.
+        let single = pool
+            .index_document(&user_doc("s1", br#"{"n":1}"#))
+            .expect("single write succeeds despite post-write auto-flush error");
+        assert_eq!(pool.stats().auto_flush_failures, 1);
+
+        // Batch write triggers post-write auto-flush too and must still return Ok.
+        let batched = {
+            let mut batch = pool.begin_batch();
+            batch
+                .index_document(&user_doc("b1", br#"{"n":2}"#))
+                .expect("batch write succeeds despite post-write auto-flush error")
+        };
+        assert_eq!(pool.stats().auto_flush_failures, 2);
+
+        // Both documents stay readable and flush cleanly once the sink recovers.
+        assert_eq!(
+            pool.read_unflushed_source("s1", single.seq_no).as_deref(),
+            Some(br#"{"n":1}"#.as_slice())
+        );
+        assert_eq!(
+            pool.read_unflushed_source("b1", batched.seq_no).as_deref(),
+            Some(br#"{"n":2}"#.as_slice())
+        );
+        sink.set_fail(false);
+        let (flushed, _) = pool.refresh_with_cut().expect("recovery refresh");
+        assert_eq!(flushed.len(), 2);
+        assert!(!pool.has_unflushed_documents());
     }
 }

@@ -21,6 +21,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{QuorixError, QuorixResult};
 
+/// Stack size for threads that parse or run requests, scripts, SQL, or aggregations.
+/// Debug frames are several times larger than release frames; untouched stack pages
+/// consume no physical memory on demand-paged operating systems.
+pub const WORKER_THREAD_STACK_SIZE: usize = 32 * 1024 * 1024;
+
 /// Upper bound on queue capacity to prevent absurd allocations or `ArrayQueue::new` lap overflow.
 const MAX_QUEUE_CAPACITY: usize = 1 << 24;
 
@@ -525,6 +530,7 @@ impl BoundedCpuPool {
             let worker_shared = Arc::clone(&shared);
             let spawned = thread::Builder::new()
                 .name(thread_name.clone())
+                .stack_size(WORKER_THREAD_STACK_SIZE)
                 .spawn(move || worker_loop(&worker_shared));
 
             match spawned {

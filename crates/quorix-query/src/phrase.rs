@@ -143,20 +143,166 @@ fn exact_phrase_freq_with_cursors(
 }
 
 /// Returns `true` when some position of `p1` equals a position of `p0` plus `delta`.
+#[inline]
 fn pair_at_distance(p0: &[u32], p1: &[u32], delta: i64) -> bool {
-    let (mut i, mut j) = (0_usize, 0_usize);
-    while i < p0.len() && j < p1.len() {
+    exact_pair_freq(p0, p1, delta) > 0
+}
+
+/// Counts aligned pairs `(i, j)` where `p1[j] == p0[i] + delta`, matching Lucene's
+/// `ExactPhraseMatcher` duplicate-position semantics (advancing both cursors on equality).
+#[inline]
+fn exact_pair_freq(p0: &[u32], p1: &[u32], delta: i64) -> u32 {
+    let n0 = p0.len();
+    let n1 = p1.len();
+    if n0 == 0 || n1 == 0 {
+        return 0;
+    }
+    if n0 == 1 && n1 == 1 {
+        return u32::from(i64::from(p1[0]) == i64::from(p0[0]) + delta);
+    }
+    if delta >= 0
+        && let Ok(d) = u32::try_from(delta)
+        && let Some(max_target) = p0[n0 - 1].checked_add(d)
+    {
+        let min_target = p0[0] + d;
+        if max_target < p1[0] || min_target > p1[n1 - 1] {
+            return 0;
+        }
+        return exact_pair_freq_u32(p0, p1, d);
+    }
+    if delta < 0
+        && let Ok(neg_d) = u32::try_from(-delta)
+        && let Some(max_target) = p1[n1 - 1].checked_add(neg_d)
+    {
+        let min_target = p1[0] + neg_d;
+        if max_target < p0[0] || min_target > p0[n0 - 1] {
+            return 0;
+        }
+        return exact_pair_freq_u32(p1, p0, neg_d);
+    }
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    let mut freq = 0_u32;
+    while i < n0 && j < n1 {
         let target = i64::from(p0[i]) + delta;
         let cur = i64::from(p1[j]);
-        if cur < target {
-            j += 1;
-        } else if cur > target {
-            i += 1;
+        freq += u32::from(cur == target);
+        i += usize::from(target <= cur);
+        j += usize::from(cur <= target);
+    }
+    freq
+}
+
+/// Counts aligned pairs where `p1[j] == p0[i] + d` assuming `p0[n0 - 1] + d <= u32::MAX`.
+#[inline]
+fn exact_pair_freq_u32(p0: &[u32], p1: &[u32], d: u32) -> u32 {
+    let n0 = p0.len();
+    let n1 = p1.len();
+    if n0.saturating_mul(4) < n1 {
+        // Skewed: iterate short `p0`, gallop into long `p1`.
+        let mut j = 0_usize;
+        let mut freq = 0_u32;
+        for &a in p0 {
+            let target = a + d;
+            if j >= n1 {
+                break;
+            }
+            if p1[j] < target {
+                let mut step = 1_usize;
+                let mut lo = j + 1;
+                while lo < n1 && p1[lo] < target {
+                    j = lo;
+                    lo = lo.saturating_add(step);
+                    step <<= 1;
+                }
+                let hi = lo.min(n1);
+                j += 1 + p1[j + 1..hi].partition_point(|&v| v < target);
+                if j >= n1 {
+                    break;
+                }
+            }
+            if p1[j] == target {
+                freq += 1;
+                j += 1;
+            }
+        }
+        return freq;
+    }
+    if n1.saturating_mul(4) < n0 {
+        // Skewed: iterate short `p1`, gallop into long `p0` seeking `p1[j] - d`.
+        let mut i = 0_usize;
+        let mut freq = 0_u32;
+        for &b in p1 {
+            if b < d {
+                continue;
+            }
+            let target = b - d;
+            if i >= n0 {
+                break;
+            }
+            if p0[i] < target {
+                let mut step = 1_usize;
+                let mut lo = i + 1;
+                while lo < n0 && p0[lo] < target {
+                    i = lo;
+                    lo = lo.saturating_add(step);
+                    step <<= 1;
+                }
+                let hi = lo.min(n0);
+                i += 1 + p0[i + 1..hi].partition_point(|&v| v < target);
+                if i >= n0 {
+                    break;
+                }
+            }
+            if p0[i] == target {
+                freq += 1;
+                i += 1;
+            }
+        }
+        return freq;
+    }
+    // Balanced: branchless 4x4 block probe advances 4 elements per step on the common no-match
+    // path; matching blocks fall back to exact duplicate-position semantics.
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    let mut freq = 0_u32;
+    while i + 4 <= n0 && j + 4 <= n1 {
+        let a0 = p0[i] + d;
+        let a1 = p0[i + 1] + d;
+        let a2 = p0[i + 2] + d;
+        let a3 = p0[i + 3] + d;
+        let b0 = p1[j];
+        let b1 = p1[j + 1];
+        let b2 = p1[j + 2];
+        let b3 = p1[j + 3];
+        let m0 = (a0 == b0) | (a0 == b1) | (a0 == b2) | (a0 == b3);
+        let m1 = (a1 == b0) | (a1 == b1) | (a1 == b2) | (a1 == b3);
+        let m2 = (a2 == b0) | (a2 == b1) | (a2 == b2) | (a2 == b3);
+        let m3 = (a3 == b0) | (a3 == b1) | (a3 == b2) | (a3 == b3);
+        if m0 | m1 | m2 | m3 {
+            let i_end = i + 4;
+            let j_end = j + 4;
+            while i < i_end && j < j_end {
+                let target = p0[i] + d;
+                let cur = p1[j];
+                freq += u32::from(cur == target);
+                i += usize::from(target <= cur);
+                j += usize::from(cur <= target);
+            }
         } else {
-            return true;
+            // No match in the 4x4 box implies a3 != b3, so advancing the smaller max is exact.
+            i += usize::from(a3 < b3) << 2;
+            j += usize::from(b3 < a3) << 2;
         }
     }
-    false
+    while i < n0 && j < n1 {
+        let target = p0[i] + d;
+        let cur = p1[j];
+        freq += u32::from(cur == target);
+        i += usize::from(target <= cur);
+        j += usize::from(cur <= target);
+    }
+    freq
 }
 
 /// Exact phrase frequency over `slot_offsets.len()` slots whose sorted position lists are
@@ -171,40 +317,16 @@ fn exact_phrase_freq_by_slot<'p>(
     if k == 0 || cursors.len() < k {
         return 0.0;
     }
+    if k == 2 {
+        let delta = i64::from(slot_offsets[1]) - i64::from(slot_offsets[0]);
+        return f64::from(exact_pair_freq(positions(0), positions(1), delta));
+    }
     if k > 1 && (0..k).all(|i| positions(i).len() == 1) {
         // One occurrence per slot: the phrase matches iff every slot sits at the same anchor.
         let anchor = i64::from(positions(0)[0]) - i64::from(slot_offsets[0]);
         let aligned =
             (1..k).all(|i| i64::from(positions(i)[0]) - i64::from(slot_offsets[i]) == anchor);
         return if aligned { 1.0 } else { 0.0 };
-    }
-    if k == 2 {
-        // Fast zero-allocation two-pointer adjacency check for 2-term phrases.
-        let p0 = positions(0);
-        let p1 = positions(1);
-        if p0.is_empty() || p1.is_empty() {
-            return 0.0;
-        }
-        let delta = i64::from(slot_offsets[1]) - i64::from(slot_offsets[0]);
-        let mut i = 0_usize;
-        let mut j = 0_usize;
-        let mut freq = 0.0_f64;
-        while i < p0.len() && j < p1.len() {
-            let target = i64::from(p0[i]) + delta;
-            let cur = i64::from(p1[j]);
-            if cur < target {
-                j += 1;
-            } else if cur > target {
-                i += 1;
-            } else {
-                // Match Lucene ExactPhraseMatcher + UnionPostingsEnum: stacked terms sharing a
-                // position appear as duplicate entries and each aligned pair counts.
-                freq += 1.0;
-                i += 1;
-                j += 1;
-            }
-        }
-        return freq;
     }
     if (0..k).any(|i| positions(i).is_empty()) {
         return 0.0;
@@ -792,11 +914,29 @@ struct PhraseCacheKey {
     zero_terms_all: bool,
 }
 
+const MAX_POOLED_PHRASE_SLOTS: usize = 4;
+const MAX_POOLED_WINDOW_POS_LEN: usize = 128 * 1024;
+
 struct PhraseScratch {
     dense_tfs: Option<Box<[u32; crate::batch::MICRO_BATCH_DOCS]>>,
     single_slot_tfs: Option<Box<[u32; crate::batch::MICRO_BATCH_DOCS]>>,
     min_slot_tfs: Option<Box<[u32; crate::batch::MICRO_BATCH_DOCS]>>,
     cur_slot_tfs: Option<Box<[u32; crate::batch::MICRO_BATCH_DOCS]>>,
+    /// Per-slot positions of every candidate of the current window, back to back.
+    window_positions: Vec<Vec<u32>>,
+    /// Per-slot `(start, len)` of each window-relative document inside `window_positions`.
+    window_ranges: Vec<Box<[(u32, u32); crate::batch::MICRO_BATCH_DOCS]>>,
+    /// Alias-resolved root slot of every slot, filled once per window.
+    slot_roots: Vec<usize>,
+    /// Compact dense window `(words, tfs)` decoded once for `min_tf` pruning and reused in Phase 2.
+    predecoded_words: Vec<[u64; crate::batch::MICRO_BATCH_WORDS]>,
+    predecoded_tfs: Vec<Box<[u32; crate::batch::MICRO_BATCH_DOCS]>>,
+    predecoded_counts: Vec<Option<usize>>,
+}
+
+thread_local! {
+    static PHRASE_SCRATCH_POOL: std::cell::RefCell<Option<PhraseScratch>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl PhraseScratch {
@@ -806,7 +946,44 @@ impl PhraseScratch {
             single_slot_tfs: None,
             min_slot_tfs: None,
             cur_slot_tfs: None,
+            window_positions: Vec::new(),
+            window_ranges: Vec::new(),
+            slot_roots: Vec::new(),
+            predecoded_words: Vec::new(),
+            predecoded_tfs: Vec::new(),
+            predecoded_counts: Vec::new(),
         }
+    }
+
+    fn take_pooled() -> Self {
+        PHRASE_SCRATCH_POOL
+            .try_with(|cell| cell.borrow_mut().take())
+            .ok()
+            .flatten()
+            .unwrap_or_else(Self::new)
+    }
+
+    fn return_pooled(mut self) {
+        self.window_positions.truncate(MAX_POOLED_PHRASE_SLOTS);
+        for v in &mut self.window_positions {
+            v.clear();
+            if v.capacity() > MAX_POOLED_WINDOW_POS_LEN {
+                *v = Vec::new();
+            }
+        }
+        self.window_ranges.truncate(MAX_POOLED_PHRASE_SLOTS);
+        self.slot_roots.clear();
+        if self.slot_roots.capacity() > 64 {
+            self.slot_roots = Vec::new();
+        }
+        self.predecoded_words.truncate(MAX_POOLED_PHRASE_SLOTS);
+        self.predecoded_tfs.truncate(MAX_POOLED_PHRASE_SLOTS);
+        self.predecoded_counts.clear();
+        let _ = PHRASE_SCRATCH_POOL.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = Some(self);
+            }
+        });
     }
 
     #[inline]
@@ -828,12 +1005,6 @@ struct PhraseMutableState<'a> {
     slot_positions: Vec<Vec<u32>>,
     /// Reusable per-slot cursor array for `exact_phrase_freq_with_cursors`.
     scratch_cursors: Vec<usize>,
-    /// Per-slot positions of every candidate of the current window, back to back.
-    window_positions: Vec<Vec<u32>>,
-    /// Per-slot `(start, len)` of each window-relative document inside `window_positions`.
-    window_ranges: Vec<Box<[(u32, u32); crate::batch::MICRO_BATCH_DOCS]>>,
-    /// Alias-resolved root slot of every slot, filled once per window.
-    slot_roots: Vec<usize>,
     last_base_doc: Option<u32>,
     sloppy: SloppyScratch,
 }
@@ -849,9 +1020,6 @@ impl<'a> PhraseMutableState<'a> {
             pos_readers: Vec::new(),
             slot_positions: vec![Vec::new(); slots_len],
             scratch_cursors: vec![0_usize; slots_len],
-            window_positions: Vec::new(),
-            window_ranges: Vec::new(),
-            slot_roots: Vec::new(),
             last_base_doc: None,
             sloppy: SloppyScratch::default(),
         }
@@ -865,7 +1033,7 @@ pub(crate) struct PhraseCursorCache<'a> {
     states: FastHashMap<PhraseCacheKey, (ResolvedPhraseEntry<'a>, PhraseMutableState<'a>)>,
     /// Per-worker cursor states indexed by `ResolvedSegmentPlan::phrase_slots` ordinal.
     resolved_cursors: Vec<Option<PhraseMutableState<'a>>>,
-    scratch: PhraseScratch,
+    scratch: Option<PhraseScratch>,
 }
 
 impl<'a> PhraseCursorCache<'a> {
@@ -873,12 +1041,20 @@ impl<'a> PhraseCursorCache<'a> {
         Self {
             states: FastHashMap::new(),
             resolved_cursors: Vec::new(),
-            scratch: PhraseScratch::new(),
+            scratch: Some(PhraseScratch::take_pooled()),
         }
     }
 
     pub(crate) fn resize_resolved(&mut self, len: usize) {
         self.resolved_cursors.resize_with(len, || None);
+    }
+}
+
+impl Drop for PhraseCursorCache<'_> {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take() {
+            scratch.return_pooled();
+        }
     }
 }
 
@@ -1221,7 +1397,7 @@ fn prepare_phrase_state<'a>(
             };
             denses.push(dense);
         }
-        if metas.len() == 1 && denses[0].is_some_and(|d| !d.has_tf_stream()) {
+        if metas.len() == 1 && denses[0].as_ref().is_some_and(|d| !d.has_tf_stream()) {
             has_single_term_tf_one_slot = true;
         }
         slot_dense.push(denses);
@@ -1262,7 +1438,7 @@ fn prepare_phrase_state<'a>(
     }
 
     let positions_view = if slots.len() > 1 {
-        segment.positions_offsets(fid, sec)
+        segment.try_positions_offsets(fid, sec)?
     } else {
         None
     };
@@ -1485,14 +1661,14 @@ fn ensure_phrase_readers<'a>(
             .last_base_doc
             .is_some_and(|last| base_doc <= last);
     if need_reset {
-        let Some(view) = state.positions_view else {
+        let Some(ref view) = state.positions_view else {
             return Ok(());
         };
         let mut readers = Vec::with_capacity(state.slot_metas.len());
         for (metas, denses) in state.slot_metas.iter().zip(state.slot_dense.iter()) {
             let mut slot_readers = Vec::with_capacity(metas.len());
-            for (meta, &dense) in metas.iter().zip(denses.iter()) {
-                slot_readers.push(view.open_term_with_dense(meta, dense)?);
+            for (meta, dense) in metas.iter().zip(denses.iter()) {
+                slot_readers.push(view.open_term_with_dense(meta, dense.clone())?);
             }
             readers.push(slot_readers);
         }
@@ -1624,6 +1800,7 @@ fn eval_phrase_window_impl<'a>(
         resolved_cursors,
         scratch,
     } = phrase_cache;
+    let scratch = scratch.get_or_insert_with(PhraseScratch::new);
 
     if let Some((slot, state)) = resolved {
         if resolved_cursors.len() <= slot {
@@ -1729,7 +1906,7 @@ fn eval_phrase_window_core<'a>(
     if state.fid.is_none() {
         return Ok(());
     }
-    let Some(postings) = state.postings else {
+    let Some(ref postings) = state.postings else {
         return Ok(());
     };
 
@@ -1766,7 +1943,7 @@ fn eval_phrase_window_core<'a>(
             if metas.len() != 1 {
                 continue;
             }
-            let Some(dense) = dense_slot[0] else {
+            let Some(ref dense) = dense_slot[0] else {
                 continue;
             };
             let Some((tf, norm)) = dense.window_impact_bound(base_doc) else {
@@ -1802,6 +1979,10 @@ fn eval_phrase_window_core<'a>(
         single_slot_tfs,
         min_slot_tfs,
         cur_slot_tfs,
+        predecoded_words,
+        predecoded_tfs,
+        predecoded_counts,
+        ..
     } = scratch;
     let single_slot_tfs_needed = state.slots_len == 1 && needs_score;
     let mut single_slot_all_one = false;
@@ -1816,6 +1997,12 @@ fn eval_phrase_window_core<'a>(
     let win_end = base_doc.saturating_add(crate::batch::MICRO_BATCH_DOCS as u32);
     let max_doc = state.max_doc;
     let mut dense_words = [0_u64; crate::batch::MICRO_BATCH_WORDS];
+    if need_min_tf {
+        predecoded_counts.clear();
+        predecoded_counts.resize(state.slots_len, None);
+    }
+    let mut deferred_dense_slots = [false; 8];
+    let mut any_deferred_dense = false;
     for &slot_idx in &state.intersect_order {
         let slot_metas = &state.slot_metas[slot_idx];
         let slot_dense = &state.slot_dense[slot_idx];
@@ -1824,9 +2011,9 @@ fn eval_phrase_window_core<'a>(
             return Ok(());
         }
         let is_multi_term_slot = slot_metas.len() > 1;
-        if !is_multi_term_slot && let Some(dense) = slot_dense[0] {
+        if !is_multi_term_slot && let Some(ref dense) = slot_dense[0] {
             let want_single_tfs = slot_idx == 0 && single_slot_tfs_needed;
-            if (need_min_tf || want_single_tfs) && dense.has_tf_stream() {
+            if want_single_tfs && dense.has_tf_stream() {
                 let d_tfs = dense_tfs.get_or_insert_with(PhraseScratch::alloc_window_u32);
                 let matched = dense.extract_window_tfs_1024(
                     base_doc,
@@ -1840,10 +2027,35 @@ fn eval_phrase_window_core<'a>(
                     return Ok(());
                 }
                 candidates = SelectionMask::from_words(dense_words);
-                if want_single_tfs {
-                    single_slot_from_dense = true;
+                single_slot_from_dense = true;
+            } else {
+                let matched = dense.intersect_window_1024(base_doc, candidates.as_words_mut());
+                live_intersected = true;
+                stats.visited_postings = stats.visited_postings.saturating_add(u64::from(matched));
+                if matched == 0 {
+                    return Ok(());
                 }
-                if need_min_tf {
+                if want_single_tfs {
+                    single_slot_all_one = true;
+                } else if need_min_tf
+                    && dense.has_tf_stream()
+                    && slot_idx < deferred_dense_slots.len()
+                {
+                    // Defer dense tf decoding until after all slot masks intersect, then reuse
+                    // the compact decoded window directly in Phase 2.
+                    deferred_dense_slots[slot_idx] = true;
+                    any_deferred_dense = true;
+                } else if need_min_tf && dense.has_tf_stream() {
+                    let d_tfs = dense_tfs.get_or_insert_with(PhraseScratch::alloc_window_u32);
+                    let matched = dense.extract_window_tfs_1024(
+                        base_doc,
+                        candidates.as_words(),
+                        &mut dense_words,
+                        d_tfs,
+                    )?;
+                    if matched == 0 {
+                        return Ok(());
+                    }
                     let m_tfs = min_slot_tfs.get_or_insert_with(PhraseScratch::alloc_window_u32);
                     if !min_tfs_initialized {
                         for (word_idx, &word_bits) in candidates.0.iter().enumerate() {
@@ -1871,16 +2083,6 @@ fn eval_phrase_window_core<'a>(
                         }
                     }
                 }
-            } else {
-                let matched = dense.intersect_window_1024(base_doc, candidates.as_words_mut());
-                live_intersected = true;
-                stats.visited_postings = stats.visited_postings.saturating_add(u64::from(matched));
-                if matched == 0 {
-                    return Ok(());
-                }
-                if want_single_tfs {
-                    single_slot_all_one = true;
-                }
             }
             continue;
         }
@@ -1901,7 +2103,7 @@ fn eval_phrase_window_core<'a>(
         }
         let mut slot_mask = SelectionMask::new_empty();
         for (meta_idx, meta) in slot_metas.iter().enumerate() {
-            if let Some(dense) = slot_dense[meta_idx] {
+            if let Some(ref dense) = slot_dense[meta_idx] {
                 if (need_min_tf || want_single_tfs) && dense.has_tf_stream() {
                     let d_tfs = dense_tfs.get_or_insert_with(PhraseScratch::alloc_window_u32);
                     let matched = dense.extract_window_tfs_1024(
@@ -2029,6 +2231,46 @@ fn eval_phrase_window_core<'a>(
         return Ok(());
     }
 
+    // Decode deferred single-term dense slot tfs once for surviving candidates only, and keep the
+    // compact `(words, tfs, count)` arrays for Phase 2 so `window_term_tfs_1024` is not repeated.
+    if any_deferred_dense {
+        while predecoded_words.len() < state.slots_len.min(deferred_dense_slots.len()) {
+            predecoded_words.push([0_u64; crate::batch::MICRO_BATCH_WORDS]);
+        }
+        while predecoded_tfs.len() < state.slots_len.min(deferred_dense_slots.len()) {
+            predecoded_tfs.push(PhraseScratch::alloc_window_u32());
+        }
+        let m_tfs = min_slot_tfs.get_or_insert_with(PhraseScratch::alloc_window_u32);
+        for (slot_idx, &deferred) in deferred_dense_slots.iter().enumerate() {
+            if !deferred {
+                continue;
+            }
+            let Some(dense) = &state.slot_dense[slot_idx][0] else {
+                continue;
+            };
+            let p_words = &mut predecoded_words[slot_idx];
+            let p_tfs = &mut predecoded_tfs[slot_idx];
+            let count = dense.window_term_tfs_1024(base_doc, p_words, p_tfs)? as usize;
+            predecoded_counts[slot_idx] = Some(count);
+            let mut rank_base = 0_usize;
+            for (word_idx, &term_word) in p_words.iter().enumerate() {
+                let mut w = candidates.0[word_idx];
+                while w != 0 {
+                    let bit = w.trailing_zeros();
+                    w &= w - 1;
+                    let rank = rank_base + (term_word & ((1_u64 << bit) - 1)).count_ones() as usize;
+                    let idx = (word_idx << 6) + bit as usize;
+                    let t = p_tfs[rank];
+                    if !min_tfs_initialized || t < m_tfs[idx] {
+                        m_tfs[idx] = t;
+                    }
+                }
+                rank_base += term_word.count_ones() as usize;
+            }
+            min_tfs_initialized = true;
+        }
+    }
+
     // Ensure every surviving candidate is live/DLS-permitted once per window so Phase 2 can
     // skip per-doc `is_live()` checks inside `ScopedPositionsReader`.
     if !live_intersected {
@@ -2064,7 +2306,7 @@ fn eval_phrase_window_core<'a>(
                 for (meta_idx, (meta, scorer)) in
                     slot_metas.iter().zip(term_scorers.iter()).enumerate()
                 {
-                    if let Some(dense) = slot_dense[meta_idx] {
+                    if let Some(ref dense) = slot_dense[meta_idx] {
                         if dense.has_tf_stream() {
                             let d_tfs =
                                 dense_tfs.get_or_insert_with(PhraseScratch::alloc_window_u32);
@@ -2108,7 +2350,7 @@ fn eval_phrase_window_core<'a>(
                                 });
                             }
                         }
-                    } else if let Some(postings) = state.postings {
+                    } else if let Some(ref postings) = state.postings {
                         let mut cursor = PersistentPostingCursor::open(postings, *meta)?;
                         let dense_enough = u64::from(meta.doc_freq).saturating_mul(16)
                             >= u64::from(max_doc.max(1));
@@ -2281,12 +2523,18 @@ fn eval_phrase_window_core<'a>(
         pos_readers,
         slot_positions,
         scratch_cursors,
-        window_positions,
-        window_ranges,
-        slot_roots,
         sloppy,
         ..
     } = cursor_state;
+    let PhraseScratch {
+        window_positions,
+        window_ranges,
+        slot_roots,
+        predecoded_words,
+        predecoded_tfs,
+        predecoded_counts,
+        ..
+    } = scratch;
 
     if slot_positions.len() < slot_offsets.len() {
         slot_positions.resize_with(slot_offsets.len(), Vec::new);
@@ -2324,12 +2572,24 @@ fn eval_phrase_window_core<'a>(
         for i in 0..slot_offsets.len() {
             if term_alias[i].is_none() {
                 window_positions[i].clear();
-                pos_readers[i][0].read_window_positions_into(
-                    base_doc,
-                    candidates.as_words(),
-                    &mut window_positions[i],
-                    &mut window_ranges[i],
-                )?;
+                if any_deferred_dense && let Some(&Some(count)) = predecoded_counts.get(i) {
+                    pos_readers[i][0].read_window_positions_with_tfs(
+                        base_doc,
+                        candidates.as_words(),
+                        &predecoded_words[i],
+                        &predecoded_tfs[i],
+                        count,
+                        &mut window_positions[i],
+                        &mut window_ranges[i],
+                    )?;
+                } else {
+                    pos_readers[i][0].read_window_positions_into(
+                        base_doc,
+                        candidates.as_words(),
+                        &mut window_positions[i],
+                        &mut window_ranges[i],
+                    )?;
+                }
             }
             if i == 1 && slot_offsets.len() > 2 {
                 // With the first two slots decoded, a candidate without an adjacent pair of them
@@ -2364,6 +2624,37 @@ fn eval_phrase_window_core<'a>(
         let win_norms: &[u8] = norms
             .and_then(|n| n.get(base_doc as usize..))
             .map_or(&[], |n| &n[..n.len().min(crate::batch::MICRO_BATCH_DOCS)]);
+        if roots.len() == 2 {
+            // Direct 2-slot loop without closures or per-candidate slot indirection.
+            let delta = i64::from(slot_offsets[1]) - i64::from(slot_offsets[0]);
+            let ranges0: &[(u32, u32); crate::batch::MICRO_BATCH_DOCS] = &window_ranges[roots[0]];
+            let ranges1: &[(u32, u32); crate::batch::MICRO_BATCH_DOCS] = &window_ranges[roots[1]];
+            let pos0: &[u32] = &window_positions[roots[0]];
+            let pos1: &[u32] = &window_positions[roots[1]];
+            for (word_idx, &word_bits) in candidates.0.iter().enumerate() {
+                let mut w = word_bits;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let rel = (word_idx << 6) + bit;
+                    let (s0, l0) = ranges0[rel];
+                    let (s1, l1) = ranges1[rel];
+                    let p0 = &pos0[s0 as usize..(s0 + l0) as usize];
+                    let p1 = &pos1[s1 as usize..(s1 + l1) as usize];
+                    let freq = exact_pair_freq(p0, p1, delta);
+                    if freq > 0 {
+                        matched.set(rel);
+                        if needs_score {
+                            let norm_byte =
+                                win_norms.get(rel).copied().unwrap_or(OMITTED_NORM_BYTE);
+                            out_scores.0[rel] += state.score(boost, f64::from(freq), norm_byte);
+                        }
+                    }
+                }
+            }
+            *out_mask = matched;
+            return Ok(());
+        }
         let offset0 = i64::from(slot_offsets[0]);
         let ranges0: &[(u32, u32); crate::batch::MICRO_BATCH_DOCS] = &window_ranges[roots[0]];
         let positions0: &[u32] = &window_positions[roots[0]];
@@ -3545,5 +3836,201 @@ mod tests {
             lm_scorers.expect("lm")[0].score(1.5, 2.0, &lm_lut, 20),
             expected_pm.score(1.5, 2.0, 20),
         );
+    }
+
+    #[test]
+    fn legacy_qpoz_segment_answers_match_phrase_via_mapped_sidecar() {
+        use quorix_index::norms_positions::maybe_compress_positions_zstd;
+
+        let dir = std::env::temp_dir().join(format!("quorix-phrase-qpoz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ulid = SegmentUlid::from_bytes([0x44; 16]);
+        let mut qseg = QsegWriter::new(ulid, 2).expect("qseg");
+        qseg.add_field_infos(&FieldInfosProto {
+            schema_version: 1,
+            fields: vec![FieldInfoEntry {
+                field_id: 1,
+                name: "body".to_owned(),
+                field_type: "text".to_owned(),
+                multi_valued: false,
+                indexed: true,
+                doc_values: false,
+                stored: false,
+                norms: true,
+                has_positions: true,
+                has_offsets: false,
+                analyzer: Some("standard".to_owned()),
+                similarity: None,
+            }],
+        })
+        .expect("field infos");
+        let mut td_writer = TermDictSectionWriter::new();
+        let mut postings_writer = PostingsSectionWriter::new();
+        let mut positions_writer = PositionsSectionWriter::new();
+        let mut norms_writer = NormsWriter::new(2).expect("norms");
+        norms_writer
+            .add_field(
+                FieldId::new(1),
+                vec![
+                    quorix_index::encode_doc_length_norm(std::iter::repeat_n(1, 256), true),
+                    quorix_index::encode_doc_length_norm(std::iter::repeat_n(1, 256), true),
+                ],
+            )
+            .expect("add norms");
+        let mut fw = td_writer.begin_field(1, 2).expect("begin field");
+        // Emit enough repetitive positions for `maybe_compress_positions_zstd` (Zstd-1) to wrap them in QPOZ.
+        let hello_doc0: Vec<PositionOccurrence> = (0..1024)
+            .map(|i| PositionOccurrence::position_only(i * 4))
+            .collect();
+        let hello_doc1: Vec<PositionOccurrence> = (0..1024)
+            .map(|i| PositionOccurrence::position_only(i * 4 + 2))
+            .collect();
+        let world_doc0: Vec<PositionOccurrence> = (0..1024)
+            .map(|i| PositionOccurrence::position_only(i * 4 + 1))
+            .collect();
+        let world_doc1: Vec<PositionOccurrence> = (0..1024)
+            .map(|i| PositionOccurrence::position_only(i * 4))
+            .collect();
+        for (term, d0, d1) in [
+            (
+                b"hello".as_slice(),
+                hello_doc0.as_slice(),
+                hello_doc1.as_slice(),
+            ),
+            (
+                b"world".as_slice(),
+                world_doc0.as_slice(),
+                world_doc1.as_slice(),
+            ),
+        ] {
+            let pm = postings_writer
+                .write_term(
+                    &[PostingInput::new(0, 1024, 0), PostingInput::new(1, 1024, 0)],
+                    true,
+                )
+                .expect("postings");
+            let posm = positions_writer
+                .write_term(IndexOptions::Positions, [(0u32, d0), (1u32, d1)])
+                .expect("positions");
+            let meta = TermMeta::from(&pm)
+                .with_positions_meta(&posm)
+                .expect("meta");
+            fw.add_term(term, meta).expect("add term");
+        }
+        fw.finish().expect("finish field");
+        let (td_bytes, _) = td_writer.finish().expect("td");
+        let qpoz = maybe_compress_positions_zstd(positions_writer.finish().expect("pos"));
+        assert_eq!(&qpoz[..4], b"QPOZ");
+        qseg.add_section(SectionKind::TermDictFst, td_bytes)
+            .expect("add td");
+        qseg.add_section(SectionKind::Postings, postings_writer.finish())
+            .expect("add postings");
+        qseg.add_section(SectionKind::PositionsOffsets, qpoz)
+            .expect("add qpoz");
+        norms_writer.finish_into_qseg(&mut qseg).expect("add norms");
+        qseg.set_field_stats(vec![FieldBm25Stats {
+            field_id: 1,
+            doc_count: 2,
+            sum_total_term_freq: 4096,
+            sum_doc_freq: 4,
+        }]);
+
+        let qseg_path = dir.join(format!("seg_{ulid}.qseg"));
+        let mut f = std::fs::File::create(&qseg_path).expect("create");
+        qseg.write_to_writer(&mut f).expect("write");
+        f.sync_all().expect("sync");
+        drop(f);
+
+        let sidecar = dir.join(format!("seg_{ulid}.qseg.qpos"));
+        let query = MatchPhraseQuery::new("body", "hello world");
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+
+        let reader = Arc::new(QsegReader::open_path_mmap(&qseg_path).expect("open"));
+        let seg = QsegSegmentReader::from_qseg(reader, None, None).expect("seg");
+        let (hits, _) = run_phrase_windows(&query, &seg, &sec, &analyzers, 2, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 0);
+        assert!(sidecar.exists());
+        drop(seg);
+
+        // Corrupt the sidecar and confirm reopening answers identically after rebuilding it.
+        std::fs::write(&sidecar, b"truncated").expect("corrupt sidecar");
+        let reader2 = Arc::new(QsegReader::open_path_mmap(&qseg_path).expect("reopen"));
+        let seg2 = QsegSegmentReader::from_qseg(reader2, None, None).expect("seg2");
+        let (hits2, _) = run_phrase_windows(&query, &seg2, &sec, &analyzers, 2, None);
+        assert_eq!(hits2.len(), 1);
+        assert_eq!(hits2[0].0, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_pair_freq_matches_naive_across_skew_duplicates_and_boundaries() {
+        let naive = |p0: &[u32], p1: &[u32], delta: i64| -> u32 {
+            let (mut i, mut j, mut freq) = (0_usize, 0_usize, 0_u32);
+            while i < p0.len() && j < p1.len() {
+                let target = i64::from(p0[i]) + delta;
+                let cur = i64::from(p1[j]);
+                if cur < target {
+                    j += 1;
+                } else if cur > target {
+                    i += 1;
+                } else {
+                    freq += 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+            freq
+        };
+
+        let cases: Vec<(Vec<u32>, Vec<u32>, i64)> = vec![
+            (vec![], vec![1, 2], 1),
+            (vec![1], vec![2], 1),
+            (vec![1], vec![3], 1),
+            // Duplicate positions (document-side synonyms) inside balanced 4x4 boxes.
+            (
+                vec![0, 0, 1, 2, 2, 2, 5, 6, 7, 7, 8, 9],
+                vec![1, 1, 1, 3, 3, 6, 7, 8, 8, 8, 9, 10],
+                1,
+            ),
+            // Skewed p0 << p1 and p1 << p0 triggering galloping with duplicates.
+            (
+                vec![10, 10, 50, 120, 300],
+                (0..200).map(|i| i * 2).collect(),
+                0,
+            ),
+            (
+                (0..200).map(|i| i * 2).collect(),
+                vec![1, 1, 11, 51, 301],
+                1,
+            ),
+            // Negative delta and u32::MAX overflow guard.
+            (vec![5, 10, 15, 20, 25], vec![3, 8, 13, 18, 23], -2),
+            (
+                vec![u32::MAX - 2, u32::MAX - 1, u32::MAX],
+                vec![u32::MAX - 1, u32::MAX],
+                1,
+            ),
+            (
+                vec![0, 1, 2, 3, 4, 5, 6, 7],
+                vec![0, 1, 2, 3, 4, 5, 6, 7],
+                0,
+            ),
+            (
+                vec![0, 2, 4, 6, 8, 10, 12, 14],
+                vec![1, 3, 5, 7, 9, 11, 13, 15],
+                2,
+            ),
+        ];
+
+        for (p0, p1, delta) in cases {
+            assert_eq!(
+                exact_pair_freq(&p0, &p1, delta),
+                naive(&p0, &p1, delta),
+                "delta={delta} p0={p0:?} p1={p1:?}"
+            );
+        }
     }
 }

@@ -24,6 +24,32 @@ use quorix_index::{ScopedTermDict, TermMeta, extract_wildcard_trigrams};
 /// Default `max_determinized_states` matching Lucene / OpenSearch 3.10.1 (`10_000`).
 pub const DEFAULT_MAX_DETERMINIZED_STATES: usize = 10_000;
 
+/// Hard upper bound on determinized DFA states regardless of the request setting.
+pub const HARD_MAX_DETERMINIZED_STATES: usize = 50_000;
+
+/// Hard upper bound on NFA states before determinization.
+const HARD_MAX_NFA_STATES: usize = 20_000;
+
+/// Hard upper bound on NFA epsilon and byte-range transitions before determinization.
+const HARD_MAX_NFA_EDGES: usize = 100_000;
+
+/// Hard upper bound on total byte-range transitions across a DFA being constructed.
+const HARD_MAX_DFA_TRANS: usize = 250_000;
+
+/// Hard upper bound on total NFA state-set entries stored during subset construction.
+const HARD_MAX_SET_ENTRIES: usize = 4_000_000;
+
+/// Hard upper bound on determinization/compilation work steps for one pattern.
+const HARD_MAX_WORK_STEPS: usize = 1_000_000;
+
+/// Maximum nesting depth for groups and complements in Lucene `RegExp` patterns.
+const MAX_REGEXP_DEPTH: usize = 500;
+
+#[inline]
+fn effective_max_states(requested: usize) -> usize {
+    requested.min(HARD_MAX_DETERMINIZED_STATES)
+}
+
 /// Default `max_expansions` for `fuzzy` queries matching OpenSearch 3.10.1 (`50`).
 pub const DEFAULT_FUZZY_MAX_EXPANSIONS: usize = 50;
 
@@ -544,6 +570,8 @@ impl Dfa {
     /// Returns a completed DFA with a dead sink state for missing byte transitions, and flips
     /// accept flags (language complement).
     fn complement(mut self, max_states: usize) -> QuorixResult<Self> {
+        let max_states = effective_max_states(max_states);
+        let mut total_trans: usize = self.states.iter().map(|s| s.trans.len()).sum();
         let mut dead_state: Option<u32> = None;
         let orig_len = self.states.len();
         for i in 0..orig_len {
@@ -560,6 +588,12 @@ impl Dfa {
             }
             if !gaps.is_empty() {
                 let dead = ensure_dead_state(&mut self.states, &mut dead_state, max_states)?;
+                total_trans = total_trans.saturating_add(gaps.len());
+                if total_trans > HARD_MAX_DFA_TRANS {
+                    return Err(too_complex(format!(
+                        "Complementing automaton would exceed transition limit ({HARD_MAX_DFA_TRANS})"
+                    )));
+                }
                 for (lo, hi) in gaps {
                     self.states[i].trans.push(ByteRangeTrans {
                         lo,
@@ -577,7 +611,8 @@ impl Dfa {
     }
 
     /// Computes the language intersection of `self` and `other`, enforcing `max_states`.
-    fn intersect(&self, other: &Self, max_states: usize) -> QuorixResult<Self> {
+    fn intersect(&self, other: &Self, max_states: usize, work: &mut usize) -> QuorixResult<Self> {
+        let max_states = effective_max_states(max_states);
         let mut state_map: HashMap<(u32, u32), u32> = HashMap::new();
         let mut queue: VecDeque<(u32, u32, u32)> = VecDeque::new();
         let mut states: Vec<DfaState> = Vec::new();
@@ -590,8 +625,11 @@ impl Dfa {
         });
         queue.push_back((self.start, other.start, 0));
 
-        let step_budget = max_states.saturating_mul(32).max(1024);
+        let step_budget = max_states
+            .saturating_mul(32)
+            .clamp(1024, HARD_MAX_WORK_STEPS);
         let mut steps = 0_usize;
+        let mut total_trans = 0_usize;
 
         while let Some((a_id, b_id, out_id)) = queue.pop_front() {
             let a_trans = &self.states[a_id as usize].trans;
@@ -602,8 +640,11 @@ impl Dfa {
 
             while ia < a_trans.len() && ib < b_trans.len() {
                 steps = steps.saturating_add(1);
-                if steps > step_budget {
-                    return Err(too_complex("DFA intersection exceeded work budget"));
+                *work = work.saturating_add(1);
+                if steps > step_budget || *work > HARD_MAX_WORK_STEPS {
+                    return Err(too_complex(format!(
+                        "Determinizing intersection automaton would require more than {step_budget} effort"
+                    )));
                 }
                 let ta = a_trans[ia];
                 let tb = b_trans[ib];
@@ -641,7 +682,14 @@ impl Dfa {
                     ib += 1;
                 }
             }
-            states[out_id as usize].trans = coalesce_transitions(out_trans);
+            let coalesced = coalesce_transitions(out_trans);
+            total_trans = total_trans.saturating_add(coalesced.len());
+            if total_trans > HARD_MAX_DFA_TRANS {
+                return Err(too_complex(format!(
+                    "Determinizing intersection automaton would exceed transition limit ({HARD_MAX_DFA_TRANS})"
+                )));
+            }
+            states[out_id as usize].trans = coalesced;
         }
 
         Ok(Self { states, start: 0 })
@@ -714,6 +762,7 @@ struct NfaState {
 struct Nfa {
     states: Vec<NfaState>,
     max_states: usize,
+    edge_count: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -726,17 +775,30 @@ impl Nfa {
     fn new(max_states: usize) -> Self {
         Self {
             states: Vec::new(),
-            max_states,
+            max_states: effective_max_states(max_states),
+            edge_count: 0,
         }
     }
 
+    fn state_limit(&self) -> usize {
+        self.max_states
+            .saturating_mul(4)
+            .clamp(4096, HARD_MAX_NFA_STATES)
+    }
+
+    fn edge_limit(&self) -> usize {
+        self.max_states
+            .saturating_mul(10)
+            .clamp(16_384, HARD_MAX_NFA_EDGES)
+    }
+
     fn push_state(&mut self) -> QuorixResult<u32> {
-        // Allow slightly more NFA states than DFA states for compact Thompson graphs,
-        // but still cap tightly so huge repetition counts like `a{50000}` fail fast.
-        let nfa_limit = self.max_states.saturating_mul(4).max(4096);
+        // Hard-cap NFA states independently of the requested `max_determinized_states` so
+        // nested quantifiers fail before consuming unbounded memory.
+        let nfa_limit = self.state_limit();
         if self.states.len() >= nfa_limit {
             return Err(too_complex(format!(
-                "Automaton NFA exceeded state limit ({nfa_limit}) derived from max_determinized_states ({})",
+                "Determinizing automaton would require more than {nfa_limit} NFA states (max_determinized_states: {})",
                 self.max_states
             )));
         }
@@ -745,14 +807,30 @@ impl Nfa {
         Ok(id)
     }
 
-    fn add_eps(&mut self, from: u32, to: u32) {
-        self.states[from as usize].eps.push(to);
+    fn count_edge(&mut self) -> QuorixResult<()> {
+        let edge_limit = self.edge_limit();
+        if self.edge_count >= edge_limit {
+            return Err(too_complex(format!(
+                "Determinizing automaton would require more than {edge_limit} NFA transitions (max_determinized_states: {})",
+                self.max_states
+            )));
+        }
+        self.edge_count += 1;
+        Ok(())
     }
 
-    fn add_range(&mut self, from: u32, lo: u8, hi: u8, to: u32) {
+    fn add_eps(&mut self, from: u32, to: u32) -> QuorixResult<()> {
+        self.count_edge()?;
+        self.states[from as usize].eps.push(to);
+        Ok(())
+    }
+
+    fn add_range(&mut self, from: u32, lo: u8, hi: u8, to: u32) -> QuorixResult<()> {
+        self.count_edge()?;
         self.states[from as usize]
             .trans
             .push(ByteRangeTrans { lo, hi, target: to });
+        Ok(())
     }
 
     fn empty_string(&mut self) -> QuorixResult<Frag> {
@@ -771,61 +849,61 @@ impl Nfa {
         let mut cur = start;
         for &b in bytes {
             let next = self.push_state()?;
-            self.add_range(cur, b, b, next);
+            self.add_range(cur, b, b, next)?;
             cur = next;
         }
         Ok(Frag { start, accept: cur })
     }
 
-    fn concat(&mut self, a: Frag, b: Frag) -> Frag {
-        self.add_eps(a.accept, b.start);
-        Frag {
+    fn concat(&mut self, a: Frag, b: Frag) -> QuorixResult<Frag> {
+        self.add_eps(a.accept, b.start)?;
+        Ok(Frag {
             start: a.start,
             accept: b.accept,
-        }
+        })
     }
 
     fn union(&mut self, a: Frag, b: Frag) -> QuorixResult<Frag> {
         let start = self.push_state()?;
         let accept = self.push_state()?;
-        self.add_eps(start, a.start);
-        self.add_eps(start, b.start);
-        self.add_eps(a.accept, accept);
-        self.add_eps(b.accept, accept);
+        self.add_eps(start, a.start)?;
+        self.add_eps(start, b.start)?;
+        self.add_eps(a.accept, accept)?;
+        self.add_eps(b.accept, accept)?;
         Ok(Frag { start, accept })
     }
 
     fn optional(&mut self, a: Frag) -> QuorixResult<Frag> {
         let start = self.push_state()?;
         let accept = self.push_state()?;
-        self.add_eps(start, a.start);
-        self.add_eps(start, accept);
-        self.add_eps(a.accept, accept);
+        self.add_eps(start, a.start)?;
+        self.add_eps(start, accept)?;
+        self.add_eps(a.accept, accept)?;
         Ok(Frag { start, accept })
     }
 
     fn star(&mut self, a: Frag) -> QuorixResult<Frag> {
         let start = self.push_state()?;
         let accept = self.push_state()?;
-        self.add_eps(start, a.start);
-        self.add_eps(start, accept);
-        self.add_eps(a.accept, a.start);
-        self.add_eps(a.accept, accept);
+        self.add_eps(start, a.start)?;
+        self.add_eps(start, accept)?;
+        self.add_eps(a.accept, a.start)?;
+        self.add_eps(a.accept, accept)?;
         Ok(Frag { start, accept })
     }
 
     fn plus(&mut self, a: Frag) -> QuorixResult<Frag> {
         let start = self.push_state()?;
         let accept = self.push_state()?;
-        self.add_eps(start, a.start);
-        self.add_eps(a.accept, a.start);
-        self.add_eps(a.accept, accept);
+        self.add_eps(start, a.start)?;
+        self.add_eps(a.accept, a.start)?;
+        self.add_eps(a.accept, accept)?;
         Ok(Frag { start, accept })
     }
 
     fn any_byte_star(&mut self) -> QuorixResult<Frag> {
         let s = self.push_state()?;
-        self.add_range(s, 0x00, 0xFF, s);
+        self.add_range(s, 0x00, 0xFF, s)?;
         Ok(Frag {
             start: s,
             accept: s,
@@ -853,7 +931,7 @@ impl Nfa {
                     queue.push_back(to);
                     id
                 };
-                self.add_eps(mapped_from, mapped_to);
+                self.add_eps(mapped_from, mapped_to)?;
             }
             for t in trans {
                 let mapped_to = if let Some(&id) = map.get(&t.target) {
@@ -864,7 +942,7 @@ impl Nfa {
                     queue.push_back(t.target);
                     id
                 };
-                self.add_range(mapped_from, t.lo, t.hi, mapped_to);
+                self.add_range(mapped_from, t.lo, t.hi, mapped_to)?;
             }
         }
 
@@ -942,43 +1020,41 @@ impl Nfa {
         let start = self.push_state()?;
         let accept = self.push_state()?;
         // 1-byte ASCII: 0x00..=0x7F
-        self.add_range(start, 0x00, 0x7F, accept);
+        self.add_range(start, 0x00, 0x7F, accept)?;
         // 2-byte: 0xC2..=0xDF, 0x80..=0xBF
         let s2 = self.push_state()?;
-        self.add_range(start, 0xC2, 0xDF, s2);
-        self.add_range(s2, 0x80, 0xBF, accept);
+        self.add_range(start, 0xC2, 0xDF, s2)?;
+        self.add_range(s2, 0x80, 0xBF, accept)?;
         // 3-byte: 0xE0..=0xEF, 0x80..=0xBF, 0x80..=0xBF
         let s3a = self.push_state()?;
         let s3b = self.push_state()?;
-        self.add_range(start, 0xE0, 0xEF, s3a);
-        self.add_range(s3a, 0x80, 0xBF, s3b);
-        self.add_range(s3b, 0x80, 0xBF, accept);
+        self.add_range(start, 0xE0, 0xEF, s3a)?;
+        self.add_range(s3a, 0x80, 0xBF, s3b)?;
+        self.add_range(s3b, 0x80, 0xBF, accept)?;
         // 4-byte: 0xF0..=0xF4, 0x80..=0xBF, 0x80..=0xBF, 0x80..=0xBF
         let s4a = self.push_state()?;
         let s4b = self.push_state()?;
         let s4c = self.push_state()?;
-        self.add_range(start, 0xF0, 0xF4, s4a);
-        self.add_range(s4a, 0x80, 0xBF, s4b);
-        self.add_range(s4b, 0x80, 0xBF, s4c);
-        self.add_range(s4c, 0x80, 0xBF, accept);
+        self.add_range(start, 0xF0, 0xF4, s4a)?;
+        self.add_range(s4a, 0x80, 0xBF, s4b)?;
+        self.add_range(s4b, 0x80, 0xBF, s4c)?;
+        self.add_range(s4c, 0x80, 0xBF, accept)?;
         Ok(Frag { start, accept })
     }
 
     fn embed_dfa(&mut self, dfa: &Dfa) -> QuorixResult<Frag> {
-        let base = self.states.len() as u32;
         let accept = self.push_state()?;
         let mut map = Vec::with_capacity(dfa.states.len());
         for _ in 0..dfa.states.len() {
             map.push(self.push_state()?);
         }
-        let _ = base;
         for (idx, st) in dfa.states.iter().enumerate() {
             let from = map[idx];
             if st.accept {
-                self.add_eps(from, accept);
+                self.add_eps(from, accept)?;
             }
             for t in &st.trans {
-                self.add_range(from, t.lo, t.hi, map[t.target as usize]);
+                self.add_range(from, t.lo, t.hi, map[t.target as usize])?;
             }
         }
         Ok(Frag {
@@ -1025,7 +1101,7 @@ impl Nfa {
         out.sort_unstable();
     }
 
-    fn determinize(&self, frag: Frag) -> QuorixResult<Dfa> {
+    fn determinize(&self, frag: Frag, work: &mut usize) -> QuorixResult<Dfa> {
         let max_states = self.max_states;
         if max_states == 0 {
             return Err(too_complex("max_determinized_states must be > 0"));
@@ -1044,6 +1120,12 @@ impl Nfa {
             &mut start_set,
         );
         let start_accept = start_set.binary_search(&frag.accept).is_ok();
+        let mut total_set_entries = start_set.len();
+        if total_set_entries > HARD_MAX_SET_ENTRIES {
+            return Err(too_complex(format!(
+                "Determinizing automaton would exceed memory limit ({HARD_MAX_SET_ENTRIES} subset entries)"
+            )));
+        }
 
         let mut set_to_id: HashMap<Vec<u32>, u32> = HashMap::new();
         let mut id_to_set: Vec<Vec<u32>> = Vec::new();
@@ -1061,14 +1143,18 @@ impl Nfa {
         let mut active_trans: Vec<ByteRangeTrans> = Vec::new();
         let mut next_seeds: Vec<u32> = Vec::new();
         let mut closure: Vec<u32> = Vec::new();
-        let step_budget = max_states.saturating_mul(64).max(4096);
+        let step_budget = max_states
+            .saturating_mul(64)
+            .clamp(4096, HARD_MAX_WORK_STEPS);
         let mut steps = 0_usize;
+        let mut total_dfa_trans = 0_usize;
 
         while head < id_to_set.len() {
             steps = steps.saturating_add(1);
-            if steps > step_budget {
+            *work = work.saturating_add(1);
+            if steps > step_budget || *work > HARD_MAX_WORK_STEPS {
                 return Err(too_complex(format!(
-                    "Determinizing automaton exceeded work budget for max_determinized_states ({max_states})"
+                    "Determinizing automaton would require more than {step_budget} effort for max_determinized_states ({max_states})"
                 )));
             }
 
@@ -1090,6 +1176,12 @@ impl Nfa {
 
             let mut out_trans: Vec<ByteRangeTrans> = Vec::new();
             for win in endpoints.windows(2) {
+                *work = work.saturating_add(1);
+                if *work > HARD_MAX_WORK_STEPS {
+                    return Err(too_complex(format!(
+                        "Determinizing automaton would require more than {HARD_MAX_WORK_STEPS} effort"
+                    )));
+                }
                 let lo = win[0];
                 let hi_excl = win[1];
                 if lo >= hi_excl || lo > 255 {
@@ -1122,6 +1214,12 @@ impl Nfa {
                             "Determinizing automaton would exceed max_determinized_states ({max_states})"
                         )));
                     }
+                    total_set_entries = total_set_entries.saturating_add(closure.len());
+                    if total_set_entries > HARD_MAX_SET_ENTRIES {
+                        return Err(too_complex(format!(
+                            "Determinizing automaton would exceed memory limit ({HARD_MAX_SET_ENTRIES} subset entries)"
+                        )));
+                    }
                     let new_id = dfa_states.len() as u32;
                     let accept = closure.binary_search(&frag.accept).is_ok();
                     set_to_id.insert(closure.clone(), new_id);
@@ -1138,7 +1236,14 @@ impl Nfa {
                     target: target_id,
                 });
             }
-            dfa_states[head].trans = coalesce_transitions(out_trans);
+            let coalesced = coalesce_transitions(out_trans);
+            total_dfa_trans = total_dfa_trans.saturating_add(coalesced.len());
+            if total_dfa_trans > HARD_MAX_DFA_TRANS {
+                return Err(too_complex(format!(
+                    "Determinizing automaton would exceed transition limit ({HARD_MAX_DFA_TRANS})"
+                )));
+            }
+            dfa_states[head].trans = coalesced;
             head += 1;
         }
 
@@ -1182,9 +1287,10 @@ pub fn compile_wildcard(
             }
             other => nfa.char_variants_ascii(other, case_insensitive)?,
         };
-        cur = nfa.concat(cur, part);
+        cur = nfa.concat(cur, part)?;
     }
-    nfa.determinize(cur)
+    let mut work = 0_usize;
+    nfa.determinize(cur, &mut work)
 }
 
 /// Extracts deduplicated literal character 3-grams from a wildcard pattern for `wildcard` field
@@ -1250,7 +1356,9 @@ pub fn compile_regexp(
         pos: 0,
         flags,
         case_insensitive,
-        max_states: max_determinized_states,
+        max_states: effective_max_states(max_determinized_states),
+        depth: 0,
+        work: 0,
     };
     let dfa = parser.parse_union()?;
     if parser.pos < parser.input.len() {
@@ -1270,6 +1378,8 @@ struct RegexpParser {
     flags: RegexpFlags,
     case_insensitive: bool,
     max_states: usize,
+    depth: usize,
+    work: usize,
 }
 
 impl RegexpParser {
@@ -1285,6 +1395,18 @@ impl RegexpParser {
         Some(c)
     }
 
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> QuorixResult<T>) -> QuorixResult<T> {
+        if self.depth >= MAX_REGEXP_DEPTH {
+            return Err(too_complex(format!(
+                "regexp nesting depth exceeded maximum ({MAX_REGEXP_DEPTH})"
+            )));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
     fn parse_union(&mut self) -> QuorixResult<Dfa> {
         let mut left = self.parse_intersection()?;
         while self.peek() == Some('|') {
@@ -1294,7 +1416,7 @@ impl RegexpParser {
             let f_left = nfa.embed_dfa(&left)?;
             let f_right = nfa.embed_dfa(&right)?;
             let combined = nfa.union(f_left, f_right)?;
-            left = nfa.determinize(combined)?;
+            left = nfa.determinize(combined, &mut self.work)?;
         }
         Ok(left)
     }
@@ -1304,7 +1426,7 @@ impl RegexpParser {
         while self.flags.contains(RegexpFlags::INTERSECTION) && self.peek() == Some('&') {
             self.bump();
             let right = self.parse_concat()?;
-            left = left.intersect(&right, self.max_states)?;
+            left = left.intersect(&right, self.max_states, &mut self.work)?;
         }
         Ok(left)
     }
@@ -1323,8 +1445,8 @@ impl RegexpParser {
                     let mut nfa = Nfa::new(self.max_states);
                     let f_prev = nfa.embed_dfa(&prev)?;
                     let f_part = nfa.embed_dfa(&part)?;
-                    let combined = nfa.concat(f_prev, f_part);
-                    nfa.determinize(combined)?
+                    let combined = nfa.concat(f_prev, f_part)?;
+                    nfa.determinize(combined, &mut self.work)?
                 }
             });
         }
@@ -1340,26 +1462,32 @@ impl RegexpParser {
                     let mut nfa = Nfa::new(self.max_states);
                     let f = nfa.embed_dfa(&base)?;
                     let opt = nfa.optional(f)?;
-                    base = nfa.determinize(opt)?;
+                    base = nfa.determinize(opt, &mut self.work)?;
                 }
                 Some('*') => {
                     self.bump();
                     let mut nfa = Nfa::new(self.max_states);
                     let f = nfa.embed_dfa(&base)?;
                     let st = nfa.star(f)?;
-                    base = nfa.determinize(st)?;
+                    base = nfa.determinize(st, &mut self.work)?;
                 }
                 Some('+') => {
                     self.bump();
                     let mut nfa = Nfa::new(self.max_states);
                     let f = nfa.embed_dfa(&base)?;
                     let pl = nfa.plus(f)?;
-                    base = nfa.determinize(pl)?;
+                    base = nfa.determinize(pl, &mut self.work)?;
                 }
                 Some('{') => {
                     let save = self.pos;
                     if let Some((min_rep, max_rep)) = self.try_parse_brace_quantifier()? {
-                        base = apply_quantifier(&base, min_rep, max_rep, self.max_states)?;
+                        base = apply_quantifier(
+                            &base,
+                            min_rep,
+                            max_rep,
+                            self.max_states,
+                            &mut self.work,
+                        )?;
                     } else {
                         self.pos = save;
                         break;
@@ -1424,12 +1552,21 @@ impl RegexpParser {
     }
 
     fn parse_complement(&mut self) -> QuorixResult<Dfa> {
-        if self.flags.contains(RegexpFlags::COMPLEMENT) && self.peek() == Some('~') {
+        let mut count = 0_usize;
+        while self.flags.contains(RegexpFlags::COMPLEMENT) && self.peek() == Some('~') {
             self.bump();
-            let inner = self.parse_complement()?;
-            return inner.complement(self.max_states);
+            count += 1;
         }
-        self.parse_atom()
+        let mut dfa = self.parse_atom()?;
+        if count > 0 {
+            // Double complement cancels over the same alphabet; apply at most two steps so long
+            // `~~~` chains stay iterative without exceeding recursion depth.
+            let steps = if count % 2 == 1 { 1 } else { 2 };
+            for _ in 0..steps {
+                dfa = dfa.complement(self.max_states)?;
+            }
+        }
+        Ok(dfa)
     }
 
     fn parse_atom(&mut self) -> QuorixResult<Dfa> {
@@ -1444,7 +1581,7 @@ impl RegexpParser {
                     self.bump();
                     return Ok(Dfa::empty_string());
                 }
-                let inner = self.parse_union()?;
+                let inner = self.with_depth(Self::parse_union)?;
                 if self.bump() != Some(')') {
                     return Err(QuorixError::IllegalArgument {
                         reason: "unclosed '(' in regexp pattern".to_owned(),
@@ -1456,7 +1593,7 @@ impl RegexpParser {
             '.' => {
                 let mut nfa = Nfa::new(self.max_states);
                 let f = nfa.any_utf8_char()?;
-                nfa.determinize(f)
+                nfa.determinize(f, &mut self.work)
             }
             '@' if self.flags.contains(RegexpFlags::ANYSTRING) => Ok(Dfa::any_string()),
             '<' if self.flags.contains(RegexpFlags::INTERVAL) => self.parse_interval(),
@@ -1474,13 +1611,13 @@ impl RegexpParser {
                 }
                 let mut nfa = Nfa::new(self.max_states);
                 let f = nfa.char_variants(escaped, self.case_insensitive)?;
-                nfa.determinize(f)
+                nfa.determinize(f, &mut self.work)
             }
             '"' => self.parse_quoted_literal(),
             other => {
                 let mut nfa = Nfa::new(self.max_states);
                 let f = nfa.char_variants(other, self.case_insensitive)?;
-                nfa.determinize(f)
+                nfa.determinize(f, &mut self.work)
             }
         }
     }
@@ -1490,10 +1627,10 @@ impl RegexpParser {
         let mut cur = nfa.empty_string()?;
         while let Some(c) = self.bump() {
             if c == '"' {
-                return nfa.determinize(cur);
+                return nfa.determinize(cur, &mut self.work);
             }
             let part = nfa.char_variants(c, self.case_insensitive)?;
-            cur = nfa.concat(cur, part);
+            cur = nfa.concat(cur, part)?;
         }
         Err(QuorixError::IllegalArgument {
             reason: "unclosed '\"' in regexp pattern".to_owned(),
@@ -1580,23 +1717,23 @@ impl RegexpParser {
         self.class_dfa(&ranges, negated)
     }
 
-    fn class_dfa(&self, ranges: &[(char, char)], negated: bool) -> QuorixResult<Dfa> {
+    fn class_dfa(&mut self, ranges: &[(char, char)], negated: bool) -> QuorixResult<Dfa> {
         let mut nfa = Nfa::new(self.max_states);
         if negated {
             // Match any single UTF-8 char NOT in `ranges`.
             let pos = build_char_class_nfa(&mut nfa, ranges, self.case_insensitive)?;
-            let pos_dfa = nfa.determinize(pos)?;
+            let pos_dfa = nfa.determinize(pos, &mut self.work)?;
             let any_char = {
                 let mut n2 = Nfa::new(self.max_states);
                 let f = n2.any_utf8_char()?;
-                n2.determinize(f)?
+                n2.determinize(f, &mut self.work)?
             };
             let comp = pos_dfa.complement(self.max_states)?;
-            return any_char.intersect(&comp, self.max_states);
+            return any_char.intersect(&comp, self.max_states, &mut self.work);
         }
 
         let frag = build_char_class_nfa(&mut nfa, ranges, self.case_insensitive)?;
-        nfa.determinize(frag)
+        nfa.determinize(frag, &mut self.work)
     }
 
     fn parse_interval(&mut self) -> QuorixResult<Dfa> {
@@ -1651,7 +1788,7 @@ impl RegexpParser {
         } else {
             None
         };
-        compile_numeric_interval(lo, hi, fixed_width, self.max_states)
+        compile_numeric_interval(lo, hi, fixed_width, self.max_states, &mut self.work)
     }
 }
 
@@ -1709,7 +1846,7 @@ fn build_char_class_nfa(
             continue;
         }
         if lo.is_ascii() && hi.is_ascii() {
-            nfa.add_range(start, lo as u8, hi as u8, accept);
+            nfa.add_range(start, lo as u8, hi as u8, accept)?;
             continue;
         }
         // Non-ASCII range: cap enumeration to protect against huge pathological ranges.
@@ -1809,37 +1946,50 @@ fn apply_quantifier(
     min_rep: usize,
     max_rep: Option<usize>,
     max_states: usize,
+    work: &mut usize,
 ) -> QuorixResult<Dfa> {
+    let max_states = effective_max_states(max_states);
     if min_rep > max_states || max_rep.is_some_and(|m| m > max_states) {
         return Err(too_complex(format!(
             "Quantifier bound exceeds max_determinized_states ({max_states})"
         )));
     }
     let mut nfa = Nfa::new(max_states);
+    let reps = max_rep.unwrap_or(min_rep.saturating_add(1));
+    let base_edges: usize = base.states.iter().map(|s| s.trans.len()).sum();
+    let est_states = base.states.len().saturating_mul(reps);
+    let est_edges = base_edges.saturating_mul(reps);
+    let nfa_limit = nfa.state_limit();
+    let edge_limit = nfa.edge_limit();
+    if est_states >= nfa_limit || est_edges >= edge_limit {
+        return Err(too_complex(format!(
+            "Determinizing automaton would require more than {nfa_limit} NFA states (max_determinized_states: {max_states})"
+        )));
+    }
     let proto = nfa.embed_dfa(base)?;
     let mut cur = nfa.empty_string()?;
 
     for _ in 0..min_rep {
         let copy = nfa.clone_frag(proto)?;
-        cur = nfa.concat(cur, copy);
+        cur = nfa.concat(cur, copy)?;
     }
 
     match max_rep {
         None => {
             let copy = nfa.clone_frag(proto)?;
             let tail = nfa.star(copy)?;
-            cur = nfa.concat(cur, tail);
+            cur = nfa.concat(cur, tail)?;
         }
         Some(max) => {
             for _ in min_rep..max {
                 let copy = nfa.clone_frag(proto)?;
                 let opt = nfa.optional(copy)?;
-                cur = nfa.concat(cur, opt);
+                cur = nfa.concat(cur, opt)?;
             }
         }
     }
 
-    nfa.determinize(cur)
+    nfa.determinize(cur, work)
 }
 
 /// Compiles an integer interval `<lo-hi>` into a compact bounded [`Dfa`].
@@ -1848,6 +1998,7 @@ fn compile_numeric_interval(
     hi: u64,
     fixed_width: Option<usize>,
     max_states: usize,
+    work: &mut usize,
 ) -> QuorixResult<Dfa> {
     let mut ranges: Vec<(String, String)> = Vec::new();
     let max_len = hi.to_string().len();
@@ -1881,7 +2032,7 @@ fn compile_numeric_interval(
         let mut cur = start;
         for (ba, bb) in a.bytes().zip(b.bytes()) {
             let next = nfa.push_state()?;
-            nfa.add_range(cur, ba, bb, next);
+            nfa.add_range(cur, ba, bb, next)?;
             cur = next;
         }
         let frag = Frag { start, accept: cur };
@@ -1890,7 +2041,7 @@ fn compile_numeric_interval(
             Some(prev) => nfa.union(prev, frag)?,
         });
     }
-    nfa.determinize(acc.expect("ranges non-empty"))
+    nfa.determinize(acc.expect("ranges non-empty"), work)
 }
 
 fn decompose_same_length_interval(lo: &str, hi: &str, out: &mut Vec<(String, String)>) {

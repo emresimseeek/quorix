@@ -1304,6 +1304,9 @@ fn merge_multi_section_compaction_parity_all_formats() {
         star_tree_config: None,
         merge_parallelism: 1,
         cancel: None,
+        breakers: None,
+        spill_dir: None,
+        id_doc_table: true,
     };
 
     let result = compact_segments(&inputs, out_ulid, &options).expect("compact");

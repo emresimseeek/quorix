@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-27
+
+For indices that are larger than the memory of the machine. Searches no longer load whole parts of an index into memory,
+sorted and filtered searches over logs lose their long tail, and loading takes less memory and processor time.
+
+Before you update:
+
+- **Take a snapshot. There is no way back to 1.0.8 without one.** Once every node runs 1.1.0, new segments hold a table that older
+  versions refuse to open. While a node with an older version is in the cluster, segments are written in the old form.
+- **Free disk space.** Segments of older versions hold some parts compressed as one piece. They are unpacked once into files
+  beside the segment when a search needs them; for 15 GB of JSON the data directory grew from 11.8 to 17.3 GB. The space
+  comes back when the segments are merged, for example by `POST /<index>/_forcemerge`. The first search over a large old
+  index can take several seconds because of this. When the disk is almost full, the memory is used instead, within its limits.
+
+Nodes can be updated one after the other, and data of all older versions is read; [deploy/README.md](deploy/README.md) describes
+the steps under "From 1.0.8".
+
+### Fixed
+
+- A flush or refresh that fails while writing keeps every acknowledged write and delete visible to document reads and
+  publishes them on the next refresh that succeeds, without a restart ([#146](https://github.com/emresimseeek/quorix/issues/146)).
+- A search no longer shows two versions of a document, or a deleted one, when a merge ends or a second refresh starts while a
+  refresh is running ([#147](https://github.com/emresimseeek/quorix/issues/147)).
+- `preference` chooses the copy that answers, in searches and in document reads ([#143](https://github.com/emresimseeek/quorix/issues/143)). `_only_local` fails when the node has no copy
+  that can answer; before, the request could be passed on to another node.
+- The tokens of `icu_tokenizer` and `thai` have the types and positions of OpenSearch ([#144](https://github.com/emresimseeek/quorix/issues/144)): one type for Han, Hiragana and
+  Katakana, flags are tokens, `½` is none, and numbers with letters, currency signs and combining marks are cut at the same
+  places. What stays different comes from the dictionaries, see "Known differences". Reindex fields that use these tokenizers.
+- A phrase search over a large index no longer takes several gigabytes of memory ([#138](https://github.com/emresimseeek/quorix/issues/138)). Positions, doc values, norms
+  and the table from documents to ids are mapped from the disk. The request cache has a limit in bytes, the other caches
+  follow the memory of the node, and what a search needs is counted: when it does not fit, the answer is `429` with
+  `circuit_breaking_exception`.
+- A merge writes the new segment to the disk piece by piece. Merging 8 GB of long texts into one segment needs about 200 MB of
+  memory; before, it failed on a machine with 6 GB ([#138](https://github.com/emresimseeek/quorix/issues/138)).
+- The first search after a restart sees every acknowledged write ([#142](https://github.com/emresimseeek/quorix/issues/142)). Deleted documents and old versions could
+  appear again until the next refresh. An index with `refresh_interval: -1` no longer shows new documents before a refresh.
+- Sorting log lines by time with a filter on another field no longer takes seconds on a large index ([#140](https://github.com/emresimseeek/quorix/issues/140)).
+- `ids` queries look up their documents directly instead of walking the whole index ([#141](https://github.com/emresimseeek/quorix/issues/141)).
+- Highlighting of long texts returns the same fragments as OpenSearch 3.10.1 ([#136](https://github.com/emresimseeek/quorix/issues/136)), and the `plain` highlighter no
+  longer takes seconds for them ([#137](https://github.com/emresimseeek/quorix/issues/137)).
+- The `standard` tokenizer needs time in proportion to the text for a long run of `_` in front of a letter and for very long
+  words. Before, 40,000 such characters took more than a second. With `max_token_length: 1` an emoji no longer stops the node.
+- The `icu_tokenizer` and `thai` tokenizers read a long run of Chinese, Japanese or Thai letters once instead of once per
+  word. 20,000 Thai letters without a space took minutes with `icu_tokenizer`.
+- The `icu_tokenizer` splits Thai, Lao, Khmer and Burmese text with the dictionaries, as OpenSearch does, and a `・` is no longer
+  a word. Reindex fields with such text, because their words change.
+- Very long scripts, SQL conditions and heavy regular expressions are refused or processed instead of stopping the node. The
+  limits: 1,000 operators in a row in Painless and PPL, 512 in SQL, 256 `UNION` clauses, 400 PPL commands, and 50,000 states of a
+  regular expression, also when `max_determinized_states` asks for more.
+- Transforms, rollups, monitors and policies: two jobs that end at the same time no longer leave the cluster manager with an
+  older state than the other nodes, and a node that is no longer the cluster manager does not write its state any more
+  (part of [#153](https://github.com/emresimseeek/quorix/issues/153)).
+- Helm: a node that needs more than three minutes to recover its data is no longer restarted again and again
+  ([#155](https://github.com/emresimseeek/quorix/issues/155)).
+
+### Changed
+
+- `text` fields no longer store where each word starts and ends in the text, unless the mapping asks for it with
+  `index_options: offsets`. OpenSearch does the same. Loading and merging have less to do; the highlighters analyze the text of
+  the hits instead. Segments of older versions stay readable and lose these data when they are merged.
+- Words that wait in memory for the next flush take less space, so more documents fit into one segment.
+- The analyzer `standard`, and analyzers that begin with the tokenizer `standard` and the filter `lowercase`, are faster for ASCII
+  text on ARM and x86 processors.
+- `_bulk` parses each document once, and range indices of numbers and dates are built from the stored values.
+- `_count`, range filters, and `terms` and `date_histogram` aggregations with a time range read only the segments and blocks at the
+  edges of the range. Several such aggregations in one request share one pass over the documents.
+- Searches wait less for writes: a refresh reuses the open parts of segments that did not change.
+- Forced merges take less processor time: compatible blocks of stored documents are copied as they are, and ids and ranges are merged
+  instead of built anew.
+- The table from documents to ids is part of the segment, and the sequence numbers are read from the disk. Both took memory or
+  extra files that grew with the number of documents. Filter caches count towards the circuit breakers.
+- `_bulk` requests are faster, most of all into data streams ([#139](https://github.com/emresimseeek/quorix/issues/139)).
+- `terms` and `date_histogram` aggregations over numbers and dates use all processors and count without a hash table when the
+  values allow it.
+- Phrase searches and all highlighters are faster on long texts.
+- Searches over data that is larger than the memory read less from the disk: scattered lookups read only the pages they need,
+  scans of whole columns still read ahead.
+- Pages of a scroll or a point in time with `search_after` no longer walk over all documents that are left, so reading a large
+  index to the end takes time in proportion to its size ([#145](https://github.com/emresimseeek/quorix/issues/145)).
+
+### Added
+
+- The Helm chart is published with every release: `helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.1.0`
+  ([#159](https://github.com/emresimseeek/quorix/issues/159)).
+- `neural_sparse` queries work without a model ([#131](https://github.com/emresimseeek/quorix/issues/131)): the analyzers `bert-uncased` and `mbert-uncased` are built in,
+  `analyzer` can be set in the query, and `bert-uncased` is used when neither a model nor `query_tokens` is given. Sparse
+  `semantic` fields accept `semantic_field_search_analyzer`.
+
 ## [1.0.8] - 2026-12-26
 
 Nodes can be updated one after the other, and a cluster can go back to 1.0.7. Before going back, search pipelines of a kind
@@ -667,15 +755,12 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 
 - Models that run on the node itself, the training of models, and the execution of tools and agents over
   `_plugins/_ml` are refused; remote models work.
-- A `neural_sparse` query needs a remote model or `query_tokens`; the analyzers `bert-uncased` and `mbert-uncased` do not exist
-  ([#131](https://github.com/emresimseeek/quorix/issues/131)).
 - Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
   `quorix migrate` copies the data of a running cluster.
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
 - A `_bulk` request over very many shards of one node is slower than in OpenSearch ([#119](https://github.com/emresimseeek/quorix/issues/119)).
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
-- Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true`, `fixed_char_length` chunking and
-  `semantic_field_search_analyzer` are refused. A field that is set to `null`, emptied or removed also loses its
+- Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true` and `fixed_char_length` chunking are refused. A field that is set to `null`, emptied or removed also loses its
   `*_semantic_info`, which OpenSearch keeps.
 - Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)); `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive.
 - If `_split`, `_shrink` or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes;
@@ -685,8 +770,10 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Scores, distances and the text of `explain` can differ in the last digit.
 - A `hybrid` query without a search pipeline is fused with `min_max` and `arithmetic_mean`, while OpenSearch 3.10.1 returns raw delimiter-framed marker scores.
 - A `hybrid` query with `explain: true` keeps the unmutated fused scores, while OpenSearch 3.10.1 alters scores during normalization because `MinMaxScoreNormalizationTechnique.explain()` mutates hit scores before `normalizeScores()` runs.
+- `icu_tokenizer` and `thai` use the ICU4X dictionaries instead of OpenSearch's ICU4J and JDK dictionaries, so word splits can still differ inside Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text (for example halfwidth voiced katakana `ｶﾞｷﾞ`, Thai words with `ๆ` or `ฯ`, and unknown Thai consonant runs such as `ฟฟฟฟฟ`). Token types, offsets, positions, and non-dictionary boundaries match OpenSearch 3.10.1.
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.8...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/emresimseeek/quorix/compare/v1.0.8...v1.1.0
 [1.0.8]: https://github.com/emresimseeek/quorix/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/emresimseeek/quorix/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/emresimseeek/quorix/compare/v1.0.5...v1.0.6

@@ -891,6 +891,27 @@ pub const fn table_dict_ordinals_offset(dict_len: u8) -> usize {
     ((dict_len as usize) * 8).next_multiple_of(DOC_VALUES_ALIGN)
 }
 
+/// Unpacks a single value `in_chunk` (`0..128`) from chunk `chunk_idx` inside a `SIMD-BP128`
+/// stream without decoding the remaining 127 values.
+#[inline]
+pub fn unpack_chunk_one(
+    bp_bytes: &[u8],
+    chunk_bit_widths: &[u8; BP128_CHUNKS_PER_BLOCK],
+    chunk_idx: usize,
+    in_chunk: usize,
+) -> Result<u32, DocValuesError> {
+    let off = chunk_byte_offset(chunk_bit_widths, chunk_idx);
+    let bw = chunk_bit_widths[chunk_idx];
+    let len = encoded_bytes(bw);
+    let slice = bp_bytes
+        .get(off..off + len)
+        .ok_or_else(|| DocValuesError::CorruptBlock {
+            block_idx: 0,
+            reason: format!("truncated SIMD-BP128 chunk {chunk_idx}"),
+        })?;
+    Ok(crate::postings::unpack_one(bw, slice, in_chunk)?)
+}
+
 /// Unpacks a single 128-value chunk from a `GCD_FOR_BP` or `TABLE_DICT` packed stream.
 pub fn unpack_chunk_128(
     bp_bytes: &[u8],

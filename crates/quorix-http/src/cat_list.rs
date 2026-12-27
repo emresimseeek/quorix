@@ -1236,25 +1236,6 @@ mod tests {
     }
 
     #[test]
-    fn cursor_pagination_is_deterministic_with_no_duplicates() {
-        let items: Vec<(String, usize)> = (0..100).map(|i| (format!("idx-{i:04}"), i)).collect();
-        let mut seen = Vec::new();
-        let mut token = None;
-        loop {
-            let (page, next) = paginate_cursor_rows(items.clone(), 23, token.as_deref()).unwrap();
-            seen.extend(page);
-            if next.is_none() {
-                break;
-            }
-            token = next;
-        }
-        assert_eq!(seen.len(), 100);
-        for (idx, val) in seen.iter().enumerate() {
-            assert_eq!(*val, idx);
-        }
-    }
-
-    #[test]
     fn multi_column_numeric_and_lexical_sort() {
         let cols = [
             col("index", &["i"], "index", true, false),

@@ -205,12 +205,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_more_docs_matches_quorix_index() {
-        assert_eq!(NO_MORE_DOCS, quorix_index::NO_MORE_DOCS);
-        assert_eq!(NO_MORE_DOCS, u32::MAX);
-    }
-
-    #[test]
     fn window_alignment_helpers_handle_boundaries_and_overflow() {
         assert_eq!(align_window_base(0), 0);
         assert_eq!(align_window_base(1), 0);

@@ -329,6 +329,7 @@ pub struct MappingScratch {
     str_scratch: Vec<u8>,
     hash_tables: Vec<CoarseMap<u64, u32>>,
     parse_stack: Vec<OpenContainer>,
+    has_duplicate_keys: bool,
 }
 
 impl MappingScratch {
@@ -338,12 +339,20 @@ impl MappingScratch {
         Self::default()
     }
 
+    /// Returns `true` if the most recently parsed document overwrote any duplicate object key.
+    #[inline]
+    #[must_use]
+    pub const fn has_duplicate_keys(&self) -> bool {
+        self.has_duplicate_keys
+    }
+
     fn reset(&mut self) {
         self.nodes.clear();
         self.obj_entries.clear();
         self.arr_items.clear();
         self.escaped_buf.clear();
         self.str_scratch.clear();
+        self.has_duplicate_keys = false;
         for table in &mut self.hash_tables {
             if !table.is_empty() {
                 table.clear();
@@ -543,6 +552,28 @@ impl MappingEngine {
         let raw_str = std::str::from_utf8(raw_json).map_err(|err| {
             parsing_error(raw_json, err.valid_up_to(), format!("invalid UTF-8: {err}"))
         })?;
+        self.prepare_document_utf8_with_scratch_and_settings(
+            index_name,
+            mapping,
+            settings,
+            doc_group_id,
+            raw_str,
+            scratch,
+        )
+    }
+
+    /// Like [`Self::prepare_document_with_scratch_and_settings`] for an already-validated UTF-8
+    /// document string, avoiding a redundant UTF-8 scan.
+    pub fn prepare_document_utf8_with_scratch_and_settings<'a>(
+        &self,
+        index_name: &str,
+        mapping: &IndexMapping,
+        settings: &IndexSettings,
+        doc_group_id: u32,
+        raw_str: &'a str,
+        scratch: &mut MappingScratch,
+    ) -> QuorixResult<PreparedDocument<'a>> {
+        let raw_json = raw_str.as_bytes();
         if raw_json.len() > u32::MAX as usize {
             return Err(parsing_error(
                 raw_json,
@@ -552,7 +583,99 @@ impl MappingEngine {
         }
 
         let root_node = parse_root_object_sax(raw_json, raw_str, scratch)?;
+        self.prepare_document_from_root(
+            index_name,
+            mapping,
+            settings,
+            doc_group_id,
+            raw_str,
+            root_node,
+            scratch,
+        )
+    }
 
+    /// Streams, validates a mandatory data stream timestamp field, coerces, and flattens
+    /// `raw_json` in a single SAX pass while reusing `scratch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_document_for_data_stream<'a>(
+        &self,
+        index_name: &str,
+        data_stream_name: &str,
+        timestamp_field: &str,
+        mapping: &IndexMapping,
+        settings: &IndexSettings,
+        doc_group_id: u32,
+        raw_json: &'a [u8],
+        scratch: &mut MappingScratch,
+    ) -> QuorixResult<PreparedDocument<'a>> {
+        let raw_str = std::str::from_utf8(raw_json).map_err(|err| {
+            parsing_error(raw_json, err.valid_up_to(), format!("invalid UTF-8: {err}"))
+        })?;
+        self.prepare_document_utf8_for_data_stream(
+            index_name,
+            data_stream_name,
+            timestamp_field,
+            mapping,
+            settings,
+            doc_group_id,
+            raw_str,
+            scratch,
+        )
+    }
+
+    /// Like [`Self::prepare_document_for_data_stream`] for an already-validated UTF-8 document
+    /// string, avoiding a redundant UTF-8 scan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_document_utf8_for_data_stream<'a>(
+        &self,
+        index_name: &str,
+        data_stream_name: &str,
+        timestamp_field: &str,
+        mapping: &IndexMapping,
+        settings: &IndexSettings,
+        doc_group_id: u32,
+        raw_str: &'a str,
+        scratch: &mut MappingScratch,
+    ) -> QuorixResult<PreparedDocument<'a>> {
+        let raw_json = raw_str.as_bytes();
+        if raw_json.len() > u32::MAX as usize {
+            return Err(parsing_error(
+                raw_json,
+                u32::MAX as usize,
+                "JSON document exceeds maximum supported size (u32::MAX bytes)",
+            ));
+        }
+
+        let root_node = parse_root_object_sax(raw_json, raw_str, scratch)?;
+        validate_timestamp_in_root(
+            scratch,
+            root_node,
+            raw_str,
+            timestamp_field,
+            data_stream_name,
+        )?;
+        self.prepare_document_from_root(
+            index_name,
+            mapping,
+            settings,
+            doc_group_id,
+            raw_str,
+            root_node,
+            scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_document_from_root<'a>(
+        &self,
+        index_name: &str,
+        mapping: &IndexMapping,
+        settings: &IndexSettings,
+        doc_group_id: u32,
+        raw_str: &'a str,
+        root_node: u32,
+        scratch: &mut MappingScratch,
+    ) -> QuorixResult<PreparedDocument<'a>> {
         let mut ctx = EvalContext {
             index_name,
             mapping,
@@ -590,6 +713,62 @@ impl MappingEngine {
             discovered_delta,
         })
     }
+}
+
+/// Validates that `timestamp_field` (dotted path) exists as a single-valued date string or
+/// integer epoch timestamp inside the deduplicated SAX tree rooted at `root_node`.
+fn validate_timestamp_in_root(
+    scratch: &MappingScratch,
+    root_node: u32,
+    raw_str: &str,
+    timestamp_field: &str,
+    data_stream: &str,
+) -> QuorixResult<()> {
+    let mut current = Some(root_node);
+    for seg in timestamp_field.split('.') {
+        current = match current.and_then(|idx| scratch.nodes.get(idx as usize)) {
+            Some(SaxNode::Object { head }) => {
+                let mut cursor = *head;
+                let mut found = None;
+                while cursor != NONE_IDX {
+                    let entry = scratch.obj_entries[cursor as usize];
+                    if scratch.resolve_str(entry.key, raw_str) == seg {
+                        found = Some(entry.value);
+                        break;
+                    }
+                    cursor = entry.next;
+                }
+                found
+            }
+            _ => None,
+        };
+    }
+    let valid = match current.and_then(|idx| scratch.nodes.get(idx as usize)) {
+        Some(SaxNode::Str(span)) => {
+            crate::data_streams::is_valid_timestamp_str(scratch.resolve_str(*span, raw_str))
+        }
+        Some(SaxNode::Number(span)) => {
+            let raw_num = &raw_str[span.start as usize..(span.start + span.len) as usize];
+            raw_num
+                .parse::<i64>()
+                .ok()
+                .is_some_and(crate::data_streams::is_valid_timestamp_i64)
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(QuorixError::MapperParsing {
+            reason: "failed to parse".to_owned(),
+            index: Some(data_stream.to_owned()),
+            caused_by: Some(Box::new(CausedBy::new(
+                "illegal_argument_exception",
+                format!(
+                    "documents must contain a single-valued timestamp field '{timestamp_field}' of date type"
+                ),
+            ))),
+        });
+    }
+    Ok(())
 }
 
 /// Commits one or more [`DocMappingGroup`]s atomically per group via `MetadataStore::apply_delta`
@@ -4034,7 +4213,8 @@ fn parse_root_object_sax<'a>(
     scratch: &mut MappingScratch,
 ) -> QuorixResult<u32> {
     scratch.reset();
-    let mut parser = Parser::new(Read::from(raw_json));
+    // `raw_str` is already validated UTF-8; `Read::from(&str)` skips a second simdutf8 scan.
+    let mut parser = Parser::new(Read::from(raw_str));
 
     match parser.skip_space() {
         Some(b'{') => {}
@@ -4219,6 +4399,7 @@ fn parse_root_object_sax<'a>(
                                 &mut scratch.obj_entries,
                                 &scratch.escaped_buf,
                                 &mut scratch.hash_tables,
+                                &mut scratch.has_duplicate_keys,
                             );
 
                             match parser.skip_space() {
@@ -4361,6 +4542,7 @@ fn upsert_object_entry(
     entries: &mut Vec<ObjEntry>,
     escaped_buf: &str,
     hash_tables: &mut Vec<CoarseMap<u64, u32>>,
+    has_duplicates: &mut bool,
 ) {
     let key_str = resolve_span(key, raw_str, escaped_buf);
     if (*count as usize) < SMALL_OBJECT_LINEAR_LIMIT {
@@ -4369,6 +4551,7 @@ fn upsert_object_entry(
             let existing = &mut entries[cursor as usize];
             if resolve_span(existing.key, raw_str, escaped_buf) == key_str {
                 existing.value = value;
+                *has_duplicates = true;
                 return;
             }
             cursor = existing.next;
@@ -4412,6 +4595,7 @@ fn upsert_object_entry(
         let entry = &mut entries[bucket as usize];
         if resolve_span(entry.key, raw_str, escaped_buf) == key_str {
             entry.value = value;
+            *has_duplicates = true;
             return;
         }
         bucket = entry.next_hash;

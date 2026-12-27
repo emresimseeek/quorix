@@ -21,4 +21,7 @@ pub use proto::{
     encode_field_infos, encode_segment_footer,
 };
 pub use reader::{QsegReader, verify_file_xxh3_128_streaming};
-pub use writer::{QsegWriteSummary, QsegWriter};
+pub use writer::{
+    QsegWriteSummary, QsegWriter, SECTION_COPY_BUF_BYTES, SectionFile, SectionPart, TempFileGuard,
+    temp_section_path,
+};

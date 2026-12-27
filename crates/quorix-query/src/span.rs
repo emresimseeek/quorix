@@ -880,7 +880,7 @@ impl<'a> PosReaders<'a> {
         if self.readers[idx].is_none() {
             let mut rs = Vec::with_capacity(leaf.terms.len());
             if let Some(fid) = self.segment.field_id_by_name(&leaf.field, self.sec)
-                && let Some(view) = self.segment.positions_offsets(fid, self.sec)
+                && let Some(view) = self.segment.try_positions_offsets(fid, self.sec)?
             {
                 for (_, meta) in &leaf.terms {
                     rs.push(view.open_term(meta)?);

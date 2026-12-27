@@ -18,7 +18,7 @@ use crate::aligned_buf::AlignedBufPool;
 use crate::commit::schema::{
     CommitMeta, MAX_COMMIT_META_FILE_BYTES, commit_meta_filename, commit_meta_temp_filename,
     decode_commit_meta, encode_commit_meta, is_segment_artifact_filename,
-    parse_commit_meta_filename,
+    parse_commit_meta_filename, segment_sidecar_owner,
 };
 use crate::commit::{read_all_bounded_buffered, write_all_buffered};
 use crate::traits::{OpenFlags, RandomReadWrite, StorageIo};
@@ -63,6 +63,27 @@ impl<T: SegmentPinSet + ?Sized> SegmentPinSet for &T {
     }
 }
 
+/// Error returned by [`ShardCommitManager::commit_next_detailed`], distinguishing failures
+/// before `atomic_rename` from a failure in the directory sync immediately after it.
+#[derive(Debug)]
+pub enum CommitError {
+    /// Failed before `atomic_rename`; the new manifest was never placed at its final name.
+    BeforeCommit(QuorixError),
+    /// `atomic_rename` succeeded, then `fsync_dir` failed; the new manifest is already visible on
+    /// disk, so callers must keep its referenced segments instead of discarding them.
+    AfterRename(QuorixError),
+}
+
+impl CommitError {
+    /// Extracts the underlying [`QuorixError`].
+    #[must_use]
+    pub fn into_error(self) -> QuorixError {
+        match self {
+            Self::BeforeCommit(err) | Self::AfterRename(err) => err,
+        }
+    }
+}
+
 /// Summary returned by [`ShardCommitManager::commit_next`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitReport {
@@ -78,6 +99,9 @@ pub struct CommitReport {
     pub skipped_pinned_files: Vec<PathBuf>,
     /// Optional WAL segment retirement statistics when a [`WalSegmentPool`] was supplied.
     pub retired_wal_segments: Option<RetireStats>,
+    /// Error from step 6 (obsolete file cleanup or WAL retirement) after the manifest became
+    /// durable. The commit succeeded; callers must keep it and retry cleanup later.
+    pub post_commit_error: Option<String>,
 }
 
 /// Serialized atomic commit coordinator for a single shard directory.
@@ -173,32 +197,53 @@ impl<S: StorageIo> ShardCommitManager<S> {
         wal_pool: Option<&WalSegmentPool<S>>,
         pins: &dyn SegmentPinSet,
     ) -> QuorixResult<CommitReport> {
+        self.commit_next_detailed(next_meta, new_data_files, wal_pool, pins)
+            .await
+            .map_err(CommitError::into_error)
+    }
+
+    /// Executes the 6-step crash-safe atomic commit protocol, reporting whether any error
+    /// happened before or after `atomic_rename` exposed `commit_<gen>.qmeta`.
+    ///
+    /// Failures in step 6 (obsolete file cleanup or WAL retirement) occur after the manifest is
+    /// durable and are returned in [`CommitReport::post_commit_error`] instead of `Err`.
+    pub async fn commit_next_detailed(
+        &self,
+        next_meta: &CommitMeta,
+        new_data_files: &[PathBuf],
+        wal_pool: Option<&WalSegmentPool<S>>,
+        pins: &dyn SegmentPinSet,
+    ) -> Result<CommitReport, CommitError> {
         let _guard = self.commit_lock.lock().await;
 
         if next_meta.shard_uuid != self.shard_uuid {
-            return Err(QuorixError::IllegalArgument {
+            return Err(CommitError::BeforeCommit(QuorixError::IllegalArgument {
                 reason: "commit metadata shard_uuid does not match ShardCommitManager shard_uuid"
                     .to_owned(),
-            });
+            }));
         }
         if let Some(cur) = self.current_gen()
             && next_meta.commit_gen <= cur
         {
-            return Err(QuorixError::IllegalArgument {
+            return Err(CommitError::BeforeCommit(QuorixError::IllegalArgument {
                 reason: format!(
                     "commit_gen must strictly increase: current {cur}, requested {}",
                     next_meta.commit_gen
                 ),
-            });
+            }));
         }
 
-        let encoded = encode_commit_meta(next_meta)?;
+        let encoded = encode_commit_meta(next_meta).map_err(CommitError::BeforeCommit)?;
 
         // Steps 1–2: fsync every newly created immutable data file before staging commit metadata.
         let mut fsynced_data_files = Vec::with_capacity(new_data_files.len());
         for path in new_data_files {
-            let file = self.io.open_buffered(path, OpenFlags::read_write()).await?;
-            file.fsync().await?;
+            let file = self
+                .io
+                .open_buffered(path, OpenFlags::read_write())
+                .await
+                .map_err(CommitError::BeforeCommit)?;
+            file.fsync().await.map_err(CommitError::BeforeCommit)?;
             drop(file);
             fsynced_data_files.push(path.clone());
         }
@@ -215,24 +260,52 @@ impl<S: StorageIo> ShardCommitManager<S> {
         let tmp_file = self
             .io
             .open_buffered(&tmp_path, OpenFlags::create_truncate())
-            .await?;
-        write_all_buffered(&tmp_file, &self.buf_pool, &encoded).await?;
-        tmp_file.fsync().await?;
+            .await
+            .map_err(CommitError::BeforeCommit)?;
+        write_all_buffered(&tmp_file, &self.buf_pool, &encoded)
+            .await
+            .map_err(CommitError::BeforeCommit)?;
+        tmp_file.fsync().await.map_err(CommitError::BeforeCommit)?;
         drop(tmp_file);
 
         // Step 4: Atomically rename .qmeta.tmp -> .qmeta.
-        self.io.atomic_rename(&tmp_path, &final_path).await?;
+        self.io
+            .atomic_rename(&tmp_path, &final_path)
+            .await
+            .map_err(CommitError::BeforeCommit)?;
 
         // Step 5: fsync(shard_dir) to make the directory entry crash-durable (fsyncgate).
-        self.io.fsync_dir(&self.shard_dir).await?;
+        // Past step 4 the manifest is already visible under its final name, so classify an
+        // fsync_dir failure separately so callers keep its referenced segments.
+        self.io
+            .fsync_dir(&self.shard_dir)
+            .await
+            .map_err(CommitError::AfterRename)?;
         *self.current_gen.lock().expect("current_gen mutex") = Some(next_meta.commit_gen);
 
         // Step 6: Cleanup obsolete commits and unpinned segment files, then retire obsolete WAL.
+        // The manifest is already durable; record any failure here on the report instead of
+        // turning the commit into an error that callers might roll back.
+        let mut post_commit_error = None;
         let (removed_obsolete_files, skipped_pinned_files) =
-            self.cleanup_obsolete_files(next_meta, pins).await?;
+            match self.cleanup_obsolete_files(next_meta, pins).await {
+                Ok(res) => res,
+                Err(err) => {
+                    post_commit_error = Some(err.to_string());
+                    (Vec::new(), Vec::new())
+                }
+            };
 
         let retired_wal_segments = match wal_pool {
-            Some(pool) => Some(pool.retire_obsolete_segments(next_meta.min_wal_gen).await?),
+            Some(pool) => match pool.retire_obsolete_segments(next_meta.min_wal_gen).await {
+                Ok(stats) => Some(stats),
+                Err(err) => {
+                    if post_commit_error.is_none() {
+                        post_commit_error = Some(err.to_string());
+                    }
+                    None
+                }
+            },
             None => None,
         };
 
@@ -243,6 +316,7 @@ impl<S: StorageIo> ShardCommitManager<S> {
             removed_obsolete_files,
             skipped_pinned_files,
             retired_wal_segments,
+            post_commit_error,
         })
     }
 
@@ -284,10 +358,17 @@ impl<S: StorageIo> ShardCommitManager<S> {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !is_segment_artifact_filename(name) || referenced_files.contains(name) {
+            let owner = if is_segment_artifact_filename(name) {
+                name
+            } else if let Some(owner) = segment_sidecar_owner(name) {
+                owner
+            } else {
+                continue;
+            };
+            if referenced_files.contains(owner) {
                 continue;
             }
-            if pins.is_pinned(name) {
+            if pins.is_pinned(owner) {
                 skipped_pinned_files.push(path);
             } else {
                 obsolete_paths.push(path);
@@ -707,6 +788,97 @@ mod tests {
             assert!(
                 io.file_bytes(&shard_dir.join(commit_meta_filename(2)))
                     .is_some()
+            );
+        });
+    }
+
+    #[test]
+    fn commit_next_detailed_distinguishes_before_commit_after_rename_and_post_commit_errors() {
+        run_current_thread(async {
+            let io = Arc::new(MemStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let shard_dir = PathBuf::from("/shard/detailed");
+            let shard_uuid = [0x55; 16];
+            let mgr = ShardCommitManager::new(
+                Arc::clone(&io),
+                Arc::clone(&buf_pool),
+                shard_dir.clone(),
+                shard_uuid,
+                None,
+            )
+            .with_retain_previous_commits(1);
+
+            let meta1 = make_meta(shard_uuid, 1, 0, Vec::new());
+            let r1 = mgr
+                .commit_next_detailed(&meta1, &[], None, &NoPinnedSegments)
+                .await
+                .expect("commit 1");
+            assert_eq!(r1.post_commit_error, None);
+
+            let meta2 = make_meta(shard_uuid, 2, 1, Vec::new());
+            io.fail_next_rename(QuorixError::Io {
+                reason: "injected rename failure".to_owned(),
+                caused_by: None,
+            });
+            assert!(matches!(
+                mgr.commit_next_detailed(&meta2, &[], None, &NoPinnedSegments)
+                    .await,
+                Err(CommitError::BeforeCommit(_))
+            ));
+            assert_eq!(mgr.current_gen(), Some(1));
+            assert!(
+                io.file_bytes(&shard_dir.join(commit_meta_filename(2)))
+                    .is_none()
+            );
+
+            io.fail_next_fsync_dir(QuorixError::Io {
+                reason: "injected fsync_dir failure".to_owned(),
+                caused_by: None,
+            });
+            assert!(matches!(
+                mgr.commit_next_detailed(&meta2, &[], None, &NoPinnedSegments)
+                    .await,
+                Err(CommitError::AfterRename(_))
+            ));
+            assert_eq!(mgr.current_gen(), Some(1));
+            assert!(
+                io.file_bytes(&shard_dir.join(commit_meta_filename(2)))
+                    .is_some()
+            );
+
+            // Commit 3 with retention=1 wants to remove obsolete commit 1; fail that cleanup.
+            let meta3 = make_meta(shard_uuid, 3, 2, Vec::new());
+            io.fail_next_remove_file(QuorixError::Io {
+                reason: "injected cleanup failure".to_owned(),
+                caused_by: None,
+            });
+            let r3 = mgr
+                .commit_next_detailed(&meta3, &[], None, &NoPinnedSegments)
+                .await
+                .expect("manifest 3 became durable despite cleanup failure");
+            assert!(
+                r3.post_commit_error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("injected cleanup failure"))
+            );
+            assert_eq!(mgr.current_gen(), Some(3));
+            assert!(
+                io.file_bytes(&shard_dir.join(commit_meta_filename(1)))
+                    .is_some(),
+                "failed cleanup left obsolete commit 1"
+            );
+
+            // Next commit retries obsolete-file cleanup and removes commit 1.
+            let meta4 = make_meta(shard_uuid, 4, 3, Vec::new());
+            let r4 = mgr
+                .commit_next_detailed(&meta4, &[], None, &NoPinnedSegments)
+                .await
+                .expect("commit 4");
+            assert_eq!(r4.post_commit_error, None);
+            assert!(
+                io.file_bytes(&shard_dir.join(commit_meta_filename(1)))
+                    .is_none(),
+                "subsequent commit removed obsolete commit 1"
             );
         });
     }

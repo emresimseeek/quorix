@@ -203,6 +203,12 @@ pub struct PluginRegistry {
 pub trait PluginStateSink: Send + Sync {
     /// Durably stores `state` for `plugin`.
     fn persist(&self, plugin: &str, state: &str) -> Result<(), QuorixError>;
+
+    /// Durably stores `state` for `plugin`, returning the monotonic cluster state version assigned
+    /// to the commit when the store provides one.
+    fn persist_versioned(&self, plugin: &str, state: &str) -> Result<Option<u64>, QuorixError> {
+        self.persist(plugin, state).map(|()| None)
+    }
 }
 
 #[derive(Default)]
@@ -210,6 +216,8 @@ struct DurablePluginState {
     sink: Option<Arc<dyn PluginStateSink>>,
     /// Last state known to be durable, per plugin name.
     persisted: BTreeMap<String, String>,
+    /// Cluster state version of the last persisted or restored state, per plugin name.
+    versions: BTreeMap<String, u64>,
 }
 
 impl std::fmt::Debug for PluginRegistry {
@@ -355,8 +363,23 @@ impl PluginRegistry {
         durable.sink = Some(sink);
     }
 
-    /// Restores one plugin's durable state at startup (before any request is served).
+    /// Restores one plugin's durable state unconditionally (before any request is served, or in
+    /// tests without cluster state versions).
     pub fn restore_plugin_state(&self, name: &str, state: &str) -> Result<(), QuorixError> {
+        self.restore_plugin_state_at(name, state, None)
+    }
+
+    /// Restores one plugin's durable state tagged with its cluster state `version`.
+    ///
+    /// When `version` is `Some(v)` and a state at version `>= v` was already persisted or restored
+    /// for `name`, the older snapshot is ignored so delayed state-follower deliveries cannot
+    /// revert newer local commits.
+    pub fn restore_plugin_state_at(
+        &self,
+        name: &str,
+        state: &str,
+        version: Option<u64>,
+    ) -> Result<(), QuorixError> {
         let plugin = {
             let inner = self
                 .inner
@@ -374,17 +397,34 @@ impl PluginRegistry {
             );
             return Ok(());
         };
+        let mut durable = self
+            .durable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Unrelated metadata deltas advance `state.state_version` without changing this plugin's
+        // document, so skip both stale versions and snapshots equal to what is already durable
+        // (avoiding rollback of uncommitted in-memory job ticks).
+        if let Some(ver) = version
+            && (durable.versions.get(name).is_some_and(|&cur| ver <= cur)
+                || durable.persisted.get(name).is_some_and(|old| old == state))
+        {
+            return Ok(());
+        }
         plugin
             .import_state(state)
             .map_err(|err| QuorixError::StorageCorruption {
                 reason: format!("persisted state of plugin [{name}] is invalid: {err}"),
                 caused_by: None,
             })?;
-        self.durable
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .persisted
-            .insert(name.to_owned(), state.to_owned());
+        durable.persisted.insert(name.to_owned(), state.to_owned());
+        match version {
+            Some(ver) => {
+                durable.versions.insert(name.to_owned(), ver);
+            }
+            None => {
+                durable.versions.remove(name);
+            }
+        }
         Ok(())
     }
 
@@ -425,13 +465,23 @@ impl PluginRegistry {
         {
             return Ok(());
         }
-        if let Err(err) = sink.persist(&name, &state) {
-            if let Some(old) = durable.persisted.get(&name) {
-                let _ = plugin.import_state(old);
+        let version = match sink.persist_versioned(&name, &state) {
+            Ok(version) => version,
+            Err(err) => {
+                if let Some(old) = durable.persisted.get(&name) {
+                    let _ = plugin.import_state(old);
+                }
+                return Err(err);
             }
-            return Err(err);
+        };
+        durable.persisted.insert(name.clone(), state);
+        if let Some(ver) = version {
+            durable
+                .versions
+                .entry(name)
+                .and_modify(|cur| *cur = (*cur).max(ver))
+                .or_insert(ver);
         }
-        durable.persisted.insert(name, state);
         Ok(())
     }
 

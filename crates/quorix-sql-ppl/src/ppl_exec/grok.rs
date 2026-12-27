@@ -9,6 +9,9 @@ use regex::Regex;
 /// Maximum recursive expansion depth for nested `%{PATTERN}` references.
 const MAX_EXPANSION_DEPTH: usize = 32;
 
+/// Largest expanded regex a grok pattern may produce.
+const MAX_EXPANDED_LEN: usize = 256 * 1024;
+
 /// Built-in ECS / OpenSearch compatible Grok patterns.
 const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ("USERNAME", r"[a-zA-Z0-9._-]+"),
@@ -198,6 +201,9 @@ fn expand_recursive(
 
     while let Some(start) = rest.find("%{") {
         out.push_str(&rest[..start]);
+        if out.len() > MAX_EXPANDED_LEN {
+            return Err("grok pattern expands to too large an expression".to_owned());
+        }
         let after_open = &rest[start + 2..];
         let Some(end) = after_open.find('}') else {
             return Err(format!("unclosed grok pattern reference in '{input}'"));
@@ -226,6 +232,9 @@ fn expand_recursive(
             seen_names,
             ordered_names,
         )?;
+        if out.len().saturating_add(inner.len()) > MAX_EXPANDED_LEN {
+            return Err("grok pattern expands to too large an expression".to_owned());
+        }
 
         if let Some(name) = field_name {
             if seen_names.insert(name.to_owned()) {
@@ -248,6 +257,9 @@ fn expand_recursive(
     }
 
     out.push_str(rest);
+    if out.len() > MAX_EXPANDED_LEN {
+        return Err("grok pattern expands to too large an expression".to_owned());
+    }
     Ok(out)
 }
 
@@ -560,5 +572,16 @@ mod tests {
             p.extract("req user=alice status=200 ok"),
             vec![Some("alice"), Some("200")]
         );
+    }
+
+    #[test]
+    fn exponential_grok_expansion_is_refused() {
+        let mut defs = HashMap::new();
+        defs.insert("L0".to_owned(), "x".to_owned());
+        for i in 1..=25 {
+            defs.insert(format!("L{i}"), format!("%{{L{}}}%{{L{}}}", i - 1, i - 1));
+        }
+        let err = expand_grok_pattern("%{L25}", &defs).expect_err("must cap expansion");
+        assert!(err.contains("too large"), "unexpected: {err}");
     }
 }

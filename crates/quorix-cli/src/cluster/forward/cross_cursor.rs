@@ -23,8 +23,9 @@ use tokio::time::Instant;
 use super::cursor_ids::{IdKind, split};
 use super::http_parts::{node_request, percent_encode, to_response};
 use super::placement::{
-    SearchPreference, any_split, assign_unit_parts, copies_for_all_units, copies_of,
-    node_matches_selectors, parse_preference, read_node, unit_targets_for,
+    ReadChoice, SearchPreference, any_split, assign_unit_parts, copies_for_all_units, copies_of,
+    only_nodes_error, parse_preference_checked, pick_read_node, read_node, selector_predicate,
+    unit_targets_for,
 };
 use super::split::{Part, assign_parts, call_all, json_response, raw_json_response};
 use super::steps::{
@@ -297,27 +298,57 @@ impl ForwardingHandler {
                 "failed to create point in time",
             ));
         }
+        let pit_preference =
+            parse_preference_checked(fwd_params.get("preference").map(String::as_str))
+                .map(|(_, p)| p);
+        let pit_local_fresh = match &pit_preference {
+            Ok(pref) => {
+                crate::cluster::write_gate::local_fresh_for(
+                    &self.core,
+                    pref,
+                    Instant::now() + READ_WAIT,
+                )
+                .await
+            }
+            Err(_) => false,
+        };
         let target_node = {
             let state = self.core.state();
             let copies = copies_of(&state, local_expr.as_deref());
             if copies.is_empty() {
                 self.me().clone()
             } else {
-                let unit_copies = if any_split(&state, &copies) {
-                    copies_for_all_units(&state, &copies)
-                } else {
-                    copies
-                };
+                let preference = pit_preference?;
+                let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+                let (targets, _) = unit_targets_for(&state, &order, &BTreeMap::new());
+                let local_fresh = pit_local_fresh;
+                let manager = self.core.leader_id();
                 let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
-                read_node(
+                match pick_read_node(
+                    &state,
                     self.me(),
-                    &unit_copies,
-                    &state.data_order,
+                    manager.as_ref(),
+                    &targets,
                     rotate,
+                    &preference,
+                    local_fresh,
                     |n| is_present(&state, n),
                     &[],
-                )
-                .unwrap_or_else(|| self.me().clone())
+                ) {
+                    ReadChoice::One(node) => node,
+                    ReadChoice::Spread if preference == SearchPreference::Default => {
+                        self.me().clone()
+                    }
+                    ReadChoice::Spread => {
+                        return Err(quorix_common::QuorixError::NoShardAvailable {
+                            reason: "no node holds an in-sync copy".to_owned(),
+                        });
+                    }
+                    ReadChoice::Failed(status, kind, reason) => {
+                        let (_, value) = error_body(status, kind, &reason);
+                        return Err(failed_value_to_error(status, &value, &reason));
+                    }
+                }
             }
         };
         let names = local_expr
@@ -1250,13 +1281,32 @@ impl ForwardingHandler {
         if !self.core.has_cluster() {
             return None;
         }
-        let (_, preference) = parse_preference(params.get("preference").map(String::as_str));
+        let (_, preference) =
+            match parse_preference_checked(params.get("preference").map(String::as_str)) {
+                Ok(parsed) => parsed,
+                Err(err) => return Some(error_response(&err)),
+            };
+        let local_fresh = crate::cluster::write_gate::local_fresh_for(
+            &self.core,
+            &preference,
+            Instant::now() + READ_WAIT,
+        )
+        .await;
+        let manager = self.core.leader_id();
         let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
         let (parts, missing_whole, missing_units, order, shard_bases, has_filters) = {
             let state = self.core.state();
             let copies = copies_of(&state, expr);
             if copies.is_empty() {
                 return None;
+            }
+            if preference == SearchPreference::OnlyLocal && !local_fresh {
+                let (status, value) = error_body(
+                    503,
+                    "no_shard_available_action_exception",
+                    "no local shard available: node has not caught up or its raft lease has expired",
+                );
+                return Some(json_response(status, &value));
             }
             let has_split = any_split(&state, &copies);
             let check_copies = if has_split {
@@ -1294,6 +1344,7 @@ impl ForwardingHandler {
                 || preference != SearchPreference::Default
             {
                 let (unit_targets, _) = unit_targets_for(&state, &order, &resolved.index_shards);
+                let match_node = selector_predicate(&state, self.me(), manager.as_ref());
                 let (unit_parts, missing) = assign_unit_parts(
                     &unit_targets,
                     &resolved.index_filters,
@@ -1301,13 +1352,25 @@ impl ForwardingHandler {
                     &state.data_order,
                     rotate,
                     &preference,
-                    |n| self.asks(&state, n),
-                    |n, sel| {
-                        state
-                            .node(n)
-                            .is_some_and(|node| node_matches_selectors(node, sel))
+                    |n| {
+                        if n == self.me() && preference != SearchPreference::Default {
+                            local_fresh
+                        } else {
+                            self.asks(&state, n)
+                        }
                     },
+                    &match_node,
                 );
+                if let SearchPreference::OnlyNodes(selectors) = &preference
+                    && !missing.is_empty()
+                {
+                    let (status, value) = error_body(
+                        400,
+                        "illegal_argument_exception",
+                        &only_nodes_error(selectors, &missing[0].0, missing[0].1),
+                    );
+                    return Some(json_response(status, &value));
+                }
                 let mut whole = Vec::new();
                 let mut split_missing = Vec::new();
                 for (name, shard) in missing {
@@ -1332,6 +1395,14 @@ impl ForwardingHandler {
                 );
                 (parts, missing, Vec::new())
             };
+            if parts.is_empty() && (!missing_whole.is_empty() || !missing_units.is_empty()) {
+                let (status, value) = error_body(
+                    503,
+                    "no_shard_available_action_exception",
+                    "no node holds an in-sync copy",
+                );
+                return Some(json_response(status, &value));
+            }
             let has_filters = !resolved.index_filters.is_empty();
             let old_peer = has_filters
                 && parts.iter().any(|part| {
@@ -1497,6 +1568,12 @@ impl ForwardingHandler {
             .as_str()
             .filter(|id| is_cross(id))?
             .to_owned();
+        if ctx.query.extra.contains_key("preference") {
+            return Some(error_response(&QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: [preference] cannot be used with point in time;"
+                    .to_owned(),
+            }));
+        }
         let Some(cursor) = self.decode_id(&id) else {
             return if expr.is_some() {
                 None
@@ -1592,6 +1669,13 @@ impl ForwardingHandler {
                 &format!("No search context found for id [{id}]"),
             ));
         };
+        if params.contains_key("preference") {
+            return Err(error_body(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: [preference] cannot be used with point in time;",
+            ));
+        }
         self.pit_page_with_base(base, id, &cursor, body, params, true, sec)
             .await
     }

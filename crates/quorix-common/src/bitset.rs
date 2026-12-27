@@ -4,6 +4,7 @@
 //! and live-doc bitsets with zero crate cycles.
 
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use crate::error::{QuorixError, QuorixResult};
 
@@ -523,7 +524,10 @@ impl BitsetView for ParentBitset<'_> {
 }
 
 /// Effective live document mask combining `.del` tombstones and active DLS bitset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Uncached per-request DLS bitsets are held by [`Arc`] inside the `*Owned` variants so their
+/// memory is released as soon as the view (and everything derived from it) is dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectiveLiveDocs<'a> {
     /// No deletions and no DLS restriction: all `0..max_doc` documents are visible.
     AllLive {
@@ -537,6 +541,13 @@ pub enum EffectiveLiveDocs<'a> {
         /// Live or DLS mask view.
         mask: SliceBitsetView<'a>,
     },
+    /// Single owned per-request mask (no tombstones); released when the view drops.
+    SingleOwned {
+        /// Exclusive upper bound of segment-local document IDs.
+        max_doc: u32,
+        /// Owned DLS mask.
+        mask: Arc<FixedBitset>,
+    },
     /// Both tombstones and a DLS bitset are active; visibility is their bitwise intersection.
     Intersected {
         /// Exclusive upper bound of segment-local document IDs.
@@ -545,6 +556,15 @@ pub enum EffectiveLiveDocs<'a> {
         live: SliceBitsetView<'a>,
         /// Active DLS document mask.
         dls: SliceBitsetView<'a>,
+    },
+    /// Both tombstones and an owned per-request DLS bitset are active.
+    IntersectedOwned {
+        /// Exclusive upper bound of segment-local document IDs.
+        max_doc: u32,
+        /// Segment live-doc mask (`.del` inverted).
+        live: SliceBitsetView<'a>,
+        /// Owned per-request DLS document mask.
+        dls: Arc<FixedBitset>,
     },
 }
 
@@ -563,13 +583,29 @@ impl<'a> EffectiveLiveDocs<'a> {
         }
     }
 
+    /// Constructs an [`EffectiveLiveDocs`] holding an owned per-request mask so its memory is
+    /// reclaimed when the returned view drops.
+    #[must_use]
+    pub const fn from_parts_owned(
+        max_doc: u32,
+        live: Option<SliceBitsetView<'a>>,
+        dls: Arc<FixedBitset>,
+    ) -> Self {
+        match live {
+            None => Self::SingleOwned { max_doc, mask: dls },
+            Some(live) => Self::IntersectedOwned { max_doc, live, dls },
+        }
+    }
+
     /// Returns the exclusive segment document upper bound (`max_doc`).
     #[must_use]
     pub const fn max_doc(&self) -> u32 {
-        match *self {
+        match self {
             Self::AllLive { max_doc }
             | Self::SingleMask { max_doc, .. }
-            | Self::Intersected { max_doc, .. } => max_doc,
+            | Self::SingleOwned { max_doc, .. }
+            | Self::Intersected { max_doc, .. }
+            | Self::IntersectedOwned { max_doc, .. } => *max_doc,
         }
     }
 
@@ -638,7 +674,19 @@ impl<'a> EffectiveLiveDocs<'a> {
         match self {
             Self::AllLive { .. } => out.fill(u64::MAX),
             Self::SingleMask { mask, .. } => mask.fill_words(start, out),
+            Self::SingleOwned { mask, .. } => mask.as_view().fill_words(start, out),
             Self::Intersected { live, dls, .. } => {
+                live.fill_words(start, out);
+                let mut other = [0_u64; SELECTION_MASK_WORDS + 1];
+                for (n, chunk) in out.chunks_mut(other.len()).enumerate() {
+                    dls.fill_words(start + n * other.len(), &mut other[..chunk.len()]);
+                    for (word, &d) in chunk.iter_mut().zip(&other) {
+                        *word &= d;
+                    }
+                }
+            }
+            Self::IntersectedOwned { live, dls, .. } => {
+                let dls = dls.as_view();
                 live.fill_words(start, out);
                 let mut other = [0_u64; SELECTION_MASK_WORDS + 1];
                 for (n, chunk) in out.chunks_mut(other.len()).enumerate() {
@@ -663,7 +711,11 @@ impl<'a> EffectiveLiveDocs<'a> {
         match self {
             Self::AllLive { max_doc } => *max_doc,
             Self::SingleMask { max_doc, mask } => (*max_doc).min(mask.len_bits()),
+            Self::SingleOwned { max_doc, mask } => (*max_doc).min(mask.len_bits()),
             Self::Intersected { max_doc, live, dls } => {
+                (*max_doc).min(live.len_bits()).min(dls.len_bits())
+            }
+            Self::IntersectedOwned { max_doc, live, dls } => {
                 (*max_doc).min(live.len_bits()).min(dls.len_bits())
             }
         }
@@ -679,7 +731,11 @@ impl BitsetView for EffectiveLiveDocs<'_> {
         match self {
             Self::AllLive { max_doc } => doc_id < *max_doc,
             Self::SingleMask { max_doc, mask } => doc_id < *max_doc && mask.contains(doc_id),
+            Self::SingleOwned { max_doc, mask } => doc_id < *max_doc && mask.contains(doc_id),
             Self::Intersected { max_doc, live, dls } => {
+                doc_id < *max_doc && live.contains(doc_id) && dls.contains(doc_id)
+            }
+            Self::IntersectedOwned { max_doc, live, dls } => {
                 doc_id < *max_doc && live.contains(doc_id) && dls.contains(doc_id)
             }
         }
@@ -697,7 +753,16 @@ impl BitsetView for EffectiveLiveDocs<'_> {
                         .sum()
                 }
             }
-            Self::Intersected { .. } => {
+            Self::SingleOwned { max_doc, mask } => {
+                if mask.len_bits() <= *max_doc {
+                    mask.count_ones()
+                } else {
+                    (0..words_for_bits(*max_doc))
+                        .map(|i| self.word(i).count_ones())
+                        .sum()
+                }
+            }
+            Self::Intersected { .. } | Self::IntersectedOwned { .. } => {
                 let limit_words = words_for_bits(self.effective_limit());
                 (0..limit_words).map(|i| self.word(i).count_ones()).sum()
             }
@@ -764,7 +829,9 @@ impl BitsetView for EffectiveLiveDocs<'_> {
         let raw = match self {
             Self::AllLive { .. } => u64::MAX,
             Self::SingleMask { mask, .. } => mask.word(idx),
+            Self::SingleOwned { mask, .. } => mask.word(idx),
             Self::Intersected { live, dls, .. } => live.word(idx) & dls.word(idx),
+            Self::IntersectedOwned { live, dls, .. } => live.word(idx) & dls.word(idx),
         };
         if idx + 1 == wc {
             raw & tail_word_mask(max_doc)

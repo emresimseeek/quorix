@@ -2867,11 +2867,16 @@ impl NeuralSparseMethodParams {
 pub struct NeuralSparseQuery {
     /// Target `sparse_vector` or `rank_features` field name.
     pub field: String,
-    /// Explicit query `(token, positive_weight)` vector (empty when using `model_id` + `query_text`).
+    /// Explicit query `(token, positive_weight)` vector (empty when using `model_id` / `analyzer` + `query_text`).
     pub query_tokens: Vec<(String, f32)>,
+    /// `true` when `query_tokens` was explicitly supplied in the request (even if `{}`).
+    pub query_tokens_present: bool,
     /// Optional `quorix-ml` model identifier for server-side sparse encoding.
     pub model_id: Option<String>,
-    /// Optional raw query text passed to the `model_id` sparse encoder hook.
+    /// Optional analyzer name used to tokenize and weight `query_text` (defaults to `bert-uncased`
+    /// when neither `model_id` nor `query_tokens` is specified).
+    pub analyzer: Option<String>,
+    /// Optional raw query text passed to the sparse encoder or analyzer.
     pub query_text: Option<String>,
     /// Optional per-token score cap / pruning threshold (`max_token_score`).
     pub max_token_score: Option<f32>,
@@ -2888,7 +2893,9 @@ impl Default for NeuralSparseQuery {
         Self {
             field: String::new(),
             query_tokens: Vec::new(),
+            query_tokens_present: false,
             model_id: None,
+            analyzer: None,
             query_text: None,
             max_token_score: None,
             method_parameters: None,
@@ -2915,7 +2922,9 @@ impl NeuralSparseQuery {
         };
         self.field == other.field
             && tokens_eq
+            && self.query_tokens_present == other.query_tokens_present
             && self.model_id == other.model_id
+            && self.analyzer == other.analyzer
             && self.query_text == other.query_text
             && self.max_token_score.map(f32::to_bits) == other.max_token_score.map(f32::to_bits)
             && mp_eq
@@ -2937,7 +2946,7 @@ impl NeuralSparseQuery {
             }
             first = false;
         };
-        if !self.query_tokens.is_empty() {
+        if self.query_tokens_present || !self.query_tokens.is_empty() {
             sep(&mut out);
             out.push_str(r#""query_tokens":{"#);
             for (i, (tok, w)) in self.query_tokens.iter().enumerate() {
@@ -2955,6 +2964,12 @@ impl NeuralSparseQuery {
             sep(&mut out);
             out.push_str(r#""model_id":""#);
             push_json_escaped(&mut out, model_id);
+            out.push('"');
+        }
+        if let Some(ref analyzer) = self.analyzer {
+            sep(&mut out);
+            out.push_str(r#""analyzer":""#);
+            push_json_escaped(&mut out, analyzer);
             out.push('"');
         }
         if let Some(ref query_text) = self.query_text {

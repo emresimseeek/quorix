@@ -1,8 +1,8 @@
 //! Real-world OpenSearch 3.10.1 Painless script corpus and negative parser/lexer tests.
 
 use quorix_painless::{
-    AssignOp, BinaryOp, Expr, Literal, MAX_PARSE_DEPTH, Stmt, TokenKind, lex, parse,
-    parse_expression,
+    AssignOp, BinaryOp, Expr, Literal, MAX_CHAIN_HEIGHT, MAX_PARSE_DEPTH, Stmt, TokenKind, lex,
+    parse, parse_expression,
 };
 
 /// Realistic Painless scripts across score, filter, derived, update, aggs, ingest,
@@ -360,20 +360,96 @@ fn rejects_unclosed_strings_regexes_and_comments_with_spans() {
 
 #[test]
 fn rejects_deep_recursion_dos_above_max_parse_depth() {
-    let depth = MAX_PARSE_DEPTH + 64;
-    let source = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
-    let err = parse(&source).expect_err("deep nesting must be rejected");
-    assert!(err.reason.contains("maximum parse depth"));
-    assert!(err.line >= 1);
-    assert!(err.col >= 1);
+    let handle = std::thread::Builder::new()
+        .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
+        .spawn(|| {
+            let depth = MAX_PARSE_DEPTH + 64;
+            let source = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+            let err = parse(&source).expect_err("deep nesting must be rejected");
+            assert!(err.reason.contains("maximum parse depth"));
+            assert!(err.line >= 1);
+            assert!(err.col >= 1);
 
-    let unary = format!("{}true", "!".repeat(depth));
-    let err = parse(&unary).expect_err("deep unary chain must be rejected");
-    assert!(err.reason.contains("maximum parse depth"));
+            let unary = format!("{}true", "!".repeat(depth));
+            let err = parse(&unary).expect_err("deep unary chain must be rejected");
+            assert!(err.reason.contains("maximum parse depth"));
 
-    let blocks = format!("{}{}", "if (true) { ".repeat(200), "}".repeat(200));
-    let err = parse(&blocks).expect_err("deep statement nesting must be rejected");
-    assert!(err.reason.contains("maximum parse depth"));
+            let blocks = format!("{}{}", "if (true) { ".repeat(200), "}".repeat(200));
+            let err = parse(&blocks).expect_err("deep statement nesting must be rejected");
+            assert!(err.reason.contains("maximum parse depth"));
+        })
+        .expect("spawn");
+    handle.join().expect("thread must not overflow");
+}
+
+#[test]
+fn rejects_deep_left_associative_expression_chains() {
+    let handle = std::thread::Builder::new()
+        .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
+        .spawn(|| {
+            let over = MAX_CHAIN_HEIGHT + 10;
+            let plus = format!("return {}1", "1+".repeat(over));
+            let err = parse(&plus).expect_err("deep binary chain must be rejected");
+            assert!(err.reason.contains("chain height"));
+            assert_eq!(err.to_script_exception().status_code(), 400);
+            assert_eq!(err.to_script_exception().error_type(), "script_exception");
+
+            let member = format!("return a{}", ".b".repeat(over));
+            let err = parse(&member).expect_err("deep member chain must be rejected");
+            assert!(err.reason.contains("chain height"));
+
+            let index = format!("return a{}", "[0]".repeat(over));
+            let err = parse(&index).expect_err("deep index chain must be rejected");
+            assert!(err.reason.contains("chain height"));
+
+            let call = format!("return a{}", "()".repeat(over));
+            let err = parse(&call).expect_err("deep call chain must be rejected");
+            assert!(err.reason.contains("chain height"));
+
+            let instanceof = format!("return a{}", " instanceof Object".repeat(over));
+            let err = parse(&instanceof).expect_err("deep instanceof chain must be rejected");
+            assert!(err.reason.contains("chain height"));
+
+            let mref = format!("return a{}", "::b".repeat(over));
+            let err = parse(&mref).expect_err("deep method ref chain must be rejected");
+            assert!(err.reason.contains("chain height"));
+
+            let elseif = format!(
+                "int x=5; {} return 0",
+                (0..over)
+                    .map(|i| format!("if(x=={i})return {i};"))
+                    .collect::<Vec<_>>()
+                    .join(" else ")
+            );
+            let err = parse(&elseif).expect_err("deep else-if chain must be rejected");
+            assert!(err.reason.contains("chain length"));
+
+            // Chains accepted by OpenSearch stay accepted within MAX_CHAIN_HEIGHT (and balanced `&&` beyond it).
+            let ok_plus = format!("int x=1; return {}", vec!["x"; 900].join("+"));
+            assert!(parse(&ok_plus).is_ok());
+            let ok_and = format!("boolean x=true; return {}", vec!["x"; 2_000].join("&&"));
+            assert!(parse(&ok_and).is_ok());
+            let ok_elseif = format!(
+                "int x=5; {} return 0",
+                (0..900)
+                    .map(|i| format!("if(x=={i})return {i};"))
+                    .collect::<Vec<_>>()
+                    .join(" else ")
+            );
+            assert!(parse(&ok_elseif).is_ok());
+            let ok_ternary = format!(
+                "int x=5; return {}0",
+                (0..900).map(|i| format!("x=={i}?{i}:")).collect::<String>()
+            );
+            assert!(parse(&ok_ternary).is_ok());
+            let ok_method = format!(
+                "StringBuilder s=new StringBuilder(); return s{}.toString()",
+                ".append('a')".repeat(900)
+            );
+            assert!(parse(&ok_method).is_ok());
+        })
+        .expect("spawn");
+    handle.join().expect("thread must not overflow");
 }
 
 #[test]

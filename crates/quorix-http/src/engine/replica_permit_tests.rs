@@ -166,7 +166,7 @@ fn a_delete_that_settles_late_keeps_the_source_of_a_newer_write() {
             id: "d1".to_owned(),
             is_delete: true,
             stale: false,
-            auto_flushed_bytes: 0,
+            flushed: false,
             source: None,
             routing: None,
         }],

@@ -46,13 +46,13 @@ use quorix_common::{
 use quorix_index::{
     CompactionOptions, CompactionResult, ConcurrencyCheck, DeleteResultKind, DocOpType, DocumentId,
     DwptDocument, DwptFieldValue, DwptFlushSink, DwptPool, DwptPoolConfig, FieldIdRegistry,
-    IndexResultKind, LiveDocs, MappingEngine, MappingScratch, MergeSegmentInput, PreparedDocument,
-    PublishedIdLookup, PublishedVersion, QsegReader, QsegSegmentReader, QsegWriteSummary,
-    QsegWriter, ReplicatedStamp, ResolvedTarget, RolloverConditions, RolloverIndexStats,
-    SegmentMergeInfo, SegmentReader, TargetOptions, TieredMergePolicy, VersionType,
-    evaluate_rollover_conditions, format_backing_index_name, format_rollover_alias_index_name,
-    is_valid_timestamp_i64, is_valid_timestamp_str, merge_create_index_body,
-    parse_create_index_mapping, parse_create_index_mapping_from_template,
+    IndexResultKind, LiveDocs, LiveVersionMap, MappingEngine, MappingScratch, MergeSegmentInput,
+    PreparedDocument, PublishedIdLookup, PublishedVersion, QsegReader, QsegSegmentReader,
+    QsegWriteSummary, QsegWriter, ReplicatedStamp, ResolvedTarget, RolloverConditions,
+    RolloverIndexStats, SegmentMergeInfo, SegmentReader, TargetOptions, TieredMergePolicy,
+    VersionType, evaluate_rollover_conditions, format_backing_index_name,
+    format_rollover_alias_index_name, is_valid_timestamp_i64, is_valid_timestamp_str,
+    merge_create_index_body, parse_create_index_mapping, parse_create_index_mapping_from_template,
     parse_create_index_mapping_lenient, parse_put_mapping_delta_with_knn, resolve_field_alias,
     resolve_targets, resolve_template, validate_data_stream_template,
 };
@@ -325,6 +325,36 @@ pub(crate) struct FlushOutcome {
 /// known to be in the flushed segments (and persisted deletes) yet, so the WAL keeps everything.
 pub const NO_SEQ_NO_COVERAGE: u64 = u64::MAX;
 
+/// Outcome of a manifest commit call on [`NodePersistence`].
+///
+/// Tells the caller explicitly whether an error happened before the manifest was exposed (safe to
+/// roll back) or after it became visible/durable (must keep the commit and retry maintenance).
+#[derive(Debug, Default)]
+pub enum CommitOutcome {
+    /// The manifest is durable and post-commit cleanup and WAL retirement succeeded.
+    #[default]
+    Committed,
+    /// The manifest was renamed on disk, then `fsync_dir` failed. Keep the new state in memory,
+    /// leave `commit_pending = true`, do not advance WAL coverage or trim WAL, and do not retire
+    /// segment files named by the previous manifest until a later durable commit succeeds.
+    VisibleNotDurable(QuorixError),
+    /// The manifest is durable (`fsync_dir` succeeded), but obsolete-file cleanup or WAL
+    /// retirement failed. Segments superseded by this commit may be retired now, and
+    /// `commit_pending = true` repeats maintenance on the next commit.
+    DurableWithMaintenanceError(QuorixError),
+}
+
+impl CommitOutcome {
+    /// Converts a non-durable or maintenance failure into `Err` for callers that do not
+    /// distinguish phases.
+    pub fn into_result(self) -> QuorixResult<()> {
+        match self {
+            Self::Committed => Ok(()),
+            Self::VisibleNotDurable(err) | Self::DurableWithMaintenanceError(err) => Err(err),
+        }
+    }
+}
+
 /// Optional zero-`quorix-storage` durability hook implemented by `quorix-cli` (or embedders)
 /// to persist indices, WAL records, flushed `.qseg` bundles, and atomic commits to disk
 /// without violating the acyclic crate DAG (`quorix-http` never depends on `quorix-storage`).
@@ -464,6 +494,23 @@ pub trait NodePersistence: Send + Sync {
         Ok(())
     }
 
+    /// Like [`Self::on_segments_flushed`], but distinguishes pre-commit errors (`Err`),
+    /// post-rename non-durable commits ([`CommitOutcome::VisibleNotDurable`]), and durable
+    /// commits with failed post-commit cleanup ([`CommitOutcome::DurableWithMaintenanceError`]).
+    #[allow(clippy::too_many_arguments)]
+    fn on_segments_flushed_with_outcome(
+        &self,
+        index: &str,
+        key: ShardKey,
+        segs: &[(SegmentUlid, u32, &[u8], u128)],
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.on_segments_flushed(index, key, segs, active_segments, max_seq_no, primary_term)
+            .map(|()| CommitOutcome::Committed)
+    }
+
     /// Re-opens a persisted `.qseg` segment as a read-only OS `mmap`-backed [`QsegReader`]
     /// so heap byte buffers can be released immediately after durability.
     fn open_segment_mmap(
@@ -504,6 +551,21 @@ pub trait NodePersistence: Send + Sync {
         Ok(())
     }
 
+    /// Like [`Self::on_segments_replaced`], but distinguishes pre-commit errors (`Err`),
+    /// post-rename non-durable commits ([`CommitOutcome::VisibleNotDurable`]), and durable
+    /// commits with failed post-commit cleanup ([`CommitOutcome::DurableWithMaintenanceError`]).
+    fn on_segments_replaced_with_outcome(
+        &self,
+        index: &str,
+        key: ShardKey,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.on_segments_replaced(index, key, active_segments, max_seq_no, primary_term)
+            .map(|()| CommitOutcome::Committed)
+    }
+
     /// Commits the segment set a merge produced. Unlike [`Self::on_segments_replaced`] it must
     /// not advance the commit's sequence-number coverage or the WAL floor: documents and deletes
     /// acknowledged while the merge ran are in no segment file, so their WAL records have to stay
@@ -522,6 +584,18 @@ pub trait NodePersistence: Send + Sync {
             NO_SEQ_NO_COVERAGE,
             primary_term,
         )
+    }
+
+    /// Like [`Self::on_segments_merged`], returning [`CommitOutcome`].
+    fn on_segments_merged_with_outcome(
+        &self,
+        index: &str,
+        key: ShardKey,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.on_segments_merged(index, key, active_segments, primary_term)
+            .map(|()| CommitOutcome::Committed)
     }
 
     /// Persists a merged `.qseg` segment that was built in memory and commits the segment set
@@ -551,6 +625,32 @@ pub trait NodePersistence: Send + Sync {
             NO_SEQ_NO_COVERAGE,
             primary_term,
         )
+    }
+
+    /// Like [`Self::on_merged_segment_flushed`], returning [`CommitOutcome`].
+    #[allow(clippy::too_many_arguments)]
+    fn on_merged_segment_flushed_with_outcome(
+        &self,
+        index: &str,
+        key: ShardKey,
+        ulid: SegmentUlid,
+        doc_count: u32,
+        qseg_bytes: &[u8],
+        file_xxh3_128: u128,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.on_merged_segment_flushed(
+            index,
+            key,
+            ulid,
+            doc_count,
+            qseg_bytes,
+            file_xxh3_128,
+            active_segments,
+            primary_term,
+        )
+        .map(|()| CommitOutcome::Committed)
     }
 
     /// Returns `true` when [`Self::persist_live_docs`] stores the live docs (deletes and
@@ -1081,8 +1181,20 @@ pub(crate) struct PublishedReaders {
     constant_keywords: quorix_index::arc_swap::ArcSwap<BTreeMap<String, String>>,
     /// `random_score` salt of the shard, applied to every reader published here.
     random_score_salt: std::sync::atomic::AtomicI32,
+    /// Circuit breakers of the engine, applied to every reader published here.
+    breakers: quorix_index::arc_swap::ArcSwap<Option<CircuitBreakerRegistry>>,
+    /// Per-engine `QTD2` chunk and term-metadata caches, applied to every reader published here.
+    term_dict_caches: quorix_index::arc_swap::ArcSwap<Option<Arc<quorix_index::TermDictCaches>>>,
+    /// Opaque handle to the engine's per-node segment filter bitset cache.
+    filter_cache_slot:
+        quorix_index::arc_swap::ArcSwap<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Weak handle to the engine's request cache so dropped segment readers evict stale answers.
+    request_cache: quorix_index::arc_swap::ArcSwap<Option<std::sync::Weak<RwLock<RequestCache>>>>,
     /// Number of this open index, applied to every reader published here.
     index_token: u64,
+    /// Serializes writer-side config updates and `publish` so unchanged readers carrying
+    /// `index_token` never miss a concurrent setting update. Read paths stay lock-free.
+    config_lock: Mutex<()>,
 }
 
 impl PublishedReaders {
@@ -1090,6 +1202,7 @@ impl PublishedReaders {
         static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             index_token: NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            config_lock: Mutex::new(()),
             readers: quorix_index::arc_swap::ArcSwap::from_pointee(Vec::new()),
             scaled_fields: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             field_aliases: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
@@ -1097,11 +1210,74 @@ impl PublishedReaders {
             keyword_normalizers: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             constant_keywords: quorix_index::arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
             random_score_salt: std::sync::atomic::AtomicI32::new(0),
+            breakers: quorix_index::arc_swap::ArcSwap::from_pointee(None),
+            term_dict_caches: quorix_index::arc_swap::ArcSwap::from_pointee(None),
+            filter_cache_slot: quorix_index::arc_swap::ArcSwap::from_pointee(None),
+            request_cache: quorix_index::arc_swap::ArcSwap::from_pointee(None),
         }
+    }
+
+    pub(crate) fn set_term_dict_caches(&self, caches: Arc<quorix_index::TermDictCaches>) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.term_dict_caches.store(Arc::new(Some(caches.clone())));
+        for reader in self.readers.load().iter() {
+            reader.set_term_dict_caches(caches.clone());
+        }
+    }
+
+    pub(crate) fn set_filter_cache_slot(&self, slot: Arc<dyn std::any::Any + Send + Sync>) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.filter_cache_slot.store(Arc::new(Some(slot.clone())));
+        for reader in self.readers.load().iter() {
+            reader.set_filter_cache_slot(slot.clone());
+        }
+    }
+
+    pub(crate) fn set_request_cache(&self, cache: std::sync::Weak<RwLock<RequestCache>>) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.request_cache.store(Arc::new(Some(cache.clone())));
+        for reader in self.readers.load().iter() {
+            Self::attach_request_cache_hook(reader, &cache);
+        }
+    }
+
+    fn attach_request_cache_hook(
+        reader: &Arc<QsegSegmentReader>,
+        cache: &std::sync::Weak<RwLock<RequestCache>>,
+    ) {
+        let token = cache.as_ptr() as usize;
+        if token == 0 {
+            return;
+        }
+        let weak = cache.clone();
+        let ulid = reader.segment_ulid();
+        reader.register_drop_hook(
+            token,
+            Box::new(move || {
+                if let Some(c) = weak.upgrade()
+                    && let Ok(mut guard) = c.write()
+                {
+                    guard.evict_segment(ulid);
+                }
+            }),
+        );
+    }
+
+    pub(crate) fn set_breakers(&self, breakers: CircuitBreakerRegistry) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.breakers.store(Arc::new(Some(breakers.clone())));
+        for reader in self.readers.load().iter() {
+            reader.set_breakers(breakers.clone());
+        }
+    }
+
+    pub(crate) fn breakers(&self) -> Option<CircuitBreakerRegistry> {
+        self.breakers.load().as_ref().clone()
     }
 
     /// Sets the `random_score` salt (`index name hash << 10 | shard id`) of this shard.
     pub(crate) fn set_random_score_salt(&self, salt: i32) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.random_score_salt
             .store(salt, std::sync::atomic::Ordering::Relaxed);
         for reader in self.readers.load().iter() {
@@ -1112,38 +1288,43 @@ impl PublishedReaders {
     /// Replaces the `scaled_float` factors of the mapping and applies them to the published
     /// readers.
     pub(crate) fn set_date_formats(&self, formats: BTreeMap<String, String>) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         let formats = Arc::new(formats);
         self.date_formats.store(Arc::clone(&formats));
         for reader in self.readers.load().iter() {
-            reader.set_date_formats(&formats);
+            reader.set_date_formats_shared(&formats);
         }
     }
 
     pub(crate) fn set_keyword_normalizers(&self, normalizers: BTreeMap<String, String>) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         let normalizers = Arc::new(normalizers);
         self.keyword_normalizers.store(Arc::clone(&normalizers));
         for reader in self.readers.load().iter() {
-            reader.set_keyword_normalizers(&normalizers);
+            reader.set_keyword_normalizers_shared(&normalizers);
         }
     }
 
     pub(crate) fn set_constant_keywords(&self, values: BTreeMap<String, String>) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         let values = Arc::new(values);
         self.constant_keywords.store(Arc::clone(&values));
         for reader in self.readers.load().iter() {
-            reader.set_constant_keywords(&values);
+            reader.set_constant_keywords_shared(&values);
         }
     }
 
     pub(crate) fn set_field_aliases(&self, aliases: BTreeMap<String, String>) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         let aliases = Arc::new(aliases);
         self.field_aliases.store(Arc::clone(&aliases));
         for reader in self.readers.load().iter() {
-            reader.set_field_aliases(&aliases);
+            reader.set_field_aliases_shared(&aliases);
         }
     }
 
     pub(crate) fn set_scaled_fields(&self, factors: BTreeMap<String, f64>) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         let factors = Arc::new(factors);
         self.scaled_fields.store(Arc::clone(&factors));
         for reader in self.readers.load().iter() {
@@ -1157,7 +1338,10 @@ impl PublishedReaders {
     }
 
     /// Makes `readers` the set searchers and version lookups see.
+    ///
+    /// Readers already carrying `self.index_token` keep their existing configuration intact.
     pub(crate) fn publish(&self, readers: Vec<Arc<QsegSegmentReader>>) {
+        let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         let factors = self.scaled_fields.load();
         let aliases = self.field_aliases.load();
         let formats = self.date_formats.load();
@@ -1166,14 +1350,33 @@ impl PublishedReaders {
         let salt = self
             .random_score_salt
             .load(std::sync::atomic::Ordering::Relaxed);
+        let breakers = self.breakers();
+        let term_dict_caches = self.term_dict_caches.load();
+        let filter_cache_slot = self.filter_cache_slot.load();
+        let request_cache = self.request_cache.load();
         for reader in &readers {
+            if reader.index_token() == self.index_token {
+                continue;
+            }
             reader.set_random_score_salt(salt);
-            reader.set_index_token(self.index_token);
             reader.set_scaled_fields(&factors);
-            reader.set_field_aliases(&aliases);
-            reader.set_date_formats(&formats);
-            reader.set_keyword_normalizers(&normalizers);
-            reader.set_constant_keywords(&constants);
+            reader.set_field_aliases_shared(&aliases);
+            reader.set_date_formats_shared(&formats);
+            reader.set_keyword_normalizers_shared(&normalizers);
+            reader.set_constant_keywords_shared(&constants);
+            if let Some(ref reg) = breakers {
+                reader.set_breakers(reg.clone());
+            }
+            if let Some(ref caches) = **term_dict_caches {
+                reader.set_term_dict_caches(caches.clone());
+            }
+            if let Some(ref slot) = **filter_cache_slot {
+                reader.set_filter_cache_slot(slot.clone());
+            }
+            if let Some(ref req_cache) = **request_cache {
+                Self::attach_request_cache_hook(reader, req_cache);
+            }
+            reader.set_index_token(self.index_token);
         }
         self.readers.store(Arc::new(readers));
     }
@@ -1210,6 +1413,19 @@ impl PublishedIdLookup for PublishedReaders {
 /// Entries of the unrefreshed-document map whose table is kept across a refresh; a map that grew
 /// beyond this during a large bulk load is shrunk back so the memory is reusable.
 const PENDING_RETAINED_CAPACITY: usize = 4_096;
+
+/// Drops `pending` entries whose documents are already flushed to a segment, deleted, or
+/// superseded in `vmap`, and shrinks oversized map capacity back to [`PENDING_RETAINED_CAPACITY`].
+fn prune_pending_and_shrink(state: &mut ShardState, vmap: &LiveVersionMap) {
+    state.pending.retain(|id, doc| {
+        vmap.get(id).is_some_and(|entry| {
+            !entry.deleted && entry.segment_ulid.is_none() && entry.seq_no.as_i64() == doc.seq_no
+        })
+    });
+    if state.pending.capacity() > PENDING_RETAINED_CAPACITY {
+        state.pending.shrink_to(PENDING_RETAINED_CAPACITY);
+    }
+}
 
 /// How long deletes may stay in the live docs of a shard that flushes nothing before a refresh
 /// writes a commit for them: the `.del` files are rewritten whole, so they are not written on
@@ -1271,7 +1487,6 @@ enum PlannedMerge {
 struct MergeSnapshot {
     inputs: Vec<MergeSegmentInput>,
     retired_ulids: Vec<SegmentUlid>,
-    retired_bytes: u64,
     knn_configs: BTreeMap<String, (usize, String)>,
     nested_knn_parents: BTreeMap<String, (String, String)>,
     index_sort: Option<Arc<quorix_index::IndexSortPlan>>,
@@ -1463,8 +1678,26 @@ pub(crate) struct ShardState {
     pub(crate) commit_pending: bool,
     /// Coverage sequence number written by the last successful manifest commit on this shard.
     pub(crate) last_committed_seq_no: Option<u64>,
+    /// Superseded segment ULIDs whose physical removal was deferred because the manifest commit
+    /// that replaced them returned [`CommitOutcome::VisibleNotDurable`]. Drained only after a
+    /// subsequent durable commit succeeds.
+    pub(crate) deferred_retire: Vec<SegmentUlid>,
     /// When a commit last persisted live docs (or the shard was created).
     pub(crate) last_live_docs_commit: Instant,
+}
+
+/// Proof that the caller currently holds `shard.refresh_lock` (must be acquired before
+/// `shard.state`, never after). Required by every refresh path that executes `DwptPool::cut`.
+pub(crate) struct RefreshGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
+
+impl IndexShard {
+    pub(crate) fn lock_refresh(&self) -> RefreshGuard<'_> {
+        RefreshGuard(self.refresh_lock.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub(crate) fn try_lock_refresh(&self) -> Option<RefreshGuard<'_>> {
+        self.refresh_lock.try_lock().ok().map(RefreshGuard)
+    }
 }
 
 pub(crate) struct IndexShard {
@@ -1560,6 +1793,13 @@ impl IndexShard {
     }
 }
 
+/// Data stream metadata captured when resolving a `_bulk` fast-path target.
+pub(crate) struct DataStreamBulkTarget {
+    pub(crate) name: String,
+    pub(crate) timestamp_field: String,
+    pub(crate) expected_generation: u64,
+}
+
 /// Hoisted per-index `_bulk` target state (resolved once per index per bulk request).
 pub(crate) struct BulkIndexTarget {
     pub(crate) shard: Arc<IndexShard>,
@@ -1568,6 +1808,7 @@ pub(crate) struct BulkIndexTarget {
     pub(crate) mapping: Arc<IndexMapping>,
     pub(crate) registry: FieldIdRegistry,
     pub(crate) unit_count: u32,
+    pub(crate) data_stream: Option<Arc<DataStreamBulkTarget>>,
 }
 
 /// One shard unit's eligible `_bulk` items grouped for parallel indexing.
@@ -1579,6 +1820,7 @@ pub(crate) struct BulkGroup<'a> {
 /// One `index`/`create` item handed to the concurrent bulk fast path.
 pub(crate) struct BulkIndexInput<'a> {
     pub(crate) source: Bytes,
+    pub(crate) source_str: Option<&'a str>,
     pub(crate) id: Option<Cow<'a, str>>,
     pub(crate) auto_id: Option<quorix_index::id_index::FlakeId>,
     pub(crate) generated_id: bool,
@@ -1596,6 +1838,7 @@ impl BulkIndexInput<'_> {
     fn to_static(&self) -> BulkIndexInput<'static> {
         BulkIndexInput {
             source: self.source.clone(),
+            source_str: None,
             id: self.id.as_deref().map(|id| Cow::Owned(id.to_owned())),
             auto_id: self.auto_id,
             generated_id: self.generated_id,
@@ -1656,7 +1899,7 @@ pub(crate) enum BulkIndexOutcome {
     /// Indexed via the parallel fast path; state/pending/WAL updated by the caller.
     Indexed {
         outcome: WriteOutcome,
-        auto_flushed_bytes: u64,
+        flushed: bool,
     },
     /// Dynamic mapping discovery (or unregistered field) requires sequential handling.
     NeedsSequential,
@@ -1683,33 +1926,96 @@ fn run_bulk_worker(
         return out;
     }
     let mut deferred_rest = false;
+    let mut batch = shard.pool.begin_batch();
     for input in inputs {
         if deferred_rest {
             out.push(BulkIndexOutcome::NeedsSequential);
             continue;
         }
-        let prepared = match mapping_engine
-            .prepare_document_with_scratch_and_settings(
+        if target.data_stream.is_some() && !input.create_only {
+            let mut pool = DocArenaPool::new();
+            if let Err(err) = parse_document_dedup(&input.source, &mut pool) {
+                out.push(BulkIndexOutcome::Failed(err));
+            } else {
+                out.push(BulkIndexOutcome::Failed(QuorixError::IllegalArgument {
+                    reason: DATA_STREAM_CREATE_ONLY_ERR.to_owned(),
+                }));
+            }
+            continue;
+        }
+        let prepared = match match (target.data_stream.as_deref(), input.source_str) {
+            (Some(ds), Some(raw_str)) => mapping_engine.prepare_document_utf8_for_data_stream(
+                &shard.name,
+                &ds.name,
+                &ds.timestamp_field,
+                mapping,
+                settings,
+                0,
+                raw_str,
+                &mut scratch,
+            ),
+            (Some(ds), None) => mapping_engine.prepare_document_for_data_stream(
+                &shard.name,
+                &ds.name,
+                &ds.timestamp_field,
+                mapping,
+                settings,
+                0,
+                &input.source,
+                &mut scratch,
+            ),
+            (None, Some(raw_str)) => mapping_engine
+                .prepare_document_utf8_with_scratch_and_settings(
+                    &shard.name,
+                    mapping,
+                    settings,
+                    0,
+                    raw_str,
+                    &mut scratch,
+                ),
+            (None, None) => mapping_engine.prepare_document_with_scratch_and_settings(
                 &shard.name,
                 mapping,
                 settings,
                 0,
                 &input.source,
                 &mut scratch,
-            )
-            .map_err(normalize_mapping_limit_error)
+            ),
+        }
+        .map_err(normalize_mapping_limit_error)
         {
             Ok(prepared) => prepared,
             Err(err) => {
-                out.push(BulkIndexOutcome::Failed(name_document(
-                    shard,
-                    input.id.as_deref(),
-                    err,
-                )));
+                if let QuorixError::Parsing {
+                    reason,
+                    line,
+                    col,
+                    caused_by,
+                } = err
+                {
+                    let prefixed = if reason.starts_with(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+                    {
+                        reason
+                    } else {
+                        format!("{}{reason}", crate::sax::parser::XCONTENT_PARSE_PREFIX)
+                    };
+                    out.push(BulkIndexOutcome::Failed(QuorixError::Parsing {
+                        reason: prefixed,
+                        line,
+                        col,
+                        caused_by,
+                    }));
+                } else {
+                    out.push(BulkIndexOutcome::Failed(name_document(
+                        shard,
+                        input.id.as_deref(),
+                        err,
+                    )));
+                }
                 continue;
             }
         };
-        if prepared.discovered_delta.is_some() {
+        if prepared.discovered_delta.is_some() || scratch.has_duplicate_keys() {
             out.push(BulkIndexOutcome::NeedsSequential);
             if preserve_order_on_fallback {
                 deferred_rest = true;
@@ -1747,9 +2053,9 @@ fn run_bulk_worker(
             fields: &fields,
             raw_source: &input.source,
         };
-        match shard.pool.index_document(&doc) {
+        match batch.index_document(&doc) {
             Ok(res) => {
-                let auto_flushed_bytes = res.auto_flushed_bytes;
+                let flushed = res.auto_flushed_bytes > 0;
                 out.push(BulkIndexOutcome::Indexed {
                     outcome: WriteOutcome {
                         index: shard.name.clone(),
@@ -1765,7 +2071,7 @@ fn run_bulk_worker(
                         forced_refresh: false,
                         shards: ShardAck::single(),
                     },
-                    auto_flushed_bytes,
+                    flushed,
                 });
             }
             Err(err) => out.push(BulkIndexOutcome::Failed(err)),
@@ -2909,6 +3215,8 @@ fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
                             FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
                         ),
                 );
+                pool.set_field_indexed(field_id, field.indexed);
+                pool.set_field_skip_term_dict(field_id, field.field_type == FieldType::Ip);
                 pool.set_field_text_options(
                     field_id,
                     &text_field_options_with_subfields(&path, field, registry),
@@ -3039,6 +3347,16 @@ pub trait SyncMetadataStore: MetadataStore {
     /// Synchronously validates, commits, and returns the deterministic apply outcome.
     fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome>;
 
+    /// Synchronously commits `delta` only when this node leads, refusing instead of forwarding a
+    /// full-document snapshot to another leader. Single-node stores delegate to
+    /// [`Self::apply_delta_sync`].
+    fn apply_delta_sync_local_leader(
+        &self,
+        delta: ClusterStateDelta,
+    ) -> QuorixResult<ApplyOutcome> {
+        self.apply_delta_sync(delta)
+    }
+
     /// Atomically rewrites matching `PutCustom` records in a local metadata WAL file.
     /// Non-local stores return `Ok(0)`.
     fn scrub_custom_records(
@@ -3103,6 +3421,14 @@ impl EngineMetadataStore {
         self.inner.apply_delta_sync(delta)
     }
 
+    /// Applies a metadata delta synchronously only when this node leads.
+    pub fn apply_delta_sync_local_leader(
+        &self,
+        delta: ClusterStateDelta,
+    ) -> QuorixResult<ApplyOutcome> {
+        self.inner.apply_delta_sync_local_leader(delta)
+    }
+
     /// Atomically scrubs matching `PutCustom` records in a local metadata WAL file.
     pub fn scrub_custom_records(
         &self,
@@ -3153,7 +3479,7 @@ impl MetadataStore for EngineMetadataStore {
     }
 }
 
-type FilterCacheKey = (SegmentUlid, u64, String);
+type FilterCacheKey = (u64, SegmentUlid, u64, String);
 const MAX_FILTER_CACHE_ENTRIES: usize = 1024;
 /// Upper bound on the heap bytes held by cached filter bitsets (64 MiB).
 const MAX_FILTER_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -3163,7 +3489,7 @@ type FilterBitset = Arc<quorix_common::FixedBitset>;
 
 /// One segment's filter evaluation: match bitset, per-doc scores (only when scores were
 /// requested) and the number of matches when the executor already counted them.
-type SegmentFilterEval = (FilterBitset, Option<usize>);
+type SegmentFilterEval = (quorix_query::SegmentFilterMatch, Option<usize>);
 
 /// Runs the query of every index over all segments of that index, so that the scores use the
 /// statistics of the whole shard. Returns the matches and the scores of each segment.
@@ -3174,10 +3500,16 @@ fn scored_matches_per_segment(
     per_target_queries: &[Query],
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
+    breakers: &CircuitBreakerRegistry,
 ) -> QuorixResult<(
     Vec<quorix_agg::SegmentMatches>,
     Vec<hashbrown::HashMap<u32, f32>>,
 )> {
+    let bitset_bytes: u64 = segments
+        .iter()
+        .map(|s| u64::from(s.effective_live_docs(sec).max_doc()).div_ceil(8))
+        .sum();
+    let _req_res = breakers.reserve(quorix_common::BreakerKind::Request, bitset_bytes)?;
     let mut hits: Vec<Vec<quorix_query::SearchHit>> = vec![Vec::new(); segments.len()];
     for (target, query) in per_target_queries.iter().enumerate() {
         let ordinals: Vec<usize> = (0..segments.len())
@@ -3209,10 +3541,13 @@ fn scored_matches_per_segment(
         .unzip())
 }
 
-/// A cached per-segment filter result: dense bitset, or sorted ids when matches are sparse.
+/// A cached per-segment filter result: empty, all live docs, dense bitset with cached count,
+/// or sorted ids when matches are sparse.
 #[derive(Clone)]
 enum CachedFilter {
-    Dense(FilterBitset),
+    Empty,
+    All,
+    Dense { bits: FilterBitset, ones: u64 },
     Sparse { ids: Arc<[u32]> },
 }
 
@@ -3226,6 +3561,9 @@ impl CachedFilter {
     /// Like [`Self::from_bitset`] for callers that already know the number of set bits.
     fn from_bitset_counted(bits: &FilterBitset, matches: usize) -> Self {
         use quorix_common::BitsetView;
+        if matches == 0 {
+            return Self::Empty;
+        }
         let len_bits = bits.len_bits();
         if matches.saturating_mul(32) < len_bits as usize {
             let mut ids = Vec::with_capacity(matches);
@@ -3236,60 +3574,203 @@ impl CachedFilter {
             }
             Self::Sparse { ids: ids.into() }
         } else {
-            Self::Dense(Arc::clone(bits))
+            Self::Dense {
+                bits: Arc::clone(bits),
+                ones: matches as u64,
+            }
         }
     }
 
     /// Match set for aggregation workers; sparse entries hand out their sorted ids directly
-    /// (no expansion into a bitset).
+    /// (no expansion into a bitset) and dense entries retain their precomputed popcount.
     fn to_matches(&self) -> quorix_agg::SegmentMatches {
         match self {
-            Self::Dense(bits) => quorix_agg::SegmentMatches::bitset(Arc::clone(bits)),
+            Self::Empty => quorix_agg::SegmentMatches::none(),
+            Self::All => quorix_agg::SegmentMatches::all(),
+            Self::Dense { bits, ones } => {
+                quorix_agg::SegmentMatches::bitset_counted(Arc::clone(bits), *ones)
+            }
             Self::Sparse { ids } => quorix_agg::SegmentMatches::sorted_ids(Arc::clone(ids)),
         }
     }
 
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::Dense(bits) => filter_bitset_bytes(bits),
+            Self::Empty | Self::All => 0,
+            Self::Dense { bits, .. } => filter_bitset_bytes(bits),
             Self::Sparse { ids, .. } => ids.len().saturating_mul(std::mem::size_of::<u32>()),
         }
     }
 }
 
-/// Bounded filter cache: tracks bytes with a running counter and evicts oldest entries first.
-#[derive(Default)]
+fn reserve_cache_bytes(
+    reservation: &mut Option<quorix_common::MemoryReservation>,
+    breakers: Option<&CircuitBreakerRegistry>,
+    bytes: usize,
+) -> bool {
+    let Some(reg) = breakers else {
+        return true;
+    };
+    let target = bytes as u64;
+    match reservation {
+        Some(res) => {
+            if target > res.bytes() {
+                res.grow(target - res.bytes()).is_ok()
+            } else {
+                res.shrink(res.bytes() - target);
+                true
+            }
+        }
+        None => match reg.reserve(quorix_common::BreakerKind::Fielddata, target) {
+            Ok(res) => {
+                *reservation = Some(res);
+                true
+            }
+            Err(_) => false,
+        },
+    }
+}
+
+/// Bounded filter cache: tracks bytes with a running counter, evicts oldest entries first, and
+/// accounts retained bytes against [`quorix_common::BreakerKind::Fielddata`].
 struct FilterCache {
     map: hashbrown::HashMap<FilterCacheKey, CachedFilter>,
     order: std::collections::VecDeque<FilterCacheKey>,
     bytes: usize,
+    max_bytes: usize,
+    breakers: Option<CircuitBreakerRegistry>,
+    reservation: Option<quorix_common::MemoryReservation>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    cache_count: u64,
+    evictions: u64,
+}
+
+impl Default for FilterCache {
+    fn default() -> Self {
+        Self {
+            map: hashbrown::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+            max_bytes: MAX_FILTER_CACHE_BYTES,
+            breakers: None,
+            reservation: None,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            cache_count: 0,
+            evictions: 0,
+        }
+    }
 }
 
 impl FilterCache {
+    fn with_budget(budget: &MemoryBudget) -> Self {
+        Self {
+            max_bytes: (budget.foyer_cache_bytes / 4)
+                .clamp(1024 * 1024, MAX_FILTER_CACHE_BYTES as u64) as usize,
+            ..Self::default()
+        }
+    }
+
+    fn bind_breakers(&mut self, breakers: CircuitBreakerRegistry) {
+        let cap = (breakers.limit_bytes(quorix_common::BreakerKind::Fielddata) / 10)
+            .clamp(1024 * 1024, MAX_FILTER_CACHE_BYTES as u64) as usize;
+        self.max_bytes = cap;
+        self.reservation = None;
+        self.breakers = Some(breakers);
+        while self.bytes > self.max_bytes && !self.order.is_empty() {
+            if let Some(oldest) = self.order.pop_front()
+                && let Some(old) = self.map.remove(&oldest)
+            {
+                self.bytes = self.bytes.saturating_sub(old.heap_bytes());
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        if !reserve_cache_bytes(&mut self.reservation, self.breakers.as_ref(), self.bytes) {
+            self.evictions = self.evictions.saturating_add(self.map.len() as u64);
+            self.map.clear();
+            self.order.clear();
+            self.bytes = 0;
+            self.reservation = None;
+        } else if self.bytes == 0 {
+            self.reservation = None;
+        }
+    }
+
     fn get(&self, key: &FilterCacheKey) -> Option<quorix_agg::SegmentMatches> {
-        self.map.get(key).map(CachedFilter::to_matches)
+        let hit = self.map.get(key).map(CachedFilter::to_matches);
+        if hit.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    }
+
+    fn stats(&self) -> quorix_query::QueryCacheStatsSnapshot {
+        quorix_query::QueryCacheStatsSnapshot {
+            memory_size_in_bytes: self.bytes as u64,
+            hit_count: self.hits.load(Ordering::Relaxed),
+            miss_count: self.misses.load(Ordering::Relaxed),
+            cache_size: self.map.len() as u64,
+            cache_count: self.cache_count,
+            evictions: self.evictions,
+        }
     }
 
     /// Inserts `value`; an entry larger than the whole budget is rejected without touching the
     /// rest, otherwise the oldest entries are evicted until it fits.
     fn insert(&mut self, key: FilterCacheKey, value: CachedFilter) {
         let size = value.heap_bytes();
-        if size > MAX_FILTER_CACHE_BYTES || self.map.contains_key(&key) {
+        if size > self.max_bytes || self.map.contains_key(&key) {
             return;
         }
         while self.map.len() >= MAX_FILTER_CACHE_ENTRIES
-            || self.bytes.saturating_add(size) > MAX_FILTER_CACHE_BYTES
+            || self.bytes.saturating_add(size) > self.max_bytes
         {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             if let Some(old) = self.map.remove(&oldest) {
                 self.bytes = self.bytes.saturating_sub(old.heap_bytes());
+                self.evictions = self.evictions.saturating_add(1);
             }
         }
-        self.bytes = self.bytes.saturating_add(size);
+        let next_bytes = self.bytes.saturating_add(size);
+        if !reserve_cache_bytes(&mut self.reservation, self.breakers.as_ref(), next_bytes) {
+            let _ = reserve_cache_bytes(&mut self.reservation, self.breakers.as_ref(), self.bytes);
+            return;
+        }
+        self.bytes = next_bytes;
+        self.cache_count = self.cache_count.saturating_add(1);
         self.order.push_back(key.clone());
         self.map.insert(key, value);
+    }
+
+    fn evict_segment(&mut self, cache_id: u64) {
+        if cache_id == 0 {
+            return;
+        }
+        let mut removed = 0usize;
+        self.order.retain(|k| {
+            if k.0 == cache_id {
+                if let Some(old) = self.map.remove(k) {
+                    removed = removed.saturating_add(old.heap_bytes());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if removed > 0 {
+            self.bytes = self.bytes.saturating_sub(removed);
+            if self.bytes == 0 {
+                self.reservation = None;
+            } else {
+                let _ =
+                    reserve_cache_bytes(&mut self.reservation, self.breakers.as_ref(), self.bytes);
+            }
+        }
     }
 }
 
@@ -3315,6 +3796,8 @@ fn bitset_from_hits(max_doc: u32, hits: &[quorix_query::SearchHit]) -> quorix_co
 }
 
 pub(crate) const MAX_REQUEST_CACHE_ENTRIES: usize = 512;
+/// Upper bound on total heap bytes retained by the shard request cache (`16 MiB`).
+pub(crate) const MAX_REQUEST_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct RequestCacheKey {
@@ -3327,29 +3810,123 @@ pub(crate) struct RequestCacheKey {
     pub(crate) query_params: String,
 }
 
-#[derive(Default)]
+fn request_cache_entry_bytes(key: &RequestCacheKey, value: &Bytes) -> usize {
+    key.body
+        .len()
+        .saturating_add(key.query_params.len())
+        .saturating_add(key.principal_id.len())
+        .saturating_add(value.len())
+}
+
 pub(crate) struct RequestCache {
     entries: hashbrown::HashMap<RequestCacheKey, Bytes>,
     order: std::collections::VecDeque<RequestCacheKey>,
+    bytes: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
+    breakers: Option<CircuitBreakerRegistry>,
+    reservation: Option<quorix_common::MemoryReservation>,
+}
+
+impl std::fmt::Debug for RequestCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestCache")
+            .field("entries", &self.entries.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl Default for RequestCache {
+    fn default() -> Self {
+        Self {
+            entries: hashbrown::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+            max_bytes: MAX_REQUEST_CACHE_BYTES,
+            max_entry_bytes: MAX_REQUEST_CACHE_BYTES / 4,
+            breakers: None,
+            reservation: None,
+        }
+    }
 }
 
 impl RequestCache {
+    fn with_budget(budget: &MemoryBudget) -> Self {
+        let max_bytes = (budget.foyer_cache_bytes / 8)
+            .clamp(512 * 1024, MAX_REQUEST_CACHE_BYTES as u64) as usize;
+        Self {
+            max_bytes,
+            max_entry_bytes: max_bytes / 4,
+            ..Self::default()
+        }
+    }
+
+    fn bind_breakers(&mut self, breakers: CircuitBreakerRegistry) {
+        let cap = (breakers.limit_bytes(quorix_common::BreakerKind::Fielddata) / 16)
+            .clamp(512 * 1024, MAX_REQUEST_CACHE_BYTES as u64) as usize;
+        self.max_bytes = cap;
+        self.max_entry_bytes = cap / 4;
+        self.reservation = None;
+        self.breakers = Some(breakers);
+        while self.bytes > self.max_bytes && !self.order.is_empty() {
+            if let Some(oldest) = self.order.pop_front()
+                && let Some(old) = self.entries.remove(&oldest)
+            {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(request_cache_entry_bytes(&oldest, &old));
+            }
+        }
+        if !reserve_cache_bytes(&mut self.reservation, self.breakers.as_ref(), self.bytes) {
+            self.clear();
+        } else if self.bytes == 0 {
+            self.reservation = None;
+        }
+    }
+
     pub(crate) fn get(&self, key: &RequestCacheKey) -> Option<Bytes> {
         self.entries.get(key).cloned()
     }
 
     pub(crate) fn insert(&mut self, key: RequestCacheKey, value: Bytes) {
-        if self.entries.contains_key(&key) {
+        let new_size = request_cache_entry_bytes(&key, &value);
+        if new_size > self.max_entry_bytes || new_size > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.get(&key) {
+            let old_size = request_cache_entry_bytes(&key, old);
+            let next_bytes = self.bytes.saturating_sub(old_size).saturating_add(new_size);
+            if next_bytes > self.max_bytes {
+                return;
+            }
+            if !reserve_cache_bytes(&mut self.reservation, self.breakers.as_ref(), next_bytes) {
+                return;
+            }
+            self.bytes = next_bytes;
             self.entries.insert(key, value);
             return;
         }
-        while self.entries.len() >= MAX_REQUEST_CACHE_ENTRIES {
+        while self.entries.len() >= MAX_REQUEST_CACHE_ENTRIES
+            || self.bytes.saturating_add(new_size) > self.max_bytes
+        {
             let Some(oldest) = self.order.pop_front() else {
                 self.entries.clear();
+                self.bytes = 0;
                 break;
             };
-            self.entries.remove(&oldest);
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(request_cache_entry_bytes(&oldest, &old));
+            }
         }
+        let next_bytes = self.bytes.saturating_add(new_size);
+        if !reserve_cache_bytes(&mut self.reservation, self.breakers.as_ref(), next_bytes) {
+            let _ = reserve_cache_bytes(&mut self.reservation, self.breakers.as_ref(), self.bytes);
+            return;
+        }
+        self.bytes = next_bytes;
         self.order.push_back(key.clone());
         self.entries.insert(key, value);
     }
@@ -3357,6 +3934,55 @@ impl RequestCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.bytes = 0;
+        self.reservation = None;
+    }
+
+    pub(crate) fn evict_segment(&mut self, ulid: SegmentUlid) {
+        let mut removed = 0usize;
+        self.order.retain(|k| {
+            let matches = k
+                .shard_generations
+                .iter()
+                .any(|(_, segs)| segs.iter().any(|(u, _)| *u == ulid));
+            if matches {
+                if let Some(old) = self.entries.remove(k) {
+                    removed = removed.saturating_add(request_cache_entry_bytes(k, &old));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.shrink_after_evict(removed);
+    }
+
+    pub(crate) fn evict_index(&mut self, uuid: IndexUuid) {
+        let mut removed = 0usize;
+        self.order.retain(|k| {
+            let matches = k.shard_generations.iter().any(|(id, _)| *id == uuid);
+            if matches {
+                if let Some(old) = self.entries.remove(k) {
+                    removed = removed.saturating_add(request_cache_entry_bytes(k, &old));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.shrink_after_evict(removed);
+    }
+
+    fn shrink_after_evict(&mut self, removed: usize) {
+        if removed == 0 {
+            return;
+        }
+        self.bytes = self.bytes.saturating_sub(removed);
+        if self.bytes == 0 {
+            self.reservation = None;
+        } else {
+            let _ = reserve_cache_bytes(&mut self.reservation, self.breakers.as_ref(), self.bytes);
+        }
     }
 
     /// Bytes the cached answers of the searches that touch the index `uuid` hold, keys included;
@@ -3382,8 +4008,10 @@ pub struct SingleNodeEngine {
     pub(crate) persistence: Option<Arc<dyn NodePersistence>>,
     pub(crate) indices: RwLock<BTreeMap<String, Vec<Arc<IndexShard>>>>,
     multi_shard_indices: RwLock<BTreeSet<String>>,
-    filter_cache: RwLock<FilterCache>,
-    request_cache: RwLock<RequestCache>,
+    filter_cache: Arc<RwLock<FilterCache>>,
+    pub(crate) request_cache: Arc<RwLock<RequestCache>>,
+    term_dict_caches: Arc<quorix_index::TermDictCaches>,
+    segment_filter_cache: quorix_query::SegmentFilterCache,
     /// Cluster state version (shifted left by one, plus one when an index has the rollup setting)
     /// that the last scan of the indices for the rollup setting saw; zero before the first scan.
     pub(crate) rollup_flag_seen: AtomicU64,
@@ -3456,6 +4084,8 @@ pub struct SingleNodeEngine {
     pub(crate) ml_runtime: Arc<crate::ml_runtime::MlRuntime>,
     pub(crate) sql_ppl_service: Arc<quorix_plugins::quorix_sql_ppl::SqlPplService>,
     pub(crate) plugin_registry: Arc<quorix_plugins::PluginRegistry>,
+    /// Serializes background and test-driven job rounds on this node so two rounds never overlap.
+    pub(crate) job_round_lock: std::sync::Mutex<()>,
     pub(crate) clock: Arc<dyn QuorixClock>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     pub(crate) ism_clock: Arc<crate::ism_live_backend::SingleNodeIsmClock>,
@@ -3802,9 +4432,46 @@ impl SingleNodeEngine {
             .clone()
     }
 
-    /// Shares an external [`CircuitBreakerRegistry`] with the engine for aggregation accounting.
+    /// Shares an external [`CircuitBreakerRegistry`] with the engine for aggregation and cache
+    /// accounting.
     pub fn set_breakers(&self, breakers: CircuitBreakerRegistry) {
-        *self.breakers.write().unwrap_or_else(|e| e.into_inner()) = breakers;
+        *self.breakers.write().unwrap_or_else(|e| e.into_inner()) = breakers.clone();
+        self.filter_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .bind_breakers(breakers.clone());
+        self.request_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .bind_breakers(breakers.clone());
+        self.term_dict_caches.bind_breakers(&breakers);
+        self.segment_filter_cache.bind_breakers(&breakers);
+        let indices = self.indices.read().unwrap_or_else(|e| e.into_inner());
+        for units in indices.values() {
+            for shard in units {
+                shard
+                    .readers
+                    .set_term_dict_caches(Arc::clone(&self.term_dict_caches));
+                shard
+                    .readers
+                    .set_filter_cache_slot(Arc::new(self.segment_filter_cache.clone()));
+                shard
+                    .readers
+                    .set_request_cache(Arc::downgrade(&self.request_cache));
+                shard.readers.set_breakers(breakers.clone());
+            }
+        }
+    }
+
+    /// Returns combined counters for the node filter cache and the segment filter bitset cache.
+    pub(crate) fn query_cache_stats(&self) -> quorix_query::QueryCacheStatsSnapshot {
+        let mut total = self
+            .filter_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats();
+        total.add(&self.segment_filter_cache.stats());
+        total
     }
 
     /// Returns a cloned handle to the node's circuit breaker registry.
@@ -4111,12 +4778,13 @@ impl SingleNodeEngine {
             security_freshness_guard: RwLock::new(None),
             security_config_store: Arc::new(quorix_security::SecurityConfigStore::new()),
             http_security: RwLock::new(None),
-            breakers: RwLock::new(CircuitBreakerRegistry::from_budget(
-                &MemoryBudget::from_total_bytes(
+            breakers: {
+                let budget = MemoryBudget::from_total_bytes(
                     quorix_common::detect_memory_limit_bytes(),
                     MemoryProfile::Balanced,
-                ),
-            )),
+                );
+                RwLock::new(CircuitBreakerRegistry::from_budget(&budget))
+            },
             ml_state: Arc::new(crate::ml_handler::MlHttpState::new()),
             ml_runtime: {
                 let runtime = crate::ml_runtime::MlRuntime::new();
@@ -4127,6 +4795,7 @@ impl SingleNodeEngine {
             },
             sql_ppl_service: Arc::new(quorix_plugins::quorix_sql_ppl::SqlPplService::new()),
             plugin_registry,
+            job_round_lock: std::sync::Mutex::new(()),
             clock,
             #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
             ism_clock,
@@ -4141,8 +4810,22 @@ impl SingleNodeEngine {
             #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
             top_queries_tracker: Arc::new(quorix_plugins::TopQueriesTracker::default()),
             snapshot_engine: Arc::new(quorix_plugins::SnapshotEngine::default()),
-            filter_cache: RwLock::new(FilterCache::default()),
-            request_cache: RwLock::new(RequestCache::default()),
+            filter_cache: Arc::new(RwLock::new(FilterCache::with_budget(
+                &MemoryBudget::from_total_bytes(
+                    quorix_common::detect_memory_limit_bytes(),
+                    MemoryProfile::Balanced,
+                ),
+            ))),
+            request_cache: Arc::new(RwLock::new(RequestCache::with_budget(
+                &MemoryBudget::from_total_bytes(
+                    quorix_common::detect_memory_limit_bytes(),
+                    MemoryProfile::Balanced,
+                ),
+            ))),
+            term_dict_caches: Arc::new(quorix_index::TermDictCaches::with_default_budget()),
+            segment_filter_cache: quorix_query::SegmentFilterCache::for_memory_limit(
+                quorix_common::detect_memory_limit_bytes(),
+            ),
             rollup_flag_seen: AtomicU64::new(0),
             indexing_buffer_bytes: indexing_buffer_bytes.max(1024 * 1024),
             write_budget: quorix_index::NodeWriteBudget::new(
@@ -4337,6 +5020,7 @@ impl SingleNodeEngine {
         scope: &SearchScope,
         query: &Query,
     ) -> QuorixResult<()> {
+        quorix_search::validate_neural_sparse_conflicts(query)?;
         if self.neural_provider().is_some() {
             return Ok(());
         }
@@ -4345,6 +5029,14 @@ impl SingleNodeEngine {
             return Err(no_embedding_provider(model_id));
         }
         if !quorix_query::neural::contains_neural(query) {
+            return Ok(());
+        }
+        if !scope.snapshot.shards.is_empty()
+            && scope.snapshot.shards.iter().all(|shard| {
+                let mapping = shard.mapping_snapshot.load();
+                !crate::semantic::query_needs_model_for_mapping(query, &mapping)
+            })
+        {
             return Ok(());
         }
         if self.embedding_provider().is_some() {
@@ -4373,13 +5065,19 @@ impl SingleNodeEngine {
         query: &Query,
         record_stats: bool,
     ) -> QuorixResult<Query> {
-        self.rewrite_neural_for_search_with_mapping(query, None, record_stats)
+        self.rewrite_neural_for_search_with_mapping_and_analyzers(
+            query,
+            None,
+            Some(&self.analyzers),
+            record_stats,
+        )
     }
 
-    pub(crate) fn rewrite_neural_for_search_with_mapping(
+    pub(crate) fn rewrite_neural_for_search_with_mapping_and_analyzers(
         &self,
         query: &Query,
         mapping: Option<&IndexMapping>,
+        analyzers: Option<&AnalyzerRegistry>,
         record_stats: bool,
     ) -> QuorixResult<Query> {
         if record_stats {
@@ -4427,16 +5125,19 @@ impl SingleNodeEngine {
             }
             current = rewritten;
         }
-        if quorix_search::contains_pending_neural_sparse(&current) {
-            let Some(neural) = self.neural_provider() else {
-                let model_id = quorix_search::pending_neural_sparse_model_id(&current);
-                return Err(no_embedding_provider(model_id));
-            };
-            let (rewritten, _count) =
-                quorix_search::rewrite_neural_sparse_queries(&current, neural.as_ref())?;
-            current = rewritten;
+        let has_model_pending = quorix_search::contains_pending_neural_sparse(&current);
+        let neural = self.neural_provider();
+        if has_model_pending && neural.is_none() {
+            let model_id = quorix_search::pending_neural_sparse_model_id(&current);
+            return Err(no_embedding_provider(model_id));
         }
-        Ok(current)
+        let effective_analyzers = analyzers.unwrap_or(&self.analyzers);
+        let (rewritten, _count) = quorix_search::rewrite_neural_sparse_queries_with_analyzers(
+            &current,
+            Some(effective_analyzers),
+            neural.as_deref(),
+        )?;
+        Ok(rewritten)
     }
 
     /// Number of shards that a search over `targets` looks at: all shards of an index, or the
@@ -4880,7 +5581,7 @@ impl SingleNodeEngine {
         {
             return Arc::clone(registry);
         }
-        Arc::new((*self.analyzers).clone())
+        Arc::clone(&self.analyzers)
     }
 
     pub(crate) fn analyzers_for_targets(&self, targets: &[String]) -> Arc<AnalyzerRegistry> {
@@ -4893,7 +5594,7 @@ impl SingleNodeEngine {
                 return Arc::clone(registry);
             }
         }
-        Arc::new((*self.analyzers).clone())
+        Arc::clone(&self.analyzers)
     }
 
     pub(crate) fn validate_mapping_analyzers(
@@ -5193,6 +5894,16 @@ impl SingleNodeEngine {
         self.build_shard_unit(name, ShardKey::whole(uuid), metadata, &[])
     }
 
+    /// Returns `true` when every known node in the cluster advertises `compat_110=true`
+    /// (always `true` when no nodes are registered yet, e.g. single-node mode).
+    pub(crate) fn cluster_supports_110_features(&self) -> bool {
+        self.metadata_store()
+            .current_state()
+            .nodes
+            .values()
+            .all(|n| quorix_common::node_supports_110_features(n))
+    }
+
     /// Builds one physical shard unit whose field registry keeps the field ids that `stored` names.
     pub(crate) fn build_shard_unit(
         &self,
@@ -5216,6 +5927,14 @@ impl SingleNodeEngine {
                 .ok()
                 .flatten(),
         );
+        let metadata_store = Arc::clone(self.metadata_store());
+        sink.set_id_doc_table_gate(Arc::new(move || {
+            metadata_store
+                .current_state()
+                .nodes
+                .values()
+                .all(|n| quorix_common::node_supports_110_features(n))
+        }));
         // Block-join (`has_child` / `has_parent`) requires parent and child docs to be
         // co-located in the same segment; keep a single active DWPT for join indices while
         // enabling full multi-DWPT parallelism for all other indices.
@@ -5270,32 +5989,36 @@ impl SingleNodeEngine {
             let mut all_fields = Vec::new();
             collect("", &metadata.mapping.fields, &mut all_fields);
             for (path, field) in all_fields {
-                if !field.doc_values
-                    && !matches!(
-                        field.field_type,
-                        FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
-                    )
-                    && let Some(field_id) = registry.get(&path)
-                {
-                    pool_inner.set_field_doc_values(field_id, false);
-                }
                 if let Some(field_id) = registry.get(&path) {
+                    if !field.doc_values
+                        && !matches!(
+                            field.field_type,
+                            FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
+                        )
+                    {
+                        pool_inner.set_field_doc_values(field_id, false);
+                    }
+                    if !field.indexed {
+                        pool_inner.set_field_indexed(field_id, false);
+                    }
+                    if field.field_type == FieldType::Ip {
+                        pool_inner.set_field_skip_term_dict(field_id, true);
+                    }
                     let options = text_field_options_with_subfields(&path, field, &registry);
                     if options != quorix_index::TextFieldOptions::default() {
                         pool_inner.set_field_text_options(field_id, &options);
                     }
-                }
-                if matches!(
-                    field.field_type,
-                    FieldType::Text
-                        | FieldType::MatchOnlyText
-                        | FieldType::SearchAsYouType
-                        | FieldType::TokenCount
-                ) && let Some(analyzer_name) = field.analyzer.as_deref()
-                    && let Some(field_id) = registry.get(&path)
-                    && let Ok(analyzer) = index_analyzers.resolve(analyzer_name)
-                {
-                    pool_inner.register_field_analyzer(field_id, analyzer_name, analyzer);
+                    if matches!(
+                        field.field_type,
+                        FieldType::Text
+                            | FieldType::MatchOnlyText
+                            | FieldType::SearchAsYouType
+                            | FieldType::TokenCount
+                    ) && let Some(analyzer_name) = field.analyzer.as_deref()
+                        && let Ok(analyzer) = index_analyzers.resolve(analyzer_name)
+                    {
+                        pool_inner.register_field_analyzer(field_id, analyzer_name, analyzer);
+                    }
                 }
             }
         }
@@ -5325,6 +6048,10 @@ impl SingleNodeEngine {
         ));
         readers.set_constant_keywords(constant_keyword_values(&metadata.mapping));
         readers.set_random_score_salt(random_score_salt(name, key.shard));
+        readers.set_term_dict_caches(Arc::clone(&self.term_dict_caches));
+        readers.set_filter_cache_slot(Arc::new(self.segment_filter_cache.clone()));
+        readers.set_request_cache(Arc::downgrade(&self.request_cache));
+        readers.set_breakers(self.breaker_registry());
         self.index_analyzers
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -5352,6 +6079,7 @@ impl SingleNodeEngine {
                 durable_seq_floor: -1,
                 commit_pending: false,
                 last_committed_seq_no: None,
+                deferred_retire: Vec::new(),
                 last_live_docs_commit: Instant::now(),
             }),
             readers,
@@ -5459,7 +6187,12 @@ impl SingleNodeEngine {
                 let live = live_docs.remove(&ulid).map(Arc::new);
                 let persisted_del_gen = live.as_ref().map_or(0, |live| live.del_gen());
                 // Validates the live docs against the segment (document count).
-                let reader = Arc::new(QsegSegmentReader::from_qseg(qseg, live, None)?);
+                let reader = Arc::new(QsegSegmentReader::from_qseg_with_breakers(
+                    qseg,
+                    live,
+                    None,
+                    Some(&self.breaker_registry()),
+                )?);
                 readers_snapshot.push(Arc::clone(&reader));
                 state.segments.push(SegmentEntry {
                     ulid,
@@ -5471,8 +6204,8 @@ impl SingleNodeEngine {
                     del_max_seq: i64::MIN,
                     persisted_del_gen,
                 });
-                state.store_size_bytes += qseg_bytes_len;
             }
+            Self::recompute_store_size_bytes(&mut state);
             if let Some(orphan) = live_docs.keys().next() {
                 return Err(QuorixError::StorageCorruption {
                     reason: format!(
@@ -5520,7 +6253,12 @@ impl SingleNodeEngine {
                 let doc_count = qseg.doc_count();
                 state.sink.register_recovered(ulid, Arc::clone(&qseg));
                 state.registered_flushes.insert(ulid);
-                let reader = Arc::new(QsegSegmentReader::from_qseg(qseg, None, None)?);
+                let reader = Arc::new(QsegSegmentReader::from_qseg_with_breakers(
+                    qseg,
+                    None,
+                    None,
+                    Some(&self.breaker_registry()),
+                )?);
                 readers_snapshot.push(Arc::clone(&reader));
                 state.segments.push(SegmentEntry {
                     ulid,
@@ -5532,8 +6270,8 @@ impl SingleNodeEngine {
                     del_max_seq: i64::MIN,
                     persisted_del_gen: 0,
                 });
-                state.store_size_bytes += qseg_bytes_len;
             }
+            Self::recompute_store_size_bytes(&mut state);
             shard.readers.publish(readers_snapshot);
         }
         let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
@@ -6701,9 +7439,31 @@ impl SingleNodeEngine {
                 &metadata.mapping,
                 &metadata.settings.extra,
             ));
+        let closed = crate::indices_ops::is_index_closed(&metadata);
         shard.metadata_snapshot.store(Arc::clone(&metadata));
         state.metadata = metadata;
+        if closed {
+            self.evict_shard_caches(shard, &state.segments);
+        }
         Ok(())
+    }
+
+    /// Drops cached filter, request, and term-dictionary entries for a closed shard whose readers
+    /// remain open for realtime `GET`.
+    fn evict_shard_caches(&self, shard: &IndexShard, segments: &[SegmentEntry]) {
+        for seg in segments {
+            let cache_id = seg.reader.cache_id();
+            self.term_dict_caches.evict_segment(cache_id);
+            self.segment_filter_cache.evict_segment(cache_id);
+            self.filter_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .evict_segment(cache_id);
+        }
+        self.request_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .evict_index(shard.uuid);
     }
 
     /// Lists all indices in name order.
@@ -6793,7 +7553,8 @@ impl SingleNodeEngine {
             let vmap = shard.pool.live_version_map();
             stats.docs_count += docs_count;
             stats.docs_deleted += docs_deleted;
-            stats.pending_docs += state.pending.len() as u64;
+            let (pool_docs, _) = shard.pool.unflushed_docs_and_bytes();
+            stats.pending_docs += (state.pending.len().max(pool_docs)) as u64;
             stats.segments_count += state.segments.len() as u64;
             stats.store_size_bytes = stats
                 .store_size_bytes
@@ -7102,7 +7863,7 @@ impl SingleNodeEngine {
             if !shard.has_unrefreshed_writes.load(Ordering::Acquire) {
                 continue;
             }
-            let Ok(_refresh_guard) = shard.refresh_lock.try_lock() else {
+            let Some(refresh_guard) = shard.try_lock_refresh() else {
                 // Another refresh is already running on this shard; skip so sibling shards do
                 // not stall behind it.
                 continue;
@@ -7139,10 +7900,27 @@ impl SingleNodeEngine {
                             .delete_total
                             .load(Ordering::Relaxed)
                             .wrapping_sub(shard.deletes_at_last_refresh.load(Ordering::Relaxed));
-                        let pending_bytes: usize =
-                            state.pending.values().map(|doc| doc.source.len()).sum();
+                        let unreg = state.sink.unregistered_segments();
+                        let unreg_docs: usize =
+                            unreg.iter().map(|&(_, docs, _)| docs as usize).sum();
+                        let unreg_bytes: usize = unreg
+                            .iter()
+                            .map(|&(_, _, bytes)| usize::try_from(bytes).unwrap_or(usize::MAX))
+                            .sum();
+                        let (pool_docs, pool_bytes) = shard.pool.unflushed_docs_and_bytes();
+                        let pending_bytes: usize = state
+                            .pending
+                            .values()
+                            .map(|doc| doc.source.len())
+                            .sum::<usize>()
+                            .max(pool_bytes)
+                            .saturating_add(unreg_bytes);
                         if defer_idle_refresh(
-                            state.pending.len(),
+                            state
+                                .pending
+                                .len()
+                                .max(pool_docs)
+                                .saturating_add(unreg_docs),
                             pending_bytes,
                             usize::try_from(unrefreshed_deletes).unwrap_or(usize::MAX),
                             quiet_ms,
@@ -7160,8 +7938,12 @@ impl SingleNodeEngine {
             if !should_refresh {
                 continue;
             }
-            let needs_compaction =
-                Self::run_refresh_with_guard(&shard, self.persistence.as_deref(), false)?;
+            let needs_compaction = Self::run_refresh_with_guard(
+                &shard,
+                &refresh_guard,
+                self.persistence.as_deref(),
+                false,
+            )?;
             refreshed += 1;
             if needs_compaction {
                 self.maybe_spawn_background_compaction(&shard);
@@ -7193,7 +7975,7 @@ impl SingleNodeEngine {
         }
         shard.idle_refresh_pending.store(true, Ordering::Release);
         let needs_compaction = {
-            let _refresh_guard = shard.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let refresh_guard = shard.lock_refresh();
             let should_refresh = {
                 let state = Self::lock(shard);
                 let run = shard.has_unrefreshed_writes.load(Ordering::Acquire)
@@ -7204,8 +7986,12 @@ impl SingleNodeEngine {
                 run
             };
             if should_refresh {
-                let needs =
-                    Self::run_refresh_with_guard(shard, self.persistence.as_deref(), false)?;
+                let needs = Self::run_refresh_with_guard(
+                    shard,
+                    &refresh_guard,
+                    self.persistence.as_deref(),
+                    false,
+                )?;
                 shard.idle_refresh_pending.store(false, Ordering::Release);
                 needs
             } else {
@@ -7292,10 +8078,11 @@ impl SingleNodeEngine {
 
     pub(crate) fn refresh_locked(
         shard: &IndexShard,
+        refresh_guard: &RefreshGuard<'_>,
         state: &mut ShardState,
         persistence: Option<&dyn NodePersistence>,
     ) -> QuorixResult<()> {
-        Self::refresh_locked_with(shard, state, persistence, false)
+        Self::refresh_locked_with(shard, refresh_guard, state, persistence, false)
     }
 
     /// Refreshes the shard. A commit is written when a segment was flushed; with
@@ -7303,6 +8090,7 @@ impl SingleNodeEngine {
     /// docs changed, so the deletes become durable without the WAL.
     pub(crate) fn refresh_locked_with(
         shard: &IndexShard,
+        refresh_guard: &RefreshGuard<'_>,
         state: &mut ShardState,
         persistence: Option<&dyn NodePersistence>,
         commit_live_docs: bool,
@@ -7313,7 +8101,7 @@ impl SingleNodeEngine {
         let had_unrefreshed_writes = shard.has_unrefreshed_writes.swap(false, Ordering::AcqRel);
         let had_idle_refresh_pending = shard.idle_refresh_pending.swap(false, Ordering::AcqRel);
         let deletes_before_cut = shard.delete_total.load(Ordering::Relaxed);
-        match Self::refresh_at_cut(shard, state, persistence, commit_live_docs) {
+        match Self::refresh_at_cut(shard, refresh_guard, state, persistence, commit_live_docs) {
             Ok(work_left) => {
                 shard
                     .deletes_at_last_refresh
@@ -7346,7 +8134,7 @@ impl SingleNodeEngine {
         commit_live_docs: bool,
         prepare: impl FnOnce(&mut ShardState) -> QuorixResult<bool>,
     ) -> QuorixResult<bool> {
-        let _refresh_guard = shard.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let refresh_guard = shard.lock_refresh();
         let should_run = {
             let mut state = Self::lock(shard);
             crate::indices_ops::check_not_closed(&state.metadata)?;
@@ -7355,12 +8143,18 @@ impl SingleNodeEngine {
         if !should_run {
             return Ok(false);
         }
-        Self::run_refresh_with_guard(shard, self.persistence.as_deref(), commit_live_docs)
+        Self::run_refresh_with_guard(
+            shard,
+            &refresh_guard,
+            self.persistence.as_deref(),
+            commit_live_docs,
+        )
     }
 
     /// Executes one refresh cut with `shard.refresh_lock` already held and `shard.state` NOT held.
-    fn run_refresh_with_guard(
+    pub(crate) fn run_refresh_with_guard(
         shard: &IndexShard,
+        refresh_guard: &RefreshGuard<'_>,
         persistence: Option<&dyn NodePersistence>,
         commit_live_docs: bool,
     ) -> QuorixResult<bool> {
@@ -7381,27 +8175,9 @@ impl SingleNodeEngine {
                 return Err(err);
             }
         };
-        let mut state = Self::lock(shard);
-        match Self::finish_refresh_at_cut(
-            shard,
-            &mut state,
-            persistence,
-            commit_live_docs,
-            infos,
-            cut_generation,
-            false,
-        ) {
-            Ok(work_left) => {
-                shard
-                    .deletes_at_last_refresh
-                    .store(deletes_before_cut, Ordering::Relaxed);
-                if work_left {
-                    shard.has_unrefreshed_writes.store(true, Ordering::Release);
-                }
-                shard.refresh_total.fetch_add(1, Ordering::Relaxed);
-                shard.stats.on_refresh(refresh_started.elapsed());
-                Ok(Self::background_merge_wanted(&state))
-            }
+        let breakers = shard.readers.breakers();
+        let mut prebuilt = match Self::build_unregistered_readers(shard, breakers.as_ref()) {
+            Ok(map) => map,
             Err(err) => {
                 if had_unrefreshed_writes {
                     shard.has_unrefreshed_writes.store(true, Ordering::Release);
@@ -7409,9 +8185,133 @@ impl SingleNodeEngine {
                 if had_idle_refresh_pending {
                     shard.idle_refresh_pending.store(true, Ordering::Release);
                 }
-                Err(err)
+                return Err(err);
             }
+        };
+        let (needs_compaction, deferred_mmap, post_commit_err) = {
+            let mut state = Self::lock(shard);
+            match Self::finish_refresh_at_cut(
+                shard,
+                refresh_guard,
+                &mut state,
+                persistence,
+                commit_live_docs,
+                infos,
+                cut_generation,
+                false,
+                &mut prebuilt,
+                true,
+            ) {
+                Ok((work_left, deferred, post_commit_err)) => {
+                    shard
+                        .deletes_at_last_refresh
+                        .store(deletes_before_cut, Ordering::Relaxed);
+                    if work_left {
+                        shard.has_unrefreshed_writes.store(true, Ordering::Release);
+                    }
+                    shard.refresh_total.fetch_add(1, Ordering::Relaxed);
+                    shard.stats.on_refresh(refresh_started.elapsed());
+                    (
+                        Self::background_merge_wanted(&state),
+                        deferred,
+                        post_commit_err,
+                    )
+                }
+                Err(err) => {
+                    if had_unrefreshed_writes {
+                        shard.has_unrefreshed_writes.store(true, Ordering::Release);
+                    }
+                    if had_idle_refresh_pending {
+                        shard.idle_refresh_pending.store(true, Ordering::Release);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+        if let Some(p) = persistence
+            && !deferred_mmap.is_empty()
+        {
+            Self::swap_segments_to_mmap(shard, p, &deferred_mmap, breakers.as_ref())?;
         }
+        if let Some(err) = post_commit_err {
+            return Err(err);
+        }
+        Ok(needs_compaction)
+    }
+
+    /// Builds readers for flushed segments not yet registered on `shard` without holding
+    /// `shard.state` while validating sections.
+    fn build_unregistered_readers(
+        shard: &IndexShard,
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> QuorixResult<HashMap<SegmentUlid, Arc<QsegSegmentReader>>> {
+        let pending: Vec<(SegmentUlid, Arc<quorix_index::qseg::QsegReader>)> = {
+            let state = Self::lock(shard);
+            let flushed = state.sink.flushed_ulids();
+            let mut out = Vec::new();
+            for ulid in flushed.iter() {
+                if state.registered_flushes.contains(ulid) {
+                    continue;
+                }
+                if let Some(qseg) = state.sink.reader(*ulid) {
+                    out.push((*ulid, qseg));
+                }
+            }
+            out
+        };
+        let mut built = HashMap::with_capacity(pending.len());
+        for (ulid, qseg) in pending {
+            let reader = QsegSegmentReader::from_qseg_with_breakers(qseg, None, None, breakers)?;
+            built.insert(ulid, Arc::new(reader));
+        }
+        Ok(built)
+    }
+
+    /// Re-opens persisted segments as mmap readers and validates them without holding
+    /// `shard.state`, then swaps only entries still present in `state.segments` while keeping
+    /// any live-docs deletions attached in the meantime.
+    fn swap_segments_to_mmap(
+        shard: &IndexShard,
+        persistence: &dyn NodePersistence,
+        ulids: &[SegmentUlid],
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> QuorixResult<()> {
+        let mut reopened: Vec<(
+            SegmentUlid,
+            Arc<quorix_index::qseg::QsegReader>,
+            QsegSegmentReader,
+        )> = Vec::with_capacity(ulids.len());
+        for &ulid in ulids {
+            let Some(mmap_qseg) = persistence.open_segment_mmap(&shard.name, shard.key, ulid)?
+            else {
+                continue;
+            };
+            let reader = QsegSegmentReader::from_qseg_with_breakers(
+                Arc::clone(&mmap_qseg),
+                None,
+                None,
+                breakers,
+            )?;
+            reopened.push((ulid, mmap_qseg, reader));
+        }
+        if reopened.is_empty() {
+            return Ok(());
+        }
+        let mut state = Self::lock(shard);
+        let mut swapped = false;
+        for (ulid, mmap_qseg, reader) in reopened {
+            let Some(pos) = state.segments.iter().position(|s| s.ulid == ulid) else {
+                continue;
+            };
+            state.sink.replace_reader(ulid, mmap_qseg);
+            let live = state.segments[pos].reader.live_docs().cloned();
+            state.segments[pos].reader = Arc::new(reader.try_with_live_docs(live)?);
+            swapped = true;
+        }
+        if swapped {
+            Self::publish_readers(shard, &state);
+        }
+        Ok(())
     }
 
     /// The refresh itself: publishes everything up to the pool's cut. Returns `true` when work
@@ -7419,34 +8319,53 @@ impl SingleNodeEngine {
     /// of operations after it.
     fn refresh_at_cut(
         shard: &IndexShard,
+        refresh_guard: &RefreshGuard<'_>,
         state: &mut ShardState,
         persistence: Option<&dyn NodePersistence>,
         commit_live_docs: bool,
     ) -> QuorixResult<bool> {
         let (infos, cut_generation) = shard.pool.refresh_with_cut()?;
-        Self::finish_refresh_at_cut(
+        let mut prebuilt = HashMap::new();
+        let (work_left, _, post_commit_err) = Self::finish_refresh_at_cut(
             shard,
+            refresh_guard,
             state,
             persistence,
             commit_live_docs,
             infos,
             cut_generation,
             true,
-        )
+            &mut prebuilt,
+            false,
+        )?;
+        if let Some(err) = post_commit_err {
+            return Err(err);
+        }
+        Ok(work_left)
     }
 
+    fn recompute_store_size_bytes(state: &mut ShardState) {
+        state.store_size_bytes = state
+            .segments
+            .iter()
+            .map(|s| s.qseg_bytes_len)
+            .sum::<u64>()
+            .saturating_add(state.sink.unregistered_bytes());
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn finish_refresh_at_cut(
         shard: &IndexShard,
+        _refresh_guard: &RefreshGuard<'_>,
         state: &mut ShardState,
         persistence: Option<&dyn NodePersistence>,
         commit_live_docs: bool,
         infos: Vec<quorix_index::FlushedSegmentInfo>,
         cut_generation: u64,
         clear_all_pending: bool,
-    ) -> QuorixResult<bool> {
-        for info in &infos {
-            state.store_size_bytes += info.qseg_bytes_len;
-        }
+        prebuilt: &mut HashMap<SegmentUlid, Arc<QsegSegmentReader>>,
+        defer_mmap_swap: bool,
+    ) -> QuorixResult<(bool, Vec<SegmentUlid>, Option<QuorixError>)> {
         // Everything up to this sequence number is in a flushed segment. Documents that a
         // concurrent `_bulk` worker still holds in a checked-out buffer, or that an auto flush
         // has not finished, are above it. It has to be read before the flushed segments are
@@ -7470,19 +8389,43 @@ impl SingleNodeEngine {
             .filter(|ulid| flushed.contains(ulid))
             .collect();
         let file_backed = state.sink.file_store().is_some();
+        let prev_durable_seq_floor = state.durable_seq_floor;
+        let prev_commit_pending = state.commit_pending;
         let mut newly_flushed: Vec<(SegmentUlid, u32, Arc<[u8]>, u128)> = Vec::new();
+        let mut added_flushes: Vec<(SegmentUlid, (u64, u128), bool)> = Vec::new();
         let mut newly_persisted = false;
+        let vmap = shard.pool.live_version_map();
+        let restore_added_flushes =
+            |state: &mut ShardState,
+             added: Vec<(SegmentUlid, (u64, u128), bool)>,
+             captured_list: Vec<(SegmentUlid, u32, Arc<[u8]>, u128)>| {
+                let mut captured_map: HashMap<SegmentUlid, (Arc<[u8]>, u128)> = captured_list
+                    .into_iter()
+                    .map(|(ulid, _, bytes, xxh3)| (ulid, (bytes, xxh3)))
+                    .collect();
+                let added_set: HashSet<SegmentUlid> = added.iter().map(|(u, _, _)| *u).collect();
+                state.segments.retain(|s| !added_set.contains(&s.ulid));
+                for (ulid, meta, had_meta) in added {
+                    state.registered_flushes.remove(&ulid);
+                    let cap = captured_map.remove(&ulid);
+                    if had_meta || cap.is_some() {
+                        state.sink.restore_flushed(ulid, meta, cap);
+                    }
+                }
+                Self::recompute_store_size_bytes(state);
+            };
         for ulid in flushed.iter() {
             if state.registered_flushes.contains(ulid) || held_back.contains(ulid) {
                 continue;
             }
-            let qseg = state
-                .sink
-                .reader(*ulid)
-                .ok_or_else(|| internal("flushed segment bundle missing from sink"))?;
+            let Some(qseg) = state.sink.reader(*ulid) else {
+                restore_added_flushes(state, added_flushes, newly_flushed);
+                return Err(internal("flushed segment bundle missing from sink"));
+            };
             let doc_count = qseg.doc_count();
             let captured = state.sink.take_captured(*ulid);
             let flushed_meta = state.sink.take_flushed_meta(*ulid);
+            let had_meta = flushed_meta.is_some();
             let (qseg_bytes_len, file_xxh3_128) = match (&captured, flushed_meta) {
                 (Some((bytes, xxh3)), _) => (bytes.len() as u64, *xxh3),
                 (None, Some(meta)) => meta,
@@ -7495,10 +8438,31 @@ impl SingleNodeEngine {
                 }
             };
             newly_persisted |= file_backed && captured.is_none();
-            let reader = QsegSegmentReader::from_qseg(qseg, None, None)?;
+            let reader = match prebuilt.remove(ulid) {
+                Some(ready) => ready,
+                None => match QsegSegmentReader::from_qseg_with_breakers(
+                    qseg,
+                    None,
+                    None,
+                    shard.readers.breakers().as_ref(),
+                ) {
+                    Ok(reader) => Arc::new(reader),
+                    Err(err) => {
+                        if had_meta || captured.is_some() {
+                            state.sink.restore_flushed(
+                                *ulid,
+                                (qseg_bytes_len, file_xxh3_128),
+                                captured,
+                            );
+                        }
+                        restore_added_flushes(state, added_flushes, newly_flushed);
+                        return Err(err);
+                    }
+                },
+            };
             state.segments.push(SegmentEntry {
                 ulid: *ulid,
-                reader: Arc::new(reader),
+                reader,
                 doc_count,
                 qseg_bytes_len,
                 file_xxh3_128,
@@ -7506,20 +8470,23 @@ impl SingleNodeEngine {
                 del_max_seq: i64::MIN,
                 persisted_del_gen: 0,
             });
+            state.registered_flushes.insert(*ulid);
+            added_flushes.push((*ulid, (qseg_bytes_len, file_xxh3_128), had_meta));
             if let Some((bytes, xxh3)) = captured {
                 newly_flushed.push((*ulid, doc_count, bytes, xxh3));
             }
         }
-        state
-            .registered_flushes
-            .extend(flushed.iter().filter(|u| !held_back.contains(u)).copied());
+        // Recompute from registered + unregistered segments so rollback + retry never loses or
+        // double-counts segment sizes.
+        Self::recompute_store_size_bytes(state);
 
         // The deletes reach the live docs before the commit below: a commit never claims a
         // delete that is not part of the segment set it writes (see `covered_seq_no`).
-        let vmap = shard.pool.live_version_map();
         // Tombstones of operations after the cut stay in the log: their new versions are not
         // published yet, so the old ones stay visible until the next refresh.
         let tombstones = vmap.drain_tombstones_through(cut_generation);
+        let mut applied_tombstones: Vec<quorix_index::TombstoneRef> = Vec::new();
+        let mut prev_readers: Vec<(SegmentUlid, Arc<QsegSegmentReader>, i64, i64)> = Vec::new();
         if !tombstones.is_empty() {
             let mut per_segment: BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)> = BTreeMap::new();
             let mut deferred: Vec<quorix_index::TombstoneRef> = Vec::new();
@@ -7531,27 +8498,71 @@ impl SingleNodeEngine {
                     slot.0.push(t.doc_id);
                     slot.1 = slot.1.min(t.seq_no.as_i64());
                     slot.2 = slot.2.max(t.seq_no.as_i64());
+                    applied_tombstones.push(t);
                 } else if state.sink.reader(t.segment_ulid).is_some() {
                     // Flushed after the segment list above was taken: apply it once published.
                     deferred.push(t);
                 }
             }
             vmap.requeue_tombstones(deferred);
+            let mut apply_err: Option<QuorixError> = None;
             for (ulid, (doc_ids, min_seq_no, max_seq_no)) in per_segment {
                 let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == ulid) else {
                     continue;
                 };
                 let mut live = match entry.reader.live_docs() {
                     Some(existing) => (**existing).clone(),
-                    None => LiveDocs::new_all_live(ulid, entry.doc_count).map_err(internal)?,
+                    None => match LiveDocs::new_all_live(ulid, entry.doc_count) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            apply_err = Some(internal(err));
+                            break;
+                        }
+                    },
                 };
+                let mut bad = false;
                 for doc_id in doc_ids {
-                    live.delete(doc_id).map_err(internal)?;
+                    if let Err(err) = live.delete(doc_id) {
+                        apply_err = Some(internal(err));
+                        bad = true;
+                        break;
+                    }
                 }
-                live.advance_del_gen().map_err(internal)?;
-                entry.reader = Arc::new(entry.reader.try_with_live_docs(Some(Arc::new(live)))?);
+                if bad {
+                    break;
+                }
+                if let Err(err) = live.advance_del_gen() {
+                    apply_err = Some(internal(err));
+                    break;
+                }
+                let next_reader = match entry.reader.try_with_live_docs(Some(Arc::new(live))) {
+                    Ok(r) => Arc::new(r),
+                    Err(err) => {
+                        apply_err = Some(err);
+                        break;
+                    }
+                };
+                prev_readers.push((
+                    ulid,
+                    Arc::clone(&entry.reader),
+                    entry.del_floor,
+                    entry.del_max_seq,
+                ));
+                entry.reader = next_reader;
                 entry.del_floor = entry.del_floor.min(min_seq_no);
                 entry.del_max_seq = entry.del_max_seq.max(max_seq_no);
+            }
+            if let Some(err) = apply_err {
+                for (ulid, old_reader, old_floor, old_max) in prev_readers {
+                    if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == ulid) {
+                        entry.reader = old_reader;
+                        entry.del_floor = old_floor;
+                        entry.del_max_seq = old_max;
+                    }
+                }
+                restore_added_flushes(state, added_flushes, newly_flushed);
+                vmap.requeue_tombstones(applied_tombstones);
+                return Err(err);
             }
         }
 
@@ -7595,12 +8606,46 @@ impl SingleNodeEngine {
                 .filter(|s| !(persisting && s.live_docs_persistable(durable_seq_floor)))
                 .map(|s| s.del_floor),
         );
+        // Roll back uncommitted segment additions and drained tombstones only if persistence fails
+        // before the manifest is exposed/durable. Errors after rename/durable keep the commit so
+        // no later merge can discard files referenced by the manifest.
+        let rollback_persist =
+            |state: &mut ShardState,
+             prev_readers: Vec<(SegmentUlid, Arc<QsegSegmentReader>, i64, i64)>,
+             added: Vec<(SegmentUlid, (u64, u128), bool)>,
+             captured_list: Vec<(SegmentUlid, u32, Arc<[u8]>, u128)>,
+             applied: Vec<quorix_index::TombstoneRef>| {
+                for (ulid, old_reader, old_floor, old_max) in prev_readers {
+                    if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == ulid) {
+                        entry.reader = old_reader;
+                        entry.del_floor = old_floor;
+                        entry.del_max_seq = old_max;
+                    }
+                }
+                restore_added_flushes(state, added, captured_list);
+                state.durable_seq_floor = prev_durable_seq_floor;
+                state.commit_pending = prev_commit_pending || commit_now;
+                vmap.requeue_tombstones(applied);
+            };
         let persisted_live_docs = match persistence {
             Some(p) if persisting => {
-                Self::persist_dirty_live_docs(shard, state, p, durable_seq_floor)?
+                match Self::persist_dirty_live_docs(shard, state, p, durable_seq_floor) {
+                    Ok(persisted) => persisted,
+                    Err(err) => {
+                        rollback_persist(
+                            state,
+                            prev_readers,
+                            added_flushes,
+                            newly_flushed,
+                            applied_tombstones,
+                        );
+                        return Err(err);
+                    }
+                }
             }
             _ => Vec::new(),
         };
+        let mut post_commit_err: Option<QuorixError> = None;
         if let Some(p) = persistence
             && newly_flushed.is_empty()
             && commit_now
@@ -7612,17 +8657,37 @@ impl SingleNodeEngine {
                 .iter()
                 .map(|s| (s.ulid, s.doc_count, s.qseg_bytes_len, s.file_xxh3_128))
                 .collect();
-            p.on_segments_replaced(
+            let outcome = match p.on_segments_replaced_with_outcome(
                 &shard.name,
                 shard.key,
                 &active_segments,
                 covered_seq_no,
                 shard.repl.term(),
-            )?;
-            state.last_committed_seq_no = Some(covered_seq_no);
-            Self::mark_live_docs_persisted(state, &persisted_live_docs);
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    rollback_persist(
+                        state,
+                        prev_readers,
+                        added_flushes,
+                        newly_flushed,
+                        applied_tombstones,
+                    );
+                    return Err(err);
+                }
+            };
+            Self::apply_refresh_commit_outcome(
+                shard,
+                state,
+                p,
+                outcome,
+                covered_seq_no,
+                &persisted_live_docs,
+                &mut post_commit_err,
+            );
         }
 
+        let mut committed_newly_flushed = false;
         if let Some(p) = persistence
             && !newly_flushed.is_empty()
         {
@@ -7631,35 +8696,49 @@ impl SingleNodeEngine {
                 .iter()
                 .map(|s| (s.ulid, s.doc_count, s.qseg_bytes_len, s.file_xxh3_128))
                 .collect();
-            let seg_slices: Vec<(SegmentUlid, u32, &[u8], u128)> = newly_flushed
-                .iter()
-                .map(|(ulid, doc_count, bytes, xxh3)| (*ulid, *doc_count, bytes.as_ref(), *xxh3))
-                .collect();
-            p.on_segments_flushed(
-                &shard.name,
-                shard.key,
-                &seg_slices,
-                &active_segments,
-                covered_seq_no,
-                shard.repl.term(),
-            )?;
-            state.last_committed_seq_no = Some(covered_seq_no);
-            Self::mark_live_docs_persisted(state, &persisted_live_docs);
-            // Release heap Arc<[u8]> immediately after disk durability and swap to OS mmap.
-            drop(seg_slices);
-            for (ulid, _doc_count, bytes, _file_xxh3_128) in newly_flushed {
-                drop(bytes);
-                if let Some(mmap_qseg) = p.open_segment_mmap(&shard.name, shard.key, ulid)? {
-                    state.sink.replace_reader(ulid, Arc::clone(&mmap_qseg));
-                    if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == ulid) {
-                        let live = entry.reader.live_docs().cloned();
-                        entry.reader =
-                            Arc::new(QsegSegmentReader::from_qseg(mmap_qseg, live, None)?);
-                    }
+            let flush_res = {
+                let seg_slices: Vec<(SegmentUlid, u32, &[u8], u128)> = newly_flushed
+                    .iter()
+                    .map(|(ulid, doc_count, bytes, xxh3)| {
+                        (*ulid, *doc_count, bytes.as_ref(), *xxh3)
+                    })
+                    .collect();
+                p.on_segments_flushed_with_outcome(
+                    &shard.name,
+                    shard.key,
+                    &seg_slices,
+                    &active_segments,
+                    covered_seq_no,
+                    shard.repl.term(),
+                )
+            };
+            let outcome = match flush_res {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    rollback_persist(
+                        state,
+                        prev_readers,
+                        added_flushes,
+                        newly_flushed,
+                        applied_tombstones,
+                    );
+                    return Err(err);
                 }
-            }
+            };
+            Self::apply_refresh_commit_outcome(
+                shard,
+                state,
+                p,
+                outcome,
+                covered_seq_no,
+                &persisted_live_docs,
+                &mut post_commit_err,
+            );
+            committed_newly_flushed = true;
         }
 
+        // Publish before swapping heap bundles to mmap so an mmap error cannot leave committed
+        // segments unpublished.
         let snapshot: Vec<Arc<QsegSegmentReader>> = state
             .segments
             .iter()
@@ -7677,24 +8756,185 @@ impl SingleNodeEngine {
             .prune_deleted(shard.gc_deletes_ms.load(Ordering::Acquire));
         if clear_all_pending {
             state.pending.clear();
+            if state.pending.capacity() > PENDING_RETAINED_CAPACITY {
+                state.pending.shrink_to(PENDING_RETAINED_CAPACITY);
+            }
         } else {
             // Preserve unrefreshed writes that landed after `cut()` while `state` was released,
             // but drop any pending source superseded by a newer sequence number in `vmap`.
-            state.pending.retain(|id, doc| {
-                vmap.get(id).is_some_and(|entry| {
-                    !entry.deleted
-                        && entry.segment_ulid.is_none()
-                        && entry.seq_no.as_i64() == doc.seq_no
-                })
-            });
-        }
-        if state.pending.capacity() > PENDING_RETAINED_CAPACITY {
-            state.pending.shrink_to(PENDING_RETAINED_CAPACITY);
+            prune_pending_and_shrink(state, &vmap);
         }
         state.last_refresh_at = Instant::now();
-        Ok(!held_back.is_empty()
-            || vmap.tombstone_count() > 0
-            || shard.pool.has_unflushed_documents())
+
+        let mut deferred_mmap = Vec::new();
+        if committed_newly_flushed && let Some(p) = persistence {
+            // Release heap Arc<[u8]> immediately after disk durability and swap to OS mmap.
+            if defer_mmap_swap {
+                deferred_mmap.reserve(newly_flushed.len());
+                for (ulid, _doc_count, bytes, _file_xxh3_128) in newly_flushed {
+                    drop(bytes);
+                    deferred_mmap.push(ulid);
+                }
+            } else {
+                let mut swapped_mmap = false;
+                let mut mmap_err = None;
+                for (ulid, _doc_count, bytes, _file_xxh3_128) in newly_flushed {
+                    drop(bytes);
+                    match p.open_segment_mmap(&shard.name, shard.key, ulid) {
+                        Ok(Some(mmap_qseg)) => {
+                            match QsegSegmentReader::from_qseg_with_breakers(
+                                Arc::clone(&mmap_qseg),
+                                state
+                                    .segments
+                                    .iter()
+                                    .find(|s| s.ulid == ulid)
+                                    .and_then(|entry| entry.reader.live_docs().cloned()),
+                                None,
+                                shard.readers.breakers().as_ref(),
+                            ) {
+                                Ok(reader) => {
+                                    state.sink.replace_reader(ulid, mmap_qseg);
+                                    if let Some(entry) =
+                                        state.segments.iter_mut().find(|s| s.ulid == ulid)
+                                    {
+                                        entry.reader = Arc::new(reader);
+                                        swapped_mmap = true;
+                                    }
+                                }
+                                Err(err) => {
+                                    if mmap_err.is_none() {
+                                        mmap_err = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            if mmap_err.is_none() {
+                                mmap_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if swapped_mmap {
+                    Self::publish_readers(shard, state);
+                }
+                if let Some(err) = mmap_err
+                    && post_commit_err.is_none()
+                {
+                    post_commit_err = Some(err);
+                }
+            }
+        }
+        Ok((
+            !held_back.is_empty()
+                || vmap.tombstone_count() > 0
+                || shard.pool.has_unflushed_documents(),
+            deferred_mmap,
+            post_commit_err,
+        ))
+    }
+
+    /// Applies the outcome of a refresh manifest commit, retiring any previously deferred
+    /// segments only after `fsync_dir` made the manifest durable.
+    fn apply_refresh_commit_outcome(
+        shard: &IndexShard,
+        state: &mut ShardState,
+        p: &dyn NodePersistence,
+        outcome: CommitOutcome,
+        covered_seq_no: u64,
+        persisted_live_docs: &[(SegmentUlid, u64)],
+        post_commit_err: &mut Option<QuorixError>,
+    ) {
+        match outcome {
+            CommitOutcome::Committed => {
+                state.last_committed_seq_no = Some(covered_seq_no);
+                Self::mark_live_docs_persisted(state, persisted_live_docs);
+                if let Err(err) = Self::drain_deferred_retire(shard, state, p, &[]) {
+                    state.commit_pending = true;
+                    if post_commit_err.is_none() {
+                        *post_commit_err = Some(err);
+                    }
+                }
+            }
+            CommitOutcome::DurableWithMaintenanceError(err) => {
+                state.last_committed_seq_no = Some(covered_seq_no);
+                Self::mark_live_docs_persisted(state, persisted_live_docs);
+                state.commit_pending = true;
+                if let Err(retire_err) = Self::drain_deferred_retire(shard, state, p, &[]) {
+                    *post_commit_err = Some(retire_err);
+                }
+                if post_commit_err.is_none() {
+                    *post_commit_err = Some(err);
+                }
+            }
+            CommitOutcome::VisibleNotDurable(err) => {
+                // Keep `commit_pending` set and do not retire old segments until a later commit
+                // completes `fsync_dir`.
+                state.commit_pending = true;
+                if post_commit_err.is_none() {
+                    *post_commit_err = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Retires `newly_retired` plus any ULIDs previously deferred after a non-durable commit,
+    /// skipping any segment still listed in `state.segments`.
+    fn drain_deferred_retire(
+        shard: &IndexShard,
+        state: &mut ShardState,
+        p: &dyn NodePersistence,
+        newly_retired: &[SegmentUlid],
+    ) -> QuorixResult<()> {
+        if state.deferred_retire.is_empty() && newly_retired.is_empty() {
+            return Ok(());
+        }
+        let mut to_retire = std::mem::take(&mut state.deferred_retire);
+        for &ulid in newly_retired {
+            if !to_retire.contains(&ulid) {
+                to_retire.push(ulid);
+            }
+        }
+        to_retire.retain(|ulid| !state.segments.iter().any(|s| s.ulid == *ulid));
+        if to_retire.is_empty() {
+            return Ok(());
+        }
+        p.on_segments_retired(&shard.name, shard.key, &to_retire)
+    }
+
+    fn apply_merge_commit_outcome(
+        shard: &IndexShard,
+        state: &mut ShardState,
+        p: &dyn NodePersistence,
+        outcome: CommitOutcome,
+        persisted: &[(SegmentUlid, u64)],
+        retired_ulids: &[SegmentUlid],
+    ) -> QuorixResult<Option<QuorixError>> {
+        match outcome {
+            CommitOutcome::Committed => {
+                Self::mark_live_docs_persisted(state, persisted);
+                Self::drain_deferred_retire(shard, state, p, retired_ulids)?;
+                Ok(None)
+            }
+            CommitOutcome::DurableWithMaintenanceError(err) => {
+                Self::mark_live_docs_persisted(state, persisted);
+                state.commit_pending = true;
+                Self::drain_deferred_retire(shard, state, p, retired_ulids)?;
+                Ok(Some(err))
+            }
+            CommitOutcome::VisibleNotDurable(err) => {
+                // The old manifest may still win on power loss, so keep all retired segment files
+                // on disk until a later commit completes `fsync_dir`.
+                state.commit_pending = true;
+                for &ulid in retired_ulids {
+                    if !state.deferred_retire.contains(&ulid) {
+                        state.deferred_retire.push(ulid);
+                    }
+                }
+                Ok(Some(err))
+            }
+        }
     }
 
     /// Captures the inputs of one merge. Must be called with the shard lock held; the merge
@@ -7706,7 +8946,6 @@ impl SingleNodeEngine {
     ) -> QuorixResult<Option<MergeSnapshot>> {
         let mut inputs: Vec<MergeSegmentInput> = Vec::with_capacity(selected_indices.len());
         let mut retired_ulids: Vec<SegmentUlid> = Vec::with_capacity(selected_indices.len());
-        let mut retired_bytes = 0u64;
         for &idx in selected_indices {
             let seg = &state.segments[idx];
             let Some(qseg) = state.sink.reader(seg.ulid) else {
@@ -7718,12 +8957,10 @@ impl SingleNodeEngine {
             };
             inputs.push(MergeSegmentInput::new(qseg, live_docs)?);
             retired_ulids.push(seg.ulid);
-            retired_bytes = retired_bytes.saturating_add(seg.qseg_bytes_len);
         }
         Ok(Some(MergeSnapshot {
             inputs,
             retired_ulids,
-            retired_bytes,
             knn_configs: state.sink.knn_configs(),
             nested_knn_parents: state.sink.nested_knn_parents(),
             index_sort: state.sink.index_sort(),
@@ -7744,10 +8981,8 @@ impl SingleNodeEngine {
     ) -> QuorixResult<Option<MergeSnapshot>> {
         let unregistered = state.sink.unregistered_segments();
         let mut inputs: Vec<MergeSegmentInput> = Vec::with_capacity(ulids.len());
-        let mut retired_bytes = 0u64;
         for ulid in ulids {
-            let Some(&(_, doc_count, bytes)) = unregistered.iter().find(|(u, _, _)| u == ulid)
-            else {
+            let Some(&(_, doc_count, _)) = unregistered.iter().find(|(u, _, _)| u == ulid) else {
                 return Ok(None);
             };
             let Some(qseg) = state.sink.reader(*ulid) else {
@@ -7755,12 +8990,10 @@ impl SingleNodeEngine {
             };
             let live_docs = LiveDocs::new_all_live(*ulid, doc_count).map_err(internal)?;
             inputs.push(MergeSegmentInput::new(qseg, live_docs)?);
-            retired_bytes = retired_bytes.saturating_add(bytes);
         }
         Ok(Some(MergeSnapshot {
             inputs,
             retired_ulids: ulids.to_vec(),
-            retired_bytes,
             knn_configs: state.sink.knn_configs(),
             nested_knn_parents: state.sink.nested_knn_parents(),
             index_sort: state.sink.index_sort(),
@@ -7874,7 +9107,6 @@ impl SingleNodeEngine {
         let MergeSnapshot {
             inputs,
             retired_ulids,
-            retired_bytes,
             knn_configs,
             nested_knn_parents,
             index_sort,
@@ -7883,6 +9115,15 @@ impl SingleNodeEngine {
             unregistered,
         } = snapshot;
         let output_ulid = fresh_segment_ulid();
+        let mut owned_options;
+        let effective_options = match file_store.as_deref().and_then(SegmentFileStore::spill_dir) {
+            Some(dir) if options.spill_dir.is_none() => {
+                owned_options = options.clone();
+                owned_options.spill_dir = Some(dir.to_path_buf());
+                &owned_options
+            }
+            _ => options,
+        };
         let result = match &index_sort {
             Some(plan) => {
                 let keys = inputs
@@ -7894,11 +9135,13 @@ impl SingleNodeEngine {
                     output_ulid,
                     &plan.spec,
                     &keys,
-                    options,
+                    effective_options,
                 )?
             }
-            None => quorix_index::compact_segments(&inputs, output_ulid, options)?,
+            None => quorix_index::compact_segments(&inputs, output_ulid, effective_options)?,
         };
+        // Release mimalloc pages freed during compaction immediately even under continuous load.
+        quorix_common::memory_trim::collect_now();
         let vmap = shard.pool.live_version_map();
 
         match result {
@@ -7917,8 +9160,8 @@ impl SingleNodeEngine {
                     return Ok(false);
                 }
                 state.segments.retain(|s| !retired_ulids.contains(&s.ulid));
-                state.store_size_bytes = state.store_size_bytes.saturating_sub(retired_bytes);
                 state.sink.retire_segments(&retired_ulids);
+                Self::recompute_store_size_bytes(&mut state);
                 for ulid in &retired_ulids {
                     state.registered_flushes.remove(ulid);
                 }
@@ -7942,14 +9185,25 @@ impl SingleNodeEngine {
                     state.commit_pending = true;
                     let persisted =
                         Self::persist_dirty_live_docs(shard, &state, p, state.durable_seq_floor)?;
-                    p.on_segments_merged(
+                    let outcome = p.on_segments_merged_with_outcome(
                         &shard.name,
                         shard.key,
                         &active_segments,
                         shard.repl.term(),
                     )?;
-                    Self::mark_live_docs_persisted(&mut state, &persisted);
-                    p.on_segments_retired(&shard.name, shard.key, &retired_ulids)?;
+                    let post_commit_err = Self::apply_merge_commit_outcome(
+                        shard,
+                        &mut state,
+                        p,
+                        outcome,
+                        &persisted,
+                        &retired_ulids,
+                    )?;
+                    Self::publish_readers(shard, &state);
+                    if let Some(err) = post_commit_err {
+                        return Err(err);
+                    }
+                    return Ok(true);
                 }
                 Self::publish_readers(shard, &state);
                 Ok(true)
@@ -7975,14 +9229,21 @@ impl SingleNodeEngine {
                     file_store.as_deref(),
                     persistence.is_some(),
                 ) {
-                    Ok(built) => built,
+                    Ok(built) => {
+                        quorix_common::memory_trim::collect_now();
+                        built
+                    }
                     Err(_)
                         if options.is_cancelled()
                             || shard.merges_stopped.load(Ordering::Acquire) =>
                     {
+                        quorix_common::memory_trim::collect_now();
                         return Ok(false);
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        quorix_common::memory_trim::collect_now();
+                        return Err(err);
+                    }
                 };
                 let BuiltSegment {
                     summary,
@@ -7999,6 +9260,25 @@ impl SingleNodeEngine {
                     discard_output();
                     return Ok(false);
                 }
+                let breakers = shard.readers.breakers();
+                // Build and validate the merged reader outside `shard.state` so searches and
+                // refreshes do not wait behind section verification.
+                let base_reader = if !unregistered {
+                    match QsegSegmentReader::from_qseg_with_breakers(
+                        Arc::clone(&qseg),
+                        None,
+                        None,
+                        breakers.as_ref(),
+                    ) {
+                        Ok(reader) => Some(reader),
+                        Err(err) => {
+                            discard_output();
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 let mut state = Self::lock(shard);
                 if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
@@ -8010,34 +9290,41 @@ impl SingleNodeEngine {
                     .iter()
                     .all(|ulid| state.segments.iter().any(|s| s.ulid == *ulid))
                 {
-                    if unregistered
-                        && state.sink.replace_unregistered(
+                    if unregistered {
+                        if shard.pool.mixes_sealed_since_cut(&retired_ulids) {
+                            drop(state);
+                            discard_output();
+                            return Ok(false);
+                        }
+                        if state.sink.replace_unregistered(
                             &retired_ulids,
                             summary.segment_ulid,
                             Arc::clone(&qseg),
                             (summary.file_len, summary.file_xxh3_128),
                             heap_bytes.clone(),
-                        )
-                    {
-                        state.store_size_bytes = state
-                            .store_size_bytes
-                            .saturating_sub(retired_bytes)
-                            .saturating_add(summary.file_len);
-                        Self::relocate_merged_documents(
-                            &vmap,
-                            &retired_ulids,
-                            &remap,
-                            summary.segment_ulid,
-                            None,
-                            || {},
-                        );
-                        // The sources never reached a commit: their files are only pinned.
-                        if let Some(store) = file_store.as_deref() {
-                            for ulid in &retired_ulids {
-                                store.discard_segment(*ulid);
+                        ) {
+                            // Inherit post-cut holdback and lowest floor so the running refresh
+                            // does not publish post-cut documents before their tombstones.
+                            shard
+                                .pool
+                                .replace_sealed_since_cut(&retired_ulids, summary.segment_ulid);
+                            Self::recompute_store_size_bytes(&mut state);
+                            Self::relocate_merged_documents(
+                                &vmap,
+                                &retired_ulids,
+                                &remap,
+                                summary.segment_ulid,
+                                None,
+                                || {},
+                            );
+                            // The sources never reached a commit: their files are only pinned.
+                            if let Some(store) = file_store.as_deref() {
+                                for ulid in &retired_ulids {
+                                    store.discard_segment(*ulid);
+                                }
                             }
+                            return Ok(true);
                         }
-                        return Ok(true);
                     }
                     drop(state);
                     discard_output();
@@ -8054,22 +9341,30 @@ impl SingleNodeEngine {
                         }
                     };
                 let merged_live_arc = merged_live.map(Arc::new);
-                let new_reader = match QsegSegmentReader::from_qseg(
-                    Arc::clone(&qseg),
-                    merged_live_arc.clone(),
-                    None,
-                ) {
-                    Ok(reader) => Arc::new(reader),
-                    Err(err) => {
-                        drop(state);
-                        discard_output();
-                        return Err(err);
-                    }
+                let new_reader = match base_reader {
+                    Some(base) => match base.try_with_live_docs(merged_live_arc.clone()) {
+                        Ok(reader) => Arc::new(reader),
+                        Err(err) => {
+                            drop(state);
+                            discard_output();
+                            return Err(err);
+                        }
+                    },
+                    None => match QsegSegmentReader::from_qseg_with_breakers(
+                        Arc::clone(&qseg),
+                        merged_live_arc.clone(),
+                        None,
+                        breakers.as_ref(),
+                    ) {
+                        Ok(reader) => Arc::new(reader),
+                        Err(err) => {
+                            drop(state);
+                            discard_output();
+                            return Err(err);
+                        }
+                    },
                 };
 
-                state
-                    .sink
-                    .register_merged_segment(summary.segment_ulid, Arc::clone(&qseg));
                 // The carried deletes are the ones the sources absorbed (and the ones that reach
                 // the merged segment later raise it again).
                 let merged_del_max_seq = state
@@ -8086,6 +9381,71 @@ impl SingleNodeEngine {
                     .iter()
                     .position(|s| retired_ulids.contains(&s.ulid))
                     .unwrap_or(state.segments.len());
+
+                // For persistence layers without a `SegmentFileStore`, write the merged `.qseg`
+                // and manifest BEFORE swapping `state.segments` so a failed write leaves memory
+                // pointing strictly at segments that exist on disk.
+                struct PrePersistedMerge {
+                    persisted: Vec<(SegmentUlid, u64)>,
+                    outcome: CommitOutcome,
+                }
+                let mut pre_persisted: Option<PrePersistedMerge> = None;
+                if !on_disk
+                    && let Some(p) = persistence
+                    && let Some(ref shared_bytes) = heap_bytes
+                {
+                    let mut active_segments: Vec<(SegmentUlid, u32, u64, u128)> =
+                        Vec::with_capacity(
+                            state.segments.len().saturating_sub(retired_ulids.len()) + 1,
+                        );
+                    let mut inserted = false;
+                    for s in &state.segments {
+                        if retired_ulids.contains(&s.ulid) {
+                            if !inserted {
+                                active_segments.push((
+                                    summary.segment_ulid,
+                                    summary.doc_count,
+                                    summary.file_len,
+                                    summary.file_xxh3_128,
+                                ));
+                                inserted = true;
+                            }
+                        } else {
+                            active_segments.push((
+                                s.ulid,
+                                s.doc_count,
+                                s.qseg_bytes_len,
+                                s.file_xxh3_128,
+                            ));
+                        }
+                    }
+                    if !inserted {
+                        active_segments.push((
+                            summary.segment_ulid,
+                            summary.doc_count,
+                            summary.file_len,
+                            summary.file_xxh3_128,
+                        ));
+                    }
+                    state.commit_pending = true;
+                    let persisted =
+                        Self::persist_dirty_live_docs(shard, &state, p, state.durable_seq_floor)?;
+                    let outcome = p.on_merged_segment_flushed_with_outcome(
+                        &shard.name,
+                        shard.key,
+                        summary.segment_ulid,
+                        summary.doc_count,
+                        shared_bytes,
+                        summary.file_xxh3_128,
+                        &active_segments,
+                        shard.repl.term(),
+                    )?;
+                    pre_persisted = Some(PrePersistedMerge { persisted, outcome });
+                }
+
+                state
+                    .sink
+                    .register_merged_segment(summary.segment_ulid, Arc::clone(&qseg));
                 state.segments.retain(|s| !retired_ulids.contains(&s.ulid));
                 let slot = slot.min(state.segments.len());
                 state.segments.insert(
@@ -8106,11 +9466,8 @@ impl SingleNodeEngine {
                         persisted_del_gen: 0,
                     },
                 );
-                state.store_size_bytes = state
-                    .store_size_bytes
-                    .saturating_sub(retired_bytes)
-                    .saturating_add(summary.file_len);
                 state.sink.retire_segments(&retired_ulids);
+                Self::recompute_store_size_bytes(&mut state);
                 for ulid in &retired_ulids {
                     state.registered_flushes.remove(ulid);
                 }
@@ -8127,7 +9484,22 @@ impl SingleNodeEngine {
                     || Self::publish_readers(shard, &state),
                 );
 
-                if let Some(p) = persistence {
+                let mut needs_mmap_swap = false;
+                let mut post_commit_err: Option<QuorixError> = None;
+                if let Some(pre) = pre_persisted {
+                    if let Some(p) = persistence {
+                        post_commit_err = Self::apply_merge_commit_outcome(
+                            shard,
+                            &mut state,
+                            p,
+                            pre.outcome,
+                            &pre.persisted,
+                            &retired_ulids,
+                        )?;
+                    }
+                    drop(heap_bytes);
+                    needs_mmap_swap = true;
+                } else if let Some(p) = persistence {
                     let active_segments: Vec<(SegmentUlid, u32, u64, u128)> = state
                         .segments
                         .iter()
@@ -8144,50 +9516,37 @@ impl SingleNodeEngine {
                     if on_disk {
                         // The merged file is already durable and mapped; only the manifest
                         // that references it is left.
-                        p.on_segments_merged(
+                        let outcome = p.on_segments_merged_with_outcome(
                             &shard.name,
                             shard.key,
                             &active_segments,
                             shard.repl.term(),
                         )?;
-                        Self::mark_live_docs_persisted(&mut state, &persisted);
-                    } else if let Some(shared_bytes) = heap_bytes {
-                        // Writes acknowledged while the merge ran are in no segment: the
-                        // commit keeps the coverage of the last refresh.
-                        p.on_merged_segment_flushed(
-                            &shard.name,
-                            shard.key,
-                            summary.segment_ulid,
-                            summary.doc_count,
-                            &shared_bytes,
-                            summary.file_xxh3_128,
-                            &active_segments,
-                            shard.repl.term(),
+                        post_commit_err = Self::apply_merge_commit_outcome(
+                            shard,
+                            &mut state,
+                            p,
+                            outcome,
+                            &persisted,
+                            &retired_ulids,
                         )?;
-                        Self::mark_live_docs_persisted(&mut state, &persisted);
-                        drop(shared_bytes);
-                        if let Some(mmap_qseg) =
-                            p.open_segment_mmap(&shard.name, shard.key, summary.segment_ulid)?
-                        {
-                            state
-                                .sink
-                                .replace_reader(summary.segment_ulid, Arc::clone(&mmap_qseg));
-                            if let Some(entry) = state
-                                .segments
-                                .iter_mut()
-                                .find(|s| s.ulid == summary.segment_ulid)
-                            {
-                                entry.reader = Arc::new(QsegSegmentReader::from_qseg(
-                                    mmap_qseg,
-                                    merged_live_arc.clone(),
-                                    None,
-                                )?);
-                            }
-                        }
+                    } else {
+                        Self::drain_deferred_retire(shard, &mut state, p, &retired_ulids)?;
                     }
-                    p.on_segments_retired(&shard.name, shard.key, &retired_ulids)?;
                 }
                 Self::publish_readers(shard, &state);
+                drop(state);
+                if needs_mmap_swap && let Some(p) = persistence {
+                    Self::swap_segments_to_mmap(
+                        shard,
+                        p,
+                        &[summary.segment_ulid],
+                        breakers.as_ref(),
+                    )?;
+                }
+                if let Some(err) = post_commit_err {
+                    return Err(err);
+                }
                 Ok(true)
             }
         }
@@ -8323,45 +9682,75 @@ impl SingleNodeEngine {
     /// Selects the flushed segments that no refresh has registered yet for the next background
     /// merge, in flush order. They are planned like registered ones, among themselves, so the
     /// segment count stays bounded while a refresh is deferred (a shard nobody searches does not
-    /// refresh during an ingest).
-    fn plan_unregistered_merge(state: &ShardState) -> QuorixResult<Option<Vec<SegmentUlid>>> {
+    /// refresh during an ingest). Segments sealed after the current cut are never mixed with
+    /// pre-cut segments in the same merge.
+    fn plan_unregistered_merge(
+        state: &ShardState,
+        held_after_cut: &HashSet<SegmentUlid>,
+    ) -> QuorixResult<Option<Vec<SegmentUlid>>> {
         let policy = Self::background_merge_policy();
         let flushed = state.sink.unregistered_segments();
         if !policy.may_need_merge(flushed.len()) {
             return Ok(None);
         }
-        let infos: Vec<SegmentMergeInfo> = flushed
-            .iter()
-            .map(|&(segment_ulid, doc_count, size_bytes)| SegmentMergeInfo {
-                segment_ulid,
-                size_bytes,
-                doc_count,
-                deleted_count: 0,
-            })
-            .collect();
-        let Some(candidate) = policy.find_background_merge(&infos)? else {
-            return Ok(None);
-        };
-        let selected: Vec<SegmentUlid> = flushed
-            .iter()
-            .map(|&(ulid, _, _)| ulid)
-            .filter(|ulid| candidate.segments.contains(ulid))
-            .collect();
-        Ok((selected.len() >= 2).then_some(selected))
+        let plan_group =
+            |group: &[(SegmentUlid, u32, u64)]| -> QuorixResult<Option<Vec<SegmentUlid>>> {
+                if !policy.may_need_merge(group.len()) {
+                    return Ok(None);
+                }
+                let infos: Vec<SegmentMergeInfo> = group
+                    .iter()
+                    .map(|&(segment_ulid, doc_count, size_bytes)| SegmentMergeInfo {
+                        segment_ulid,
+                        size_bytes,
+                        doc_count,
+                        deleted_count: 0,
+                    })
+                    .collect();
+                let Some(candidate) = policy.find_background_merge(&infos)? else {
+                    return Ok(None);
+                };
+                let selected: Vec<SegmentUlid> = group
+                    .iter()
+                    .map(|&(ulid, _, _)| ulid)
+                    .filter(|ulid| candidate.segments.contains(ulid))
+                    .collect();
+                Ok((selected.len() >= 2).then_some(selected))
+            };
+        if held_after_cut.is_empty() {
+            return plan_group(&flushed);
+        }
+        let (post, pre): (Vec<_>, Vec<_>) = flushed
+            .into_iter()
+            .partition(|(ulid, _, _)| held_after_cut.contains(ulid));
+        if let Some(selected) = plan_group(&pre)? {
+            return Ok(Some(selected));
+        }
+        plan_group(&post)
     }
 
     /// The next background merge: registered segments first, then flushed ones that wait for a
     /// refresh.
-    fn plan_next_merge(state: &ShardState) -> QuorixResult<Option<PlannedMerge>> {
+    fn plan_next_merge(
+        shard: &IndexShard,
+        state: &ShardState,
+    ) -> QuorixResult<Option<PlannedMerge>> {
         if let Some(positions) = Self::plan_background_merge(state)? {
             return Ok(Some(PlannedMerge::Registered(positions)));
         }
-        Ok(Self::plan_unregistered_merge(state)?.map(PlannedMerge::Unregistered))
+        let held = shard.pool.sealed_since_cut_ulids();
+        Ok(Self::plan_unregistered_merge(state, &held)?.map(PlannedMerge::Unregistered))
     }
 
     /// Whether `state` has a background merge to start.
     fn background_merge_wanted(state: &ShardState) -> bool {
-        matches!(Self::plan_next_merge(state), Ok(Some(_)))
+        if matches!(Self::plan_background_merge(state), Ok(Some(_))) {
+            return true;
+        }
+        matches!(
+            Self::plan_unregistered_merge(state, &HashSet::new()),
+            Ok(Some(_))
+        )
     }
 
     /// Spawns a single background compaction thread for `shard` if one is not already running.
@@ -8463,13 +9852,15 @@ impl SingleNodeEngine {
             if interrupted() {
                 break;
             }
-            let options = CompactionOptions::default().with_cancel(cancel);
+            let mut options = CompactionOptions::default().with_cancel(cancel);
+            options.breakers = shard.readers.breakers();
             let snapshot = {
                 let state = Self::lock(shard);
                 if crate::indices_ops::is_index_closed(&state.metadata) {
                     break;
                 }
-                let snapshot = match Self::plan_next_merge(&state)? {
+                options.id_doc_table = state.sink.id_doc_table_enabled();
+                let snapshot = match Self::plan_next_merge(shard, &state)? {
                     None => break,
                     Some(PlannedMerge::Registered(selected)) => {
                         Self::snapshot_merge_inputs(shard, &state, &selected)?
@@ -8535,19 +9926,22 @@ impl SingleNodeEngine {
         let persistence = self.persistence.as_deref();
         let _watch = stats::MergeWatch::begin(shard);
         {
+            let refresh_guard = shard.lock_refresh();
             let mut state = Self::lock(shard);
             if crate::indices_ops::is_index_closed(&state.metadata) {
                 return Ok(());
             }
             if flush {
                 let flush_started = std::time::Instant::now();
-                Self::refresh_locked(shard, &mut state, persistence)?;
+                Self::refresh_locked(shard, &refresh_guard, &mut state, persistence)?;
                 shard.flush_total.fetch_add(1, Ordering::Relaxed);
                 shard.stats.on_flush(flush_started.elapsed());
             }
         }
-        let options =
+        let mut options =
             CompactionOptions::for_force_merge().with_cancel(Arc::clone(&shard.merges_stopped));
+        options.breakers = Some(self.breaker_registry());
+        options.id_doc_table = self.cluster_supports_110_features();
         if only_expunge_deletes {
             let snapshot = {
                 let state = Self::lock(shard);
@@ -8610,24 +10004,37 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    /// Resolves an index/alias into hoisted [`BulkIndexTarget`]s (one per physical shard unit)
-    /// for the parallel `_bulk` fast path. Returns `Ok(None)` when the request must fall back to
-    /// the sequential write path (missing index / data stream / pipeline).
+    /// Resolves an index, write alias, or data stream into hoisted [`BulkIndexTarget`]s (one per
+    /// physical shard unit) for the parallel `_bulk` fast path. Returns `Ok(None)` when the
+    /// request must fall back to the sequential write path (missing index or unsupported rules).
     pub(crate) fn prepare_bulk_targets(
         &self,
         index: &str,
     ) -> QuorixResult<Option<Vec<Arc<BulkIndexTarget>>>> {
-        {
+        let (target_name, data_stream) = {
             let state = self.store.current_state();
-            if state.data_stream(index).is_some()
-                || crate::routing_ops::alias_sets_routing(&state, index)
-            {
+            if let Some(ds) = state.data_stream(index) {
+                let Some(backing_index) = ds.current_write_index() else {
+                    return Ok(None);
+                };
+                (
+                    backing_index.to_owned(),
+                    Some(Arc::new(DataStreamBulkTarget {
+                        name: ds.name.clone(),
+                        timestamp_field: ds.timestamp_field.clone(),
+                        expected_generation: ds.generation,
+                    })),
+                )
+            } else if crate::routing_ops::alias_sets_routing(&state, index) {
                 return Ok(None);
+            } else {
+                drop(state);
+                let name = match self.resolve_write_alias_target(index)? {
+                    Some(target) => target,
+                    None => index.to_owned(),
+                };
+                (name, None)
             }
-        }
-        let target_name = match self.resolve_write_alias_target(index)? {
-            Some(target) => target,
-            None => index.to_owned(),
         };
         let Some(units) = self
             .indices
@@ -8671,9 +10078,23 @@ impl SingleNodeEngine {
                 mapping: unit_mapping,
                 registry,
                 unit_count,
+                data_stream: data_stream.clone(),
             }));
         }
         Ok(Some(out))
+    }
+
+    fn data_stream_is_current(&self, target: &BulkIndexTarget) -> bool {
+        let Some(ds_target) = target.data_stream.as_deref() else {
+            return true;
+        };
+        self.store
+            .current_state()
+            .data_stream(&ds_target.name)
+            .is_some_and(|ds| {
+                ds.generation == ds_target.expected_generation
+                    && ds.current_write_index() == Some(target.shard.name.as_str())
+            })
     }
 
     /// Selects the hoisted bulk target for `(id, routing)`.
@@ -8723,12 +10144,10 @@ impl SingleNodeEngine {
         }
         let needs_compaction = {
             let mut state = Self::lock(&target.shard);
-            let vmap = target.shard.pool.live_version_map();
             let mut flushed_any = false;
             let mut indexed_count = 0u64;
             let mut indexed_bytes = 0u64;
             let mut conflicts = 0u64;
-            let mut pending_positions: Vec<usize> = Vec::new();
             for (pos, outcome) in outcomes.iter().enumerate() {
                 if matches!(
                     outcome,
@@ -8736,22 +10155,8 @@ impl SingleNodeEngine {
                 ) {
                     conflicts += 1;
                 }
-                if let BulkIndexOutcome::Indexed {
-                    outcome: out,
-                    auto_flushed_bytes,
-                } = outcome
-                {
-                    state.store_size_bytes =
-                        state.store_size_bytes.saturating_add(*auto_flushed_bytes);
-                    flushed_any |= *auto_flushed_bytes > 0;
-                    let should_pending = vmap.get(&out.id).is_some_and(|entry| {
-                        !entry.deleted
-                            && entry.seq_no.as_i64() == out.seq_no
-                            && entry.segment_ulid.is_none()
-                    });
-                    if should_pending {
-                        pending_positions.push(pos);
-                    }
+                if let BulkIndexOutcome::Indexed { flushed, .. } = outcome {
+                    flushed_any |= *flushed;
                     indexed_count += 1;
                     indexed_bytes += inputs[pos].source.len() as u64;
                 }
@@ -8763,32 +10168,16 @@ impl SingleNodeEngine {
             if conflicts > 0 {
                 target.shard.stats.on_index_failed(conflicts);
             }
-            // Pending (unrefreshed) sources are copied into one buffer sized to exactly those
-            // documents, so a pending doc never pins the whole HTTP request body.
-            if !pending_positions.is_empty() {
-                let total: usize = pending_positions
-                    .iter()
-                    .map(|&pos| inputs[pos].source.len())
-                    .sum();
-                let mut buffer = Vec::with_capacity(total);
-                let mut ranges = Vec::with_capacity(pending_positions.len());
-                for &pos in &pending_positions {
-                    let start = buffer.len();
-                    buffer.extend_from_slice(&inputs[pos].source);
-                    ranges.push(start..buffer.len());
-                }
-                let shared = Bytes::from(buffer);
-                for (&pos, range) in pending_positions.iter().zip(ranges) {
-                    if let BulkIndexOutcome::Indexed { outcome: out, .. } = &outcomes[pos] {
-                        state.pending.insert(
-                            out.id.clone(),
-                            PendingDoc {
-                                seq_no: out.seq_no,
-                                source: shared.slice(range),
-                                routing: None,
-                            },
-                        );
-                    }
+            if flushed_any {
+                // Recompute from live registered + unregistered segments so an intervening
+                // refresh cannot cause an auto-flushed segment to be counted twice.
+                Self::recompute_store_size_bytes(&mut state);
+                // Bulk writes serve unrefreshed GETs straight from DWPT buffers rather than
+                // duplicating `_source` and `_id` into `state.pending`; only single-doc/replica
+                // entries left in `state.pending` need pruning after a flush.
+                if !state.pending.is_empty() {
+                    let vmap = target.shard.pool.live_version_map();
+                    prune_pending_and_shrink(&mut state, &vmap);
                 }
             }
             if indexed_count > 0 {
@@ -8837,8 +10226,12 @@ impl SingleNodeEngine {
                         timeout: None,
                         ..Default::default()
                     };
+                    let target_name = target
+                        .data_stream
+                        .as_deref()
+                        .map_or(target.shard.name.as_str(), |ds| ds.name.as_str());
                     let result = self.index_doc_canonical_with_auto_id(
-                        &target.shard.name,
+                        target_name,
                         input.id.as_deref(),
                         input.auto_id,
                         &input.source,
@@ -8857,7 +10250,7 @@ impl SingleNodeEngine {
                 other => {
                     if let BulkIndexOutcome::Indexed {
                         outcome: out,
-                        auto_flushed_bytes,
+                        flushed,
                     } = other
                     {
                         let flush_gen = if let Some(batch) = wal_batch.as_deref_mut() {
@@ -8879,7 +10272,7 @@ impl SingleNodeEngine {
                         resolved.push((
                             BulkIndexOutcome::Indexed {
                                 outcome: out,
-                                auto_flushed_bytes,
+                                flushed,
                             },
                             flush_gen,
                         ));
@@ -8965,6 +10358,20 @@ impl SingleNodeEngine {
             let mut need_flush_before_wait = false;
             while next_group < groups.len() {
                 let idx = next_group;
+                if !self.data_stream_is_current(&groups[idx].target) {
+                    let g = &groups[idx];
+                    let fallback = (0..g.inputs.len())
+                        .map(|_| BulkIndexOutcome::NeedsSequential)
+                        .collect();
+                    results[idx] = Some(self.resolve_bulk_outcomes(
+                        &g.target,
+                        &g.inputs,
+                        fallback,
+                        Some(wal_batch),
+                    ));
+                    next_group += 1;
+                    continue;
+                }
                 let shard = &groups[idx].target.shard;
                 if wal_batch.permits.is_empty() && wave.is_empty() {
                     match self.begin_primary_write(wal_batch, shard, &WriteOptions::default()) {
@@ -9164,13 +10571,18 @@ impl SingleNodeEngine {
         self.run_indexed_on_write_pool(count, cores.min(count), move |idx| {
             let shard = &shards_arc[idx];
             let res = {
-                let _refresh_guard = shard.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let refresh_guard = shard.lock_refresh();
                 let closed = {
                     let state = Self::lock(shard);
                     crate::indices_ops::check_not_closed(&state.metadata)
                 };
                 match closed {
-                    Ok(()) => Self::run_refresh_with_guard(shard, persistence.as_deref(), false),
+                    Ok(()) => Self::run_refresh_with_guard(
+                        shard,
+                        &refresh_guard,
+                        persistence.as_deref(),
+                        false,
+                    ),
                     Err(err) => Err(err),
                 }
             };
@@ -9229,6 +10641,12 @@ impl SingleNodeEngine {
         }
         if inputs.is_empty() {
             return Vec::new();
+        }
+        if !self.data_stream_is_current(target) {
+            let fallback = (0..inputs.len())
+                .map(|_| BulkIndexOutcome::NeedsSequential)
+                .collect();
+            return self.resolve_bulk_outcomes(target, inputs, fallback, wal_batch);
         }
         let batch_started = Instant::now();
         if let Some(batch) = wal_batch.as_deref_mut()
@@ -9917,7 +11335,7 @@ impl SingleNodeEngine {
                     }
                     return Err(err);
                 }
-                let (mut guard, outcome) = self.write_releasing_for_mapping(
+                let (guard, outcome) = self.write_releasing_for_mapping(
                     &target_shard,
                     true,
                     opts.allow_resize_copy,
@@ -9943,14 +11361,19 @@ impl SingleNodeEngine {
                     opts.routing.as_deref(),
                     defer_wal,
                 );
-                let refreshed = self.finish_write(&target_shard, &mut guard, opts.refresh)?;
-                let needs_compaction = refreshed && Self::background_merge_wanted(&guard);
-                drop(guard);
+                let needs_compaction = if opts.refresh.refreshes() {
+                    drop(guard);
+                    let (_, needs) = self.finish_write(&target_shard, opts.refresh)?;
+                    needs
+                } else {
+                    drop(guard);
+                    false
+                };
                 if needs_compaction {
                     self.maybe_spawn_background_compaction(&target_shard);
                 }
                 Ok(WriteOutcome {
-                    forced_refresh: refreshed,
+                    forced_refresh: opts.refresh == RefreshPolicy::Immediate,
                     ..outcome
                 })
             }
@@ -10092,7 +11515,7 @@ impl SingleNodeEngine {
                     false,
                 )?;
                 self.begin_primary_write(batch, &target_shard, opts)?;
-                let (mut guard, outcome) = self.write_releasing_for_mapping(
+                let (guard, outcome) = self.write_releasing_for_mapping(
                     &target_shard,
                     false,
                     false,
@@ -10118,32 +11541,46 @@ impl SingleNodeEngine {
                     opts.routing.as_deref(),
                     defer_wal,
                 );
-                let refreshed = self.finish_write(&target_shard, &mut guard, opts.refresh)?;
-                let needs_compaction = refreshed && Self::background_merge_wanted(&guard);
-                drop(guard);
+                let needs_compaction = if opts.refresh.refreshes() {
+                    drop(guard);
+                    let (_, needs) = self.finish_write(&target_shard, opts.refresh)?;
+                    needs
+                } else {
+                    drop(guard);
+                    false
+                };
                 if needs_compaction {
                     self.maybe_spawn_background_compaction(&target_shard);
                 }
                 Ok(WriteOutcome {
-                    forced_refresh: refreshed,
+                    forced_refresh: opts.refresh == RefreshPolicy::Immediate,
                     ..outcome
                 })
             }
         }
     }
 
+    /// Refreshes `shard` under `refresh_lock` when requested by `refresh`. Callers must NOT hold
+    /// `shard.state` so `refresh_lock -> shard.state` ordering is preserved.
     fn finish_write(
         &self,
         shard: &IndexShard,
-        state: &mut ShardState,
         refresh: RefreshPolicy,
-    ) -> QuorixResult<bool> {
+    ) -> QuorixResult<(bool, bool)> {
         if refresh.refreshes() {
-            Self::refresh_locked(shard, state, self.persistence.as_deref())?;
+            let refresh_guard = shard.lock_refresh();
+            let mut state = Self::lock(shard);
+            Self::refresh_locked(
+                shard,
+                &refresh_guard,
+                &mut state,
+                self.persistence.as_deref(),
+            )?;
+            let needs_compaction = Self::background_merge_wanted(&state);
             // `wait_for` makes the write visible but does not force a refresh.
-            return Ok(refresh == RefreshPolicy::Immediate);
+            return Ok((refresh == RefreshPolicy::Immediate, needs_compaction));
         }
-        Ok(false)
+        Ok((false, false))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10405,17 +11842,10 @@ impl SingleNodeEngine {
             return Ok(WriteStep::Mapping(group));
         }
 
-        // 2. Stale unflushed versions must be segment-resident so overwrites can tombstone them.
-        let vmap = shard.pool.live_version_map();
-        if let Some(id) = id
-            && let Some(entry) = vmap.get(id)
-            && !entry.deleted
-            && entry.segment_ulid.is_none()
-        {
-            Self::refresh_locked(shard, state, self.persistence.as_deref())?;
-        }
-
-        // 3. Index through the DWPT pool. For single-document writes the durable WAL append
+        // 2. Index through the DWPT pool. Unflushed overwrites are recorded in
+        //    `LiveVersionMap::superseded` and tombstoned when their buffer flushes, so writing
+        //    does not force a refresh (which would also publish uncommitted docs when
+        //    `index.refresh_interval` is `-1`). For single-document writes the durable WAL append
         //    happens inside the pool pre-commit hook strictly BEFORE the in-memory live version
         //    map/DWPT mutation, so a failed WAL write never leaves phantom un-persisted data.
         let doc_id = doc_id_for_write(id, auto_id, generated_id, &shard.pool)?;
@@ -10566,6 +11996,9 @@ impl SingleNodeEngine {
             }
         };
         if res.stale {
+            if res.auto_flushed_bytes > 0 {
+                Self::recompute_store_size_bytes(state);
+            }
             drop(nested_slices);
             drop(nested_field_vecs);
             drop(prepared_nested);
@@ -10583,23 +12016,40 @@ impl SingleNodeEngine {
                 shards: ShardAck::single(),
             }));
         }
-        state.store_size_bytes = state
-            .store_size_bytes
-            .saturating_add(res.auto_flushed_bytes);
         drop(nested_slices);
         drop(nested_field_vecs);
         drop(prepared_nested);
         drop(fields);
         drop(prepared);
 
-        state.pending.insert(
-            res.id.clone(),
-            PendingDoc {
-                seq_no: res.seq_no.as_i64(),
-                source: stored_buf.unwrap_or_else(|| Bytes::copy_from_slice(canonical)),
-                routing: routing.map(str::to_owned),
-            },
-        );
+        if res.auto_flushed_bytes > 0 {
+            Self::recompute_store_size_bytes(state);
+            let vmap = shard.pool.live_version_map();
+            prune_pending_and_shrink(state, &vmap);
+            if vmap.get(&res.id).is_some_and(|entry| {
+                !entry.deleted
+                    && entry.segment_ulid.is_none()
+                    && entry.seq_no.as_i64() == res.seq_no.as_i64()
+            }) {
+                state.pending.insert(
+                    res.id.clone(),
+                    PendingDoc {
+                        seq_no: res.seq_no.as_i64(),
+                        source: stored_buf.unwrap_or_else(|| Bytes::copy_from_slice(canonical)),
+                        routing: routing.map(str::to_owned),
+                    },
+                );
+            }
+        } else {
+            state.pending.insert(
+                res.id.clone(),
+                PendingDoc {
+                    seq_no: res.seq_no.as_i64(),
+                    source: stored_buf.unwrap_or_else(|| Bytes::copy_from_slice(canonical)),
+                    routing: routing.map(str::to_owned),
+                },
+            );
+        }
         shard.has_unrefreshed_writes.store(true, Ordering::Release);
         shard.index_total.fetch_add(1, Ordering::Relaxed);
         shard
@@ -10769,9 +12219,8 @@ impl SingleNodeEngine {
             batch.touched.insert((shard.name.clone(), shard.key.shard));
             self.record_delete_op(batch, &shard, &outcome, defer_wal);
         }
-        let refreshed = self.finish_write(&shard, &mut state, opts.refresh)?;
-        let needs_compaction = refreshed && Self::background_merge_wanted(&state);
         drop(state);
+        let (refreshed, needs_compaction) = self.finish_write(&shard, opts.refresh)?;
         if needs_compaction {
             self.maybe_spawn_background_compaction(&shard);
         }
@@ -10802,12 +12251,6 @@ impl SingleNodeEngine {
         let started = std::time::Instant::now();
         let primary_term = PrimaryTerm::new(shard.repl.term());
         let vmap = shard.pool.live_version_map();
-        if let Some(entry) = vmap.get(id)
-            && !entry.deleted
-            && entry.segment_ulid.is_none()
-        {
-            Self::refresh_locked(shard, state, self.persistence.as_deref())?;
-        }
         let pool = Arc::clone(&shard.pool);
         let res = match &self.persistence {
             Some(p) if persist_wal => pool.delete_document_with_pre_wal(
@@ -11332,14 +12775,14 @@ impl SingleNodeEngine {
                 false,
             );
         }
-        let refreshed = if outcome.result == WriteResult::Noop {
-            false
-        } else {
-            self.finish_write(&shard, state, opts.refresh)?
-        };
         let mapping_changed = self.unit_count_for(&state.metadata) > 1
             && !Arc::ptr_eq(&initial_meta, &state.metadata);
         drop(guard);
+        let refreshed = if outcome.result == WriteResult::Noop {
+            false
+        } else {
+            self.finish_write(&shard, opts.refresh)?.0
+        };
         if mapping_changed {
             self.apply_cluster_state()?;
         }
@@ -11609,11 +13052,10 @@ impl SingleNodeEngine {
                                 if sequenced {
                                     self.record_delete_op(batch, shard, &out, false);
                                 }
-                                let refreshed =
-                                    self.finish_write(shard, &mut guard, opts.refresh)?;
                                 let mapping_changed = self.unit_count_for(&guard.metadata) > 1
                                     && !Arc::ptr_eq(&initial_meta, &guard.metadata);
                                 drop(guard);
+                                let (refreshed, _) = self.finish_write(shard, opts.refresh)?;
                                 if mapping_changed {
                                     self.apply_cluster_state()?;
                                 }
@@ -11845,10 +13287,10 @@ impl SingleNodeEngine {
                     false,
                 );
             }
-            let refreshed = self.finish_write(shard, &mut guard, opts.refresh)?;
             let mapping_changed = self.unit_count_for(&guard.metadata) > 1
                 && !Arc::ptr_eq(&initial_meta, &guard.metadata);
             drop(guard);
+            let (refreshed, _) = self.finish_write(shard, opts.refresh)?;
             if mapping_changed {
                 self.apply_cluster_state()?;
             }
@@ -11972,6 +13414,9 @@ impl SingleNodeEngine {
         let sec = self.index_security(sec, &shard.name);
         let limited = sec.access.is_some() && !sec.hides_nothing();
         let (doc, needs_compaction) = {
+            // Acquire `refresh_lock` before `shard.state` so `GET ?refresh=true` never starts a
+            // second cut while another refresh is between `cut()` and `finish_refresh_at_cut()`.
+            let refresh_guard = refresh.then(|| shard.lock_refresh());
             let mut guard = Self::lock(&shard);
             crate::indices_ops::check_read_allowed(&guard.metadata)?;
             if self.placement().none_active(guard.metadata.uuid) {
@@ -11982,8 +13427,13 @@ impl SingleNodeEngine {
                     ),
                 });
             }
-            let needs = if refresh {
-                Self::refresh_locked(&shard, &mut guard, self.persistence.as_deref())?;
+            let needs = if let Some(refresh_guard) = refresh_guard.as_ref() {
+                Self::refresh_locked(
+                    &shard,
+                    refresh_guard,
+                    &mut guard,
+                    self.persistence.as_deref(),
+                )?;
                 Self::background_merge_wanted(&guard)
             } else {
                 false
@@ -12014,25 +13464,41 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
     ) -> QuorixResult<Option<DocSnapshot>> {
         let vmap = shard.pool.live_version_map();
-        if let Some(entry) = vmap.get(id) {
+        if let Some(mut entry) = vmap.get(id) {
             if entry.deleted {
                 return Ok(None);
             }
-            let snapshot = |source: Bytes, routing: Option<String>| DocSnapshot {
-                index: shard.name.clone(),
-                id: id.to_owned(),
-                version: entry.version,
-                seq_no: entry.seq_no.as_i64(),
-                primary_term: entry.primary_term.as_u64(),
-                source,
-                routing,
-            };
+            let make_snapshot =
+                |entry: &quorix_index::LiveVersionEntry, source: Bytes, routing: Option<String>| {
+                    DocSnapshot {
+                        index: shard.name.clone(),
+                        id: id.to_owned(),
+                        version: entry.version,
+                        seq_no: entry.seq_no.as_i64(),
+                        primary_term: entry.primary_term.as_u64(),
+                        source,
+                        routing,
+                    }
+                };
             if let Some(pending) = state.pending.get(id)
                 && pending.seq_no == entry.seq_no.as_i64()
             {
-                return Ok(
-                    realtime.then(|| snapshot(pending.source.clone(), pending.routing.clone()))
-                );
+                return Ok(realtime.then(|| {
+                    make_snapshot(&entry, pending.source.clone(), pending.routing.clone())
+                }));
+            }
+            if entry.segment_ulid.is_none() {
+                if !realtime {
+                    return Ok(None);
+                }
+                if let Some(raw) = shard.pool.read_unflushed_source(id, entry.seq_no) {
+                    return Ok(Some(make_snapshot(&entry, Bytes::from(raw), None)));
+                }
+                // A flush may have attached the document while waiting; re-check once.
+                entry = match vmap.get(id) {
+                    Some(updated) if !updated.deleted => updated,
+                    _ => return Ok(None),
+                };
             }
             let (Some(ulid), Some(doc_id)) = (entry.segment_ulid, entry.doc_id) else {
                 return Ok(None);
@@ -12048,7 +13514,12 @@ impl SingleNodeEngine {
                 let Some(flushed) = state.sink.reader(ulid) else {
                     return Ok(None);
                 };
-                Arc::new(QsegSegmentReader::from_qseg(flushed, None, None)?)
+                Arc::new(QsegSegmentReader::from_qseg_with_breakers(
+                    flushed,
+                    None,
+                    None,
+                    shard.readers.breakers().as_ref(),
+                )?)
             };
             let ids = [doc_id];
             let fetched = block_on_ready(reader.fetch_stored_sources(&ids, sec))?;
@@ -12057,7 +13528,7 @@ impl SingleNodeEngine {
                 .into_iter()
                 .next()
                 .flatten()
-                .map(|source| snapshot(source, routing)));
+                .map(|source| make_snapshot(&entry, source, routing)));
         }
 
         // Fallback for segments recovered from disk before LiveVersionMap contains this _id.
@@ -12338,7 +13809,7 @@ impl SingleNodeEngine {
         let mut any_split = false;
         for name in &resolved.indices {
             let mut local = self.shard_units(name)?;
-            let meta = Self::lock(&local[0]).metadata.clone();
+            let meta = local[0].metadata_snapshot.load_full();
             let split = self.unit_count_for(&meta) > 1
                 || local.len() > 1
                 || local.iter().any(|s| s.key.shard != 0);
@@ -12563,6 +14034,7 @@ impl SingleNodeEngine {
                 per_target_queries,
                 analyzers,
                 sec,
+                &self.breaker_registry(),
             );
         }
         // The relatives of a document sit in any segment of its index, and a new segment changes
@@ -12603,7 +14075,12 @@ impl SingleNodeEngine {
             for (seg_idx, seg) in segments.iter().enumerate() {
                 let owner = owners.get(seg_idx).copied().unwrap_or(0);
                 if let Some(Some(q_key)) = query_keys.get(owner) {
-                    let key = (seg.segment_ulid(), seg_del_gens[seg_idx], q_key.clone());
+                    let key = (
+                        seg.cache_id(),
+                        seg.segment_ulid(),
+                        seg_del_gens[seg_idx],
+                        q_key.clone(),
+                    );
                     if let Some(hit) = cache.get(&key) {
                         per_seg_docs[seg_idx] = Some(hit);
                         continue;
@@ -12615,15 +14092,25 @@ impl SingleNodeEngine {
             uncached.extend(0..segments.len());
         }
 
+        let bitset_bytes: u64 = uncached
+            .iter()
+            .map(|&seg_idx| {
+                u64::from(segments[seg_idx].effective_live_docs(sec).max_doc()).div_ceil(8)
+            })
+            .sum();
+        let _bitset_res = self
+            .breaker_registry()
+            .reserve(quorix_common::BreakerKind::Request, bitset_bytes)?;
         let opts = quorix_query::QueryExecOptions::default();
         let eval_segment = |seg_idx: usize| -> QuorixResult<SegmentFilterEval> {
             let seg = &segments[seg_idx];
             let owner = owners.get(seg_idx).copied().unwrap_or(0);
             let q = &per_target_queries[owner];
-            // Only the match set is needed: no per-hit state, no scores.
-            let (bits, exec_stats) =
-                quorix_query::execute_query_to_bitset(q, seg.as_ref(), sec, analyzers, opts)?;
-            Ok((bits, usize::try_from(exec_stats.docs_matched).ok()))
+            // Only the match set is needed: no per-hit state, no scores, and no bitset when
+            // the whole segment matches or is disjoint.
+            let (matched, exec_stats) =
+                quorix_query::execute_query_filter_match(q, seg.as_ref(), sec, analyzers, opts)?;
+            Ok((matched, usize::try_from(exec_stats.docs_matched).ok()))
         };
         let computed: Vec<(usize, QuorixResult<SegmentFilterEval>)> = if uncached.len() > 1 {
             let results =
@@ -12638,18 +14125,29 @@ impl SingleNodeEngine {
 
         let mut new_cache_entries: Vec<(FilterCacheKey, CachedFilter)> = Vec::new();
         for (seg_idx, res) in computed {
-            let (docs, match_count) = res?;
-            let mut matches = None;
-            if can_cache {
-                let owner = owners.get(seg_idx).copied().unwrap_or(0);
-                if let Some(Some(q_key)) = query_keys.get(owner) {
+            let (matched, match_count) = res?;
+            let (cached, seg_matches) = match matched {
+                quorix_query::SegmentFilterMatch::Empty => {
+                    (CachedFilter::Empty, quorix_agg::SegmentMatches::none())
+                }
+                quorix_query::SegmentFilterMatch::All => {
+                    (CachedFilter::All, quorix_agg::SegmentMatches::all())
+                }
+                quorix_query::SegmentFilterMatch::Bitset(docs) => {
                     let cached = match match_count {
                         Some(count) => CachedFilter::from_bitset_counted(&docs, count),
                         None => CachedFilter::from_bitset(&docs),
                     };
-                    matches = Some(cached.to_matches());
+                    let seg_matches = cached.to_matches();
+                    (cached, seg_matches)
+                }
+            };
+            if can_cache {
+                let owner = owners.get(seg_idx).copied().unwrap_or(0);
+                if let Some(Some(q_key)) = query_keys.get(owner) {
                     new_cache_entries.push((
                         (
+                            segments[seg_idx].cache_id(),
                             segments[seg_idx].segment_ulid(),
                             seg_del_gens[seg_idx],
                             q_key.clone(),
@@ -12658,13 +14156,29 @@ impl SingleNodeEngine {
                     ));
                 }
             }
-            per_seg_docs[seg_idx] =
-                Some(matches.unwrap_or_else(|| quorix_agg::SegmentMatches::bitset(docs)));
+            per_seg_docs[seg_idx] = Some(seg_matches);
         }
         if !new_cache_entries.is_empty() {
+            let token = Arc::as_ptr(&self.filter_cache) as usize;
             let mut cache = self.filter_cache.write().unwrap_or_else(|p| p.into_inner());
             for (k, v) in new_cache_entries {
+                let cache_id = k.0;
                 cache.insert(k, v);
+                if cache_id != 0
+                    && let Some(seg) = segments.iter().find(|s| s.cache_id() == cache_id)
+                {
+                    let weak = Arc::downgrade(&self.filter_cache);
+                    seg.register_drop_hook(
+                        token,
+                        Box::new(move || {
+                            if let Some(c) = weak.upgrade()
+                                && let Ok(mut g) = c.write()
+                            {
+                                g.evict_segment(cache_id);
+                            }
+                        }),
+                    );
+                }
             }
         }
 
@@ -13090,16 +14604,22 @@ impl SingleNodeEngine {
                         .shards
                         .get(target)
                         .map(|s| s.mapping_snapshot.load());
-                    req.query = self.rewrite_neural_for_search_with_mapping(
+                    let target_analyzers = scope
+                        .indices
+                        .get(target)
+                        .map(|n| self.analyzers_for_index(n));
+                    req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                         &req.query,
                         target_mapping.as_deref().map(|v| &**v),
+                        target_analyzers.as_deref(),
                         target == 0,
                     )?;
                     req.counted_segments = quorix_search::CountedSegments(scope.counted.clone());
                     for clause in &mut req.rescore {
-                        clause.query = self.rewrite_neural_for_search_with_mapping(
+                        clause.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                             &clause.query,
                             target_mapping.as_deref().map(|v| &**v),
+                            target_analyzers.as_deref(),
                             false,
                         )?;
                     }
@@ -13180,9 +14700,10 @@ impl SingleNodeEngine {
             .shards
             .first()
             .map(|s| s.mapping_snapshot.load());
-        req.query = self.rewrite_neural_for_search_with_mapping(
+        req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
             &req.query,
             target_mapping.as_deref().map(|v| &**v),
+            Some(&analyzers),
             true,
         )?;
         let seg_refs: Vec<&dyn SegmentReader> =
@@ -13340,9 +14861,14 @@ impl SingleNodeEngine {
                 .shards
                 .get(position)
                 .map(|s| s.mapping_snapshot.load());
-            req.query = self.rewrite_neural_for_search_with_mapping(
+            req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                 &req.query,
                 target_mapping.as_deref().map(|v| &**v),
+                scope
+                    .indices
+                    .get(position)
+                    .map(|n| self.analyzers_for_index(n))
+                    .as_deref(),
                 false,
             )?;
             let range = scope.segment_range(position);
@@ -13457,9 +14983,14 @@ impl SingleNodeEngine {
                             .shards
                             .get(target)
                             .map(|s| s.mapping_snapshot.load());
-                        req.query = self.rewrite_neural_for_search_with_mapping(
+                        req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                             &req.query,
                             target_mapping.as_deref().map(|v| &**v),
+                            scope
+                                .indices
+                                .get(target)
+                                .map(|n| self.analyzers_for_index(n))
+                                .as_deref(),
                             target == 0,
                         )?;
                         if cache_templates {
@@ -13834,7 +15365,7 @@ impl SingleNodeEngine {
                 )?;
                 for (matches, segment) in per_seg_docs.iter().zip(segments.iter()) {
                     total_matched = total_matched
-                        .saturating_add(matches.count(segment.effective_live_docs(sec).max_doc()));
+                        .saturating_add(matches.count_live(&segment.effective_live_docs(sec)));
                 }
                 let match_source = quorix_agg::MatchSource::new(per_seg_docs);
 
@@ -13971,7 +15502,12 @@ impl SingleNodeEngine {
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
                     }
-                    q = self.rewrite_neural_for_search_with_mapping(&q, Some(&mapping), false)?;
+                    q = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                        &q,
+                        Some(&mapping),
+                        Some(&self.analyzers_for_index(&shard.name)),
+                        false,
+                    )?;
                 } else {
                     q = self.rewrite_neural_for_search(&q, false)?;
                 }
@@ -14014,8 +15550,12 @@ impl SingleNodeEngine {
                             .iter()
                             .zip(segments.iter())
                             .map(|(m, segment)| {
-                                m.doc_ids(segment.effective_live_docs(sec).max_doc())
-                                    .into_owned()
+                                let live = segment.effective_live_docs(sec);
+                                if m.is_all() {
+                                    (0..live.max_doc()).filter(|&d| live.is_live(d)).collect()
+                                } else {
+                                    m.doc_ids(live.max_doc()).into_owned()
+                                }
                             })
                             .collect(),
                     );
@@ -14211,7 +15751,12 @@ impl SingleNodeEngine {
                 q = self.resolve_terms_lookups(&q, sec)?;
                 q = rewrite_query_for_index(&q, &mapping)?;
                 self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
-                q = self.rewrite_neural_for_search_with_mapping(&q, Some(&mapping), false)?;
+                q = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &q,
+                    Some(&mapping),
+                    Some(&self.analyzers_for_index(&shard.name)),
+                    false,
+                )?;
             } else {
                 q = self.rewrite_neural_for_search(&q, false)?;
             }
@@ -14288,7 +15833,12 @@ impl SingleNodeEngine {
                 q = self.resolve_terms_lookups(&q, sec)?;
                 q = rewrite_query_for_index(&q, &mapping)?;
                 self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
-                q = self.rewrite_neural_for_search_with_mapping(&q, Some(&mapping), false)?;
+                q = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &q,
+                    Some(&mapping),
+                    Some(&self.analyzers_for_index(&shard.name)),
+                    false,
+                )?;
             } else {
                 q = self.rewrite_neural_for_search(&q, false)?;
             }
@@ -14417,8 +15967,16 @@ impl SingleNodeEngine {
                 let query = self.resolve_terms_lookups(query, sec)?;
                 let mut query = rewrite_query_for_index(&query, &mapping)?;
                 self.rewrite_index_field(scope, target, &mut query, sec)?;
-                let query =
-                    self.rewrite_neural_for_search_with_mapping(&query, Some(&mapping), false)?;
+                let query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &query,
+                    Some(&mapping),
+                    scope
+                        .indices
+                        .get(target)
+                        .map(|n| self.analyzers_for_index(n))
+                        .as_deref(),
+                    false,
+                )?;
                 let scores = self.coordinator.score_docs(
                     &scope.snapshot.segments[range.clone()],
                     &query,
@@ -15764,9 +17322,10 @@ impl SingleNodeEngine {
                 if scope.segment_range(position).is_empty() {
                     check_values_against_mapping(&req.query, &mapping, sec)?;
                 }
-                req.query = self.rewrite_neural_for_search_with_mapping(
+                req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                     &req.query,
                     Some(&mapping),
+                    Some(&self.analyzers_for_index(&shard.name)),
                     position == 0,
                 )?;
                 self.coordinator.count(
@@ -16529,8 +18088,13 @@ fn validate_create_settings_keys(body: &[u8]) -> QuorixResult<()> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(());
     }
-    let root: serde_json::Value =
-        serde_json::from_slice(body).map_err(|err| QuorixError::Parsing {
+    quorix_index::mapping::schema::check_json_depth(
+        None,
+        body,
+        quorix_index::mapping::schema::MAX_MAPPING_JSON_DEPTH,
+    )?;
+    let root: serde_json::Value = quorix_index::mapping::schema::deserialize_mapping_json(body)
+        .map_err(|err| QuorixError::Parsing {
             reason: format!("failed to parse create-index settings: {err}"),
             line: None,
             col: None,
@@ -16784,7 +18348,13 @@ fn parse_create_settings_mode(
             // OpenSearch's setting error instead of a serde variant mismatch.
             validate_create_settings_keys(body)?;
         }
-        if let Ok(root) = serde_json::from_slice::<serde_json::Value>(body)
+        quorix_index::mapping::schema::check_json_depth(
+            None,
+            body,
+            quorix_index::mapping::schema::MAX_MAPPING_JSON_DEPTH,
+        )?;
+        if let Ok(root) =
+            quorix_index::mapping::schema::deserialize_mapping_json::<serde_json::Value>(body)
             && let Some(settings) = root.get("settings").and_then(serde_json::Value::as_object)
         {
             if strict {
@@ -16796,24 +18366,25 @@ fn parse_create_settings_mode(
                 flat_analysis = Some(flat);
             }
         }
-        let parsed: Body = serde_json::from_slice(body).map_err(|err| {
-            let msg = err.to_string();
-            if msg.contains("invalid value")
-                || msg.contains("invalid type")
-                || msg.contains("data did not match any variant")
-            {
-                QuorixError::IllegalArgument {
-                    reason: format!("failed to parse create-index settings: {msg}"),
+        let parsed: Body =
+            quorix_index::mapping::schema::deserialize_mapping_json(body).map_err(|err| {
+                let msg = err.to_string();
+                if msg.contains("invalid value")
+                    || msg.contains("invalid type")
+                    || msg.contains("data did not match any variant")
+                {
+                    QuorixError::IllegalArgument {
+                        reason: format!("failed to parse create-index settings: {msg}"),
+                    }
+                } else {
+                    QuorixError::Parsing {
+                        reason: format!("failed to parse create-index settings: {msg}"),
+                        line: None,
+                        col: None,
+                        caused_by: None,
+                    }
                 }
-            } else {
-                QuorixError::Parsing {
-                    reason: format!("failed to parse create-index settings: {msg}"),
-                    line: None,
-                    col: None,
-                    caused_by: None,
-                }
-            }
-        })?;
+            })?;
         if let Some(block) = parsed.settings {
             let mut blocks = vec![&block];
             if let Some(inner) = block.index.as_deref() {
@@ -18956,14 +20527,53 @@ mod tests {
         }
         assert!(matches!(
             CachedFilter::from_bitset(&Arc::new(dense)),
-            CachedFilter::Dense(_)
+            CachedFilter::Dense { .. }
         ));
+    }
+
+    #[test]
+    fn request_cache_enforces_byte_budget_and_tracks_overwrites() {
+        let key = |n: u8| RequestCacheKey {
+            shard_generations: Vec::new(),
+            security_epoch: 0,
+            principal_id: String::new(),
+            tenant: quorix_common::Tenant::Global,
+            body: vec![n],
+            query_params: String::new(),
+        };
+        let mut cache = RequestCache::with_budget(&MemoryBudget::from_total_bytes(
+            64 * 1024 * 1024,
+            MemoryProfile::Balanced,
+        ));
+        cache.max_bytes = 200;
+        cache.max_entry_bytes = 120;
+        cache.insert(key(1), Bytes::from(vec![b'a'; 80]));
+        cache.insert(key(2), Bytes::from(vec![b'b'; 80]));
+        assert_eq!(cache.bytes, 162);
+        cache.insert(key(3), Bytes::from(vec![b'c'; 80]));
+        assert!(cache.get(&key(1)).is_none());
+        assert!(cache.get(&key(2)).is_some() && cache.get(&key(3)).is_some());
+        assert_eq!(cache.bytes, 162);
+        // Overwriting adjusts tracked bytes accurately.
+        cache.insert(key(3), Bytes::from(vec![b'd'; 40]));
+        assert_eq!(cache.bytes, 122);
+        // Oversized entry is rejected without disturbing existing entries.
+        cache.insert(key(4), Bytes::from(vec![b'x'; 150]));
+        assert!(cache.get(&key(4)).is_none());
+        assert_eq!(cache.bytes, 122);
     }
 
     #[test]
     fn filter_cache_evicts_oldest_and_rejects_oversized_entries() {
         use quorix_common::SegmentUlid;
-        let key = |n: u8| (SegmentUlid::from_bytes([n; 16]), 0_u64, String::new());
+        let key = |n: u8| {
+            (
+                0_u64,
+                SegmentUlid::from_bytes([n; 16]),
+                0_u64,
+                String::new(),
+            )
+        };
         let sparse = |n: usize| CachedFilter::Sparse {
             // Sparse ids are strictly ascending by contract.
             ids: (0..n as u32).collect::<Vec<u32>>().into(),
@@ -19383,6 +20993,7 @@ mod tests {
             .enumerate()
             .map(|(i, body)| BulkIndexInput {
                 source: Bytes::copy_from_slice(body),
+                source_str: None,
                 id: Some(Cow::Owned(format!("d-{i}"))),
                 auto_id: None,
                 generated_id: false,
@@ -19467,6 +21078,7 @@ mod tests {
                             .enumerate()
                             .map(|(i, body)| BulkIndexInput {
                                 source: Bytes::copy_from_slice(body),
+                                source_str: None,
                                 id: Some(Cow::Owned(format!("d-{i}"))),
                                 auto_id: None,
                                 generated_id: false,
@@ -19524,9 +21136,15 @@ mod tests {
             .fail_flushed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         {
+            let refresh_guard = shard.lock_refresh();
             let mut state = SingleNodeEngine::lock(&shard);
-            SingleNodeEngine::refresh_locked(&shard, &mut state, engine.persistence.as_deref())
-                .expect_err("the commit fails");
+            SingleNodeEngine::refresh_locked(
+                &shard,
+                &refresh_guard,
+                &mut state,
+                engine.persistence.as_deref(),
+            )
+            .expect_err("the commit fails");
         }
         assert!(shard.has_unrefreshed_writes.load(Ordering::Acquire));
         assert!(shard.idle_refresh_pending.load(Ordering::Acquire));
@@ -19535,9 +21153,15 @@ mod tests {
             .fail_flushed
             .store(false, std::sync::atomic::Ordering::Relaxed);
         {
+            let refresh_guard = shard.lock_refresh();
             let mut state = SingleNodeEngine::lock(&shard);
-            SingleNodeEngine::refresh_locked(&shard, &mut state, engine.persistence.as_deref())
-                .expect("refresh");
+            SingleNodeEngine::refresh_locked(
+                &shard,
+                &refresh_guard,
+                &mut state,
+                engine.persistence.as_deref(),
+            )
+            .expect("refresh");
         }
         assert!(!shard.has_unrefreshed_writes.load(Ordering::Acquire));
         assert!(!shard.idle_refresh_pending.load(Ordering::Acquire));
@@ -20226,13 +21850,20 @@ mod tests {
             "a delete-only refresh right after a commit writes none"
         );
         let shard = engine.shard("t").expect("shard");
+        let refresh_guard = shard.lock_refresh();
         let mut state = SingleNodeEngine::lock(&shard);
         state.last_live_docs_commit = Instant::now()
             .checked_sub(LIVE_DOCS_COMMIT_INTERVAL + Duration::from_secs(1))
             .expect("instant in the past");
-        SingleNodeEngine::refresh_locked(&shard, &mut state, engine.persistence.as_deref())
-            .expect("refresh");
+        SingleNodeEngine::refresh_locked(
+            &shard,
+            &refresh_guard,
+            &mut state,
+            engine.persistence.as_deref(),
+        )
+        .expect("refresh");
         drop(state);
+        drop(refresh_guard);
         assert_eq!(
             recorder
                 .persisted
@@ -20286,11 +21917,18 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .len();
+        let refresh_guard = shard.lock_refresh();
         let mut state = SingleNodeEngine::lock(&shard);
-        SingleNodeEngine::refresh_locked(&shard, &mut state, engine.persistence.as_deref())
-            .expect("refresh");
+        SingleNodeEngine::refresh_locked(
+            &shard,
+            &refresh_guard,
+            &mut state,
+            engine.persistence.as_deref(),
+        )
+        .expect("refresh");
         assert!(!state.commit_pending);
         drop(state);
+        drop(refresh_guard);
         assert_eq!(
             recorder
                 .replaced
@@ -20389,6 +22027,7 @@ mod tests {
             })
             .expect("index b into pool");
         {
+            let refresh_guard = shard.lock_refresh();
             let mut state = SingleNodeEngine::lock(&shard);
             // Simulate writer "b" finishing its state.pending update before finish_refresh_at_cut,
             // while writer "a" v2 has not updated state.pending yet (still holds v1 source).
@@ -20400,13 +22039,17 @@ mod tests {
                     routing: None,
                 },
             );
+            let mut prebuilt = HashMap::new();
             SingleNodeEngine::finish_refresh_at_cut(
                 &shard,
+                &refresh_guard,
                 &mut state,
                 engine.persistence.as_deref(),
                 false,
                 infos,
                 cut_generation,
+                false,
+                &mut prebuilt,
                 false,
             )
             .expect("finish refresh");
@@ -20426,9 +22069,12 @@ mod tests {
                 true,
                 &SecurityContext::unrestricted(),
             )
-            .expect("read a");
-            assert!(
-                read_a.is_none(),
+            .expect("read a")
+            .expect("doc a v2 visible from DWPT");
+            assert_eq!(read_a.seq_no, v2_res.seq_no.as_i64());
+            assert_eq!(
+                read_a.source.as_ref(),
+                br#"{"v":2}"#,
                 "realtime GET must never pair v2 metadata with stale v1 source"
             );
             let read_b = SingleNodeEngine::read_locked(
@@ -20863,6 +22509,7 @@ mod tests {
             .enumerate()
             .map(|(i, body)| BulkIndexInput {
                 source: Bytes::copy_from_slice(body),
+                source_str: None,
                 id: Some(Cow::Owned(format!("d-{i}"))),
                 auto_id: None,
                 generated_id: false,
@@ -21580,5 +23227,1504 @@ mod tests {
             clone_created > src_created,
             "clone creation_date {clone_created} must exceed source {src_created}"
         );
+    }
+
+    #[derive(Default)]
+    struct FaultyStoreState {
+        segments: BTreeMap<SegmentUlid, Arc<[u8]>>,
+        del_files: BTreeMap<SegmentUlid, LiveDocs>,
+        committed_segments: Vec<SegmentUlid>,
+        covered: Vec<u64>,
+        replaced: Vec<u64>,
+        fail_write_shards: HashSet<u32>,
+        fail_write_all: bool,
+        fail_persist_live_docs: bool,
+        fail_on_flushed: bool,
+        fail_on_replaced: bool,
+        fail_open_mmap: bool,
+        maintenance_err_on_flushed: bool,
+        on_write: Option<Arc<dyn Fn(SegmentUlid) + Send + Sync>>,
+    }
+
+    struct FaultyFileStore {
+        key: ShardKey,
+        state: Arc<Mutex<FaultyStoreState>>,
+    }
+
+    impl SegmentFileStore for FaultyFileStore {
+        fn write_segment(
+            &self,
+            writer: QsegWriter,
+        ) -> QuorixResult<(QsegWriteSummary, Arc<QsegReader>)> {
+            let ulid = writer.segment_ulid();
+            let hook = {
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if st.fail_write_all || st.fail_write_shards.contains(&self.key.shard) {
+                    return Err(QuorixError::Io {
+                        reason: "injected write_segment failure".to_owned(),
+                        caused_by: None,
+                    });
+                }
+                st.on_write.clone()
+            };
+            if let Some(f) = hook {
+                f(ulid);
+            }
+            let (bytes, summary) = writer.into_bytes()?;
+            let shared: Arc<[u8]> = Arc::from(bytes);
+            let reader = Arc::new(QsegReader::open_bytes(Arc::clone(&shared))?);
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .segments
+                .insert(summary.segment_ulid, shared);
+            Ok((summary, reader))
+        }
+
+        fn discard_segment(&self, ulid: SegmentUlid) {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .segments
+                .remove(&ulid);
+        }
+    }
+
+    struct FaultyPersistence {
+        use_file_store: bool,
+        state: Arc<Mutex<FaultyStoreState>>,
+    }
+
+    impl FaultyPersistence {
+        fn new(use_file_store: bool) -> Arc<Self> {
+            Arc::new(Self {
+                use_file_store,
+                state: Arc::new(Mutex::new(FaultyStoreState::default())),
+            })
+        }
+
+        fn state(&self) -> MutexGuard<'_, FaultyStoreState> {
+            self.state.lock().unwrap_or_else(|p| p.into_inner())
+        }
+    }
+
+    impl NodePersistence for FaultyPersistence {
+        fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn segment_file_store(
+            &self,
+            _index: &str,
+            key: ShardKey,
+        ) -> QuorixResult<Option<Arc<dyn SegmentFileStore>>> {
+            if self.use_file_store {
+                Ok(Some(Arc::new(FaultyFileStore {
+                    key,
+                    state: Arc::clone(&self.state),
+                })))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn on_segment_flushed(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            ulid: SegmentUlid,
+            _doc_count: u32,
+            qseg_bytes: &[u8],
+            _file_xxh3_128: u128,
+            active_segments: &[(SegmentUlid, u32, u64, u128)],
+            max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<()> {
+            let mut st = self.state();
+            if st.fail_on_flushed {
+                return Err(QuorixError::Io {
+                    reason: "injected on_segment_flushed failure".to_owned(),
+                    caused_by: None,
+                });
+            }
+            st.segments.insert(ulid, Arc::from(qseg_bytes));
+            st.committed_segments = active_segments.iter().map(|s| s.0).collect();
+            st.covered.push(max_seq_no);
+            Ok(())
+        }
+
+        fn on_segments_flushed_with_outcome(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            segs: &[(SegmentUlid, u32, &[u8], u128)],
+            active_segments: &[(SegmentUlid, u32, u64, u128)],
+            max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<CommitOutcome> {
+            let mut st = self.state();
+            if st.fail_on_flushed {
+                return Err(QuorixError::Io {
+                    reason: "injected on_segments_flushed failure".to_owned(),
+                    caused_by: None,
+                });
+            }
+            for &(ulid, _, bytes, _) in segs {
+                st.segments.insert(ulid, Arc::from(bytes));
+            }
+            st.committed_segments = active_segments.iter().map(|s| s.0).collect();
+            st.covered.push(max_seq_no);
+            if st.maintenance_err_on_flushed {
+                st.maintenance_err_on_flushed = false;
+                return Ok(CommitOutcome::DurableWithMaintenanceError(
+                    QuorixError::Io {
+                        reason: "injected post-commit cleanup failure".to_owned(),
+                        caused_by: None,
+                    },
+                ));
+            }
+            Ok(CommitOutcome::Committed)
+        }
+
+        fn on_segments_replaced(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            active_segments: &[(SegmentUlid, u32, u64, u128)],
+            max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<()> {
+            let mut st = self.state();
+            if st.fail_on_replaced {
+                return Err(QuorixError::Io {
+                    reason: "injected on_segments_replaced failure".to_owned(),
+                    caused_by: None,
+                });
+            }
+            st.committed_segments = active_segments.iter().map(|s| s.0).collect();
+            st.replaced.push(max_seq_no);
+            Ok(())
+        }
+
+        fn open_segment_mmap(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            ulid: SegmentUlid,
+        ) -> QuorixResult<Option<Arc<QsegReader>>> {
+            let st = self.state();
+            if st.fail_open_mmap {
+                return Err(QuorixError::Io {
+                    reason: "injected open_segment_mmap failure".to_owned(),
+                    caused_by: None,
+                });
+            }
+            let Some(bytes) = st.segments.get(&ulid).cloned() else {
+                return Ok(None);
+            };
+            Ok(Some(Arc::new(QsegReader::open_bytes(bytes)?)))
+        }
+
+        fn persists_live_docs(&self) -> bool {
+            true
+        }
+
+        fn persist_live_docs(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            live_docs: &[Arc<LiveDocs>],
+        ) -> QuorixResult<()> {
+            let mut st = self.state();
+            if st.fail_persist_live_docs {
+                return Err(QuorixError::Io {
+                    reason: "injected persist_live_docs failure".to_owned(),
+                    caused_by: None,
+                });
+            }
+            for live in live_docs {
+                st.del_files.insert(live.segment_ulid(), (**live).clone());
+            }
+            Ok(())
+        }
+    }
+
+    fn faulty_engine(persistence: &Arc<FaultyPersistence>) -> Arc<SingleNodeEngine> {
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            fresh_uuid(),
+            "faulty-test",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"));
+        SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            8 * 1024 * 1024,
+            Some(Arc::clone(persistence) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine")
+    }
+
+    #[test]
+    fn failed_flush_keeps_docs_visible_to_realtime_reads_and_recovers_on_next_refresh() {
+        let p = FaultyPersistence::new(true);
+        let engine = faulty_engine(&p);
+        engine
+            .create_index(
+                "a",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        let target = engine
+            .prepare_bulk_targets("a")
+            .expect("target")
+            .expect("index exists")
+            .into_iter()
+            .next()
+            .expect("unit 0");
+        let bodies1: Vec<Vec<u8>> = (0..100)
+            .map(|k| format!(r#"{{"n":{k}}}"#).into_bytes())
+            .collect();
+        let inputs1: Vec<BulkIndexInput<'_>> = bodies1
+            .iter()
+            .enumerate()
+            .map(|(k, body)| BulkIndexInput {
+                source: Bytes::copy_from_slice(body),
+                source_str: None,
+                id: Some(Cow::Owned(format!("o{k}"))),
+                auto_id: None,
+                generated_id: false,
+                create_only: false,
+                if_seq_no: None,
+                if_primary_term: None,
+                version: None,
+                version_type: None,
+                concurrency: ConcurrencyCheck::None,
+            })
+            .collect();
+        let outcomes1 = engine.bulk_index_documents(&target, &inputs1, None);
+        assert!(
+            outcomes1
+                .iter()
+                .all(|(o, _)| !matches!(o, BulkIndexOutcome::Failed(_))),
+            "initial bulk"
+        );
+        engine.flush_index("a").expect("initial flush");
+        engine.refresh_index("a").expect("initial refresh");
+        assert_eq!(count_hits(&engine, "a", r#"{"match_all":{}}"#), 100);
+
+        let bodies2: Vec<Vec<u8>> = (0..100)
+            .map(|k| format!(r#"{{"n":{k}}}"#).into_bytes())
+            .collect();
+        let inputs2: Vec<BulkIndexInput<'_>> = bodies2
+            .iter()
+            .enumerate()
+            .map(|(k, body)| BulkIndexInput {
+                source: Bytes::copy_from_slice(body),
+                source_str: None,
+                id: Some(Cow::Owned(format!("n{k}"))),
+                auto_id: None,
+                generated_id: false,
+                create_only: false,
+                if_seq_no: None,
+                if_primary_term: None,
+                version: None,
+                version_type: None,
+                concurrency: ConcurrencyCheck::None,
+            })
+            .collect();
+        let outcomes2 = engine.bulk_index_documents(&target, &inputs2, None);
+        assert!(
+            outcomes2
+                .iter()
+                .all(|(o, _)| !matches!(o, BulkIndexOutcome::Failed(_))),
+            "second bulk"
+        );
+        for k in 0..10 {
+            engine
+                .delete_doc("a", &format!("o{k}"), &WriteOptions::default())
+                .expect("delete old doc");
+        }
+
+        p.state().fail_write_all = true;
+        assert!(engine.refresh_index("a").is_err(), "first refresh fails");
+        assert!(engine.refresh_index("a").is_err(), "second refresh fails");
+
+        // Realtime reads and version checks must all see the kept buffer and deletes.
+        let n5 = engine
+            .get_doc("a", "n5", true, false)
+            .expect("get n5")
+            .expect("n5 visible");
+        assert_eq!(n5.source.as_ref(), br#"{"n":5}"#);
+        assert!(
+            engine
+                .get_doc("a", "o5", true, false)
+                .expect("get o5")
+                .is_none(),
+            "deleted o5 must stay gone"
+        );
+        let tv = engine
+            .term_vectors(
+                &crate::term_vectors::TermVectorsRequest {
+                    index: Some("a".to_owned()),
+                    id: Some("n5".to_owned()),
+                    realtime: true,
+                    ..crate::term_vectors::TermVectorsRequest::default()
+                },
+                &SecurityContext::unrestricted(),
+            )
+            .expect("termvectors");
+        assert!(tv.found);
+        assert!(matches!(
+            engine.index_doc(
+                "a",
+                Some("n5"),
+                br#"{"n":999}"#,
+                &WriteOptions {
+                    create_only: true,
+                    ..WriteOptions::default()
+                }
+            ),
+            Err(QuorixError::VersionConflict { .. })
+        ));
+        let n8 = engine
+            .get_doc("a", "n8", true, false)
+            .expect("get n8")
+            .expect("n8 visible");
+        assert!(matches!(
+            engine.index_doc(
+                "a",
+                Some("n8"),
+                br#"{"n":999}"#,
+                &WriteOptions {
+                    if_seq_no: Some(n8.seq_no - 1),
+                    if_primary_term: Some(n8.primary_term),
+                    ..WriteOptions::default()
+                }
+            ),
+            Err(QuorixError::VersionConflict { .. })
+        ));
+        engine
+            .update_doc(
+                "a",
+                "n6",
+                &UpdateRequest {
+                    doc: Some(Bytes::from_static(br#"{"n":600}"#)),
+                    ..UpdateRequest::default()
+                },
+                &WriteOptions::default(),
+            )
+            .expect("update n6");
+        engine
+            .delete_doc("a", "n7", &WriteOptions::default())
+            .expect("delete n7");
+        assert!(
+            engine
+                .get_doc("a", "n7", true, false)
+                .expect("get n7")
+                .is_none()
+        );
+
+        p.state().fail_write_all = false;
+        engine.refresh_index("a").expect("recovery refresh 1");
+        engine.refresh_index("a").expect("recovery refresh 2");
+        assert_eq!(count_hits(&engine, "a", r#"{"match_all":{}}"#), 189);
+        assert_eq!(
+            engine
+                .get_doc("a", "n6", false, false)
+                .expect("get n6")
+                .expect("n6 present")
+                .source
+                .as_ref(),
+            br#"{"n":600}"#
+        );
+        assert!(
+            engine
+                .get_doc("a", "o5", false, false)
+                .expect("o5")
+                .is_none()
+        );
+        assert!(
+            engine
+                .get_doc("a", "n7", false, false)
+                .expect("n7")
+                .is_none()
+        );
+        let last_replaced = *p.state().replaced.last().expect("commit coverage");
+        assert!(last_replaced >= 211, "coverage advanced: {last_replaced}");
+    }
+
+    #[test]
+    fn refresh_failure_at_each_post_flush_step_preserves_acknowledged_state() {
+        let p = FaultyPersistence::new(false);
+        let engine = faulty_engine(&p);
+        engine
+            .create_index(
+                "s",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        let imm = WriteOptions {
+            refresh: RefreshPolicy::Immediate,
+            ..WriteOptions::default()
+        };
+        engine
+            .index_doc("s", Some("a"), br#"{"v":1}"#, &imm)
+            .expect("index a");
+        engine
+            .index_doc("s", Some("b"), br#"{"v":1}"#, &imm)
+            .expect("index b");
+
+        let shard = engine.shard("s").expect("shard");
+        let seg0 = SingleNodeEngine::lock(&shard).segments[0].ulid;
+
+        // 1. Tombstone apply failure (invalid doc_id) must requeue valid tombstones.
+        engine
+            .delete_doc("s", "a", &WriteOptions::default())
+            .expect("delete a");
+        shard
+            .pool
+            .live_version_map()
+            .requeue_tombstones([quorix_index::TombstoneRef {
+                segment_ulid: seg0,
+                doc_id: u32::MAX,
+                seq_no: SeqNo::from_raw(999).expect("seq"),
+                nrt_generation: 0,
+            }]);
+        {
+            let refresh_guard = shard.lock_refresh();
+            let mut st = SingleNodeEngine::lock(&shard);
+            assert!(
+                SingleNodeEngine::refresh_locked(
+                    &shard,
+                    &refresh_guard,
+                    &mut st,
+                    engine.persistence.as_deref(),
+                )
+                .is_err()
+            );
+        }
+        // Drain only the bogus tombstone so the valid delete of `a` can be tested cleanly.
+        let kept = shard.pool.live_version_map().drain_tombstones();
+        let valid: Vec<_> = kept.into_iter().filter(|t| t.doc_id != u32::MAX).collect();
+        assert!(!valid.is_empty(), "valid tombstone must have been requeued");
+        shard.pool.live_version_map().requeue_tombstones(valid);
+
+        // 2. persist_live_docs failure rolls back segment additions and tombstones.
+        engine
+            .index_doc("s", Some("c"), br#"{"v":1}"#, &WriteOptions::default())
+            .expect("index c");
+        p.state().fail_persist_live_docs = true;
+        assert!(engine.refresh_index("s").is_err());
+        assert_eq!(count_hits(&engine, "s", r#"{"match_all":{}}"#), 2);
+        p.state().fail_persist_live_docs = false;
+
+        // 3. on_segments_flushed failure rolls back without double-counting on retry.
+        p.state().fail_on_flushed = true;
+        assert!(engine.refresh_index("s").is_err());
+        assert_eq!(count_hits(&engine, "s", r#"{"match_all":{}}"#), 2);
+        p.state().fail_on_flushed = false;
+
+        // 4. open_segment_mmap failure still publishes the already-committed segment.
+        p.state().fail_open_mmap = true;
+        assert!(engine.refresh_index("s").is_err());
+        assert_eq!(
+            count_hits(&engine, "s", r#"{"match_all":{}}"#),
+            2,
+            "b and c must be visible and a deleted even though mmap swap failed"
+        );
+        p.state().fail_open_mmap = false;
+
+        // 5. on_segments_replaced failure rolls back delete-only commit and retries cleanly.
+        engine
+            .delete_doc("s", "b", &WriteOptions::default())
+            .expect("delete b");
+        SingleNodeEngine::lock(&shard).last_live_docs_commit = Instant::now()
+            .checked_sub(LIVE_DOCS_COMMIT_INTERVAL + Duration::from_secs(1))
+            .expect("past instant");
+        p.state().fail_on_replaced = true;
+        assert!(engine.refresh_index("s").is_err());
+        assert_eq!(count_hits(&engine, "s", r#"{"match_all":{}}"#), 2);
+        p.state().fail_on_replaced = false;
+        engine.refresh_index("s").expect("final refresh");
+        assert_eq!(count_hits(&engine, "s", r#"{"match_all":{}}"#), 1);
+        assert!(engine.get_doc("s", "c", false, false).expect("c").is_some());
+        assert!(engine.get_doc("s", "a", false, false).expect("a").is_none());
+        assert!(engine.get_doc("s", "b", false, false).expect("b").is_none());
+    }
+
+    #[test]
+    fn post_commit_maintenance_error_keeps_commit_across_merge_and_retries_cleanup() {
+        let p = FaultyPersistence::new(false);
+        let engine = faulty_engine(&p);
+        engine
+            .create_index(
+                "m",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        engine
+            .index_doc("m", Some("a"), br#"{"v":1}"#, &WriteOptions::default())
+            .expect("index a");
+        p.state().maintenance_err_on_flushed = true;
+        assert!(
+            engine.refresh_index("m").is_err(),
+            "post-commit error is reported"
+        );
+        let shard = engine.shard("m").expect("shard");
+        assert!(
+            SingleNodeEngine::lock(&shard).commit_pending,
+            "commit_pending stays set so cleanup repeats"
+        );
+        assert_eq!(
+            count_hits(&engine, "m", r#"{"match_all":{}}"#),
+            1,
+            "committed segment is published"
+        );
+        let seg_ulid = SingleNodeEngine::lock(&shard).segments[0].ulid;
+        assert!(p.state().segments.contains_key(&seg_ulid));
+        assert!(p.state().committed_segments.contains(&seg_ulid));
+
+        // Force merge must keep committed segment data intact (never discard as unregistered).
+        engine
+            .index_doc("m", Some("b"), br#"{"v":2}"#, &WriteOptions::default())
+            .expect("index b");
+        engine
+            .refresh_index("m")
+            .expect("second refresh clears pending");
+        assert!(!SingleNodeEngine::lock(&shard).commit_pending);
+        engine
+            .forcemerge_shard(&shard, Some(1), false, false)
+            .expect("forcemerge");
+        assert_eq!(count_hits(&engine, "m", r#"{"match_all":{}}"#), 2);
+    }
+
+    #[test]
+    fn failed_flush_on_replica_split_index_and_data_stream_recovers() {
+        let p = FaultyPersistence::new(true);
+        let engine = faulty_engine(&p);
+
+        // Split index with 2 shards: fail only shard 1.
+        engine
+            .create_index(
+                "sp",
+                br#"{"settings":{"number_of_shards":2,"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create split");
+        for i in 0..20 {
+            engine
+                .index_doc(
+                    "sp",
+                    Some(&format!("id-{i}")),
+                    format!(r#"{{"n":{i}}}"#).as_bytes(),
+                    &WriteOptions::default(),
+                )
+                .expect("index split");
+        }
+        p.state().fail_write_shards.insert(1);
+        assert!(engine.refresh_index("sp").is_err());
+        for i in 0..20 {
+            assert!(
+                engine
+                    .get_doc("sp", &format!("id-{i}"), true, false)
+                    .expect("get")
+                    .is_some(),
+                "id-{i} must remain visible"
+            );
+        }
+        p.state().fail_write_shards.clear();
+        engine.refresh_index("sp").expect("split recovery");
+        assert_eq!(count_hits(&engine, "sp", r#"{"match_all":{}}"#), 20);
+
+        // Replica apply + failed refresh + recovery.
+        let r_uuid = engine
+            .create_index(
+                "rep",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"},"mappings":{"properties":{"v":{"type":"long"}}}}"#,
+            )
+            .expect("create rep")
+            .uuid;
+        p.state().fail_write_all = true;
+        let op = ReplicatedOp {
+            seq_no: 0,
+            primary_term: 1,
+            version: 1,
+            id: "r1".to_owned(),
+            kind: OpKind::Index {
+                source: Bytes::from_static(br#"{"v":42}"#),
+                routing: None,
+            },
+        };
+        let rep_err = engine
+            .apply_replicated_ops_of(ShardKey::whole(r_uuid), 1, vec![op], true)
+            .expect_err("replica refresh must fail");
+        assert!(
+            rep_err
+                .to_string()
+                .contains("injected write_segment failure"),
+            "unexpected replica error: {rep_err}"
+        );
+        assert_eq!(
+            engine
+                .get_doc("rep", "r1", true, false)
+                .expect("get r1")
+                .expect("r1 visible")
+                .source
+                .as_ref(),
+            br#"{"v":42}"#
+        );
+        p.state().fail_write_all = false;
+        engine.refresh_index("rep").expect("rep recovery");
+        assert_eq!(count_hits(&engine, "rep", r#"{"match_all":{}}"#), 1);
+
+        // Data stream failed refresh + recovery.
+        engine
+            .put_index_template(quorix_common::IndexTemplate {
+                name: "ds-fail-tpl".to_owned(),
+                index_patterns: vec!["ds-fail*".to_owned()],
+                priority: 10,
+                composed_of: Vec::new(),
+                template: quorix_common::TemplateBody {
+                    settings_json: Some(
+                        r#"{"number_of_shards":1,"number_of_replicas":0,"refresh_interval":"-1"}"#
+                            .to_owned(),
+                    ),
+                    mappings_json: None,
+                    aliases: BTreeMap::new(),
+                },
+                version: None,
+                meta_json: None,
+                allow_auto_create: None,
+                data_stream: Some(quorix_common::DataStreamSpec::default()),
+            })
+            .expect("template");
+        engine.create_data_stream("ds-fail").expect("create ds");
+        p.state().fail_write_all = true;
+        let ds_doc = engine
+            .index_doc(
+                "ds-fail",
+                None,
+                br#"{"@timestamp":"2026-12-27T12:00:00Z","m":"hi"}"#,
+                &WriteOptions::default(),
+            )
+            .expect("index ds");
+        let ds_err = engine
+            .refresh_index(&ds_doc.index)
+            .expect_err("data stream refresh must fail");
+        assert!(
+            ds_err
+                .to_string()
+                .contains("injected write_segment failure"),
+            "unexpected ds error: {ds_err}"
+        );
+        assert!(
+            engine
+                .get_doc(&ds_doc.index, &ds_doc.id, true, false)
+                .expect("get ds doc")
+                .is_some()
+        );
+        p.state().fail_write_all = false;
+        engine.refresh_index(&ds_doc.index).expect("ds recovery");
+        assert_eq!(count_hits(&engine, &ds_doc.index, r#"{"match_all":{}}"#), 1);
+    }
+
+    #[test]
+    fn collect_index_docs_waits_for_concurrent_refresh_instead_of_dropping_cut_docs() {
+        let p = FaultyPersistence::new(true);
+        let engine = faulty_engine(&p);
+        engine
+            .create_index(
+                "src",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("create");
+        let target = engine
+            .prepare_bulk_targets("src")
+            .expect("target")
+            .expect("exists")
+            .into_iter()
+            .next()
+            .expect("unit 0");
+        let bodies: Vec<Vec<u8>> = (0..25)
+            .map(|k| format!(r#"{{"n":{k}}}"#).into_bytes())
+            .collect();
+        let inputs: Vec<BulkIndexInput<'_>> = bodies
+            .iter()
+            .enumerate()
+            .map(|(k, body)| BulkIndexInput {
+                source: Bytes::copy_from_slice(body),
+                source_str: None,
+                id: Some(Cow::Owned(format!("d{k}"))),
+                auto_id: None,
+                generated_id: false,
+                create_only: false,
+                if_seq_no: None,
+                if_primary_term: None,
+                version: None,
+                version_type: None,
+                concurrency: ConcurrencyCheck::None,
+            })
+            .collect();
+        let outcomes = engine.bulk_index_documents(&target, &inputs, None);
+        assert!(
+            outcomes
+                .iter()
+                .all(|(o, _)| !matches!(o, BulkIndexOutcome::Failed(_)))
+        );
+        assert!(
+            SingleNodeEngine::lock(&target.shard).pending.is_empty(),
+            "bulk fast path must keep sources in DWPT buffers so the test exercises cut() exclusion"
+        );
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rel = Arc::clone(&release_rx);
+        p.state().on_write = Some(Arc::new(move |_| {
+            paused_tx.send(()).ok();
+            rel.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(Duration::from_secs(30))
+                .expect("release refresh");
+        }));
+
+        let refresher_engine = Arc::clone(&engine);
+        let refresher = std::thread::spawn(move || refresher_engine.refresh_index("src"));
+        paused_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("refresh paused inside write_segment after cut");
+
+        // On t3/v110, collect_index_docs acquires only shard.state, bypasses the refresh, and
+        // completes immediately with 0 docs because cut() already drained the DWPT buffers.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let collector_engine = Arc::clone(&engine);
+        let collector = std::thread::spawn(move || {
+            let res = collector_engine.collect_index_docs("src");
+            done_tx.send(res).ok();
+        });
+
+        let early = done_rx.recv_timeout(Duration::from_millis(500));
+        p.state().on_write = None;
+        release_tx.send(()).ok();
+        refresher.join().expect("refresher").expect("refresh ok");
+        let docs = match early {
+            Ok(res) => res.expect("collect ok"),
+            Err(_) => done_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("collect finished")
+                .expect("collect ok"),
+        };
+        collector.join().expect("collector");
+        assert_eq!(
+            docs.len(),
+            25,
+            "collect_index_docs must not drop documents held in an in-flight refresh cut"
+        );
+    }
+
+    #[test]
+    fn unregistered_merge_of_post_cut_segments_inherits_holdback_and_floor() {
+        let p = FaultyPersistence::new(true);
+        let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "hb-test"));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            Arc::clone(&store),
+            pools,
+            8 * 1024 * 1024,
+            Some(Arc::clone(&p) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        let meta = engine
+            .create_index(
+                "hb",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        let uuid = meta.uuid;
+        let imm = WriteOptions {
+            refresh: RefreshPolicy::Immediate,
+            ..WriteOptions::default()
+        };
+        engine
+            .index_doc("hb", Some("x"), br#"{"v":1}"#, &imm)
+            .expect("x v1");
+        engine
+            .index_doc("hb", Some("y"), br#"{"v":1}"#, &imm)
+            .expect("y v1");
+        // seq 2 sits before R1's cut and flushes into B1 inside refresh_with_cut().
+        engine
+            .index_doc("hb", Some("a"), br#"{"v":1}"#, &WriteOptions::default())
+            .expect("a");
+
+        let shard = engine.shard("hb").expect("shard");
+        let (infos, cut_generation) = shard.pool.refresh_with_cut().expect("cut R1");
+        assert_eq!(infos.len(), 1);
+        let b1 = infos[0].segment_ulid;
+
+        // Post-cut overwrite x->v2 (seq 3) into B2 and z->v1 (seq 4) into B3.
+        engine
+            .index_doc("hb", Some("x"), br#"{"v":2}"#, &WriteOptions::default())
+            .expect("x v2");
+        let b2 = shard
+            .pool
+            .flush_largest()
+            .expect("flush b2")
+            .expect("b2 segment")
+            .segment_ulid;
+        engine
+            .index_doc("hb", Some("z"), br#"{"v":1}"#, &WriteOptions::default())
+            .expect("z v1");
+        let b3 = shard
+            .pool
+            .flush_largest()
+            .expect("flush b3")
+            .expect("b3 segment")
+            .segment_ulid;
+
+        // Mixing pre-cut B1 with post-cut B2 must be refused without losing either segment.
+        let mixed_snap = {
+            let state = SingleNodeEngine::lock(&shard);
+            SingleNodeEngine::snapshot_unregistered_inputs(&shard, &state, &[b1, b2])
+                .expect("snapshot mixed")
+                .expect("mixed inputs")
+        };
+        assert!(
+            !SingleNodeEngine::merge_snapshot(
+                &shard,
+                engine.persistence.as_deref(),
+                mixed_snap,
+                &CompactionOptions::default(),
+            )
+            .expect("mixed merge result"),
+            "merge mixing pre-cut and post-cut segments must be rejected"
+        );
+
+        // Merging post-cut [B2, B3] -> M succeeds and M must inherit holdback + floor 2.
+        let post_snap = {
+            let state = SingleNodeEngine::lock(&shard);
+            SingleNodeEngine::snapshot_unregistered_inputs(&shard, &state, &[b2, b3])
+                .expect("snapshot post")
+                .expect("post inputs")
+        };
+        assert!(
+            SingleNodeEngine::merge_snapshot(
+                &shard,
+                engine.persistence.as_deref(),
+                post_snap,
+                &CompactionOptions::default(),
+            )
+            .expect("post merge ok"),
+            "post-cut merge must succeed"
+        );
+        let merged_ulid = {
+            let state = SingleNodeEngine::lock(&shard);
+            state
+                .sink
+                .unregistered_segments()
+                .into_iter()
+                .map(|(u, _, _)| u)
+                .find(|u| *u != b1)
+                .expect("merged unregistered segment M")
+        };
+        let sealed = shard.pool.sealed_since_cut();
+        assert_eq!(
+            sealed,
+            vec![(merged_ulid, 2)],
+            "M must inherit holdback and lowest floor (seq 3 - 1 = 2)"
+        );
+
+        // Finish R1: must publish only B1 + S0 (x:v1, y:v1, a) and hold back M completely.
+        let mut prebuilt =
+            SingleNodeEngine::build_unregistered_readers(&shard, shard.readers.breakers().as_ref())
+                .expect("prebuilt");
+        let (work_left, _, post_err) = {
+            let refresh_guard = shard.lock_refresh();
+            let mut state = SingleNodeEngine::lock(&shard);
+            SingleNodeEngine::finish_refresh_at_cut(
+                &shard,
+                &refresh_guard,
+                &mut state,
+                engine.persistence.as_deref(),
+                false,
+                infos,
+                cut_generation,
+                false,
+                &mut prebuilt,
+                false,
+            )
+            .expect("finish R1")
+        };
+        assert!(post_err.is_none());
+        assert!(work_left, "held-back M leaves refresh work pending");
+        assert_eq!(
+            count_hits(&engine, "hb", r#"{"match_all":{}}"#),
+            3,
+            "search after R1 must show x:v1, y:v1, a with no duplicate x"
+        );
+        let covered_after_r1 = *p.state().replaced.last().expect("commit after R1");
+        assert!(
+            covered_after_r1 < 3,
+            "commit must stay below post-cut seq 3: {covered_after_r1}"
+        );
+
+        // Simulate restart right after R1 from the committed manifest + WAL ops above covered.
+        let committed_segs: Vec<(SegmentUlid, Vec<u8>, u128)> = {
+            let st = p.state();
+            st.committed_segments
+                .iter()
+                .map(|u| (*u, st.segments.get(u).expect("seg bytes").to_vec(), 0))
+                .collect()
+        };
+        let restart_pools =
+            Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("restart pools"));
+        let restart_engine = SingleNodeEngine::with_store_and_persistence(
+            Arc::clone(&store),
+            restart_pools,
+            8 * 1024 * 1024,
+            None,
+        )
+        .expect("restart engine");
+        restart_engine
+            .restore_index_from_disk("hb", uuid, committed_segs)
+            .expect("restore");
+        restart_engine
+            .finish_unit_recovery(
+                "hb",
+                0,
+                i64::try_from(covered_after_r1).expect("i64"),
+                1,
+                None,
+                vec![
+                    ReplicatedOp {
+                        seq_no: 3,
+                        primary_term: 1,
+                        version: 2,
+                        id: "x".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"v":2}"#),
+                            routing: None,
+                        },
+                    },
+                    ReplicatedOp {
+                        seq_no: 4,
+                        primary_term: 1,
+                        version: 1,
+                        id: "z".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"v":1}"#),
+                            routing: None,
+                        },
+                    },
+                ],
+                true,
+            )
+            .expect("finish recovery");
+        assert_eq!(
+            count_hits(&restart_engine, "hb", r#"{"match_all":{}}"#),
+            4,
+            "restart right after R1 must show single-version x:v2, y:v1, a, z"
+        );
+        assert_eq!(
+            restart_engine
+                .get_doc("hb", "x", false, false)
+                .expect("get x")
+                .expect("x present")
+                .source
+                .as_ref(),
+            br#"{"v":2}"#
+        );
+
+        // Next refresh R2 on the live engine publishes M and deletes x:v1 cleanly.
+        engine.refresh_index("hb").expect("R2");
+        assert_eq!(count_hits(&engine, "hb", r#"{"match_all":{}}"#), 4);
+        assert_eq!(
+            engine
+                .get_doc("hb", "x", false, false)
+                .expect("get x")
+                .expect("x present")
+                .source
+                .as_ref(),
+            br#"{"v":2}"#
+        );
+    }
+
+    #[test]
+    fn get_with_refresh_waits_for_refresh_lock_so_sealed_since_cut_is_not_cleared() {
+        let p = FaultyPersistence::new(true);
+        let engine = faulty_engine(&p);
+        engine
+            .create_index(
+                "getcut",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        let imm = WriteOptions {
+            refresh: RefreshPolicy::Immediate,
+            ..WriteOptions::default()
+        };
+        engine
+            .index_doc("getcut", Some("x"), br#"{"v":1}"#, &imm)
+            .expect("x v1");
+        engine
+            .index_doc("getcut", Some("y"), br#"{"v":1}"#, &imm)
+            .expect("y v1");
+        engine
+            .index_doc("getcut", Some("a"), br#"{"v":1}"#, &WriteOptions::default())
+            .expect("a");
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rel = Arc::clone(&release_rx);
+        p.state().on_write = Some(Arc::new(move |_| {
+            paused_tx.send(()).ok();
+            rel.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(Duration::from_secs(30))
+                .expect("release refresh A");
+        }));
+
+        let eng_a = Arc::clone(&engine);
+        let refresh_a = std::thread::spawn(move || eng_a.refresh_index("getcut"));
+        paused_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("refresh A paused inside write_segment after cut");
+        p.state().on_write = None;
+
+        // Post-cut overwrite x -> v2 is auto-flushed while refresh A is paused after its cut.
+        let shard = engine.shard("getcut").expect("shard");
+        engine
+            .index_doc("getcut", Some("x"), br#"{"v":2}"#, &WriteOptions::default())
+            .expect("x v2");
+        shard
+            .pool
+            .flush_largest()
+            .expect("flush x v2")
+            .expect("flushed segment");
+        // Put another doc in the buffer and make subsequent writes fail so if GET ?refresh=true
+        // bypasses `refresh_lock`, it clears `sealed_since_cut` and exits on flush failure.
+        engine
+            .index_doc(
+                "getcut",
+                Some("faildoc"),
+                br#"{"v":1}"#,
+                &WriteOptions::default(),
+            )
+            .expect("faildoc");
+        p.state().fail_write_all = true;
+
+        let (get_done_tx, get_done_rx) = std::sync::mpsc::channel();
+        let eng_b = Arc::clone(&engine);
+        let get_b = std::thread::spawn(move || {
+            let res = eng_b.get_doc("getcut", "y", true, true);
+            get_done_tx.send(res).ok();
+        });
+        let early = get_done_rx.recv_timeout(Duration::from_millis(500));
+        release_tx.send(()).ok();
+        refresh_a.join().expect("refresh A").expect("refresh A ok");
+        let get_res = match early {
+            Ok(res) => res,
+            Err(_) => get_done_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("get B finished"),
+        };
+        get_b.join().expect("get B");
+        assert!(get_res.is_err(), "get B must still fail on faildoc");
+
+        // Refresh A must NOT have published x:v2 without x:v1's tombstone (would show 4 hits).
+        // Because get B ran after A, x:v2's segment could still be unregistered until we retry.
+        assert_eq!(
+            count_hits(&engine, "getcut", r#"{"match_all":{}}"#),
+            3,
+            "refresh A must keep x:v2 held back (x:v1, y:v1, a:v1 only)"
+        );
+
+        p.state().fail_write_all = false;
+        engine.refresh_index("getcut").expect("final refresh");
+        assert_eq!(count_hits(&engine, "getcut", r#"{"match_all":{}}"#), 4);
+        assert_eq!(
+            engine
+                .get_doc("getcut", "x", false, false)
+                .expect("get x")
+                .expect("x present")
+                .source
+                .as_ref(),
+            br#"{"v":2}"#
+        );
+    }
+
+    #[test]
+    fn bulk_post_write_auto_flush_error_still_indexes_wal_and_returns_ok() {
+        let p = FaultyPersistence::new(true);
+        let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "bw-test"));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            512 * 1024,
+            Some(Arc::clone(&p) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        engine
+            .create_index(
+                "bw",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        let target = engine
+            .prepare_bulk_targets("bw")
+            .expect("target")
+            .expect("exists")
+            .into_iter()
+            .next()
+            .expect("unit 0");
+        let shard = Arc::clone(&target.shard);
+        engine
+            .index_doc(
+                "bw",
+                Some("seed"),
+                br#"{"t":"seed"}"#,
+                &WriteOptions::default(),
+            )
+            .expect("seed mapping for bulk fast path");
+        let target = engine
+            .prepare_bulk_targets("bw")
+            .expect("target")
+            .expect("exists")
+            .into_iter()
+            .next()
+            .expect("unit 0");
+        p.state().fail_write_all = true;
+
+        // Index modest docs with unique text tokens until post-write auto-flush fires and fails.
+        let mut wal_batch = WriteBatch::default();
+        let mut triggered_id: Option<String> = None;
+        let bodies: Vec<Vec<u8>> = (0..200)
+            .map(|i| {
+                let words: String = (0..120).map(|j| format!("t{i}_{j} ")).collect();
+                format!(r#"{{"t":"{words}"}}"#).into_bytes()
+            })
+            .collect();
+        for (i, body) in bodies.iter().enumerate() {
+            let id = format!("b{i}");
+            let input = [BulkIndexInput {
+                source: Bytes::copy_from_slice(body),
+                source_str: None,
+                id: Some(Cow::Borrowed(&id)),
+                auto_id: None,
+                generated_id: false,
+                create_only: false,
+                if_seq_no: None,
+                if_primary_term: None,
+                version: None,
+                version_type: None,
+                concurrency: ConcurrencyCheck::None,
+            }];
+            let before = shard.pool.stats().auto_flush_failures;
+            let outcomes = engine.bulk_index_documents(&target, &input, Some(&mut wal_batch));
+            if shard.pool.stats().auto_flush_failures > before {
+                assert!(
+                    matches!(outcomes[0].0, BulkIndexOutcome::Indexed { .. }),
+                    "item triggering post-write auto-flush error must still be Indexed and WAL-recorded: {}",
+                    match &outcomes[0].0 {
+                        BulkIndexOutcome::Failed(err) => format!("Failed({err})"),
+                        BulkIndexOutcome::NeedsSequential => "NeedsSequential".to_owned(),
+                        BulkIndexOutcome::Indexed { .. } | BulkIndexOutcome::Done(_) => {
+                            "unexpected".to_owned()
+                        }
+                    }
+                );
+                assert!(
+                    wal_batch.touched.contains(&("bw".to_owned(), 0)),
+                    "WAL batch must record the indexed item"
+                );
+                triggered_id = Some(id);
+                break;
+            }
+        }
+        let triggered_id = triggered_id.expect("expected post-write auto-flush failure");
+        p.state().fail_write_all = false;
+        engine.refresh_index("bw").expect("recovery refresh");
+        assert!(
+            engine
+                .get_doc("bw", &triggered_id, false, false)
+                .expect("get triggered")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn commit_rollback_and_retry_keeps_exact_store_size_bytes() {
+        let p = FaultyPersistence::new(false);
+        let engine = faulty_engine(&p);
+        engine
+            .create_index(
+                "sz",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        engine
+            .index_doc("sz", Some("d0"), br#"{"v":1}"#, &WriteOptions::default())
+            .expect("index d0");
+        p.state().fail_on_flushed = true;
+        assert!(engine.refresh_index("sz").is_err(), "commit fails");
+        p.state().fail_on_flushed = false;
+        engine.refresh_index("sz").expect("retry succeeds");
+        let shard = engine.shard("sz").expect("shard");
+        let state = SingleNodeEngine::lock(&shard);
+        let expected: u64 = state.segments.iter().map(|s| s.qseg_bytes_len).sum();
+        assert!(expected > 0);
+        assert_eq!(
+            state.store_size_bytes, expected,
+            "store_size_bytes must equal registered segment bytes after rollback + retry"
+        );
+    }
+
+    #[test]
+    fn bulk_auto_flush_interleaved_with_refresh_does_not_double_count_store_size() {
+        let p = FaultyPersistence::new(true);
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            fresh_uuid(),
+            "sz-bulk-test",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            512 * 1024,
+            Some(Arc::clone(&p) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        engine
+            .create_index(
+                "sz_bulk",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        engine
+            .index_doc(
+                "sz_bulk",
+                Some("seed"),
+                br#"{"t":"seed"}"#,
+                &WriteOptions::default(),
+            )
+            .expect("seed mapping");
+        let target = engine
+            .prepare_bulk_targets("sz_bulk")
+            .expect("target")
+            .expect("exists")
+            .into_iter()
+            .next()
+            .expect("unit 0");
+        let bodies: Vec<Vec<u8>> = (0..200)
+            .map(|i| {
+                let words: String = (0..120).map(|j| format!("w{i}_{j} ")).collect();
+                format!(r#"{{"t":"{words}"}}"#).into_bytes()
+            })
+            .collect();
+        let mut flushed_batch: Option<(Vec<BulkIndexInput<'_>>, Vec<BulkIndexOutcome>)> = None;
+        for (i, body) in bodies.iter().enumerate() {
+            let id = format!("b{i}");
+            let input = vec![BulkIndexInput {
+                source: Bytes::copy_from_slice(body),
+                source_str: None,
+                id: Some(Cow::Owned(id)),
+                auto_id: None,
+                generated_id: false,
+                create_only: false,
+                if_seq_no: None,
+                if_primary_term: None,
+                version: None,
+                version_type: None,
+                concurrency: ConcurrencyCheck::None,
+            }];
+            let _write = target.shard.pool.begin_write();
+            let mut outcomes = run_bulk_worker(&target, &input, true);
+            if outcomes
+                .iter()
+                .any(|o| matches!(o, BulkIndexOutcome::Indexed { flushed: true, .. }))
+            {
+                flushed_batch = Some((input, outcomes));
+                break;
+            }
+            engine.commit_bulk_outcomes(&target, &input, Instant::now(), &mut outcomes);
+        }
+        let (input, mut outcomes) =
+            flushed_batch.expect("expected bulk worker auto-flush before commit_bulk_outcomes");
+        // Simulate a refresh registering the auto-flushed segment before commit_bulk_outcomes runs.
+        engine
+            .refresh_index("sz_bulk")
+            .expect("intervening refresh");
+        let expected = {
+            let state = SingleNodeEngine::lock(&target.shard);
+            let sum: u64 = state.segments.iter().map(|s| s.qseg_bytes_len).sum();
+            assert!(sum > 0, "refresh must have registered the flushed segment");
+            assert_eq!(state.sink.unregistered_bytes(), 0);
+            assert_eq!(state.store_size_bytes, sum);
+            sum
+        };
+        engine.commit_bulk_outcomes(&target, &input, Instant::now(), &mut outcomes);
+        let state = SingleNodeEngine::lock(&target.shard);
+        assert_eq!(
+            state.store_size_bytes, expected,
+            "commit_bulk_outcomes must not count a segment already registered by refresh twice"
+        );
+    }
+
+    #[test]
+    fn fielddata_breaker_drops_to_zero_on_delete_close_merge_and_isolates_engines() {
+        let make_engine = |tag: &str| {
+            let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), tag));
+            let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+            let engine =
+                SingleNodeEngine::with_store_and_persistence(store, pools, 8 * 1024 * 1024, None)
+                    .expect("eng");
+            let breakers = CircuitBreakerRegistry::from_budget(&MemoryBudget::from_total_bytes(
+                64 * 1024 * 1024,
+                MemoryProfile::Balanced,
+            ));
+            engine.set_breakers(breakers.clone());
+            (engine, breakers)
+        };
+        let (eng_a, br_a) = make_engine("brk-a");
+        let (eng_b, br_b) = make_engine("brk-b");
+        let run_search = |eng: &SingleNodeEngine, name: &str| {
+            let req = SearchRequest::new(
+                name,
+                parse_query_dsl(
+                    r#"{"bool":{"filter":[{"term":{"k":"k1"}},{"range":{"n":{"gte":5}}}]}}"#,
+                )
+                .expect("query"),
+            );
+            let _ = eng.search(&[name.to_owned()], &req).expect("search");
+            let _ = eng.search(&[name.to_owned()], &req).expect("search cached");
+        };
+        let populate_and_search = |eng: &SingleNodeEngine, name: &str| {
+            eng.create_index(
+                name,
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"},"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"integer"},"t":{"type":"text"}}}}"#,
+            )
+            .expect("create");
+            let target = eng
+                .prepare_bulk_targets(name)
+                .expect("target")
+                .expect("exists")
+                .into_iter()
+                .next()
+                .expect("unit 0");
+            for batch in 0..2 {
+                let bodies: Vec<Vec<u8>> = (0..400)
+                    .map(|i| {
+                        let id = batch * 400 + i;
+                        format!(r#"{{"k":"k{}","n":{id},"t":"red fox"}}"#, id % 7).into_bytes()
+                    })
+                    .collect();
+                let inputs: Vec<BulkIndexInput<'_>> = bodies
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| BulkIndexInput {
+                        source: Bytes::copy_from_slice(b),
+                        source_str: None,
+                        id: Some(Cow::Owned((batch * 400 + i).to_string())),
+                        auto_id: None,
+                        generated_id: false,
+                        create_only: false,
+                        if_seq_no: None,
+                        if_primary_term: None,
+                        version: None,
+                        version_type: None,
+                        concurrency: ConcurrencyCheck::None,
+                    })
+                    .collect();
+                let _ = eng.bulk_index_documents(&target, &inputs, None);
+                eng.refresh_index(name).expect("refresh");
+            }
+            run_search(eng, name);
+            // Also verify request cache entry referencing a live segment is dropped on segment drop.
+            let seg_ulids: Vec<(SegmentUlid, u64)> = {
+                let state = SingleNodeEngine::lock(&target.shard);
+                state.segments.iter().map(|s| (s.ulid, 0)).collect()
+            };
+            eng.put_request_cache(
+                RequestCacheKey {
+                    shard_generations: vec![(target.shard.uuid, seg_ulids)],
+                    security_epoch: 0,
+                    principal_id: String::new(),
+                    tenant: quorix_common::Tenant::Global,
+                    body: b"q".to_vec(),
+                    query_params: String::new(),
+                },
+                Bytes::from(vec![b'{'; 512]),
+            );
+        };
+
+        let exact_fielddata = |br: &CircuitBreakerRegistry| {
+            br.flush_all_cached_credits();
+            br.estimated_bytes(quorix_common::BreakerKind::Fielddata)
+        };
+        let start_a = exact_fielddata(&br_a);
+        let start_b = exact_fielddata(&br_b);
+        assert_eq!(start_a, 0);
+        assert_eq!(start_b, 0);
+
+        populate_and_search(&eng_a, "a");
+        populate_and_search(&eng_b, "b");
+        let after_a = exact_fielddata(&br_a);
+        let after_b = exact_fielddata(&br_b);
+        assert!(after_a > 0, "node A must bill its own filter/term caches");
+        assert_eq!(
+            after_a, after_b,
+            "two engines in one process must bill their own fielddata breakers independently"
+        );
+
+        // Merging retired segments drops their cached filter/request/term-dict entries.
+        let shard_a = eng_a.shard("a").expect("shard a");
+        eng_a
+            .forcemerge_shard(&shard_a, Some(1), false, false)
+            .expect("forcemerge a");
+        let after_merge_a = exact_fielddata(&br_a);
+        assert_eq!(
+            after_merge_a, 0,
+            "merge must drop retired segments' cached entries ({after_merge_a} vs {after_a})"
+        );
+        assert_eq!(
+            eng_a.request_cache_bytes_of(shard_a.uuid),
+            0,
+            "request cache entry referencing merged-away segment must be evicted"
+        );
+
+        // Closing releases cached bytes even while readers stay open for realtime GET.
+        run_search(&eng_a, "a");
+        assert!(exact_fielddata(&br_a) > 0);
+        eng_a.close_index("a").expect("close a");
+        assert_eq!(
+            exact_fielddata(&br_a),
+            0,
+            "close_index must release fielddata breaker bytes"
+        );
+        assert_eq!(exact_fielddata(&br_b), after_b);
+
+        // Re-opening, searching, and deleting returns both cache stats and breaker bytes to 0.
+        drop(shard_a);
+        eng_a.open_index("a").expect("open a");
+        run_search(&eng_a, "a");
+        assert!(exact_fielddata(&br_a) > 0);
+        eng_a.delete_index("a").expect("delete a");
+        assert_eq!(
+            exact_fielddata(&br_a),
+            0,
+            "delete_index must release fielddata breaker bytes"
+        );
+        assert_eq!(eng_a.query_cache_stats().memory_size_in_bytes, 0);
+
+        eng_b.delete_index("b").expect("delete b");
+        assert_eq!(exact_fielddata(&br_b), 0);
     }
 }

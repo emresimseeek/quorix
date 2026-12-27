@@ -23,7 +23,9 @@ use tokio::time::Instant;
 
 use super::http_parts::percent_encode;
 use super::placement::{
-    any_split, copies_for_all_units, copies_of, read_node, read_node_for_unit, unit_copies_of,
+    ReadChoice, SearchPreference, UnitTarget, any_split, assign_unit_parts, copies_for_all_units,
+    copies_of, parse_preference_checked, pick_read_node, read_node, selector_predicate,
+    unit_copies_of,
 };
 use super::steps::{Failed, Search, error_body};
 use super::{ForwardingHandler, call_node_http, error_of, is_present};
@@ -1048,47 +1050,148 @@ async fn fetch_doc_from_core(
         path.push('?');
         path.push_str(&params.join("&"));
     }
-    let candidates = {
+    let (selected_shards, preference) = match parse_preference_checked(preference) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return DocFetch::Error(error_body(
+                err.status_code(),
+                err.error_type(),
+                &err.formatted_reason(),
+            ));
+        }
+    };
+    let local_fresh =
+        crate::cluster::write_gate::local_fresh_for(core, &preference, deadline).await;
+    let manager = core.leader_id();
+    let (candidates, failed) = {
         let state = core.state();
         let mut nodes = Vec::new();
-        if let Some(meta) = state.index_by_name(index).filter(|m| m.is_split()) {
+        let mut failed = None;
+        let meta = state.index_by_name(index);
+        if let Some(shards) = &selected_shards
+            && let Some(meta) = meta
+            && !shards.contains(&meta.shard_math().doc_shard(id, routing))
+        {
+            return DocFetch::Error(error_body(
+                503,
+                "no_shard_available_action_exception",
+                "no node holds an in-sync copy",
+            ));
+        }
+        let targets: Vec<UnitTarget> = if let Some(meta) = meta.filter(|m| m.is_split()) {
             let unit = meta.unit_of(id, routing);
             let unit_copies = unit_copies_of(meta, unit);
-            if let Some(chosen) =
-                read_node_for_unit(me, &state, meta, unit, 0, |n| is_present(&state, n), &[])
-            {
-                nodes.push(chosen);
-            }
-            for node in &unit_copies.in_sync {
-                if is_present(&state, node) && !nodes.contains(node) {
-                    nodes.push(node.clone());
-                }
-            }
+            vec![UnitTarget {
+                index: unit_copies.name,
+                shard: unit,
+                split: true,
+                primary: unit_copies.primary,
+                in_sync: unit_copies.in_sync,
+                unplaced: unit_copies.recovering.is_empty(),
+            }]
         } else {
-            let copies = copies_of(&state, Some(index));
-            if let Some(chosen) = read_node(
+            copies_of(&state, Some(index))
+                .into_iter()
+                .map(|copy| UnitTarget {
+                    unplaced: copy.is_unplaced(),
+                    index: copy.name,
+                    shard: 0,
+                    split: false,
+                    primary: copy.primary,
+                    in_sync: copy.in_sync,
+                })
+                .collect()
+        };
+        let mut targets = targets;
+        if let Some(meta) = meta.filter(|m| m.is_split()) {
+            let unit = meta.unit_of(id, routing);
+            if let Some(alloc) = meta.unit_allocation(unit) {
+                targets[0].unplaced = alloc.primary.is_none()
+                    && alloc.in_sync.is_empty()
+                    && alloc.recovering.is_empty();
+            }
+        }
+        if preference == SearchPreference::Default {
+            match pick_read_node(
+                &state,
                 me,
-                &copies,
-                &state.data_order,
+                manager.as_ref(),
+                &targets,
                 0,
+                &preference,
+                local_fresh,
                 |n| is_present(&state, n),
                 &[],
             ) {
-                nodes.push(chosen);
+                ReadChoice::One(chosen) => nodes.push(chosen),
+                ReadChoice::Spread => {}
+                ReadChoice::Failed(status, kind, reason) => {
+                    failed = Some(error_body(status, kind, &reason));
+                }
             }
-            for copy in &copies {
-                for node in &copy.in_sync {
+            for target in &targets {
+                for node in &target.in_sync {
                     if is_present(&state, node) && !nodes.contains(node) {
                         nodes.push(node.clone());
                     }
                 }
             }
+            if nodes.is_empty() && failed.is_none() {
+                nodes.push(me.clone());
+            }
+        } else {
+            match pick_read_node(
+                &state,
+                me,
+                manager.as_ref(),
+                &targets,
+                0,
+                &preference,
+                local_fresh,
+                |n| is_present(&state, n),
+                &[],
+            ) {
+                ReadChoice::One(chosen) => {
+                    nodes.push(chosen);
+                    if !matches!(
+                        preference,
+                        SearchPreference::OnlyLocal | SearchPreference::SearchReplica
+                    ) {
+                        let empty = BTreeMap::new();
+                        let (more, _) = assign_unit_parts(
+                            &targets,
+                            &empty,
+                            me,
+                            &state.data_order,
+                            0,
+                            &preference,
+                            |n| is_present(&state, n) && !nodes.contains(n),
+                            selector_predicate(&state, me, manager.as_ref()),
+                        );
+                        for part in more {
+                            if !nodes.contains(&part.node) {
+                                nodes.push(part.node);
+                            }
+                        }
+                    }
+                }
+                ReadChoice::Spread => {
+                    failed = Some(error_body(
+                        503,
+                        "no_shard_available_action_exception",
+                        "no node holds an in-sync copy",
+                    ));
+                }
+                ReadChoice::Failed(status, kind, reason) => {
+                    failed = Some(error_body(status, kind, &reason));
+                }
+            }
         }
-        if nodes.is_empty() {
-            nodes.push(me.clone());
-        }
-        nodes
+        (nodes, failed)
     };
+    if let Some(err) = failed {
+        return DocFetch::Error(err);
+    }
     let mut last_err = None;
     for node in candidates {
         let req = NodeHttpRequest {

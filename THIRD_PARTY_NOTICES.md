@@ -18,6 +18,8 @@ This document lists algorithms, data tables, formulas, and protocol semantics in
 | Vector ANN algorithms (HNSW, DiskANN, RaBitQ, ACORN) | Academic literature / OpenSearch k-NN semantics | N/A (Algorithm specifications) | `crates/quorix-vector/src/hnsw/`, `crates/quorix-vector/src/diskann/`, `crates/quorix-vector/src/rabitq.rs` | Pure-Rust implementations of HNSW, Filtered-DiskANN (`.qvec`), RaBitQ/OSQ, and ACORN-1 filtering. |
 | User-Agent parsing rules (`regexes.yml`) | uap-core (Copyright 2009 Google Inc.) | Apache-2.0 | `crates/quorix-http/src/ingest/user_agent_regexes.yml` | Data file bundled unchanged with its license header; read by the own rule parser in `crates/quorix-http/src/ingest/user_agent.rs`. |
 | KStem (Krovetz) stemmer and word list | Apache Lucene (`10.6.0`), from CIIR's KStemmer | Apache-2.0 / CIIR BSD-style (below) | `crates/quorix-analysis/src/filters/kstem.rs`, `crates/quorix-analysis/src/filters/kstem_words.txt` | Port of `KStemmer.java`; the word list is generated from `KStemData1..8.java` and the word tables of `KStemmer.java`. |
+| `bert-uncased` and `mbert-uncased` WordPiece vocabularies and IDF token weights | OpenSearch `ml-commons` (`3.10.1.0`), `google-bert/bert-base-uncased` & `google-bert/bert-base-multilingual-uncased` | Apache-2.0 | `crates/quorix-analysis/src/wordpiece.rs`, `crates/quorix-analysis/data/bert_uncased.bin.z`, `crates/quorix-analysis/data/mbert_uncased.bin.z` | Packed zlib-compressed vocabularies and `idf.json` weights extracted from `ml-algorithms/src/main/resources/analysis/{bert-uncased.zip,mbert-uncased.zip}` in `opensearch-project/ml-commons` tag `3.10.1.0` (30,522 and 105,879 tokens). |
+| Sentence and word break rules and backward turnaround behavior | ICU4J (`icu4j-release-2-4`) | ICU4J license (X11-style, below) | `crates/quorix-query/src/highlight/break_rules.rs` | Adapted from `src/com/ibm/icu/impl/data/BreakIteratorRules.java` (Revision 1.10, `2002/03/01`) and `src/com/ibm/icu/text/RuleBasedBreakIterator.java` in `https://github.com/unicode-org/icu/tree/icu4j-release-2-4`. |
 
 ## KStem license
 
@@ -53,4 +55,23 @@ HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
 OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
+```
+
+## ICU4J license - ICU4J 1.3.1 and later
+
+Source: `https://github.com/unicode-org/icu/blob/icu4j-release-2-4/license.html`
+
+```text
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright (c) 1995-2001 International Business Machines Corporation and others
+
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, and/or sell copies of the Software, and to permit persons
+to whom the Software is furnished to do so, provided that the above copyright notice(s) and this permission notice appear in all copies of the Software and that both the above copyright notice(s) and this permission notice appear in supporting documentation.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD PARTY RIGHTS. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall not be used in advertising or otherwise to promote the sale, use or other dealings in this Software without prior written authorization of the copyright holder.
 ```

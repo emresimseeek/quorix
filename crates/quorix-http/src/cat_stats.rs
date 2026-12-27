@@ -31,8 +31,8 @@ fn stat_cell(name: &str, d: &StatsData, u: CellUnits) -> Option<String> {
     Some(match name {
         "completion.size" => bytes(completion),
         "fielddata.memory_size" => bytes(fielddata),
+        "query_cache.evictions" => n(d.query_cache.evictions),
         "fielddata.evictions"
-        | "query_cache.evictions"
         | "request_cache.evictions"
         | "get.current"
         | "indexing.delete_current"
@@ -55,8 +55,8 @@ fn stat_cell(name: &str, d: &StatsData, u: CellUnits) -> Option<String> {
         | "merges.warmer.total_failure_count"
         | "warmer.current"
         | "suggest.current" => "0".to_owned(),
-        "query_cache.memory_size"
-        | "request_cache.memory_size"
+        "query_cache.memory_size" => bytes(d.query_cache.memory_size_in_bytes),
+        "request_cache.memory_size"
         | "merges.warmer.total_bytes_received"
         | "merges.warmer.total_bytes_sent"
         | "segments.memory"

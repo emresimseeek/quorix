@@ -180,6 +180,7 @@ impl WasmCpuPool {
             let worker_rx = Arc::clone(&rx);
             let result = thread::Builder::new()
                 .name(format!("quorix-wasm-worker-{index}"))
+                .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
                 .spawn(move || worker_loop(worker_rx));
             match result {
                 Ok(handle) => workers.push(handle),

@@ -489,25 +489,47 @@ impl TypeChecker {
                     span: *span,
                 })
             }
-            Stmt::If {
-                condition,
-                then_branch,
-                else_branch,
-                span,
-            } => {
-                let condition = self.check_expr(condition)?;
-                self.require_truthy(&condition.meta.ty, condition.expr.span, "if")?;
-                let then_branch = Box::new(self.check_stmt(then_branch)?);
-                let else_branch = match else_branch {
+            Stmt::If { .. } => {
+                let mut branches: Vec<(&Expr, &Stmt, Span)> = Vec::new();
+                let mut cur = stmt;
+                let mut tail_else: Option<&Stmt> = None;
+                while let Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    span,
+                } = cur
+                {
+                    branches.push((condition, then_branch, *span));
+                    if let Some(branch) = else_branch.as_deref() {
+                        if matches!(branch, Stmt::If { .. }) {
+                            cur = branch;
+                            continue;
+                        }
+                        tail_else = Some(branch);
+                    }
+                    break;
+                }
+                let mut checked_branches = Vec::with_capacity(branches.len());
+                for (condition, then_branch, span) in branches {
+                    let cond = self.check_expr(condition)?;
+                    self.require_truthy(&cond.meta.ty, cond.expr.span, "if")?;
+                    let then_stmt = Box::new(self.check_stmt(then_branch)?);
+                    checked_branches.push((cond.expr, then_stmt, span));
+                }
+                let mut acc = match tail_else {
                     Some(branch) => Some(Box::new(self.check_stmt(branch)?)),
                     None => None,
                 };
-                Ok(TypedStmt::If {
-                    condition: condition.expr,
-                    then_branch,
-                    else_branch,
-                    span: *span,
-                })
+                while let Some((condition, then_branch, span)) = checked_branches.pop() {
+                    acc = Some(Box::new(TypedStmt::If {
+                        condition,
+                        then_branch,
+                        else_branch: acc,
+                        span,
+                    }));
+                }
+                Ok(*acc.expect("non-empty if chain"))
             }
             Stmt::For {
                 init,
@@ -1045,24 +1067,36 @@ impl TypeChecker {
             }
             Expr::Unary { op, operand, span } => self.check_unary(*op, operand, *span),
             Expr::Postfix { op, operand, span } => self.check_postfix(*op, operand, *span),
-            Expr::Binary {
-                op,
-                left,
-                right,
-                span,
-            } => {
-                let left = self.check_expr(left)?;
-                let right = self.check_expr(right)?;
-                let meta = self.binary_result_type(*op, &left.meta, &right.meta, *span)?;
-                Ok(ExprResult::new(
-                    TypedExprKind::Binary {
-                        op: *op,
-                        left: Box::new(left.expr),
-                        right: Box::new(right.expr),
-                    },
-                    meta,
-                    *span,
-                ))
+            Expr::Binary { .. } => {
+                // Walk left-leaning binary chains iteratively so long `a + b + c + ...` expressions
+                // stay off the Rust call stack during type checking.
+                let mut steps: Vec<(BinaryOp, &Expr, Span)> = Vec::new();
+                let mut cur = expr;
+                while let Expr::Binary {
+                    op,
+                    left,
+                    right,
+                    span,
+                } = cur
+                {
+                    steps.push((*op, right.as_ref(), *span));
+                    cur = left.as_ref();
+                }
+                let mut acc = self.check_expr(cur)?;
+                while let Some((op, right, span)) = steps.pop() {
+                    let right_checked = self.check_expr(right)?;
+                    let meta = self.binary_result_type(op, &acc.meta, &right_checked.meta, span)?;
+                    acc = ExprResult::new(
+                        TypedExprKind::Binary {
+                            op,
+                            left: Box::new(acc.expr),
+                            right: Box::new(right_checked.expr),
+                        },
+                        meta,
+                        span,
+                    );
+                }
+                Ok(acc)
             }
             Expr::Assignment {
                 op,
@@ -1070,26 +1104,36 @@ impl TypeChecker {
                 value,
                 span,
             } => self.check_assignment(*op, target, value, *span),
-            Expr::Ternary {
-                condition,
-                then_expr,
-                else_expr,
-                span,
-            } => {
-                let condition = self.check_expr(condition)?;
-                self.require_truthy(&condition.meta.ty, condition.expr.span, "ternary")?;
-                let then_expr = self.check_expr(then_expr)?;
-                let else_expr = self.check_expr(else_expr)?;
-                let common = common_type(&then_expr.meta.ty, &else_expr.meta.ty);
-                Ok(ExprResult::new(
-                    TypedExprKind::Ternary {
-                        condition: Box::new(condition.expr),
-                        then_expr: Box::new(then_expr.expr),
-                        else_expr: Box::new(else_expr.expr),
-                    },
-                    ValueMeta::simple(common),
-                    *span,
-                ))
+            Expr::Ternary { .. } => {
+                let mut steps: Vec<(&Expr, &Expr, Span)> = Vec::new();
+                let mut cur = expr;
+                while let Expr::Ternary {
+                    condition,
+                    then_expr,
+                    else_expr,
+                    span,
+                } = cur
+                {
+                    steps.push((condition.as_ref(), then_expr.as_ref(), *span));
+                    cur = else_expr.as_ref();
+                }
+                let mut acc = self.check_expr(cur)?;
+                while let Some((condition, then_expr, span)) = steps.pop() {
+                    let cond_checked = self.check_expr(condition)?;
+                    self.require_truthy(&cond_checked.meta.ty, cond_checked.expr.span, "ternary")?;
+                    let then_checked = self.check_expr(then_expr)?;
+                    let common = common_type(&then_checked.meta.ty, &acc.meta.ty);
+                    acc = ExprResult::new(
+                        TypedExprKind::Ternary {
+                            condition: Box::new(cond_checked.expr),
+                            then_expr: Box::new(then_checked.expr),
+                            else_expr: Box::new(acc.expr),
+                        },
+                        ValueMeta::simple(common),
+                        span,
+                    );
+                }
+                Ok(acc)
             }
             Expr::Elvis { left, right, span } => {
                 let left = self.check_expr(left)?;
@@ -1166,24 +1210,9 @@ impl TypeChecker {
                     *span,
                 ))
             }
-            Expr::Call {
-                callee,
-                arguments,
-                null_safe,
-                span,
-            } => self.check_call(callee, arguments, *null_safe, *span),
-            Expr::Member {
-                object,
-                property,
-                null_safe,
-                span,
-            } => self.check_member(object, property, *null_safe, *span),
-            Expr::Index {
-                object,
-                index,
-                null_safe,
-                span,
-            } => self.check_index(object, index, *null_safe, *span),
+            Expr::Call { .. } | Expr::Member { .. } | Expr::Index { .. } => {
+                self.check_postfix_chain(expr)
+            }
             Expr::MethodRef {
                 receiver,
                 method,
@@ -1767,6 +1796,274 @@ impl TypeChecker {
         }
     }
 
+    fn check_postfix_chain(&mut self, expr: &Expr) -> CompileResult<ExprResult> {
+        enum PostfixStep<'a> {
+            Call {
+                raw_object: &'a Expr,
+                callee_span: Span,
+                property: &'a str,
+                member_null_safe: bool,
+                arguments: &'a [Expr],
+                null_safe: bool,
+                span: Span,
+            },
+            Member {
+                raw_object: &'a Expr,
+                property: &'a str,
+                null_safe: bool,
+                span: Span,
+            },
+            Index {
+                index: &'a Expr,
+                null_safe: bool,
+                span: Span,
+            },
+        }
+        let mut steps: Vec<PostfixStep<'_>> = Vec::new();
+        let mut cur = expr;
+        loop {
+            match cur {
+                Expr::Call {
+                    callee,
+                    arguments,
+                    null_safe,
+                    span,
+                } => match callee.as_ref() {
+                    Expr::Member {
+                        object,
+                        property,
+                        null_safe: member_null_safe,
+                        span: callee_span,
+                    } if !matches!(object.as_ref(), Expr::This { .. })
+                        && self.class_path(object).is_none() =>
+                    {
+                        steps.push(PostfixStep::Call {
+                            raw_object: object.as_ref(),
+                            callee_span: *callee_span,
+                            property: property.as_str(),
+                            member_null_safe: *member_null_safe,
+                            arguments: arguments.as_slice(),
+                            null_safe: *null_safe,
+                            span: *span,
+                        });
+                        cur = object.as_ref();
+                    }
+                    _ => break,
+                },
+                Expr::Member {
+                    object,
+                    property,
+                    null_safe,
+                    span,
+                } if self.class_path(object).is_none() && qualified_path(object).is_none() => {
+                    steps.push(PostfixStep::Member {
+                        raw_object: object.as_ref(),
+                        property: property.as_str(),
+                        null_safe: *null_safe,
+                        span: *span,
+                    });
+                    cur = object.as_ref();
+                }
+                Expr::Index {
+                    object,
+                    index,
+                    null_safe,
+                    span,
+                } => {
+                    steps.push(PostfixStep::Index {
+                        index: index.as_ref(),
+                        null_safe: *null_safe,
+                        span: *span,
+                    });
+                    cur = object.as_ref();
+                }
+                _ => break,
+            }
+        }
+        if steps.is_empty() {
+            return match cur {
+                Expr::Call {
+                    callee,
+                    arguments,
+                    null_safe,
+                    span,
+                } => self.check_call(callee, arguments, *null_safe, *span),
+                Expr::Member {
+                    object,
+                    property,
+                    null_safe,
+                    span,
+                } => self.check_member(object, property, *null_safe, *span),
+                Expr::Index {
+                    object,
+                    index,
+                    null_safe,
+                    span,
+                } => self.check_index(object, index, *null_safe, *span),
+                _ => unreachable!(),
+            };
+        }
+        let mut acc = self.check_expr(cur)?;
+        while let Some(step) = steps.pop() {
+            acc = match step {
+                PostfixStep::Call {
+                    raw_object,
+                    callee_span,
+                    property,
+                    member_null_safe,
+                    arguments,
+                    null_safe,
+                    span,
+                } => self.check_member_call_on(
+                    raw_object,
+                    acc,
+                    callee_span,
+                    property,
+                    member_null_safe,
+                    arguments,
+                    null_safe,
+                    span,
+                )?,
+                PostfixStep::Member {
+                    raw_object,
+                    property,
+                    null_safe,
+                    span,
+                } => self.check_member_on(raw_object, acc, property, null_safe, span)?,
+                PostfixStep::Index {
+                    index,
+                    null_safe,
+                    span,
+                } => self.check_index_on(acc, index, null_safe, span)?,
+            };
+        }
+        Ok(acc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_member_call_on(
+        &mut self,
+        _raw_object: &Expr,
+        object_checked: ExprResult,
+        callee_span: Span,
+        property: &str,
+        member_null_safe: bool,
+        arguments: &[Expr],
+        null_safe: bool,
+        span: Span,
+    ) -> CompileResult<ExprResult> {
+        let mut typed_args = Vec::with_capacity(arguments.len());
+        let mut arg_types = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            let checked = self.check_expr(argument)?;
+            if matches!(checked.meta.ty, PainlessType::Void) {
+                return Err(self.error(checked.expr.span, "call argument cannot be void", "void"));
+            }
+            if keeps_arguments(&object_checked.meta.ty) {
+                self.keep(&checked);
+            }
+            arg_types.push(checked.meta.ty.clone());
+            typed_args.push(checked.expr);
+        }
+        if property == "getClass" {
+            return Err(self.error(
+                span,
+                format!(
+                    "method 'getClass' with {} argument(s) is not allowed on '{}' by the OpenSearch 3.10.1 Painless allowlist (reflection is disabled)",
+                    arguments.len(),
+                    object_checked.meta.ty
+                ),
+                "getClass",
+            ));
+        }
+        if matches!(object_checked.meta.ty, PainlessType::Null) {
+            if member_null_safe || null_safe {
+                return Ok(ExprResult::new(
+                    TypedExprKind::Call {
+                        callee: Box::new(TypedExpr::new(
+                            TypedExprKind::Member {
+                                object: Box::new(object_checked.expr),
+                                property: property.to_owned(),
+                                null_safe: member_null_safe,
+                            },
+                            PainlessType::Function,
+                            callee_span,
+                        )),
+                        arguments: typed_args,
+                        resolved: None,
+                        null_safe,
+                    },
+                    ValueMeta::simple(PainlessType::Null),
+                    span,
+                ));
+            }
+            return Err(self.error(
+                span,
+                format!("cannot invoke method '{property}' on null"),
+                property,
+            ));
+        }
+        let of_doc_values = matches!(
+            &object_checked.meta.ty,
+            PainlessType::Object(name) if name == "DocValues"
+        );
+        let found = match resolve_method(
+            &object_checked.meta.ty,
+            property,
+            arguments.len(),
+            &arg_types,
+        ) {
+            Err(AllowlistError::MethodNotAllowed { .. }) if of_doc_values => {
+                Ok(method_of_values(property, &arg_types))
+            }
+            found => found,
+        };
+        let mut resolved = found.map_err(|err| {
+            let mut message = err.to_string();
+            if matches!(err, AllowlistError::MethodNotAllowed { .. }) {
+                let arities = allowlist::method_arities(&object_checked.meta.ty, property);
+                if !arities.is_empty() {
+                    let arity_list = arities
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    message.push_str(&format!(" (allowed arities: {arity_list})"));
+                }
+            }
+            self.error(span, message, property)
+        })?;
+        self.extended |= resolved.extended
+            || self.holds_object(&object_checked) && object_checked.meta.ty == PainlessType::Def
+            || matches!(&resolved.return_type,
+                PainlessType::Object(name) if matches!(name.as_str(), "Iterator" | "Matcher"));
+        if self.open_returns
+            && object_checked.meta.ty == PainlessType::Def
+            && allowlist::return_type_varies(property, arguments.len(), &resolved.return_type)
+        {
+            resolved.return_type = PainlessType::Def;
+        }
+        let callee_typed = TypedExpr::new(
+            TypedExprKind::Member {
+                object: Box::new(object_checked.expr),
+                property: property.to_owned(),
+                null_safe: member_null_safe,
+            },
+            PainlessType::Function,
+            callee_span,
+        );
+        Ok(ExprResult::new(
+            TypedExprKind::Call {
+                callee: Box::new(callee_typed),
+                arguments: typed_args,
+                resolved: Some(resolved.clone()),
+                null_safe: null_safe || member_null_safe,
+            },
+            ValueMeta::simple(resolved.return_type),
+            span,
+        ))
+    }
+
     fn check_call(
         &mut self,
         callee: &Expr,
@@ -2089,121 +2386,16 @@ impl TypeChecker {
             let class = self.class_path(object);
             let object: &Expr = class.as_ref().unwrap_or(object);
             let object_checked = self.check_expr(object)?;
-            let mut typed_args = Vec::with_capacity(arguments.len());
-            let mut arg_types = Vec::with_capacity(arguments.len());
-            for argument in arguments {
-                let checked = self.check_expr(argument)?;
-                if matches!(checked.meta.ty, PainlessType::Void) {
-                    return Err(self.error(
-                        checked.expr.span,
-                        "call argument cannot be void",
-                        "void",
-                    ));
-                }
-                if keeps_arguments(&object_checked.meta.ty) {
-                    self.keep(&checked);
-                }
-                arg_types.push(checked.meta.ty.clone());
-                typed_args.push(checked.expr);
-            }
-            if property == "getClass" {
-                return Err(self.error(
-                    span,
-                    format!(
-                        "method 'getClass' with {} argument(s) is not allowed on '{}' by the OpenSearch 3.10.1 Painless allowlist (reflection is disabled)",
-                        arguments.len(),
-                        object_checked.meta.ty
-                    ),
-                    "getClass",
-                ));
-            }
-            if matches!(object_checked.meta.ty, PainlessType::Null) {
-                if *member_null_safe || null_safe {
-                    return Ok(ExprResult::new(
-                        TypedExprKind::Call {
-                            callee: Box::new(TypedExpr::new(
-                                TypedExprKind::Member {
-                                    object: Box::new(object_checked.expr),
-                                    property: property.clone(),
-                                    null_safe: *member_null_safe,
-                                },
-                                PainlessType::Function,
-                                callee.span(),
-                            )),
-                            arguments: typed_args,
-                            resolved: None,
-                            null_safe,
-                        },
-                        ValueMeta::simple(PainlessType::Null),
-                        span,
-                    ));
-                }
-                return Err(self.error(
-                    span,
-                    format!("cannot invoke method '{property}' on null"),
-                    property,
-                ));
-            }
-            let of_doc_values = matches!(
-                &object_checked.meta.ty,
-                PainlessType::Object(name) if name == "DocValues"
-            );
-            let found = match resolve_method(
-                &object_checked.meta.ty,
-                property,
-                arguments.len(),
-                &arg_types,
-            ) {
-                Err(AllowlistError::MethodNotAllowed { .. }) if of_doc_values => {
-                    Ok(method_of_values(property, &arg_types))
-                }
-                found => found,
-            };
-            let mut resolved = found.map_err(|err| {
-                let mut message = err.to_string();
-                if matches!(err, AllowlistError::MethodNotAllowed { .. }) {
-                    let arities = allowlist::method_arities(&object_checked.meta.ty, property);
-                    if !arities.is_empty() {
-                        let arity_list = arities
-                            .iter()
-                            .map(usize::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        message.push_str(&format!(" (allowed arities: {arity_list})"));
-                    }
-                }
-                self.error(span, message, property)
-            })?;
-            self.extended |= resolved.extended
-                || self.holds_object(&object_checked)
-                    && object_checked.meta.ty == PainlessType::Def
-                || matches!(&resolved.return_type,
-                    PainlessType::Object(name) if matches!(name.as_str(), "Iterator" | "Matcher"));
-            if self.open_returns
-                && object_checked.meta.ty == PainlessType::Def
-                && allowlist::return_type_varies(property, arguments.len(), &resolved.return_type)
-            {
-                resolved.return_type = PainlessType::Def;
-            }
-            let callee_typed = TypedExpr::new(
-                TypedExprKind::Member {
-                    object: Box::new(object_checked.expr),
-                    property: property.clone(),
-                    null_safe: *member_null_safe,
-                },
-                PainlessType::Function,
+            return self.check_member_call_on(
+                object,
+                object_checked,
                 callee.span(),
-            );
-            return Ok(ExprResult::new(
-                TypedExprKind::Call {
-                    callee: Box::new(callee_typed),
-                    arguments: typed_args,
-                    resolved: Some(resolved.clone()),
-                    null_safe: null_safe || *member_null_safe,
-                },
-                ValueMeta::simple(resolved.return_type),
+                property,
+                *member_null_safe,
+                arguments,
+                null_safe,
                 span,
-            ));
+            );
         }
 
         let callee_checked = self.check_expr(callee)?;
@@ -2269,6 +2461,17 @@ impl TypeChecker {
             }
         }
         let object_checked = self.check_expr(object)?;
+        self.check_member_on(object, object_checked, property, null_safe, span)
+    }
+
+    fn check_member_on(
+        &mut self,
+        object: &Expr,
+        object_checked: ExprResult,
+        property: &str,
+        null_safe: bool,
+        span: Span,
+    ) -> CompileResult<ExprResult> {
         if property == "class" {
             return Err(self.error(
                 span,
@@ -2327,7 +2530,7 @@ impl TypeChecker {
                 value: Literal::String(property.to_owned()),
                 span,
             };
-            return self.check_index(object, &key, null_safe, span);
+            return self.check_index_on(object_checked, &key, null_safe, span);
         }
         if let Some(index) = index
             && matches!(&object_checked.meta.ty,
@@ -2337,7 +2540,7 @@ impl TypeChecker {
                 value: Literal::Int(i64::from(index)),
                 span,
             };
-            return self.check_index(object, &key, null_safe, span);
+            return self.check_index_on(object_checked, &key, null_safe, span);
         }
         let field = match resolve_field(&object_checked.meta.ty, property) {
             Ok(field) => {
@@ -2352,13 +2555,16 @@ impl TypeChecker {
                     for prefix in ["get", "is"] {
                         let getter = format!("{prefix}{cap}");
                         if resolve_method(&object_checked.meta.ty, &getter, 0, &[]).is_ok() {
-                            let callee = Expr::Member {
-                                object: Box::new(object.clone()),
-                                property: getter,
+                            return self.check_member_call_on(
+                                object,
+                                object_checked,
+                                span,
+                                &getter,
+                                null_safe,
+                                &[],
                                 null_safe,
                                 span,
-                            };
-                            return self.check_call(&callee, &[], null_safe, span);
+                            );
                         }
                     }
                 }
@@ -2397,6 +2603,16 @@ impl TypeChecker {
         span: Span,
     ) -> CompileResult<ExprResult> {
         let object_checked = self.check_expr(object)?;
+        self.check_index_on(object_checked, index, null_safe, span)
+    }
+
+    fn check_index_on(
+        &mut self,
+        object_checked: ExprResult,
+        index: &Expr,
+        null_safe: bool,
+        span: Span,
+    ) -> CompileResult<ExprResult> {
         let index_checked = self.check_expr(index)?;
         let index_ty = &index_checked.meta.ty;
         let result_meta = match &object_checked.meta.ty {

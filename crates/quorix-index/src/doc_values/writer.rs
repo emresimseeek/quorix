@@ -12,9 +12,11 @@
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`).
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
 use quorix_common::FieldId;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::doc_values::format::{
     BP128_CHUNKS_PER_BLOCK, ColumnKind, DOC_VALUES_ALIGN, DOC_VALUES_BLOCK_DOCS,
@@ -28,12 +30,16 @@ use crate::doc_values::numeric::{
 };
 use crate::doc_values::presence::{PresenceBitmap, PresenceKind};
 use crate::doc_values::sorted_keyword::{
-    EncodedSortedKeywordColumn, KeywordDictionary, encode_sorted_keyword_dense_column,
+    EncodedSortedKeywordColumn, KeywordDictionary, SortedKeywordColumnHeader,
+    encode_multi_ordinal_blocks, encode_ordinal_block, encode_sorted_keyword_dense_column,
     encode_sorted_keyword_multi_column, encode_sorted_keyword_multi_from_ordinals,
     encode_sorted_keyword_single_column, encode_sorted_keyword_single_from_ordinals,
 };
 use crate::postings::{BLOCK_LEN, Bp128Codec, MAX_ENCODED_BYTES};
-use crate::qseg::{FieldInfosProto, MAX_QSEG_DOC_COUNT, QsegError, QsegWriter, SectionKind};
+use crate::qseg::{
+    FieldInfosProto, MAX_QSEG_DOC_COUNT, QsegError, QsegWriter, SECTION_COPY_BUF_BYTES,
+    SectionFile, SectionKind, TempFileGuard,
+};
 
 /// Per-column encoding summary returned by [`DocValuesSectionWriter::finish`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +100,7 @@ struct StagedColumn {
     stats: ColumnWriteStats,
 }
 
-/// 4-byte magic prefix for Zstd-3 wrapped Section 4 (`DOC_VALUES`) payload (`QDV2`).
+/// 4-byte magic prefix for Zstd-wrapped Section 4 (`DOC_VALUES`) payload (`QDV2`).
 pub const DOC_VALUES_ZSTD_MAGIC: [u8; 4] = *b"QDV2";
 
 /// Wire version for `QDV2`.
@@ -104,9 +110,9 @@ pub const DOC_VALUES_ZSTD_VERSION: u16 = 2;
 pub const DOC_VALUES_ZSTD_HEADER_LEN: usize = 16;
 
 /// Default Zstd compression level for `QDV2` DocValues payloads.
-pub const DOC_VALUES_ZSTD_LEVEL: i32 = 3;
+pub const DOC_VALUES_ZSTD_LEVEL: i32 = 1;
 
-/// Wraps a raw `QDV1` DocValues section in `QDV2` if Zstd-3 saves bytes; otherwise returns `raw`.
+/// Wraps a raw `QDV1` DocValues section in `QDV2` if Zstd saves bytes; otherwise returns `raw`.
 pub fn maybe_compress_doc_values_zstd(raw: Vec<u8>) -> Vec<u8> {
     if raw.len() < 256 {
         return raw;
@@ -210,12 +216,184 @@ impl ColumnBlockStream {
     }
 }
 
+struct FramedRegion {
+    start_offset: u64,
+    table_padded: usize,
+    rel_cursor: u64,
+    offsets: Vec<u64>,
+}
+
+struct DocValuesSpill {
+    file: File,
+    guard: TempFileGuard,
+    expected_fields: u32,
+    cursor: u64,
+    entries: Vec<FieldColumnDirEntry>,
+    stats: Vec<ColumnWriteStats>,
+    active: Option<FramedRegion>,
+    copy_buf: Vec<u8>,
+}
+
+impl DocValuesSpill {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), DocValuesError> {
+        self.file
+            .write_all(bytes)
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })
+    }
+
+    fn write_zeroes(&mut self, mut n: u64) -> Result<(), DocValuesError> {
+        let z = [0u8; 4096];
+        while n > 0 {
+            let take = (n as usize).min(z.len());
+            self.write_all(&z[..take])?;
+            n -= take as u64;
+        }
+        Ok(())
+    }
+
+    fn align_cursor(&mut self) -> Result<u64, DocValuesError> {
+        let aligned = self
+            .cursor
+            .checked_next_multiple_of(DOC_VALUES_ALIGN as u64)
+            .ok_or(DocValuesError::LayoutOverflow {
+                reason: "column alignment overflow",
+            })?;
+        let pad = aligned - self.cursor;
+        if pad > 0 {
+            self.write_zeroes(pad)?;
+            self.cursor = aligned;
+        }
+        Ok(self.cursor)
+    }
+
+    fn begin_framed(&mut self, block_count: usize) -> Result<(), DocValuesError> {
+        if block_count == 0 {
+            self.active = Some(FramedRegion {
+                start_offset: self.cursor,
+                table_padded: 0,
+                rel_cursor: 0,
+                offsets: Vec::new(),
+            });
+            return Ok(());
+        }
+        let table_padded =
+            padded_offset_table_bytes(block_count).ok_or(DocValuesError::LayoutOverflow {
+                reason: "column block offset table overflow",
+            })?;
+        let start_offset = self.cursor;
+        self.write_zeroes(table_padded as u64)?;
+        self.cursor = self.cursor.saturating_add(table_padded as u64);
+        self.active = Some(FramedRegion {
+            start_offset,
+            table_padded,
+            rel_cursor: table_padded as u64,
+            offsets: Vec::with_capacity(block_count + 1),
+        });
+        Ok(())
+    }
+
+    fn push_framed_block(&mut self, block: &[u8]) -> Result<(), DocValuesError> {
+        let region = self.active.as_mut().expect("framed region open");
+        let aligned = region
+            .rel_cursor
+            .checked_next_multiple_of(DOC_VALUES_ALIGN as u64)
+            .ok_or(DocValuesError::LayoutOverflow {
+                reason: "column block offset alignment overflow",
+            })?;
+        let pad = aligned - region.rel_cursor;
+        if pad > 0 {
+            let z = [0u8; DOC_VALUES_ALIGN];
+            self.file
+                .write_all(&z[..pad as usize])
+                .map_err(|err| DocValuesError::Io {
+                    reason: err.to_string(),
+                })?;
+            region.rel_cursor = aligned;
+            self.cursor = self.cursor.saturating_add(pad);
+        }
+        region.offsets.push(region.rel_cursor);
+        self.file
+            .write_all(block)
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        region.rel_cursor = region.rel_cursor.saturating_add(block.len() as u64);
+        self.cursor = self.cursor.saturating_add(block.len() as u64);
+        Ok(())
+    }
+
+    fn end_framed(&mut self) -> Result<u64, DocValuesError> {
+        let mut region = self.active.take().expect("framed region open");
+        if region.table_padded == 0 {
+            return Ok(0);
+        }
+        region.offsets.push(region.rel_cursor);
+        let end_cursor = self.cursor;
+        self.file
+            .seek(SeekFrom::Start(region.start_offset))
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        let mut table = Vec::with_capacity(region.table_padded);
+        for off in &region.offsets {
+            table.extend_from_slice(&off.to_le_bytes());
+        }
+        table.resize(region.table_padded, 0u8);
+        self.write_all(&table)?;
+        self.file
+            .seek(SeekFrom::Start(end_cursor))
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        Ok(region.rel_cursor)
+    }
+
+    fn hash_range(&mut self, start: u64, len: u64) -> Result<u64, DocValuesError> {
+        if len == 0 {
+            return Ok(xxh3_64(&[]));
+        }
+        let end_cursor = self.cursor;
+        self.file
+            .seek(SeekFrom::Start(start))
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        let mut hasher = Xxh3::new();
+        let mut remaining = len;
+        while remaining > 0 {
+            let take = (remaining as usize).min(self.copy_buf.len());
+            let n =
+                self.file
+                    .read(&mut self.copy_buf[..take])
+                    .map_err(|err| DocValuesError::Io {
+                        reason: err.to_string(),
+                    })?;
+            if n == 0 {
+                return Err(DocValuesError::Io {
+                    reason: "unexpected EOF while hashing spilled doc values column".to_owned(),
+                });
+            }
+            hasher.update(&self.copy_buf[..n]);
+            remaining -= n as u64;
+        }
+        self.file
+            .seek(SeekFrom::Start(end_cursor))
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        Ok(hasher.digest())
+    }
+}
+
 /// Builder that encodes numeric, date, boolean, and reserved keyword columns into a 64B-aligned
 /// Section 4 (`DOC_VALUES`) `QDV1` binary payload.
 pub struct DocValuesSectionWriter {
     doc_count: u32,
     codec: Bp128Codec,
     columns: BTreeMap<u32, StagedColumn>,
+    spill: Option<DocValuesSpill>,
 }
 
 impl DocValuesSectionWriter {
@@ -228,7 +406,458 @@ impl DocValuesSectionWriter {
             doc_count,
             codec: Bp128Codec::new(),
             columns: BTreeMap::new(),
+            spill: None,
         })
+    }
+
+    /// Creates a file-backed Section 4 writer streaming every 4096-doc block straight to `guard`.
+    ///
+    /// Columns must be written in ascending `field_id` order and must total `field_count`.
+    pub fn with_spill_file(
+        doc_count: u32,
+        field_count: u32,
+        guard: TempFileGuard,
+    ) -> Result<Self, DocValuesError> {
+        if doc_count > MAX_QSEG_DOC_COUNT {
+            return Err(DocValuesError::DocCountExceedsLimit { doc_count });
+        }
+        let dir_bytes = (field_count as usize)
+            .checked_mul(FIELD_COLUMN_DIR_ENTRY_LEN)
+            .ok_or(DocValuesError::LayoutOverflow {
+                reason: "directory byte length overflow",
+            })?;
+        let dir_end =
+            DOC_VALUES_HEADER_LEN
+                .checked_add(dir_bytes)
+                .ok_or(DocValuesError::LayoutOverflow {
+                    reason: "directory end offset overflow",
+                })?;
+        let first_col_offset = dir_end.checked_next_multiple_of(DOC_VALUES_ALIGN).ok_or(
+            DocValuesError::LayoutOverflow {
+                reason: "first column alignment overflow",
+            },
+        )?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(guard.path())
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        let mut spill = DocValuesSpill {
+            file,
+            guard,
+            expected_fields: field_count,
+            cursor: 0,
+            entries: Vec::with_capacity(field_count as usize),
+            stats: Vec::with_capacity(field_count as usize),
+            active: None,
+            copy_buf: vec![0u8; SECTION_COPY_BUF_BYTES],
+        };
+        spill.write_zeroes(first_col_offset as u64)?;
+        spill.cursor = first_col_offset as u64;
+        Ok(Self {
+            doc_count,
+            codec: Bp128Codec::new(),
+            columns: BTreeMap::new(),
+            spill: Some(spill),
+        })
+    }
+
+    /// Returns `true` when this writer streams columns directly to disk.
+    #[must_use]
+    pub const fn is_spilled(&self) -> bool {
+        self.spill.is_some()
+    }
+
+    /// Opens a streamed numeric column inside the spill file.
+    pub fn begin_spilled_numeric_column(&mut self) -> Result<(), DocValuesError> {
+        let block_count = self.expected_block_count();
+        let spill = self.spill.as_mut().ok_or(DocValuesError::Io {
+            reason: "doc values writer is not file-backed".to_owned(),
+        })?;
+        if block_count > 0 {
+            spill.align_cursor()?;
+        }
+        spill.begin_framed(block_count)
+    }
+
+    /// Drains any encoded blocks from `stream` straight into the spill file.
+    pub fn spill_stream_blocks(
+        &mut self,
+        stream: &mut ColumnBlockStream,
+    ) -> Result<(), DocValuesError> {
+        let Some(spill) = self.spill.as_mut() else {
+            return Ok(());
+        };
+        for block in stream.blocks.drain(..) {
+            spill.push_framed_block(&block)?;
+        }
+        Ok(())
+    }
+
+    /// Closes the active streamed numeric column and records its directory entry.
+    pub fn finish_spilled_numeric_column(
+        &mut self,
+        field_id: FieldId,
+        column_kind: ColumnKind,
+        multi_valued: bool,
+        mut stream: ColumnBlockStream,
+    ) -> Result<(), DocValuesError> {
+        if stream.docs != u64::from(self.doc_count) {
+            return Err(DocValuesError::DocCountMismatch {
+                field_id: field_id.as_u32(),
+                expected: self.doc_count,
+                actual: stream.docs as usize,
+            });
+        }
+        self.spill_stream_blocks(&mut stream)?;
+        let block_count = self.expected_block_count() as u32;
+        let spill = self.spill.as_mut().ok_or(DocValuesError::Io {
+            reason: "doc values writer is not file-backed".to_owned(),
+        })?;
+        let col_start = spill
+            .active
+            .as_ref()
+            .expect("framed region open")
+            .start_offset;
+        let data_len = spill.end_framed()?;
+        let column_xxh3_64 = spill.hash_range(col_start, data_len)?;
+        spill.entries.push(FieldColumnDirEntry {
+            field_id: field_id.as_u32(),
+            column_kind: column_kind.as_u8(),
+            multi_valued: u8::from(multi_valued),
+            reserved0: 0,
+            block_count,
+            reserved1: 0,
+            data_offset: col_start,
+            data_len,
+            column_xxh3_64,
+        });
+        spill.stats.push(ColumnWriteStats {
+            field_id,
+            column_kind,
+            multi_valued,
+            block_count,
+            data_len,
+            raw_bytes: stream.raw_bytes,
+            encoding_counts: stream.encoding_counts,
+        });
+        Ok(())
+    }
+
+    /// Streams a single-valued sorted keyword column into the spill file from a file of
+    /// `doc_count` Little-Endian `u32` global ordinals, remapping each through `remap`.
+    /// Returns the total raw byte length of all live term strings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_spilled_keyword_single(
+        &mut self,
+        field_id: FieldId,
+        dict: &KeywordDictionary,
+        ords_path: &std::path::Path,
+        remap: &[u32],
+        merged_lens: &[u32],
+    ) -> Result<u64, DocValuesError> {
+        let mut raw_bytes = 0u64;
+        let doc_count = self.doc_count;
+        let block_count = (doc_count as usize).div_ceil(DOC_VALUES_BLOCK_DOCS);
+        let codec = self.codec;
+        let spill = self.spill.as_mut().ok_or(DocValuesError::Io {
+            reason: "doc values writer is not file-backed".to_owned(),
+        })?;
+        let col_start = spill.align_cursor()?;
+        // Reserve 64B header (backpatched once ord_blocks_len is known), then write dict.
+        spill.write_zeroes(64)?;
+        spill.cursor = spill.cursor.saturating_add(64);
+        spill.write_all(dict.as_bytes())?;
+        spill.cursor = spill.cursor.saturating_add(dict.as_bytes().len() as u64);
+        let ord_blocks_offset = spill
+            .cursor
+            .checked_next_multiple_of(DOC_VALUES_ALIGN as u64)
+            .ok_or(DocValuesError::LayoutOverflow {
+                reason: "ord_blocks alignment overflow",
+            })?;
+        let pad = ord_blocks_offset - spill.cursor;
+        if pad > 0 {
+            spill.write_zeroes(pad)?;
+            spill.cursor = ord_blocks_offset;
+        }
+        spill.begin_framed(block_count)?;
+
+        let mut reader = BufReader::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::open(ords_path).map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?,
+        );
+        let mut raw_chunk = vec![0u8; DOC_VALUES_BLOCK_DOCS * 4];
+        let mut dense = Vec::with_capacity(DOC_VALUES_BLOCK_DOCS);
+        let mut remaining = doc_count as usize;
+        while remaining > 0 {
+            let take = remaining.min(DOC_VALUES_BLOCK_DOCS);
+            reader
+                .read_exact(&mut raw_chunk[..take * 4])
+                .map_err(|err| DocValuesError::Io {
+                    reason: err.to_string(),
+                })?;
+            let mut bitmap = PresenceBitmap::new_empty();
+            dense.clear();
+            for i in 0..take {
+                let g = u32::from_le_bytes(raw_chunk[i * 4..i * 4 + 4].try_into().expect("4B"));
+                if g == crate::doc_values::MISSING_KEYWORD_ORDINAL {
+                    dense.push(0u32);
+                } else {
+                    let m = remap[g as usize];
+                    if m >= dict.term_count() {
+                        return Err(DocValuesError::LayoutOverflow {
+                            reason: "remapped keyword ordinal exceeds dictionary term count",
+                        });
+                    }
+                    bitmap.set(i);
+                    dense.push(m);
+                    raw_bytes = raw_bytes.saturating_add(u64::from(merged_lens[m as usize]));
+                }
+            }
+            let presence = bitmap.classify(take);
+            let block = encode_ordinal_block(&dense, presence, &bitmap, &codec)?;
+            spill.push_framed_block(&block)?;
+            remaining -= take;
+        }
+        let ord_blocks_len = spill.end_framed()?;
+        let col_end = spill.cursor;
+        let header = SortedKeywordColumnHeader::new(
+            false,
+            doc_count,
+            dict.term_count(),
+            dict.max_term_len(),
+            dict.as_bytes().len() as u64,
+            ord_blocks_len,
+        )?;
+        spill
+            .file
+            .seek(SeekFrom::Start(col_start))
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        spill.write_all(&header.to_le_bytes())?;
+        spill
+            .file
+            .seek(SeekFrom::Start(col_end))
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        let data_len = col_end - col_start;
+        let column_xxh3_64 = spill.hash_range(col_start, data_len)?;
+        spill.entries.push(FieldColumnDirEntry {
+            field_id: field_id.as_u32(),
+            column_kind: ColumnKind::SortedKeyword.as_u8(),
+            multi_valued: 0,
+            reserved0: 0,
+            block_count: header.block_count,
+            reserved1: 0,
+            data_offset: col_start,
+            data_len,
+            column_xxh3_64,
+        });
+        spill.stats.push(ColumnWriteStats {
+            field_id,
+            column_kind: ColumnKind::SortedKeyword,
+            multi_valued: false,
+            block_count: header.block_count,
+            data_len,
+            raw_bytes,
+            encoding_counts: [0usize; 4],
+        });
+        Ok(raw_bytes)
+    }
+
+    /// Streams a multi-valued sorted keyword column into the spill file from files of per-doc
+    /// `u32` counts and flattened `u32` global ordinals, remapping each through `remap`.
+    /// Returns the total raw byte length of all live term strings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_spilled_keyword_multi(
+        &mut self,
+        field_id: FieldId,
+        dict: &KeywordDictionary,
+        counts_path: &std::path::Path,
+        ords_path: &std::path::Path,
+        remap: &[u32],
+        merged_lens: &[u32],
+    ) -> Result<u64, DocValuesError> {
+        let mut raw_bytes = 0u64;
+        let doc_count = self.doc_count;
+        let block_count = (doc_count as usize).div_ceil(DOC_VALUES_BLOCK_DOCS);
+        let codec = self.codec;
+        let spill = self.spill.as_mut().ok_or(DocValuesError::Io {
+            reason: "doc values writer is not file-backed".to_owned(),
+        })?;
+        let col_start = spill.align_cursor()?;
+        spill.write_zeroes(64)?;
+        spill.cursor = spill.cursor.saturating_add(64);
+        spill.write_all(dict.as_bytes())?;
+        spill.cursor = spill.cursor.saturating_add(dict.as_bytes().len() as u64);
+        let ord_blocks_offset = spill
+            .cursor
+            .checked_next_multiple_of(DOC_VALUES_ALIGN as u64)
+            .ok_or(DocValuesError::LayoutOverflow {
+                reason: "ord_blocks alignment overflow",
+            })?;
+        let pad = ord_blocks_offset - spill.cursor;
+        if pad > 0 {
+            spill.write_zeroes(pad)?;
+            spill.cursor = ord_blocks_offset;
+        }
+        spill.begin_framed(block_count)?;
+
+        let mut cnt_reader = BufReader::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::open(counts_path).map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?,
+        );
+        let mut ord_reader = BufReader::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::open(ords_path).map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?,
+        );
+        let mut cnt_bytes = vec![0u8; DOC_VALUES_BLOCK_DOCS * 4];
+        let mut counts_chunk = Vec::with_capacity(DOC_VALUES_BLOCK_DOCS);
+        let mut flat_ords = Vec::new();
+        let mut ord_bytes = Vec::new();
+        let mut remaining = doc_count as usize;
+        while remaining > 0 {
+            let take = remaining.min(DOC_VALUES_BLOCK_DOCS);
+            cnt_reader
+                .read_exact(&mut cnt_bytes[..take * 4])
+                .map_err(|err| DocValuesError::Io {
+                    reason: err.to_string(),
+                })?;
+            counts_chunk.clear();
+            let mut block_total = 0usize;
+            for i in 0..take {
+                let c = u32::from_le_bytes(cnt_bytes[i * 4..i * 4 + 4].try_into().expect("4B"));
+                counts_chunk.push(c);
+                block_total =
+                    block_total
+                        .checked_add(c as usize)
+                        .ok_or(DocValuesError::LayoutOverflow {
+                            reason: "keyword block value count overflow",
+                        })?;
+            }
+            ord_bytes.resize(block_total * 4, 0u8);
+            if block_total > 0 {
+                ord_reader
+                    .read_exact(&mut ord_bytes[..block_total * 4])
+                    .map_err(|err| DocValuesError::Io {
+                        reason: err.to_string(),
+                    })?;
+            }
+            flat_ords.clear();
+            flat_ords.reserve(block_total);
+            for i in 0..block_total {
+                let g = u32::from_le_bytes(ord_bytes[i * 4..i * 4 + 4].try_into().expect("4B"));
+                let m = remap[g as usize];
+                if m >= dict.term_count() {
+                    return Err(DocValuesError::LayoutOverflow {
+                        reason: "remapped keyword ordinal exceeds dictionary term count",
+                    });
+                }
+                flat_ords.push(m);
+                raw_bytes = raw_bytes.saturating_add(u64::from(merged_lens[m as usize]));
+            }
+            let encoded = encode_multi_ordinal_blocks(&counts_chunk, &flat_ords, &codec)?;
+            for blk in encoded {
+                spill.push_framed_block(&blk)?;
+            }
+            remaining -= take;
+        }
+        let ord_blocks_len = spill.end_framed()?;
+        let col_end = spill.cursor;
+        let header = SortedKeywordColumnHeader::new(
+            true,
+            doc_count,
+            dict.term_count(),
+            dict.max_term_len(),
+            dict.as_bytes().len() as u64,
+            ord_blocks_len,
+        )?;
+        spill
+            .file
+            .seek(SeekFrom::Start(col_start))
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        spill.write_all(&header.to_le_bytes())?;
+        spill
+            .file
+            .seek(SeekFrom::Start(col_end))
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        let data_len = col_end - col_start;
+        let column_xxh3_64 = spill.hash_range(col_start, data_len)?;
+        spill.entries.push(FieldColumnDirEntry {
+            field_id: field_id.as_u32(),
+            column_kind: ColumnKind::SortedKeyword.as_u8(),
+            multi_valued: 1,
+            reserved0: 0,
+            block_count: header.block_count,
+            reserved1: 0,
+            data_offset: col_start,
+            data_len,
+            column_xxh3_64,
+        });
+        spill.stats.push(ColumnWriteStats {
+            field_id,
+            column_kind: ColumnKind::SortedKeyword,
+            multi_valued: true,
+            block_count: header.block_count,
+            data_len,
+            raw_bytes,
+            encoding_counts: [0usize; 4],
+        });
+        Ok(raw_bytes)
+    }
+
+    /// Backpatches the `QDV1` header and directory and returns the temporary [`SectionFile`].
+    pub fn finish_to_section_file(
+        mut self,
+    ) -> Result<(SectionFile, DocValuesWriteSummary), DocValuesError> {
+        let mut spill = self.spill.take().ok_or(DocValuesError::Io {
+            reason: "doc values writer is not file-backed".to_owned(),
+        })?;
+        let field_count = spill.entries.len() as u32;
+        if field_count != spill.expected_fields {
+            return Err(DocValuesError::LayoutOverflow {
+                reason: "spilled doc values field count mismatch",
+            });
+        }
+        let header = DocValuesSectionHeader::new(self.doc_count, field_count)?;
+        spill
+            .file
+            .seek(SeekFrom::Start(0))
+            .map_err(|err| DocValuesError::Io {
+                reason: err.to_string(),
+            })?;
+        spill.write_all(&header.to_le_bytes())?;
+        let entries = std::mem::take(&mut spill.entries);
+        for entry in &entries {
+            spill.write_all(&entry.to_le_bytes())?;
+        }
+        spill.file.flush().map_err(|err| DocValuesError::Io {
+            reason: err.to_string(),
+        })?;
+        let total_len = spill.cursor;
+        let summary = DocValuesWriteSummary {
+            doc_count: self.doc_count,
+            field_count,
+            section_len: total_len as usize,
+            columns: spill.stats,
+        };
+        Ok((SectionFile::new(spill.guard, total_len, None), summary))
     }
 
     /// Overrides the [`Bp128Codec`] used for `SIMD-BP128` packing (e.g., pinning scalar mode).
@@ -993,14 +1622,21 @@ impl DocValuesSectionWriter {
         Ok((out, summary))
     }
 
-    /// Serializes Section 4 and appends it to `qseg` as [`SectionKind::DocValues`] (using `QDV2` when smaller).
+    /// Serializes Section 4 as raw `QDV1` and appends it to `qseg` as [`SectionKind::DocValues`]
+    /// so readers mmap it directly without unpacking a sidecar.
     pub fn write_to_qseg(self, qseg: &mut QsegWriter) -> Result<DocValuesWriteSummary, QsegError> {
+        if self.spill.is_some() {
+            let (file, summary) = self.finish_to_section_file().map_err(|err| QsegError::Io {
+                reason: err.to_string(),
+            })?;
+            qseg.add_section_file(SectionKind::DocValues, file)?;
+            return Ok(summary);
+        }
         let (raw_bytes, mut summary) = self.finish().map_err(|err| QsegError::InvalidArgument {
             reason: err.to_string(),
         })?;
-        let bytes = maybe_compress_doc_values_zstd(raw_bytes);
-        summary.section_len = bytes.len();
-        qseg.add_section(SectionKind::DocValues, bytes)?;
+        summary.section_len = raw_bytes.len();
+        qseg.add_section(SectionKind::DocValues, raw_bytes)?;
         Ok(summary)
     }
 

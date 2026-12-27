@@ -1,6 +1,6 @@
 //! Integration tests for highlighters:
 //! `unified`, `fvh`, and `plain` highlighters using UTF-16 `POSITIONS_OFFSETS` (with automatic
-//! `quorix-analysis` re-analysis fallback), ICU4X sentence breaking, BM25 passage scoring,
+//! `quorix-analysis` re-analysis fallback), ICU4J 2.4 sentence/word breaking, BM25 passage scoring,
 //! zero-DOM highlight request parsing, and fail-closed `SecurityContext` FLS/masking gates.
 
 #![deny(unsafe_code)]
@@ -649,7 +649,7 @@ fn quoted_query_string_phrases_mark_only_phrase_matches() {
 }
 
 #[test]
-fn unified_word_scanner_matches_jdk_apostrophe_breaks() {
+fn unified_word_scanner_apostrophe_and_hyphen_breaks() {
     let mut registry = AnalyzerRegistry::with_builtins();
     let analyzer =
         quorix_analysis::Analyzer::builder(quorix_analysis::StandardTokenizer::default())
@@ -680,4 +680,142 @@ fn unified_word_scanner_matches_jdk_apostrophe_breaks() {
 
     let hyphen = highlight_field("headline", "Kai-ren note", &query, &request, &ctx).unwrap();
     assert_eq!(hyphen, ["<mark>Kai</mark>-<mark>ren</mark>"]);
+}
+
+#[test]
+fn unified_sentence_rules_newlines_digits_para_sep_and_prefix_grouping() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+
+    // Line breaks are whitespace, digits after periods do not break, and single-value U+2029
+    // expands when the combined text fits within fragment_size.
+    let text = "Alpha line\nBeta line.\n\n72 Gamma.\u{2029}Delta alpha";
+    let query = parse_query_dsl(r#"{"match":{"body":"alpha"}}"#).unwrap();
+    let req = parse_highlight_request(
+        r#"{"fields":{"body":{"type":"unified","fragment_size":150,"number_of_fragments":2}}}"#,
+    )
+    .unwrap();
+    let frags = highlight_field("body", text, &query, &req, &ctx).unwrap();
+    assert_eq!(
+        frags,
+        ["<em>Alpha</em> line\nBeta line.\n\n72 Gamma.\u{2029}Delta <em>alpha</em>"]
+    );
+
+    // Expanded prefix terms share one clause frequency, so a single occurrence of a rare
+    // expansion does not outscore a passage with a repeated expansion.
+    let p_text =
+        "First sentence mentions batch and batch again. Second sentence mentions bato once.";
+    let p_query = parse_query_dsl(r#"{"prefix":{"body":"bat"}}"#).unwrap();
+    let p_req = parse_highlight_request(
+        r#"{"order":"score","fields":{"body":{"type":"unified","fragment_size":80,"number_of_fragments":1}}}"#,
+    )
+    .unwrap();
+    let p_frags = highlight_field("body", p_text, &p_query, &p_req, &ctx).unwrap();
+    assert_eq!(
+        p_frags,
+        ["First sentence mentions <em>batch</em> and <em>batch</em> again."]
+    );
+}
+
+#[test]
+fn fvh_with_segment_requires_offsets_and_respects_term_vector_override() {
+    let docs = ["Quorix delivers fast search in Rust."];
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let query = parse_query_dsl(r#"{"match":{"body":"rust"}}"#).unwrap();
+    let fvh_req = parse_highlight_request(r#"{"type":"fvh","fields":{"body":{}}}"#).unwrap();
+
+    // Positions-only segment without term_vector offsets must be rejected by FVH.
+    let seg_pos_only = build_highlight_segment(&docs, "standard", false);
+    let ctx_no_tv = HighlightContext::with_segment(&registry, &sec, &seg_pos_only, 0);
+    let err = highlight_field("body", docs[0], &query, &fvh_req, &ctx_no_tv)
+        .expect_err("positions-only field without term vectors must fail for fvh");
+    assert!(
+        err.to_string()
+            .contains("term vector with position offsets"),
+        "unexpected error: {err}"
+    );
+
+    // Explicit term_vector offset capability allows FVH even when the segment lacks index offsets.
+    let mut ctx_with_tv = HighlightContext::with_segment(&registry, &sec, &seg_pos_only, 0);
+    let has_tv = |f: &str| f == "body";
+    ctx_with_tv.offset_term_vectors = Some(&has_tv);
+    let frags = highlight_field("body", docs[0], &query, &fvh_req, &ctx_with_tv).unwrap();
+    assert_eq!(frags, ["Quorix delivers fast search in <em>Rust</em>."]);
+}
+
+#[test]
+fn passage_score_matches_between_stored_offsets_and_reanalysis() {
+    let docs = [
+        "alpha beta gamma alpha delta.",
+        "alpha other words.",
+        "other other other.",
+    ];
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let query = parse_query_dsl(r#"{"match":{"body":"alpha beta"}}"#).unwrap();
+    let extracted = quorix_query::extract_query_terms(&query, "body", true, &registry, "standard");
+
+    let seg_offsets = build_highlight_segment(&docs, "standard", true);
+    let stored = quorix_query::extract_spans_from_positions_offsets(
+        &seg_offsets,
+        0,
+        "body",
+        docs[0],
+        &extracted,
+        &sec,
+    )
+    .unwrap()
+    .expect("stored offsets");
+    let reanalyzed =
+        quorix_query::extract_spans_by_reanalysis(docs[0], &extracted, &registry, "standard");
+
+    assert_eq!(stored, reanalyzed);
+    let s1 = quorix_query::score_passage(docs[0], 0, docs[0].len(), &stored);
+    let s2 = quorix_query::score_passage(docs[0], 0, docs[0].len(), &reanalyzed);
+    assert_eq!(s1.to_bits(), s2.to_bits());
+}
+
+#[test]
+fn single_pass_phrase_plain_no_match_and_max_analyzer_offset() {
+    let registry = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx = HighlightContext::without_segment(&registry, &sec);
+
+    // Plain phrase highlighter marks only matched phrase positions in one pass, and returns
+    // the token-aligned no_match_size excerpt when the phrase does not occur.
+    let phrase_q = parse_query_dsl(r#"{"match_phrase":{"body":"quick fox"}}"#).unwrap();
+    let plain_req = parse_highlight_request(
+        r#"{"fields":{"body":{"type":"plain","fragment_size":10,"no_match_size":12}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        highlight_field("body", "quick fox quick dog", &phrase_q, &plain_req, &ctx).unwrap(),
+        ["<em>quick</em> <em>fox</em> quick dog"]
+    );
+    assert_eq!(
+        highlight_field("body", "quick brown lazy dog", &phrase_q, &plain_req, &ctx).unwrap(),
+        ["quick brown"]
+    );
+
+    // Unified phrase with max_analyzer_offset stops at the limit so a phrase straddling it
+    // does not match.
+    let limit_req = parse_highlight_request(
+        r#"{"fields":{"body":{"type":"unified","max_analyzer_offset":5}}}"#,
+    )
+    .unwrap();
+    assert!(
+        highlight_field("body", "quick fox", &phrase_q, &limit_req, &ctx)
+            .unwrap()
+            .is_empty()
+    );
+    let within_req = parse_highlight_request(
+        r#"{"fields":{"body":{"type":"unified","max_analyzer_offset":6}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        highlight_field("body", "quick fox", &phrase_q, &within_req, &ctx).unwrap(),
+        ["<em>quick</em> <em>fox</em>"]
+    );
 }

@@ -259,13 +259,10 @@ async fn candle_local_bridge_dense_sparse_rerank_and_pipeline() {
     // 2. Sparse encoding + neural_sparse query rewrite.
     let sparse_q = Query::NeuralSparse(NeuralSparseQuery {
         field: "sparse_body".to_owned(),
-        query_tokens: Vec::new(),
         model_id: Some("candle-sparse".to_owned()),
         query_text: Some("rust vector search".to_owned()),
         max_token_score: Some(5.0),
-        method_parameters: None,
-        boost: 1.0,
-        name: None,
+        ..NeuralSparseQuery::default()
     });
     let (rewritten, count) =
         rewrite_neural_sparse_queries(&sparse_q, bridge.as_ref()).expect("rewrite sparse");

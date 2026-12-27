@@ -219,6 +219,48 @@ impl HnswGraph {
         buf
     }
 
+    /// Computes the heap bytes that [`Self::decode_bytes`] will allocate, reading only the header.
+    pub fn encoded_heap_bytes(bytes: &[u8]) -> Result<usize, VectorError> {
+        if bytes.len() < HEADER_LEN || bytes[0..4] != GRAPH_MAGIC {
+            return Err(VectorError::InvalidHnswFormat(
+                "invalid HNSW graph magic or header".to_owned(),
+            ));
+        }
+        let version = read_u16(bytes, 4)?;
+        if version != FORMAT_VERSION {
+            return Err(VectorError::InvalidHnswFormat(format!(
+                "unsupported HNSW graph version {version}"
+            )));
+        }
+        let num_nodes = read_u32(bytes, 8)? as usize;
+        let m0 = read_u32(bytes, 16)? as usize;
+        let num_ranges = read_u32(bytes, 24)? as usize;
+        let num_upper_edges = read_u32(bytes, 28)? as usize;
+
+        let overflow =
+            || VectorError::InvalidHnswFormat("HNSW graph heap size overflow".to_owned());
+        let l0_counts = num_nodes.checked_mul(2).ok_or_else(overflow)?;
+        let l0_neighbors = num_nodes
+            .checked_mul(m0)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?;
+        let upper_offsets = num_nodes
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?;
+        let upper_ranges = num_ranges
+            .checked_mul(std::mem::size_of::<(u32, u16)>())
+            .ok_or_else(overflow)?;
+        let upper_edges = num_upper_edges.checked_mul(4).ok_or_else(overflow)?;
+        num_nodes
+            .checked_add(l0_counts)
+            .and_then(|v| v.checked_add(l0_neighbors))
+            .and_then(|v| v.checked_add(upper_offsets))
+            .and_then(|v| v.checked_add(upper_ranges))
+            .and_then(|v| v.checked_add(upper_edges))
+            .ok_or_else(overflow)
+    }
+
     /// Validates and decodes a graph emitted by [`Self::encode_bytes`].
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, VectorError> {
         if bytes.len() < HEADER_LEN || bytes[0..4] != GRAPH_MAGIC {
@@ -629,6 +671,32 @@ impl HnswIndex {
         buf[48..56].copy_from_slice(&(graph_off as u64).to_le_bytes());
         buf[56..64].copy_from_slice(&(store_off as u64).to_le_bytes());
         buf
+    }
+
+    /// Computes the heap bytes that [`Self::decode_bytes`] will allocate, reading only headers.
+    pub fn encoded_heap_bytes(bytes: &[u8]) -> Result<usize, VectorError> {
+        if bytes.len() < HEADER_LEN || bytes[0..4] != INDEX_MAGIC {
+            return Err(VectorError::InvalidHnswFormat(
+                "invalid HNSW index magic or header".to_owned(),
+            ));
+        }
+        let version = read_u16(bytes, 4)?;
+        if version != FORMAT_VERSION {
+            return Err(VectorError::InvalidHnswFormat(format!(
+                "unsupported HNSW index version {version}"
+            )));
+        }
+        let graph_len = read_u64(bytes, 32)? as usize;
+        let store_len = read_u64(bytes, 40)? as usize;
+        let graph_off = read_u64(bytes, 48)? as usize;
+        let store_off = read_u64(bytes, 56)? as usize;
+        let graph_bytes =
+            HnswGraph::encoded_heap_bytes(slice_checked(bytes, graph_off, graph_len)?)?;
+        let store_bytes =
+            HnswVectorStore::encoded_heap_bytes(slice_checked(bytes, store_off, store_len)?)?;
+        graph_bytes.checked_add(store_bytes).ok_or_else(|| {
+            VectorError::InvalidHnswFormat("HNSW index heap size overflow".to_owned())
+        })
     }
 
     /// Validates and decodes a complete HNSW index emitted by [`Self::encode_bytes`].

@@ -112,6 +112,7 @@ impl SigmaRule {
             .and_then(SecAnaJson::as_str)
             .ok_or_else(|| "Sigma rule detection requires [condition]".to_owned())?
             .to_owned();
+        validate_condition_depth(&condition)?;
 
         let mut selections = BTreeMap::new();
         for (name, val) in detection {
@@ -240,6 +241,9 @@ fn wildcard_match(text: &str, pattern: &str) -> bool {
     pi == p.len()
 }
 
+const MAX_CONDITION_DEPTH: usize = 64;
+const MAX_YAML_DEPTH: usize = 64;
+
 /// Tokenizes and evaluates a Sigma boolean `condition` expression.
 fn eval_condition(expr: &str, results: &BTreeMap<&str, bool>) -> bool {
     let tokens = tokenize_condition(expr);
@@ -247,8 +251,41 @@ fn eval_condition(expr: &str, results: &BTreeMap<&str, bool>) -> bool {
         tokens: &tokens,
         pos: 0,
         results,
+        depth: 0,
     };
     parser.parse_or()
+}
+
+fn validate_condition_depth(expr: &str) -> Result<(), String> {
+    let tokens = tokenize_condition(expr);
+    let mut paren_depth = 0usize;
+    let mut not_run = 0usize;
+    for tok in &tokens {
+        match tok {
+            CondTok::LParen => {
+                paren_depth += 1;
+                if paren_depth + not_run > MAX_CONDITION_DEPTH {
+                    return Err(format!(
+                        "Sigma condition nesting depth exceeded maximum ({MAX_CONDITION_DEPTH})"
+                    ));
+                }
+            }
+            CondTok::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                not_run = 0;
+            }
+            CondTok::Word(w) if w.eq_ignore_ascii_case("not") => {
+                not_run += 1;
+                if paren_depth + not_run > MAX_CONDITION_DEPTH {
+                    return Err(format!(
+                        "Sigma condition nesting depth exceeded maximum ({MAX_CONDITION_DEPTH})"
+                    ));
+                }
+            }
+            CondTok::Word(_) => not_run = 0,
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,9 +330,20 @@ struct CondParser<'a> {
     tokens: &'a [CondTok],
     pos: usize,
     results: &'a BTreeMap<&'a str, bool>,
+    depth: usize,
 }
 
 impl<'a> CondParser<'a> {
+    fn with_depth(&mut self, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        if self.depth >= MAX_CONDITION_DEPTH {
+            return false;
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
     fn peek(&self) -> Option<&CondTok> {
         self.tokens.get(self.pos)
     }
@@ -323,7 +371,7 @@ impl<'a> CondParser<'a> {
     fn parse_not(&mut self) -> bool {
         if matches!(self.peek(), Some(CondTok::Word(w)) if w.eq_ignore_ascii_case("not")) {
             self.pos += 1;
-            return !self.parse_not();
+            return !self.with_depth(Self::parse_not);
         }
         self.parse_primary()
     }
@@ -332,7 +380,7 @@ impl<'a> CondParser<'a> {
         match self.peek().cloned() {
             Some(CondTok::LParen) => {
                 self.pos += 1;
-                let v = self.parse_or();
+                let v = self.with_depth(Self::parse_or);
                 if matches!(self.peek(), Some(CondTok::RParen)) {
                     self.pos += 1;
                 }
@@ -396,14 +444,20 @@ fn parse_sigma_yaml(input: &str) -> Result<SecAnaJson, String> {
         return Err("empty Sigma YAML rule".to_owned());
     }
     let mut idx = 0usize;
-    parse_yaml_map(&lines, &mut idx, lines[0].0)
+    parse_yaml_map(&lines, &mut idx, lines[0].0, 0)
 }
 
 fn parse_yaml_map(
     lines: &[(usize, &str)],
     idx: &mut usize,
     base_indent: usize,
+    depth: usize,
 ) -> Result<SecAnaJson, String> {
+    if depth >= MAX_YAML_DEPTH {
+        return Err(format!(
+            "Sigma YAML nesting depth exceeded maximum ({MAX_YAML_DEPTH})"
+        ));
+    }
     let mut map = BTreeMap::new();
     while *idx < lines.len() {
         let (indent, content) = lines[*idx];
@@ -426,7 +480,7 @@ fn parse_yaml_map(
                     let list = parse_yaml_list(lines, idx, child_indent);
                     map.insert(key, list);
                 } else {
-                    let sub = parse_yaml_map(lines, idx, child_indent)?;
+                    let sub = parse_yaml_map(lines, idx, child_indent, depth + 1)?;
                     map.insert(key, sub);
                 }
             } else {
@@ -724,4 +778,34 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_deeply_nested_conditions_and_yaml() {
+        let cond = format!("{}a{}", "(".repeat(200), ")".repeat(200));
+        let json = SecAnaJson::Object(BTreeMap::from([
+            ("title".to_owned(), SecAnaJson::string("t")),
+            (
+                "detection".to_owned(),
+                SecAnaJson::Object(BTreeMap::from([(
+                    "condition".to_owned(),
+                    SecAnaJson::string(cond),
+                )])),
+            ),
+        ]));
+        let err = SigmaRule::from_json(&json).expect_err("deep condition must fail");
+        assert!(err.contains("depth"), "unexpected: {err}");
+
+        let mut yaml = String::new();
+        for i in 0..100 {
+            yaml.push_str(&"  ".repeat(i));
+            yaml.push_str(&format!("k{i}:\n"));
+        }
+        let err = parse_sigma_yaml(&yaml).expect_err("deep YAML must fail");
+        assert!(err.contains("depth"), "unexpected: {err}");
+    }
 }

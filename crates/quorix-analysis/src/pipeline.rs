@@ -69,6 +69,31 @@ impl TokenBuffer {
         self.cursor = 0;
     }
 
+    /// Applies char-filter offset corrections in place to all currently staged tokens.
+    pub(crate) fn correct_offsets(
+        &mut self,
+        char_filters: &[Box<dyn CharFilter + Send + Sync>],
+        char_correctors: &[OffsetCorrector],
+    ) {
+        if char_filters.is_empty() {
+            return;
+        }
+        let cf_count = char_filters.len();
+        for tok in &mut self.tokens {
+            for (filter, corrector) in char_filters
+                .iter()
+                .zip(char_correctors[..cf_count].iter())
+                .rev()
+            {
+                tok.start_utf16 = filter.correct_offset(tok.start_utf16, corrector);
+                tok.end_utf16 = filter.correct_offset(tok.end_utf16, corrector);
+            }
+            if tok.end_utf16 < tok.start_utf16 {
+                tok.end_utf16 = tok.start_utf16;
+            }
+        }
+    }
+
     /// Returns the total number of staged tokens currently stored in this buffer.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -442,6 +467,9 @@ pub struct TokenizerCursor {
     pub is_ascii: bool,
     /// Tokenizer-private state slot (for example DFA mode or unigram buffer cursor).
     pub state: u32,
+    /// Ends of the next segments in bytes, the nearest one last. Dictionary segmentation reads a
+    /// whole run of text to find one word, so all words of the run are kept.
+    pub(crate) segment_ends: Vec<usize>,
 }
 
 impl TokenizerCursor {
@@ -454,6 +482,7 @@ impl TokenizerCursor {
             utf16_byte_pos: 0,
             is_ascii: true,
             state: 0,
+            segment_ends: Vec::new(),
         }
     }
 
@@ -464,6 +493,7 @@ impl TokenizerCursor {
         self.utf16_byte_pos = 0;
         self.is_ascii = input.is_ascii();
         self.state = 0;
+        self.segment_ends.clear();
     }
 
     /// Advances (or rewinds) the UTF-16 offset tracker to `target_byte` and returns its UTF-16 offset.
@@ -503,6 +533,30 @@ pub trait Tokenizer {
     /// Returns any trailing skipped position increments after EOF (default `0`).
     fn trailing_pos_inc(&self, _input: &str, _cursor: &TokenizerCursor) -> u32 {
         0
+    }
+
+    /// Returns `true` when this tokenizer emits tokens through [`Self::tokenize_into`] instead of
+    /// zero-copy [`Self::next_token`].
+    fn is_buffered(&self) -> bool {
+        false
+    }
+
+    /// Optional bulk tokenization path for tokenizers that normalize or synthesize token text.
+    /// Returns `true` when handled and `out` has been populated with all tokens for `input`.
+    fn tokenize_into(&self, _input: &str, _out: &mut TokenBuffer) -> bool {
+        false
+    }
+
+    /// Optional precomputed sparse query token weight for `token` (e.g. IDF tables for
+    /// `bert-uncased` and `mbert-uncased`). Returns `None` for ordinary analyzers.
+    fn sparse_token_weight(&self, _token: &str) -> Option<f32> {
+        None
+    }
+
+    /// Returns `Some(max_token_length)` when this tokenizer is [`StandardTokenizer`], enabling the
+    /// fused ASCII fast path inside [`Analyzer`].
+    fn standard_max_token_length(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -555,6 +609,21 @@ pub trait TokenFilter {
     fn apply_stream(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
         let mut pending = 0u32;
         run_token_by_token_stage(self, &mut pending, src, dst);
+    }
+
+    /// Returns `true` for the single-pass 1:1 Unicode simple lowercase filter (`Root`), enabling
+    /// direct pipeline execution without staging buffers or virtual dispatch per token.
+    fn is_root_lowercase(&self) -> bool {
+        false
+    }
+
+    /// Appends the 1:1 Unicode simple lowercase form of `tail` to `out`.
+    fn lowercase_root_tail_into(&self, tail: &str, out: &mut String) {
+        for ch in tail.chars() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
     }
 }
 
@@ -617,6 +686,8 @@ pub struct AnalysisScratch {
     ready_stage: ReadyStage,
     pending_pos_inc: Vec<u32>,
     stream_buffered: bool,
+    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+    fast_block: crate::simd_ascii::FastBlockState,
 }
 
 impl Default for AnalysisScratch {
@@ -640,6 +711,8 @@ impl AnalysisScratch {
             ready_stage: ReadyStage::StageA,
             pending_pos_inc: Vec::new(),
             stream_buffered: false,
+            #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+            fast_block: crate::simd_ascii::FastBlockState::new(),
         }
     }
 
@@ -666,6 +739,8 @@ impl AnalysisScratch {
             ready_stage: ReadyStage::StageA,
             pending_pos_inc: vec![0; token_filter_count],
             stream_buffered: false,
+            #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+            fast_block: crate::simd_ascii::FastBlockState::new(),
         }
     }
 
@@ -683,6 +758,10 @@ impl AnalysisScratch {
         self.ready_stage = ReadyStage::StageA;
         self.pending_pos_inc.fill(0);
         self.stream_buffered = false;
+        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+        {
+            self.fast_block.active = false;
+        }
     }
 
     fn has_ready_token(&self) -> bool {
@@ -700,11 +779,20 @@ impl AnalysisScratch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastMode {
+    None,
+    RootLowercase,
+    StandardLowercase { max_token_length: usize },
+    StandardLowercaseThenFilters { max_token_length: usize },
+}
+
 /// Composed `CharFilter* -> Tokenizer -> TokenFilter*` analyzer definition.
 pub struct Analyzer {
     char_filters: Vec<Box<dyn CharFilter + Send + Sync>>,
     tokenizer: Box<dyn Tokenizer + Send + Sync>,
     token_filters: Vec<Box<dyn TokenFilter + Send + Sync>>,
+    fast_mode: FastMode,
 }
 
 impl fmt::Debug for Analyzer {
@@ -736,6 +824,7 @@ impl Analyzer {
             char_filters: Vec::new(),
             tokenizer: Box::new(tokenizer),
             token_filters: Vec::new(),
+            fast_mode: FastMode::None,
         }
     }
 
@@ -770,6 +859,61 @@ impl Analyzer {
         scratch: &'s mut AnalysisScratch,
     ) -> AnalyzerPipeline<'a, 's, 'i> {
         AnalyzerPipeline::new(self, input, scratch)
+    }
+
+    /// Visits every emitted token with exact UTF-16 offsets, returning trailing skipped `pos_inc`.
+    pub fn try_for_each_token<E, F>(
+        &self,
+        input: &str,
+        scratch: &mut AnalysisScratch,
+        visit: F,
+    ) -> Result<u32, E>
+    where
+        F: FnMut(TokenRef<'_>) -> Result<(), E>,
+    {
+        if let FastMode::StandardLowercase { max_token_length } = self.fast_mode {
+            return crate::fast_ascii::try_for_each_standard_lowercase::<true, E, F>(
+                input,
+                &mut scratch.char_buf_a,
+                max_token_length,
+                self.token_filters[0].as_ref(),
+                visit,
+            );
+        }
+        let mut visit = visit;
+        let mut pipe = self.pipeline(input, scratch);
+        while let Some(tok) = pipe.next_token() {
+            visit(tok)?;
+        }
+        Ok(pipe.trailing_pos_inc())
+    }
+
+    /// Visits every emitted token without computing UTF-16 offsets when the analyzer supports it
+    /// (for callers that only store positions or frequencies).
+    pub fn try_for_each_token_without_offsets<E, F>(
+        &self,
+        input: &str,
+        scratch: &mut AnalysisScratch,
+        visit: F,
+    ) -> Result<u32, E>
+    where
+        F: FnMut(TokenRef<'_>) -> Result<(), E>,
+    {
+        if let FastMode::StandardLowercase { max_token_length } = self.fast_mode {
+            return crate::fast_ascii::try_for_each_standard_lowercase::<false, E, F>(
+                input,
+                &mut scratch.char_buf_a,
+                max_token_length,
+                self.token_filters[0].as_ref(),
+                visit,
+            );
+        }
+        let mut visit = visit;
+        let mut pipe = self.pipeline(input, scratch);
+        while let Some(tok) = pipe.next_token() {
+            visit(tok)?;
+        }
+        Ok(pipe.trailing_pos_inc())
     }
 
     pub(crate) fn char_filters(&self) -> &[Box<dyn CharFilter + Send + Sync>] {
@@ -843,10 +987,30 @@ impl AnalyzerBuilder {
     /// Finalizes the [`Analyzer`].
     #[must_use]
     pub fn build(self) -> Analyzer {
+        let fast_mode = if self.char_filters.is_empty()
+            && !self.token_filters.is_empty()
+            && self.token_filters[0].is_root_lowercase()
+            && !self.token_filters[0].is_stream_filter()
+        {
+            match (
+                self.tokenizer.standard_max_token_length(),
+                self.token_filters.len(),
+            ) {
+                (Some(max_token_length), 1) => FastMode::StandardLowercase { max_token_length },
+                (Some(max_token_length), _) => {
+                    FastMode::StandardLowercaseThenFilters { max_token_length }
+                }
+                (None, 1) => FastMode::RootLowercase,
+                (None, _) => FastMode::None,
+            }
+        } else {
+            FastMode::None
+        };
         Analyzer {
             char_filters: self.char_filters,
             tokenizer: self.tokenizer,
             token_filters: self.token_filters,
+            fast_mode,
         }
     }
 }
@@ -874,6 +1038,13 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
     /// and filter stages.
     #[must_use]
     pub fn trailing_pos_inc(&self) -> u32 {
+        if matches!(self.analyzer.fast_mode, FastMode::StandardLowercase { .. }) {
+            return if self.scratch.tokenizer_cursor.byte_pos >= self.input.len() {
+                self.scratch.tokenizer_cursor.state
+            } else {
+                0
+            };
+        }
         let tokenizer_trailing = match self.scratch.active_text {
             ActiveText::Original => self
                 .analyzer
@@ -896,6 +1067,20 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
     }
 
     fn prepare_input(&mut self) {
+        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+        {
+            self.scratch.fast_block.active = false;
+        }
+        if matches!(self.analyzer.fast_mode, FastMode::StandardLowercase { .. }) {
+            self.scratch.active_text = ActiveText::Original;
+            self.scratch.stream_buffered = false;
+            self.scratch.tokenizer_cursor = TokenizerCursor {
+                is_ascii: false,
+                ..TokenizerCursor::new()
+            };
+            return;
+        }
+
         self.scratch.stage_a.clear();
         self.scratch.stage_b.clear();
         self.scratch.ready_stage = ReadyStage::StageA;
@@ -910,10 +1095,20 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
         let cf_count = self.analyzer.char_filters.len();
         if cf_count == 0 {
             self.scratch.active_text = ActiveText::Original;
-            self.analyzer
-                .tokenizer
-                .reset_cursor(self.input, &mut self.scratch.tokenizer_cursor);
-            if self.analyzer.has_stream_filter() {
+            if matches!(
+                self.analyzer.fast_mode,
+                FastMode::StandardLowercaseThenFilters { .. }
+            ) {
+                self.scratch.tokenizer_cursor = TokenizerCursor {
+                    is_ascii: false,
+                    ..TokenizerCursor::new()
+                };
+            } else {
+                self.analyzer
+                    .tokenizer
+                    .reset_cursor(self.input, &mut self.scratch.tokenizer_cursor);
+            }
+            if self.analyzer.has_stream_filter() || self.analyzer.tokenizer.is_buffered() {
                 self.buffer_full_stream();
             }
             return;
@@ -970,7 +1165,7 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
                 .tokenizer
                 .reset_cursor(&self.scratch.char_buf_b, &mut self.scratch.tokenizer_cursor),
         }
-        if self.analyzer.has_stream_filter() {
+        if self.analyzer.has_stream_filter() || self.analyzer.tokenizer.is_buffered() {
             self.buffer_full_stream();
         }
     }
@@ -1000,34 +1195,71 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
         self.scratch.stage_a.set_final_offset(end);
         self.scratch.stage_b.set_final_offset(end);
         self.scratch.stage_a.clear();
-        loop {
-            let raw_opt = match self.scratch.active_text {
-                ActiveText::Original => self
-                    .analyzer
-                    .tokenizer
-                    .next_token(self.input, &mut self.scratch.tokenizer_cursor),
-                ActiveText::BufA => self
-                    .analyzer
-                    .tokenizer
-                    .next_token(&self.scratch.char_buf_a, &mut self.scratch.tokenizer_cursor),
-                ActiveText::BufB => self
-                    .analyzer
-                    .tokenizer
-                    .next_token(&self.scratch.char_buf_b, &mut self.scratch.tokenizer_cursor),
-            };
-            let Some(mut tok) = raw_opt else {
-                break;
-            };
-            correct_token_offsets(
-                &self.analyzer.char_filters,
-                &self.scratch.char_correctors,
-                &mut tok,
+        let active_str = match self.scratch.active_text {
+            ActiveText::Original => self.input,
+            ActiveText::BufA => &self.scratch.char_buf_a,
+            ActiveText::BufB => &self.scratch.char_buf_b,
+        };
+        let mut start_filter_idx = 0usize;
+        if let FastMode::StandardLowercaseThenFilters { max_token_length } = self.analyzer.fast_mode
+        {
+            let lc_filter = self.analyzer.token_filters[0].as_ref();
+            let stage_a = &mut self.scratch.stage_a;
+            let _ = crate::fast_ascii::try_for_each_standard_lowercase::<true, (), _>(
+                self.input,
+                &mut self.scratch.char_buf_a,
+                max_token_length,
+                lc_filter,
+                |tok| {
+                    stage_a.push_token_ref(tok);
+                    Ok(())
+                },
             );
-            self.scratch.stage_a.push_token_ref(tok);
+            start_filter_idx = 1;
+        } else if self
+            .analyzer
+            .tokenizer
+            .tokenize_into(active_str, &mut self.scratch.stage_a)
+        {
+            self.scratch
+                .stage_a
+                .correct_offsets(&self.analyzer.char_filters, &self.scratch.char_correctors);
+        } else {
+            loop {
+                let raw_opt = match self.scratch.active_text {
+                    ActiveText::Original => self
+                        .analyzer
+                        .tokenizer
+                        .next_token(self.input, &mut self.scratch.tokenizer_cursor),
+                    ActiveText::BufA => self
+                        .analyzer
+                        .tokenizer
+                        .next_token(&self.scratch.char_buf_a, &mut self.scratch.tokenizer_cursor),
+                    ActiveText::BufB => self
+                        .analyzer
+                        .tokenizer
+                        .next_token(&self.scratch.char_buf_b, &mut self.scratch.tokenizer_cursor),
+                };
+                let Some(mut tok) = raw_opt else {
+                    break;
+                };
+                correct_token_offsets(
+                    &self.analyzer.char_filters,
+                    &self.scratch.char_correctors,
+                    &mut tok,
+                );
+                self.scratch.stage_a.push_token_ref(tok);
+            }
         }
 
         let mut src_is_a = true;
-        for (filter_idx, filter) in self.analyzer.token_filters.iter().enumerate() {
+        for (filter_idx, filter) in self
+            .analyzer
+            .token_filters
+            .iter()
+            .enumerate()
+            .skip(start_filter_idx)
+        {
             let pending = &mut self.scratch.pending_pos_inc[filter_idx];
             if src_is_a {
                 run_filter_stage(
@@ -1055,6 +1287,64 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
     }
 
     fn pump_next_raw_token(&mut self) -> bool {
+        if let FastMode::StandardLowercaseThenFilters { max_token_length } = self.analyzer.fast_mode
+        {
+            let Some(mut tok) = crate::fast_ascii::next_standard_lowercase::<true>(
+                self.input,
+                &mut self.scratch.tokenizer_cursor,
+                &mut self.scratch.char_buf_a,
+                #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+                &mut self.scratch.fast_block,
+                max_token_length,
+                self.analyzer.token_filters[0].as_ref(),
+            ) else {
+                return false;
+            };
+            // Feed the lowered token directly into filter[1] writing into stage_a, skipping both
+            // raw staging and the filter[0] virtual call/copy.
+            self.scratch.stage_a.clear();
+            let pending = &mut self.scratch.pending_pos_inc[1];
+            let adjusted = tok.pos_inc.saturating_add(*pending);
+            tok.pos_inc = adjusted;
+            let mut emitter = TokenEmitter::new(&mut self.scratch.stage_a);
+            self.analyzer.token_filters[1].apply_with_keyword(tok, false, &mut emitter);
+            let mut is_empty = emitter.emitted_count() == 0;
+            *pending = if is_empty { adjusted } else { 0 };
+            let mut src_is_a = true;
+            if !is_empty {
+                for (filter_idx, filter) in self.analyzer.token_filters.iter().enumerate().skip(2) {
+                    let pending = &mut self.scratch.pending_pos_inc[filter_idx];
+                    is_empty = if src_is_a {
+                        run_filter_stage(
+                            filter.as_ref(),
+                            pending,
+                            &self.scratch.stage_a,
+                            &mut self.scratch.stage_b,
+                        );
+                        self.scratch.stage_b.is_empty()
+                    } else {
+                        run_filter_stage(
+                            filter.as_ref(),
+                            pending,
+                            &self.scratch.stage_b,
+                            &mut self.scratch.stage_a,
+                        );
+                        self.scratch.stage_a.is_empty()
+                    };
+                    src_is_a = !src_is_a;
+                    if is_empty {
+                        break;
+                    }
+                }
+            }
+            self.scratch.ready_stage = if src_is_a {
+                ReadyStage::StageA
+            } else {
+                ReadyStage::StageB
+            };
+            return true;
+        }
+
         let raw_opt = match self.scratch.active_text {
             ActiveText::Original => self
                 .analyzer
@@ -1188,8 +1478,60 @@ pub(crate) fn run_filter_stage(
 
 impl TokenStream for AnalyzerPipeline<'_, '_, '_> {
     fn next_token<'b>(&'b mut self) -> Option<TokenRef<'b>> {
+        if let FastMode::StandardLowercase { max_token_length } = self.analyzer.fast_mode {
+            #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+            if self.input.len() < 64 {
+                return crate::fast_ascii::scan_table_next::<true>(
+                    self.input,
+                    &mut self.scratch.tokenizer_cursor,
+                    &mut self.scratch.char_buf_a,
+                    max_token_length,
+                    self.analyzer.token_filters[0].as_ref(),
+                );
+            }
+            return crate::fast_ascii::next_standard_lowercase::<true>(
+                self.input,
+                &mut self.scratch.tokenizer_cursor,
+                &mut self.scratch.char_buf_a,
+                #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+                &mut self.scratch.fast_block,
+                max_token_length,
+                self.analyzer.token_filters[0].as_ref(),
+            );
+        }
         if self.scratch.stream_buffered {
             return self.scratch.pop_ready_token();
+        }
+        match self.analyzer.fast_mode {
+            FastMode::RootLowercase => {
+                let mut tok = self
+                    .analyzer
+                    .tokenizer
+                    .next_token(self.input, &mut self.scratch.tokenizer_cursor)?;
+                let bytes = tok.text.as_bytes();
+                if let Some(pos) = bytes
+                    .iter()
+                    .position(|&b| b >= 0x80 || b.is_ascii_uppercase())
+                {
+                    self.scratch.char_buf_a.clear();
+                    if tok.text[pos..].is_ascii() {
+                        self.scratch.char_buf_a.push_str(tok.text);
+                        self.scratch.char_buf_a[pos..].make_ascii_lowercase();
+                    } else {
+                        self.scratch.char_buf_a.reserve(bytes.len());
+                        self.scratch.char_buf_a.push_str(&tok.text[..pos]);
+                        self.analyzer.token_filters[0].lowercase_root_tail_into(
+                            &tok.text[pos..],
+                            &mut self.scratch.char_buf_a,
+                        );
+                    }
+                    tok.text = self.scratch.char_buf_a.as_str();
+                }
+                return Some(tok);
+            }
+            FastMode::None
+            | FastMode::StandardLowercase { .. }
+            | FastMode::StandardLowercaseThenFilters { .. } => {}
         }
         if self.analyzer.token_filters.is_empty() {
             let mut tok = match self.scratch.active_text {

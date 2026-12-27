@@ -1074,3 +1074,37 @@ fn leading_plus_and_minus_mark_the_first_clause() {
     assert_eq!(must("-fox quick"), (0, 1, 1));
     assert_eq!(must("+quick fox"), (1, 1, 0));
 }
+
+#[test]
+fn simple_query_string_alternating_operators_stay_bounded() {
+    fn bool_depth(q: &Query) -> usize {
+        match q {
+            Query::Bool(b) => {
+                let child = b
+                    .must
+                    .iter()
+                    .chain(&b.should)
+                    .chain(&b.must_not)
+                    .map(bool_depth)
+                    .max()
+                    .unwrap_or(0);
+                child + 1
+            }
+            _ => 0,
+        }
+    }
+    let expr = "a + b | ".repeat(1_000) + "c";
+    let opts = SimpleQueryStringParseOptions {
+        default_fields: vec![ResolvedField {
+            name: "t".to_owned(),
+            boost: 1.0,
+        }],
+        ..SimpleQueryStringParseOptions::default()
+    };
+    let q = parse_simple_query_string_infallible(&expr, &opts);
+    assert!(
+        bool_depth(&q) <= quorix_query::MAX_QUERY_STRING_DEPTH + 2,
+        "tree depth exceeded bound: {}",
+        bool_depth(&q)
+    );
+}

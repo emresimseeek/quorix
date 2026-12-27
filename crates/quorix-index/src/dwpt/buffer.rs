@@ -28,6 +28,10 @@ use crate::qseg::{
 
 const NONE_INDEX: u32 = u32::MAX;
 const FAST_FIELD_SLOT_LIMIT: usize = 256;
+const INITIAL_HASH_SLOTS: usize = 8;
+const FIRST_SLICE_BYTES: usize = 16;
+const MAX_SLICE_LEVEL: u8 = 10; // 16 << 10 = 16_384 bytes
+const NEXT_PTR_BYTES: usize = 4;
 
 /// Canonical field type tag tracked per [`FieldId`] inside a [`DwptBuffer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,55 +144,337 @@ pub struct TermEntry {
     pub byte_start: u32,
     /// Byte length inside [`TermDictArena::term_bytes`].
     pub byte_len: u32,
-    next_in_bucket: u32,
     /// Number of distinct documents containing this term.
     pub doc_freq: u32,
     /// Sum of term frequencies across all documents in this DWPT.
     pub total_term_freq: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HashSlot {
+    /// Stored `term_id + 1`; `0` marks an empty slot.
+    term_id_plus_1: u32,
+    /// Upper 32 bits of the term's `xxh3_64` hash to skip byte comparisons on mismatches.
+    fingerprint: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChainState {
+    head_slice: u32,
+    cursor: u32,
+    rem: u16,
+    level: u8,
+    _pad: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TermState {
+    chain: ChainState,
     last_doc_id: u32,
-    first_posting: u32,
-    last_posting: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PostingNode {
-    doc_id: u32,
-    tf: u32,
-    next: u32,
-    first_pos: u32,
-    last_pos: u32,
+struct OffsetState {
+    chain: ChainState,
+    last_start_utf16: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PositionOffsetNode {
-    position: u32,
-    start_utf16: u32,
-    end_utf16: u32,
-    next: u32,
+/// Encoding layout fixed for all terms inside a [`TermDictArena`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ArenaMode {
+    #[default]
+    Unset,
+    DocsOnly,
+    FreqsOnly,
+    Positions,
+    PositionsOffsets,
 }
 
-/// Heap bytes of the bucket array behind `map` (one control byte per bucket plus the entry;
-/// the table keeps `7/8` of its buckets usable).
-fn hash_table_bytes<K, V>(map: &CoarseMap<K, V>) -> usize {
-    map.capacity() / 7 * 8 * (size_of::<(K, V)>() + 1)
+/// Event emitted while streaming a term's postings and optional position/offset deltas out of
+/// [`TermDictArena`] with zero per-term allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermDecodeEvent {
+    /// Start of a document posting (`doc_id` strictly ascending).
+    DocStart(u32),
+    /// One occurrence within the current document (`pos_delta`, optional `(start_utf16, end_utf16)`).
+    Occ(u32, Option<(u32, u32)>),
+    /// End of the current document posting with its exact term frequency (`>= 1`).
+    DocEnd(u32, u32),
 }
 
-/// Compact arena storing deduplicated UTF-8 terms, `(doc_id, tf)` postings, and optional
-/// positions plus UTF-16 highlight offsets with zero per-term heap allocations.
+const POS_MARKER_DOC_DELTA_1: u8 = 0x00;
+const POS_MARKER_DOC_DELTA_VARINT: u8 = 0x01;
+const POS_VALUE_OFFSET: u64 = 2;
+
+#[inline]
+const fn slice_size_for_level(level: u8) -> usize {
+    FIRST_SLICE_BYTES << level
+}
+
+#[inline]
+fn encode_varint_u32_stack(mut val: u32, buf: &mut [u8; 5]) -> usize {
+    let mut i = 0;
+    loop {
+        let low = (val & 0x7F) as u8;
+        val >>= 7;
+        if val == 0 {
+            buf[i] = low;
+            return i + 1;
+        }
+        buf[i] = low | 0x80;
+        i += 1;
+    }
+}
+
+#[inline]
+fn encode_varint_u64_stack(mut val: u64, buf: &mut [u8; 10]) -> usize {
+    let mut i = 0;
+    loop {
+        let low = (val & 0x7F) as u8;
+        val >>= 7;
+        if val == 0 {
+            buf[i] = low;
+            return i + 1;
+        }
+        buf[i] = low | 0x80;
+        i += 1;
+    }
+}
+
+#[inline]
+const fn zigzag_encode_i64(val: i64) -> u64 {
+    ((val << 1) ^ (val >> 63)) as u64
+}
+
+#[inline]
+const fn zigzag_decode_i64(val: u64) -> i64 {
+    ((val >> 1) as i64) ^ -((val & 1) as i64)
+}
+
+#[inline]
+fn term_prefix_u64(bytes: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    let n = bytes.len().min(8);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    u64::from_be_bytes(buf)
+}
+
+fn alloc_slice(arena: &mut Vec<u8>, level: u8) -> QuorixResult<ChainState> {
+    let total = slice_size_for_level(level);
+    let start = u32::try_from(arena.len()).map_err(|_| QuorixError::IllegalArgument {
+        reason: "DWPT posting byte arena exceeded u32::MAX".to_owned(),
+    })?;
+    let end = arena
+        .len()
+        .checked_add(total)
+        .ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "DWPT posting byte arena exceeded usize::MAX".to_owned(),
+        })?;
+    u32::try_from(end).map_err(|_| QuorixError::IllegalArgument {
+        reason: "DWPT posting byte arena exceeded u32::MAX".to_owned(),
+    })?;
+    arena.resize(end, 0);
+    arena[end - NEXT_PTR_BYTES..end].copy_from_slice(&NONE_INDEX.to_le_bytes());
+    Ok(ChainState {
+        head_slice: start,
+        cursor: start,
+        rem: (total - NEXT_PTR_BYTES) as u16,
+        level,
+        _pad: 0,
+    })
+}
+
+#[inline]
+fn append_bytes_to_chain(
+    arena: &mut Vec<u8>,
+    chain: &mut ChainState,
+    src: &[u8],
+) -> QuorixResult<usize> {
+    let rem = chain.rem as usize;
+    if src.len() <= rem {
+        let cur = chain.cursor as usize;
+        arena[cur..cur + src.len()].copy_from_slice(src);
+        chain.cursor += src.len() as u32;
+        chain.rem -= src.len() as u16;
+        return Ok(0);
+    }
+    append_bytes_slow(arena, chain, src)
+}
+
+#[cold]
+fn append_bytes_slow(
+    arena: &mut Vec<u8>,
+    chain: &mut ChainState,
+    mut src: &[u8],
+) -> QuorixResult<usize> {
+    let start_len = arena.len();
+    while !src.is_empty() {
+        let rem = chain.rem as usize;
+        if rem > 0 {
+            let take = rem.min(src.len());
+            let cur = chain.cursor as usize;
+            arena[cur..cur + take].copy_from_slice(&src[..take]);
+            chain.cursor += take as u32;
+            chain.rem -= take as u16;
+            src = &src[take..];
+        }
+        if !src.is_empty() {
+            let link_off = chain.cursor as usize;
+            let next_level = (chain.level + 1).min(MAX_SLICE_LEVEL);
+            let next = alloc_slice(arena, next_level)?;
+            arena[link_off..link_off + NEXT_PTR_BYTES]
+                .copy_from_slice(&next.head_slice.to_le_bytes());
+            chain.cursor = next.cursor;
+            chain.rem = next.rem;
+            chain.level = next.level;
+        }
+    }
+    Ok(arena.len() - start_len)
+}
+
+#[inline]
+fn append_varint_u32(arena: &mut Vec<u8>, chain: &mut ChainState, val: u32) -> QuorixResult<usize> {
+    let mut buf = [0u8; 5];
+    let n = encode_varint_u32_stack(val, &mut buf);
+    append_bytes_to_chain(arena, chain, &buf[..n])
+}
+
+#[inline]
+fn append_varint_u64(arena: &mut Vec<u8>, chain: &mut ChainState, val: u64) -> QuorixResult<usize> {
+    let mut buf = [0u8; 10];
+    let n = encode_varint_u64_stack(val, &mut buf);
+    append_bytes_to_chain(arena, chain, &buf[..n])
+}
+
+struct ChainCursor<'a> {
+    arena: &'a [u8],
+    cursor: usize,
+    payload_end: usize,
+    tail_cursor: usize,
+    level: u8,
+}
+
+impl<'a> ChainCursor<'a> {
+    #[inline]
+    fn new(arena: &'a [u8], chain: &ChainState) -> Self {
+        let head = chain.head_slice as usize;
+        Self {
+            arena,
+            cursor: head,
+            payload_end: head + slice_size_for_level(0) - NEXT_PTR_BYTES,
+            tail_cursor: chain.cursor as usize,
+            level: 0,
+        }
+    }
+
+    #[inline]
+    fn advance_slice(&mut self) -> bool {
+        if self.cursor == self.tail_cursor {
+            return false;
+        }
+        if self.cursor == self.payload_end {
+            let next = u32::from_le_bytes(
+                self.arena[self.cursor..self.cursor + NEXT_PTR_BYTES]
+                    .try_into()
+                    .expect("4-byte slice link"),
+            ) as usize;
+            self.level = (self.level + 1).min(MAX_SLICE_LEVEL);
+            self.cursor = next;
+            self.payload_end = next + slice_size_for_level(self.level) - NEXT_PTR_BYTES;
+            if self.cursor == self.tail_cursor {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn peek_byte(&mut self) -> Option<u8> {
+        if !self.advance_slice() {
+            return None;
+        }
+        Some(self.arena[self.cursor])
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> Option<u8> {
+        if !self.advance_slice() {
+            return None;
+        }
+        let b = self.arena[self.cursor];
+        self.cursor += 1;
+        Some(b)
+    }
+
+    #[inline]
+    fn read_varint_u32(&mut self) -> Option<u32> {
+        let first = self.next_byte()?;
+        if first < 0x80 {
+            return Some(u32::from(first));
+        }
+        let mut val = u32::from(first & 0x7F);
+        let mut shift = 7u32;
+        loop {
+            let b = self.next_byte()?;
+            val |= u32::from(b & 0x7F) << shift;
+            if b < 0x80 {
+                return Some(val);
+            }
+            shift += 7;
+        }
+    }
+
+    #[inline]
+    fn read_varint_u64(&mut self) -> Option<u64> {
+        let first = self.next_byte()?;
+        if first < 0x80 {
+            return Some(u64::from(first));
+        }
+        let mut val = u64::from(first & 0x7F);
+        let mut shift = 7u32;
+        loop {
+            let b = self.next_byte()?;
+            val |= u64::from(b & 0x7F) << shift;
+            if b < 0x80 {
+                return Some(val);
+            }
+            shift += 7;
+        }
+    }
+}
+
+/// Compact arena storing deduplicated UTF-8 terms in one open-addressed table, variable-length
+/// delta-encoded postings/positions in growing byte slices inside one arena, and optional UTF-16
+/// offsets in a second slice arena allocated only for offset-enabled fields.
 #[derive(Debug, Default)]
 pub struct TermDictArena {
+    mode: ArenaMode,
     term_bytes: Vec<u8>,
     terms: Vec<TermEntry>,
-    buckets: CoarseMap<u64, u32>,
-    postings: Vec<PostingNode>,
-    positions: Vec<PositionOffsetNode>,
+    states: Vec<TermState>,
+    last_pos: Vec<u32>,
+    pending_tf: Vec<u32>,
+    slots: Vec<HashSlot>,
+    posting_bytes: Vec<u8>,
+    offset_states: Vec<OffsetState>,
+    offset_bytes: Vec<u8>,
+    posting_count: usize,
+    position_count: usize,
 }
 
 impl TermDictArena {
-    /// Creates an empty term dictionary arena.
+    /// Creates an empty term dictionary arena whose encoding mode is fixed on the first write.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    fn with_mode(mode: ArenaMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
     }
 
     /// Inserts one occurrence of `term` in `doc_id` with optional `(position, start_utf16, end_utf16)`.
@@ -200,134 +486,404 @@ impl TermDictArena {
         doc_id: u32,
         pos_offset: Option<(u32, u32, u32)>,
     ) -> QuorixResult<(bool, usize)> {
+        match pos_offset {
+            Some((position, start_utf16, end_utf16)) => {
+                self.insert_occurrence(term, doc_id, Some(position), Some((start_utf16, end_utf16)))
+            }
+            None => self.insert_occurrence(term, doc_id, None, None),
+        }
+    }
+
+    /// Inserts one occurrence of `term` in `doc_id` storing only `position` (zero offset bytes).
+    ///
+    /// Returns `(is_new_doc_for_term, estimated_bytes_added)`.
+    pub fn add_occurrence_position(
+        &mut self,
+        term: &str,
+        doc_id: u32,
+        position: u32,
+    ) -> QuorixResult<(bool, usize)> {
+        self.insert_occurrence(term, doc_id, Some(position), None)
+    }
+
+    fn resolve_mode(
+        &mut self,
+        position: Option<u32>,
+        offset: Option<(u32, u32)>,
+    ) -> QuorixResult<ArenaMode> {
+        let want = match (position, offset) {
+            (Some(_), Some(_)) => ArenaMode::PositionsOffsets,
+            (Some(_), None) => ArenaMode::Positions,
+            (None, _) => ArenaMode::FreqsOnly,
+        };
+        match (self.mode, want) {
+            (ArenaMode::Unset, _) => {
+                self.mode = want;
+                Ok(want)
+            }
+            (m, w) if m == w => Ok(m),
+            (ArenaMode::DocsOnly, ArenaMode::FreqsOnly) => Ok(ArenaMode::DocsOnly),
+            (ArenaMode::PositionsOffsets, ArenaMode::Positions) => Ok(ArenaMode::PositionsOffsets),
+            (m, w) => Err(QuorixError::IllegalArgument {
+                reason: format!("incompatible TermDictArena write mode {w:?} for arena mode {m:?}"),
+            }),
+        }
+    }
+
+    #[inline]
+    fn find_term_id_or_empty(&self, hash: u64, raw: &[u8]) -> Result<u32, usize> {
+        if self.slots.is_empty() {
+            return Err(0);
+        }
+        let mask = self.slots.len() - 1;
+        let fp = (hash >> 32) as u32;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.term_id_plus_1 == 0 {
+                return Err(idx);
+            }
+            if slot.fingerprint == fp {
+                let id = slot.term_id_plus_1 - 1;
+                let e = &self.terms[id as usize];
+                let s = e.byte_start as usize;
+                if &self.term_bytes[s..s + e.byte_len as usize] == raw {
+                    return Ok(id);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow_slots(&mut self) -> QuorixResult<usize> {
+        let old_len = self.slots.len();
+        let new_len = if old_len == 0 {
+            INITIAL_HASH_SLOTS
+        } else {
+            old_len
+                .checked_mul(2)
+                .ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: "DWPT term hash table exceeded usize::MAX".to_owned(),
+                })?
+        };
+        let mut new_slots = vec![HashSlot::default(); new_len];
+        let mask = new_len - 1;
+        for (id, entry) in self.terms.iter().enumerate() {
+            let s = entry.byte_start as usize;
+            let hash = xxh3_64(&self.term_bytes[s..s + entry.byte_len as usize]);
+            let fp = (hash >> 32) as u32;
+            let mut idx = (hash as usize) & mask;
+            while new_slots[idx].term_id_plus_1 != 0 {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = HashSlot {
+                term_id_plus_1: id as u32 + 1,
+                fingerprint: fp,
+            };
+        }
+        self.slots = new_slots;
+        Ok((new_len - old_len) * size_of::<HashSlot>())
+    }
+
+    fn insert_occurrence(
+        &mut self,
+        term: &str,
+        doc_id: u32,
+        position: Option<u32>,
+        offset: Option<(u32, u32)>,
+    ) -> QuorixResult<(bool, usize)> {
+        let mode = self.resolve_mode(position, offset)?;
         let mut bytes_added = 0usize;
         let raw = term.as_bytes();
         let hash = xxh3_64(raw);
 
-        let mut term_id = self.find_term_id(hash, raw);
-        if term_id == NONE_INDEX {
-            let byte_start =
-                u32::try_from(self.term_bytes.len()).map_err(|_| QuorixError::IllegalArgument {
-                    reason: "DWPT term byte arena exceeded u32::MAX".to_owned(),
+        let term_id = match self.find_term_id_or_empty(hash, raw) {
+            Ok(id) => id as usize,
+            Err(empty_slot) => {
+                let byte_start = u32::try_from(self.term_bytes.len()).map_err(|_| {
+                    QuorixError::IllegalArgument {
+                        reason: "DWPT term byte arena exceeded u32::MAX".to_owned(),
+                    }
                 })?;
-            let byte_len = u32::try_from(raw.len()).map_err(|_| QuorixError::IllegalArgument {
-                reason: "DWPT term byte length exceeded u32::MAX".to_owned(),
-            })?;
-            let new_id =
-                u32::try_from(self.terms.len()).map_err(|_| QuorixError::IllegalArgument {
-                    reason: "DWPT unique term count exceeded u32::MAX".to_owned(),
-                })?;
+                let byte_len =
+                    u32::try_from(raw.len()).map_err(|_| QuorixError::IllegalArgument {
+                        reason: "DWPT term byte length exceeded u32::MAX".to_owned(),
+                    })?;
+                let new_id =
+                    u32::try_from(self.terms.len()).map_err(|_| QuorixError::IllegalArgument {
+                        reason: "DWPT unique term count exceeded u32::MAX".to_owned(),
+                    })?;
+                let id_plus_1 =
+                    new_id
+                        .checked_add(1)
+                        .ok_or_else(|| QuorixError::IllegalArgument {
+                            reason: "DWPT unique term count exceeded u32::MAX - 1".to_owned(),
+                        })?;
 
-            self.term_bytes.extend_from_slice(raw);
-            bytes_added += raw.len();
-
-            let prev_head = self.buckets.get(&hash).copied().unwrap_or(NONE_INDEX);
-            if prev_head == NONE_INDEX {
-                bytes_added += size_of::<u64>() + size_of::<u32>() + 1;
-            }
-            self.terms.push(TermEntry {
-                byte_start,
-                byte_len,
-                next_in_bucket: prev_head,
-                doc_freq: 0,
-                total_term_freq: 0,
-                last_doc_id: NONE_INDEX,
-                first_posting: NONE_INDEX,
-                last_posting: NONE_INDEX,
-            });
-            bytes_added += size_of::<TermEntry>();
-
-            self.buckets.insert(hash, new_id);
-            term_id = new_id;
-        }
-
-        let pos_idx = if let Some((position, start_utf16, end_utf16)) = pos_offset {
-            let idx =
-                u32::try_from(self.positions.len()).map_err(|_| QuorixError::IllegalArgument {
-                    reason: "DWPT position arena exceeded u32::MAX".to_owned(),
-                })?;
-            self.positions.push(PositionOffsetNode {
-                position,
-                start_utf16,
-                end_utf16,
-                next: NONE_INDEX,
-            });
-            bytes_added += size_of::<PositionOffsetNode>();
-            idx
-        } else {
-            NONE_INDEX
-        };
-
-        let entry = &mut self.terms[term_id as usize];
-        entry.total_term_freq = entry.total_term_freq.saturating_add(1);
-
-        let is_new_doc = if entry.last_doc_id == doc_id && entry.last_posting != NONE_INDEX {
-            let posting = &mut self.postings[entry.last_posting as usize];
-            posting.tf = posting.tf.saturating_add(1);
-            if pos_idx != NONE_INDEX {
-                if posting.last_pos == NONE_INDEX {
-                    posting.first_pos = pos_idx;
+                let slot_idx = if self.slots.is_empty()
+                    || self.terms.len() >= self.slots.len() - self.slots.len() / 4
+                {
+                    bytes_added += self.grow_slots()?;
+                    let mask = self.slots.len() - 1;
+                    let mut idx = (hash as usize) & mask;
+                    while self.slots[idx].term_id_plus_1 != 0 {
+                        idx = (idx + 1) & mask;
+                    }
+                    idx
                 } else {
-                    self.positions[posting.last_pos as usize].next = pos_idx;
+                    empty_slot
+                };
+
+                self.term_bytes.extend_from_slice(raw);
+                bytes_added += raw.len();
+
+                let mut chain = alloc_slice(&mut self.posting_bytes, 0)?;
+                bytes_added += FIRST_SLICE_BYTES;
+                bytes_added += append_varint_u32(&mut self.posting_bytes, &mut chain, doc_id)?;
+
+                self.slots[slot_idx] = HashSlot {
+                    term_id_plus_1: id_plus_1,
+                    fingerprint: (hash >> 32) as u32,
+                };
+                self.terms.push(TermEntry {
+                    byte_start,
+                    byte_len,
+                    doc_freq: 1,
+                    total_term_freq: 1,
+                });
+                self.states.push(TermState {
+                    chain,
+                    last_doc_id: doc_id,
+                });
+                bytes_added += size_of::<TermEntry>() + size_of::<TermState>();
+
+                match mode {
+                    ArenaMode::Unset | ArenaMode::DocsOnly => {}
+                    ArenaMode::FreqsOnly => {
+                        self.pending_tf.push(1);
+                        bytes_added += size_of::<u32>();
+                    }
+                    ArenaMode::Positions => {
+                        let pos = position.expect("positions mode requires position");
+                        bytes_added += append_varint_u64(
+                            &mut self.posting_bytes,
+                            &mut self.states[new_id as usize].chain,
+                            u64::from(pos) + POS_VALUE_OFFSET,
+                        )?;
+                        self.last_pos.push(pos);
+                        self.position_count += 1;
+                        bytes_added += size_of::<u32>();
+                    }
+                    ArenaMode::PositionsOffsets => {
+                        let pos = position.expect("offsets mode requires position");
+                        let (start_u16, end_u16) = offset.unwrap_or((0, 0));
+                        bytes_added += append_varint_u64(
+                            &mut self.posting_bytes,
+                            &mut self.states[new_id as usize].chain,
+                            u64::from(pos) + POS_VALUE_OFFSET,
+                        )?;
+                        let mut off_chain = alloc_slice(&mut self.offset_bytes, 0)?;
+                        bytes_added += FIRST_SLICE_BYTES;
+                        let start_zz = zigzag_encode_i64(i64::from(start_u16));
+                        let span_zz = zigzag_encode_i64(i64::from(end_u16) - i64::from(start_u16));
+                        bytes_added +=
+                            append_varint_u64(&mut self.offset_bytes, &mut off_chain, start_zz)?;
+                        bytes_added +=
+                            append_varint_u64(&mut self.offset_bytes, &mut off_chain, span_zz)?;
+                        self.offset_states.push(OffsetState {
+                            chain: off_chain,
+                            last_start_utf16: start_u16,
+                        });
+                        self.last_pos.push(pos);
+                        self.position_count += 1;
+                        bytes_added += size_of::<u32>() + size_of::<OffsetState>();
+                    }
                 }
-                posting.last_pos = pos_idx;
+
+                self.posting_count += 1;
+                return Ok((true, bytes_added));
             }
-            false
-        } else {
-            let posting_idx =
-                u32::try_from(self.postings.len()).map_err(|_| QuorixError::IllegalArgument {
-                    reason: "DWPT postings arena exceeded u32::MAX".to_owned(),
-                })?;
-            self.postings.push(PostingNode {
-                doc_id,
-                tf: 1,
-                next: NONE_INDEX,
-                first_pos: pos_idx,
-                last_pos: pos_idx,
+        };
+
+        let last_doc_id = self.states[term_id].last_doc_id;
+        if doc_id < last_doc_id {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("DWPT posting doc_id decreased from {last_doc_id} to {doc_id}"),
             });
-            bytes_added += size_of::<PostingNode>();
-
-            if entry.last_posting == NONE_INDEX {
-                entry.first_posting = posting_idx;
-            } else {
-                self.postings[entry.last_posting as usize].next = posting_idx;
-            }
-            entry.last_posting = posting_idx;
-            entry.last_doc_id = doc_id;
-            entry.doc_freq = entry.doc_freq.saturating_add(1);
-            true
-        };
-
-        Ok((is_new_doc, bytes_added))
-    }
-
-    #[inline]
-    fn find_term_id(&self, hash: u64, raw: &[u8]) -> u32 {
-        let mut cursor = match self.buckets.get(&hash) {
-            Some(&head) => head,
-            None => return NONE_INDEX,
-        };
-        while cursor != NONE_INDEX {
-            let entry = &self.terms[cursor as usize];
-            let start = entry.byte_start as usize;
-            let end = start + entry.byte_len as usize;
-            if &self.term_bytes[start..end] == raw {
-                return cursor;
-            }
-            cursor = entry.next_in_bucket;
         }
-        NONE_INDEX
+
+        if doc_id == last_doc_id {
+            match mode {
+                ArenaMode::Unset | ArenaMode::DocsOnly => {}
+                ArenaMode::FreqsOnly => {
+                    self.pending_tf[term_id] = self.pending_tf[term_id].saturating_add(1);
+                }
+                ArenaMode::Positions => {
+                    let pos = position.expect("positions mode requires position");
+                    let prev_pos = self.last_pos[term_id];
+                    let pos_delta = pos.checked_sub(prev_pos).ok_or_else(|| {
+                        QuorixError::IllegalArgument {
+                            reason: format!(
+                                "DWPT position decreased from {prev_pos} to {pos} in doc {doc_id}"
+                            ),
+                        }
+                    })?;
+                    bytes_added += append_varint_u64(
+                        &mut self.posting_bytes,
+                        &mut self.states[term_id].chain,
+                        u64::from(pos_delta) + POS_VALUE_OFFSET,
+                    )?;
+                    self.last_pos[term_id] = pos;
+                    self.position_count += 1;
+                }
+                ArenaMode::PositionsOffsets => {
+                    let pos = position.expect("offsets mode requires position");
+                    let (start_u16, end_u16) = offset.unwrap_or((0, 0));
+                    let prev_pos = self.last_pos[term_id];
+                    let pos_delta = pos.checked_sub(prev_pos).ok_or_else(|| {
+                        QuorixError::IllegalArgument {
+                            reason: format!(
+                                "DWPT position decreased from {prev_pos} to {pos} in doc {doc_id}"
+                            ),
+                        }
+                    })?;
+                    bytes_added += append_varint_u64(
+                        &mut self.posting_bytes,
+                        &mut self.states[term_id].chain,
+                        u64::from(pos_delta) + POS_VALUE_OFFSET,
+                    )?;
+                    let off_state = &mut self.offset_states[term_id];
+                    let start_zz = zigzag_encode_i64(
+                        i64::from(start_u16) - i64::from(off_state.last_start_utf16),
+                    );
+                    let span_zz = zigzag_encode_i64(i64::from(end_u16) - i64::from(start_u16));
+                    bytes_added +=
+                        append_varint_u64(&mut self.offset_bytes, &mut off_state.chain, start_zz)?;
+                    bytes_added +=
+                        append_varint_u64(&mut self.offset_bytes, &mut off_state.chain, span_zz)?;
+                    off_state.last_start_utf16 = start_u16;
+                    self.last_pos[term_id] = pos;
+                    self.position_count += 1;
+                }
+            }
+            self.terms[term_id].total_term_freq =
+                self.terms[term_id].total_term_freq.saturating_add(1);
+            return Ok((false, bytes_added));
+        }
+
+        let doc_delta = doc_id - last_doc_id;
+        match mode {
+            ArenaMode::Unset | ArenaMode::DocsOnly => {
+                bytes_added += append_varint_u32(
+                    &mut self.posting_bytes,
+                    &mut self.states[term_id].chain,
+                    doc_delta,
+                )?;
+            }
+            ArenaMode::FreqsOnly => {
+                let prev_tf = self.pending_tf[term_id];
+                bytes_added += append_varint_u32(
+                    &mut self.posting_bytes,
+                    &mut self.states[term_id].chain,
+                    prev_tf,
+                )?;
+                bytes_added += append_varint_u32(
+                    &mut self.posting_bytes,
+                    &mut self.states[term_id].chain,
+                    doc_delta,
+                )?;
+                self.pending_tf[term_id] = 1;
+            }
+            ArenaMode::Positions => {
+                let pos = position.expect("positions mode requires position");
+                let chain = &mut self.states[term_id].chain;
+                if doc_delta == 1 {
+                    bytes_added += append_bytes_to_chain(
+                        &mut self.posting_bytes,
+                        chain,
+                        &[POS_MARKER_DOC_DELTA_1],
+                    )?;
+                } else {
+                    bytes_added += append_bytes_to_chain(
+                        &mut self.posting_bytes,
+                        chain,
+                        &[POS_MARKER_DOC_DELTA_VARINT],
+                    )?;
+                    bytes_added += append_varint_u32(&mut self.posting_bytes, chain, doc_delta)?;
+                }
+                bytes_added += append_varint_u64(
+                    &mut self.posting_bytes,
+                    chain,
+                    u64::from(pos) + POS_VALUE_OFFSET,
+                )?;
+                self.last_pos[term_id] = pos;
+                self.position_count += 1;
+            }
+            ArenaMode::PositionsOffsets => {
+                let pos = position.expect("offsets mode requires position");
+                let (start_u16, end_u16) = offset.unwrap_or((0, 0));
+                let chain = &mut self.states[term_id].chain;
+                if doc_delta == 1 {
+                    bytes_added += append_bytes_to_chain(
+                        &mut self.posting_bytes,
+                        chain,
+                        &[POS_MARKER_DOC_DELTA_1],
+                    )?;
+                } else {
+                    bytes_added += append_bytes_to_chain(
+                        &mut self.posting_bytes,
+                        chain,
+                        &[POS_MARKER_DOC_DELTA_VARINT],
+                    )?;
+                    bytes_added += append_varint_u32(&mut self.posting_bytes, chain, doc_delta)?;
+                }
+                bytes_added += append_varint_u64(
+                    &mut self.posting_bytes,
+                    chain,
+                    u64::from(pos) + POS_VALUE_OFFSET,
+                )?;
+                let off_state = &mut self.offset_states[term_id];
+                let start_zz = zigzag_encode_i64(i64::from(start_u16));
+                let span_zz = zigzag_encode_i64(i64::from(end_u16) - i64::from(start_u16));
+                bytes_added +=
+                    append_varint_u64(&mut self.offset_bytes, &mut off_state.chain, start_zz)?;
+                bytes_added +=
+                    append_varint_u64(&mut self.offset_bytes, &mut off_state.chain, span_zz)?;
+                off_state.last_start_utf16 = start_u16;
+                self.last_pos[term_id] = pos;
+                self.position_count += 1;
+            }
+        }
+
+        self.states[term_id].last_doc_id = doc_id;
+        let entry = &mut self.terms[term_id];
+        entry.doc_freq = entry.doc_freq.saturating_add(1);
+        entry.total_term_freq = entry.total_term_freq.saturating_add(1);
+        self.posting_count += 1;
+        Ok((true, bytes_added))
     }
 
-    /// Returns the heap bytes currently allocated by this arena (vector and table capacities,
-    /// not just the bytes in use).
+    /// Returns the heap bytes currently allocated by this arena (vector capacities, not just
+    /// bytes in use).
     #[must_use]
     pub fn capacity_bytes(&self) -> usize {
         self.term_bytes.capacity()
             + self.terms.capacity() * size_of::<TermEntry>()
-            + hash_table_bytes::<u64, u32>(&self.buckets)
-            + self.postings.capacity() * size_of::<PostingNode>()
-            + self.positions.capacity() * size_of::<PositionOffsetNode>()
+            + self.states.capacity() * size_of::<TermState>()
+            + self.last_pos.capacity() * size_of::<u32>()
+            + self.pending_tf.capacity() * size_of::<u32>()
+            + self.slots.capacity() * size_of::<HashSlot>()
+            + self.posting_bytes.capacity()
+            + self.offset_states.capacity() * size_of::<OffsetState>()
+            + self.offset_bytes.capacity()
+    }
+
+    /// Returns `true` when UTF-16 offsets are buffered alongside positions.
+    #[inline]
+    #[must_use]
+    pub fn has_offsets(&self) -> bool {
+        self.mode == ArenaMode::PositionsOffsets && self.position_count > 0
     }
 
     /// Returns the number of unique terms buffered in this field arena.
@@ -340,15 +896,15 @@ impl TermDictArena {
     /// Returns the total number of `(doc_id, tf)` posting records buffered in this arena.
     #[inline]
     #[must_use]
-    pub fn posting_count(&self) -> usize {
-        self.postings.len()
+    pub const fn posting_count(&self) -> usize {
+        self.posting_count
     }
 
-    /// Returns the total number of `(position, start_utf16, end_utf16)` records buffered.
+    /// Returns the total number of position records buffered in this arena.
     #[inline]
     #[must_use]
-    pub fn position_count(&self) -> usize {
-        self.positions.len()
+    pub const fn position_count(&self) -> usize {
+        self.position_count
     }
 
     /// Returns the UTF-8 byte slice for `term_id`.
@@ -373,8 +929,7 @@ impl TermDictArena {
     #[must_use]
     pub fn lookup_term(&self, term: &str) -> Option<u32> {
         let raw = term.as_bytes();
-        let id = self.find_term_id(xxh3_64(raw), raw);
-        (id != NONE_INDEX).then_some(id)
+        self.find_term_id_or_empty(xxh3_64(raw), raw).ok()
     }
 
     /// Returns the [`TermEntry`] metadata for `term_id`.
@@ -384,23 +939,245 @@ impl TermDictArena {
         self.terms.get(term_id as usize)
     }
 
+    /// Walks all `(doc_id, tf)` postings for `term_id` in ascending `doc_id` order without
+    /// allocating a posting list.
+    pub fn for_each_posting_by_id<F>(&self, term_id: u32, mut f: F) -> usize
+    where
+        F: FnMut(u32, u32),
+    {
+        let Some(state) = self.states.get(term_id as usize) else {
+            return 0;
+        };
+        let mut cursor = ChainCursor::new(&self.posting_bytes, &state.chain);
+        let Some(mut doc_id) = cursor.read_varint_u32() else {
+            return 0;
+        };
+        let mut visited = 0usize;
+        match self.mode {
+            ArenaMode::Unset | ArenaMode::DocsOnly => loop {
+                f(doc_id, 1);
+                visited += 1;
+                let Some(delta) = cursor.read_varint_u32() else {
+                    break;
+                };
+                doc_id += delta;
+            },
+            ArenaMode::FreqsOnly => {
+                let tail_tf = self.pending_tf[term_id as usize];
+                loop {
+                    let Some(tf) = cursor.read_varint_u32() else {
+                        f(doc_id, tail_tf);
+                        visited += 1;
+                        break;
+                    };
+                    f(doc_id, tf);
+                    visited += 1;
+                    let Some(delta) = cursor.read_varint_u32() else {
+                        break;
+                    };
+                    doc_id += delta;
+                }
+            }
+            ArenaMode::Positions | ArenaMode::PositionsOffsets => {
+                let mut tf = 0u32;
+                loop {
+                    match cursor.peek_byte() {
+                        None => {
+                            f(doc_id, tf.max(1));
+                            visited += 1;
+                            break;
+                        }
+                        Some(POS_MARKER_DOC_DELTA_1) => {
+                            let _ = cursor.next_byte();
+                            f(doc_id, tf.max(1));
+                            visited += 1;
+                            doc_id += 1;
+                            tf = 0;
+                        }
+                        Some(POS_MARKER_DOC_DELTA_VARINT) => {
+                            let _ = cursor.next_byte();
+                            f(doc_id, tf.max(1));
+                            visited += 1;
+                            let Some(delta) = cursor.read_varint_u32() else {
+                                break;
+                            };
+                            doc_id += delta;
+                            tf = 0;
+                        }
+                        Some(_) => {
+                            let _ = cursor.read_varint_u64();
+                            tf = tf.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    fn visit_term<E, F>(&self, term_id: u32, mut f: F) -> Result<usize, E>
+    where
+        F: FnMut(TermDecodeEvent) -> Result<(), E>,
+    {
+        let Some(state) = self.states.get(term_id as usize) else {
+            return Ok(0);
+        };
+        let mut cursor = ChainCursor::new(&self.posting_bytes, &state.chain);
+        let Some(mut doc_id) = cursor.read_varint_u32() else {
+            return Ok(0);
+        };
+        let mut visited = 0usize;
+        match self.mode {
+            ArenaMode::Unset | ArenaMode::DocsOnly => loop {
+                f(TermDecodeEvent::DocStart(doc_id))?;
+                f(TermDecodeEvent::DocEnd(doc_id, 1))?;
+                visited += 1;
+                let Some(delta) = cursor.read_varint_u32() else {
+                    break;
+                };
+                doc_id += delta;
+            },
+            ArenaMode::FreqsOnly => {
+                let tail_tf = self.pending_tf[term_id as usize];
+                loop {
+                    f(TermDecodeEvent::DocStart(doc_id))?;
+                    let Some(tf) = cursor.read_varint_u32() else {
+                        f(TermDecodeEvent::DocEnd(doc_id, tail_tf))?;
+                        visited += 1;
+                        break;
+                    };
+                    f(TermDecodeEvent::DocEnd(doc_id, tf))?;
+                    visited += 1;
+                    let Some(delta) = cursor.read_varint_u32() else {
+                        break;
+                    };
+                    doc_id += delta;
+                }
+            }
+            ArenaMode::Positions => {
+                f(TermDecodeEvent::DocStart(doc_id))?;
+                let mut tf = 0u32;
+                loop {
+                    match cursor.peek_byte() {
+                        None => {
+                            f(TermDecodeEvent::DocEnd(doc_id, tf.max(1)))?;
+                            visited += 1;
+                            break;
+                        }
+                        Some(POS_MARKER_DOC_DELTA_1) => {
+                            let _ = cursor.next_byte();
+                            f(TermDecodeEvent::DocEnd(doc_id, tf.max(1)))?;
+                            visited += 1;
+                            doc_id += 1;
+                            tf = 0;
+                            f(TermDecodeEvent::DocStart(doc_id))?;
+                        }
+                        Some(POS_MARKER_DOC_DELTA_VARINT) => {
+                            let _ = cursor.next_byte();
+                            f(TermDecodeEvent::DocEnd(doc_id, tf.max(1)))?;
+                            visited += 1;
+                            let Some(delta) = cursor.read_varint_u32() else {
+                                break;
+                            };
+                            doc_id += delta;
+                            tf = 0;
+                            f(TermDecodeEvent::DocStart(doc_id))?;
+                        }
+                        Some(_) => {
+                            let Some(raw_pos) = cursor.read_varint_u64() else {
+                                break;
+                            };
+                            let pos_delta = (raw_pos - POS_VALUE_OFFSET) as u32;
+                            tf = tf.saturating_add(1);
+                            f(TermDecodeEvent::Occ(pos_delta, None))?;
+                        }
+                    }
+                }
+            }
+            ArenaMode::PositionsOffsets => {
+                let mut off_cursor = ChainCursor::new(
+                    &self.offset_bytes,
+                    &self.offset_states[term_id as usize].chain,
+                );
+                let mut prev_start = 0i64;
+                f(TermDecodeEvent::DocStart(doc_id))?;
+                let mut tf = 0u32;
+                loop {
+                    match cursor.peek_byte() {
+                        None => {
+                            f(TermDecodeEvent::DocEnd(doc_id, tf.max(1)))?;
+                            visited += 1;
+                            break;
+                        }
+                        Some(POS_MARKER_DOC_DELTA_1) => {
+                            let _ = cursor.next_byte();
+                            f(TermDecodeEvent::DocEnd(doc_id, tf.max(1)))?;
+                            visited += 1;
+                            doc_id += 1;
+                            tf = 0;
+                            prev_start = 0;
+                            f(TermDecodeEvent::DocStart(doc_id))?;
+                        }
+                        Some(POS_MARKER_DOC_DELTA_VARINT) => {
+                            let _ = cursor.next_byte();
+                            f(TermDecodeEvent::DocEnd(doc_id, tf.max(1)))?;
+                            visited += 1;
+                            let Some(delta) = cursor.read_varint_u32() else {
+                                break;
+                            };
+                            doc_id += delta;
+                            tf = 0;
+                            prev_start = 0;
+                            f(TermDecodeEvent::DocStart(doc_id))?;
+                        }
+                        Some(_) => {
+                            let Some(raw_pos) = cursor.read_varint_u64() else {
+                                break;
+                            };
+                            let Some(start_zz) = off_cursor.read_varint_u64() else {
+                                break;
+                            };
+                            let Some(span_zz) = off_cursor.read_varint_u64() else {
+                                break;
+                            };
+                            let pos_delta = (raw_pos - POS_VALUE_OFFSET) as u32;
+                            let start = prev_start + zigzag_decode_i64(start_zz);
+                            let end = start + zigzag_decode_i64(span_zz);
+                            prev_start = start;
+                            tf = tf.saturating_add(1);
+                            f(TermDecodeEvent::Occ(
+                                pos_delta,
+                                Some((start as u32, end as u32)),
+                            ))?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(visited)
+    }
+
+    /// Streams a term's postings and delta-encoded positions (plus optional UTF-16 offsets)
+    /// directly from the slice chains with zero per-term allocations.
+    pub fn decode_term_by_id<E, F>(&self, term_id: u32, f: F) -> Result<usize, E>
+    where
+        F: FnMut(TermDecodeEvent) -> Result<(), E>,
+    {
+        self.visit_term(term_id, f)
+    }
+
     /// Collects all `(doc_id, tf)` postings buffered for `term` in ascending `doc_id` order.
     #[must_use]
     pub fn postings_for_term(&self, term: &str) -> Vec<(u32, u32)> {
         let Some(term_id) = self.lookup_term(term) else {
             return Vec::new();
         };
-        let mut cursor = self.terms[term_id as usize].first_posting;
         let mut out = Vec::with_capacity(self.terms[term_id as usize].doc_freq as usize);
-        while cursor != NONE_INDEX {
-            let node = &self.postings[cursor as usize];
-            out.push((node.doc_id, node.tf));
-            cursor = node.next;
-        }
+        self.for_each_posting_by_id(term_id, |doc_id, tf| out.push((doc_id, tf)));
         out
     }
 
-    /// Walks all `(doc_id, tf)` postings for `term_id` in a single `O(D)` pass, invoking
+    /// Walks all `(doc_id, tf)` postings for `term_id` in a single pass, invoking
     /// `f(doc_id, tf, positions)` where `positions` yields `(position, start_utf16, end_utf16)`.
     ///
     /// Returns the number of postings visited (`0` if `term_id` is out of range).
@@ -408,71 +1185,124 @@ impl TermDictArena {
     where
         F: FnMut(u32, u32, &mut dyn Iterator<Item = (u32, u32, u32)>),
     {
-        let Some(entry) = self.terms.get(term_id as usize) else {
-            return 0;
-        };
-        let mut visited = 0usize;
-        let mut p_cursor = entry.first_posting;
-        while p_cursor != NONE_INDEX {
-            let posting = &self.postings[p_cursor as usize];
-            let mut pos_cursor = posting.first_pos;
-            let positions = &self.positions;
-            let mut pos_iter = std::iter::from_fn(move || {
-                if pos_cursor == NONE_INDEX {
-                    return None;
+        let mut cur_pos = 0u32;
+        let mut doc_occs: Vec<(u32, u32, u32)> = Vec::new();
+        self.visit_term::<std::convert::Infallible, _>(term_id, |ev| {
+            match ev {
+                TermDecodeEvent::DocStart(_) => {
+                    cur_pos = 0;
+                    doc_occs.clear();
                 }
-                let node = &positions[pos_cursor as usize];
-                pos_cursor = node.next;
-                Some((node.position, node.start_utf16, node.end_utf16))
-            });
-            f(posting.doc_id, posting.tf, &mut pos_iter);
-            visited += 1;
-            p_cursor = posting.next;
-        }
-        visited
+                TermDecodeEvent::Occ(pos_delta, off) => {
+                    cur_pos = cur_pos.saturating_add(pos_delta);
+                    let (s, e) = off.unwrap_or((0, 0));
+                    doc_occs.push((cur_pos, s, e));
+                }
+                TermDecodeEvent::DocEnd(doc_id, tf) => {
+                    let mut iter = doc_occs.drain(..);
+                    f(doc_id, tf, &mut iter);
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(0)
+    }
+
+    /// Walks all `(doc_id, tf)` postings for `term_id` in a single pass, invoking
+    /// `f(doc_id, tf, positions)` where `positions` yields `(position, Option<(start_utf16, end_utf16)>)`.
+    ///
+    /// Returns the number of postings visited (`0` if `term_id` is out of range).
+    pub fn for_each_posting_positions_by_id<F>(&self, term_id: u32, mut f: F) -> usize
+    where
+        F: FnMut(u32, u32, &mut dyn Iterator<Item = (u32, Option<(u32, u32)>)>),
+    {
+        let mut cur_pos = 0u32;
+        let mut doc_occs: Vec<(u32, Option<(u32, u32)>)> = Vec::new();
+        self.visit_term::<std::convert::Infallible, _>(term_id, |ev| {
+            match ev {
+                TermDecodeEvent::DocStart(_) => {
+                    cur_pos = 0;
+                    doc_occs.clear();
+                }
+                TermDecodeEvent::Occ(pos_delta, off) => {
+                    cur_pos = cur_pos.saturating_add(pos_delta);
+                    doc_occs.push((cur_pos, off));
+                }
+                TermDecodeEvent::DocEnd(doc_id, tf) => {
+                    let mut iter = doc_occs.drain(..);
+                    f(doc_id, tf, &mut iter);
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(0)
     }
 
     /// Collects all `(position, start_utf16, end_utf16)` entries buffered for `(term, doc_id)`.
     #[must_use]
-    pub fn positions_for_term_doc(&self, term: &str, doc_id: u32) -> Vec<(u32, u32, u32)> {
+    pub fn positions_for_term_doc(&self, term: &str, target_doc_id: u32) -> Vec<(u32, u32, u32)> {
         let Some(term_id) = self.lookup_term(term) else {
             return Vec::new();
         };
-        let mut p_cursor = self.terms[term_id as usize].first_posting;
-        while p_cursor != NONE_INDEX {
-            let posting = &self.postings[p_cursor as usize];
-            if posting.doc_id == doc_id {
-                let mut pos_cursor = posting.first_pos;
-                let mut out = Vec::with_capacity(posting.tf as usize);
-                while pos_cursor != NONE_INDEX {
-                    let pos = &self.positions[pos_cursor as usize];
-                    out.push((pos.position, pos.start_utf16, pos.end_utf16));
-                    pos_cursor = pos.next;
+        let mut cur_doc = 0u32;
+        let mut cur_pos = 0u32;
+        let mut found: Vec<(u32, u32, u32)> = Vec::new();
+        let _ = self.visit_term::<(), _>(term_id, |ev| {
+            match ev {
+                TermDecodeEvent::DocStart(doc_id) => {
+                    cur_doc = doc_id;
+                    cur_pos = 0;
+                    if doc_id > target_doc_id {
+                        return Err(());
+                    }
                 }
-                return out;
+                TermDecodeEvent::Occ(pos_delta, off) => {
+                    cur_pos = cur_pos.saturating_add(pos_delta);
+                    if cur_doc == target_doc_id {
+                        let (s, e) = off.unwrap_or((0, 0));
+                        found.push((cur_pos, s, e));
+                    }
+                }
+                TermDecodeEvent::DocEnd(doc_id, _) => {
+                    if doc_id == target_doc_id {
+                        return Err(());
+                    }
+                }
             }
-            if posting.doc_id > doc_id {
-                break;
-            }
-            p_cursor = posting.next;
-        }
-        Vec::new()
+            Ok(())
+        });
+        found
     }
 
-    /// Returns all buffered `term_id`s sorted lexicographically by UTF-8 bytes.
+    /// Returns all buffered `term_id`s sorted lexicographically by UTF-8 bytes, sorting first by
+    /// an 8-byte big-endian prefix and comparing the remaining bytes only on prefix ties.
     #[must_use]
     pub fn sorted_term_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = (0..self.terms.len() as u32).collect();
-        ids.sort_unstable_by(|&a, &b| {
-            let ea = &self.terms[a as usize];
-            let eb = &self.terms[b as usize];
-            let ba =
-                &self.term_bytes[ea.byte_start as usize..(ea.byte_start + ea.byte_len) as usize];
-            let bb =
-                &self.term_bytes[eb.byte_start as usize..(eb.byte_start + eb.byte_len) as usize];
-            ba.cmp(bb)
+        let term_bytes = &self.term_bytes;
+        let terms = &self.terms;
+        let mut keyed: Vec<(u64, u32)> = (0..terms.len() as u32)
+            .map(|id| {
+                let e = &terms[id as usize];
+                let s = e.byte_start as usize;
+                (term_prefix_u64(&term_bytes[s..s + e.byte_len as usize]), id)
+            })
+            .collect();
+        keyed.sort_unstable_by(|&(pa, ia), &(pb, ib)| {
+            pa.cmp(&pb).then_with(|| {
+                let ea = &terms[ia as usize];
+                let eb = &terms[ib as usize];
+                let ba =
+                    &term_bytes[ea.byte_start as usize..(ea.byte_start + ea.byte_len) as usize];
+                let bb =
+                    &term_bytes[eb.byte_start as usize..(eb.byte_start + eb.byte_len) as usize];
+                if ba.len() > 8 && bb.len() > 8 {
+                    ba[8..].cmp(&bb[8..])
+                } else {
+                    ba.cmp(bb)
+                }
+            })
         });
-        ids
+        keyed.into_iter().map(|(_, id)| id).collect()
     }
 }
 
@@ -706,6 +1536,8 @@ pub struct TextFieldOptions {
     pub freqs: bool,
     /// Whether positions are kept (`index_options` `positions` or `offsets`).
     pub positions: bool,
+    /// Whether UTF-16 offsets are kept (`index_options` `offsets`).
+    pub offsets: bool,
     /// `position_increment_gap` between the values of an array; `None` uses the analyzer default.
     pub position_increment_gap: Option<u32>,
     /// Segment text of the resolved similarity.
@@ -727,6 +1559,7 @@ impl Default for TextFieldOptions {
             norms: true,
             freqs: true,
             positions: true,
+            offsets: false,
             position_increment_gap: None,
             similarity: None,
             discount_overlaps: true,
@@ -743,6 +1576,8 @@ pub struct FieldBuffer {
     field_id: FieldId,
     name: String,
     kind: DwptFieldKind,
+    indexed: bool,
+    skip_term_dict: bool,
     multi_valued: bool,
     last_seen_doc_id: Option<u32>,
     last_doc_effective_len: u32,
@@ -750,7 +1585,8 @@ pub struct FieldBuffer {
     last_doc_has_pos: bool,
     last_doc_utf16_offset_end: u32,
     analyzer_name: Option<String>,
-    store_positions_offsets: bool,
+    store_positions: bool,
+    store_offsets: bool,
     text_opts: TextFieldOptions,
     term_dict: TermDictArena,
     norms: Vec<u8>,
@@ -765,6 +1601,7 @@ pub struct FieldBuffer {
 }
 
 impl FieldBuffer {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         field_id: FieldId,
         name: String,
@@ -772,6 +1609,8 @@ impl FieldBuffer {
         analyzer_name: Option<String>,
         store_positions_offsets: bool,
         enable_doc_values: bool,
+        enable_indexed: bool,
+        skip_term_dict: bool,
         text_opts: TextFieldOptions,
     ) -> Self {
         let doc_values = if enable_doc_values {
@@ -796,15 +1635,21 @@ impl FieldBuffer {
         } else {
             None
         };
-        let bkd_points = match kind {
-            DwptFieldKind::Long | DwptFieldKind::Date => Some(BkdPointBuffer::Int64(Vec::new())),
-            DwptFieldKind::UnsignedLong => Some(BkdPointBuffer::Uint64(Vec::new())),
-            DwptFieldKind::Double => Some(BkdPointBuffer::Float64(Vec::new())),
-            DwptFieldKind::Text
-            | DwptFieldKind::Keyword
-            | DwptFieldKind::Boolean
-            | DwptFieldKind::RankFeatures
-            | DwptFieldKind::SparseVector => None,
+        let bkd_points = if enable_indexed && !enable_doc_values {
+            match kind {
+                DwptFieldKind::Long | DwptFieldKind::Date => {
+                    Some(BkdPointBuffer::Int64(Vec::new()))
+                }
+                DwptFieldKind::UnsignedLong => Some(BkdPointBuffer::Uint64(Vec::new())),
+                DwptFieldKind::Double => Some(BkdPointBuffer::Float64(Vec::new())),
+                DwptFieldKind::Text
+                | DwptFieldKind::Keyword
+                | DwptFieldKind::Boolean
+                | DwptFieldKind::RankFeatures
+                | DwptFieldKind::SparseVector => None,
+            }
+        } else {
+            None
         };
         let sparse_postings = matches!(
             kind,
@@ -815,6 +1660,9 @@ impl FieldBuffer {
             field_id,
             name,
             kind,
+            indexed: enable_indexed,
+            // Only skip inverted terms when doc values exist to back the ND BKD index.
+            skip_term_dict: skip_term_dict && enable_doc_values && kind == DwptFieldKind::Keyword,
             multi_valued: false,
             last_seen_doc_id: None,
             last_doc_effective_len: 0,
@@ -822,11 +1670,32 @@ impl FieldBuffer {
             last_doc_has_pos: false,
             last_doc_utf16_offset_end: 0,
             analyzer_name,
-            store_positions_offsets: store_positions_offsets
+            store_positions: store_positions_offsets
                 && kind == DwptFieldKind::Text
                 && text_opts.positions,
+            store_offsets: store_positions_offsets
+                && kind == DwptFieldKind::Text
+                && text_opts.positions
+                && text_opts.offsets,
+            term_dict: TermDictArena::with_mode(
+                if store_positions_offsets
+                    && kind == DwptFieldKind::Text
+                    && text_opts.positions
+                    && text_opts.offsets
+                {
+                    ArenaMode::PositionsOffsets
+                } else if store_positions_offsets
+                    && kind == DwptFieldKind::Text
+                    && text_opts.positions
+                {
+                    ArenaMode::Positions
+                } else if kind == DwptFieldKind::Text && !text_opts.freqs {
+                    ArenaMode::DocsOnly
+                } else {
+                    ArenaMode::FreqsOnly
+                },
+            ),
             text_opts,
-            term_dict: TermDictArena::new(),
             norms: Vec::new(),
             bm25_doc_count: 0,
             bm25_sum_total_term_freq: 0,
@@ -965,6 +1834,13 @@ impl FieldBuffer {
         self.doc_values.as_ref()
     }
 
+    /// Returns whether this field is indexed (`index: true`).
+    #[inline]
+    #[must_use]
+    pub const fn is_indexed(&self) -> bool {
+        self.indexed
+    }
+
     /// Borrows the 1D BKD point buffer, if enabled for this field type.
     #[inline]
     #[must_use]
@@ -972,14 +1848,35 @@ impl FieldBuffer {
         self.bkd_points.as_ref()
     }
 
+    /// Whether this field buffers term positions.
+    #[inline]
+    #[must_use]
+    pub const fn stores_positions(&self) -> bool {
+        self.store_positions
+    }
+
+    /// Whether this field buffers UTF-16 highlight offsets alongside positions.
+    #[inline]
+    #[must_use]
+    pub const fn stores_offsets(&self) -> bool {
+        self.store_offsets
+    }
+
     /// Computes this field's Protobuf [`FieldInfoEntry`].
     #[must_use]
     pub fn to_field_info(&self) -> FieldInfoEntry {
         let is_text = self.kind == DwptFieldKind::Text;
-        let is_indexed = matches!(
-            self.kind,
-            DwptFieldKind::Text | DwptFieldKind::Keyword | DwptFieldKind::Boolean
-        ) || self.bkd_points.is_some();
+        let is_indexed = self.indexed
+            && matches!(
+                self.kind,
+                DwptFieldKind::Text
+                    | DwptFieldKind::Keyword
+                    | DwptFieldKind::Boolean
+                    | DwptFieldKind::Long
+                    | DwptFieldKind::Date
+                    | DwptFieldKind::UnsignedLong
+                    | DwptFieldKind::Double
+            );
         FieldInfoEntry {
             field_id: self.field_id.as_u32(),
             name: self.name.clone(),
@@ -989,8 +1886,8 @@ impl FieldBuffer {
             doc_values: self.doc_values.is_some() || self.text_opts.fielddata.is_some(),
             stored: false,
             norms: is_text && self.text_opts.norms,
-            has_positions: is_text && self.store_positions_offsets,
-            has_offsets: is_text && self.store_positions_offsets,
+            has_positions: is_text && self.store_positions,
+            has_offsets: is_text && self.store_offsets,
             analyzer: self.analyzer_name.clone(),
             similarity: if is_text {
                 Some(
@@ -1042,6 +1939,8 @@ pub struct DwptBuffer {
     default_analyzer: Arc<Analyzer>,
     field_analyzers: CoarseMap<FieldId, (String, Arc<Analyzer>)>,
     disabled_doc_values: CoarseMap<FieldId, ()>,
+    disabled_indexed: CoarseMap<FieldId, ()>,
+    skip_term_dict_fields: CoarseMap<FieldId, ()>,
     text_options: CoarseMap<FieldId, TextFieldOptions>,
     fields: Vec<FieldBuffer>,
     fast_field_slots: Vec<u32>,
@@ -1105,6 +2004,8 @@ impl DwptBuffer {
             default_analyzer: analyzer,
             field_analyzers: CoarseMap::new(),
             disabled_doc_values: CoarseMap::new(),
+            disabled_indexed: CoarseMap::new(),
+            skip_term_dict_fields: CoarseMap::new(),
             text_options: CoarseMap::new(),
             fields: Vec::new(),
             fast_field_slots: Vec::new(),
@@ -1156,6 +2057,26 @@ impl DwptBuffer {
         }
     }
 
+    /// Configures whether `field_id` is indexed (controls BKD buffering/building) for newly
+    /// created buffers.
+    pub fn set_field_indexed(&mut self, field_id: FieldId, enabled: bool) {
+        if enabled {
+            self.disabled_indexed.remove(&field_id);
+        } else {
+            self.disabled_indexed.insert(field_id, ());
+        }
+    }
+
+    /// Configures whether keyword-backed `field_id` skips `TermDictArena` when doc values are
+    /// enabled (e.g. `ip` fields queried through their ND BKD tree).
+    pub fn set_field_skip_term_dict(&mut self, field_id: FieldId, skip: bool) {
+        if skip {
+            self.skip_term_dict_fields.insert(field_id, ());
+        } else {
+            self.skip_term_dict_fields.remove(&field_id);
+        }
+    }
+
     /// Configures the indexing options of the text field `field_id` for buffers created later.
     pub fn set_field_text_options(&mut self, field_id: FieldId, options: TextFieldOptions) {
         if options == TextFieldOptions::default() {
@@ -1204,6 +2125,28 @@ impl DwptBuffer {
         } else {
             self.logical_bytes
         }
+    }
+
+    /// Returns `true` when appending `extra_raw_bytes` to `stored_sources.data` would reallocate
+    /// it and push this buffer's capacity to or past `threshold`.
+    #[inline]
+    #[must_use]
+    pub fn would_overflow_source_growth(&self, extra_raw_bytes: usize, threshold: usize) -> bool {
+        if self.doc_count == 0 {
+            return false;
+        }
+        let cap = self.stored_sources.data.capacity();
+        if self
+            .stored_sources
+            .data
+            .len()
+            .saturating_add(extra_raw_bytes)
+            <= cap
+        {
+            return false;
+        }
+        let growth = cap.max(extra_raw_bytes);
+        self.estimated_bytes().saturating_add(growth) >= threshold
     }
 
     /// Re-reads the allocated capacity of the field in `slot` after a value was appended to it.
@@ -1335,9 +2278,20 @@ impl DwptBuffer {
         version: u64,
     ) -> QuorixResult<u32> {
         self.validate_document(doc)?;
-
-        let doc_id = self.doc_count;
         let id_string = doc.id.to_id_string();
+        self.index_document_validated_owned_id(doc, id_string, seq_no, version)
+    }
+
+    /// Appends a pre-validated `doc` using the caller's owned `id_string`, avoiding a second
+    /// validation pass and `_id` string formatting/allocation.
+    pub(crate) fn index_document_validated_owned_id(
+        &mut self,
+        doc: &DwptDocument<'_>,
+        id_string: String,
+        seq_no: SeqNo,
+        version: u64,
+    ) -> QuorixResult<u32> {
+        let doc_id = self.doc_count;
         let id_entry = IdEntry::new(doc_id, version, seq_no, doc.primary_term)?;
         let mut bytes_delta = 0usize;
 
@@ -1643,6 +2597,8 @@ impl DwptBuffer {
             + owned_name.len()
             + analyzer_name.as_ref().map_or(0, String::len);
         let enable_doc_values = !self.disabled_doc_values.contains_key(&field_id);
+        let enable_indexed = !self.disabled_indexed.contains_key(&field_id);
+        let skip_term_dict = self.skip_term_dict_fields.contains_key(&field_id);
         let text_opts = if matches!(kind, DwptFieldKind::Text | DwptFieldKind::Keyword) {
             self.text_options
                 .get(&field_id)
@@ -1658,6 +2614,8 @@ impl DwptBuffer {
             analyzer_name,
             self.store_positions_offsets,
             enable_doc_values,
+            enable_indexed,
+            skip_term_dict,
             text_opts,
         ));
         self.field_capacity.push(0);
@@ -1709,6 +2667,7 @@ impl DwptBuffer {
 
         let parent_opts = self.fields[slot].text_opts.clone();
         let phrase_opts = TextFieldOptions {
+            offsets: false,
             fielddata: None,
             phrase_field: None,
             prefix_field: None,
@@ -1718,6 +2677,7 @@ impl DwptBuffer {
         let prefix_opts = TextFieldOptions {
             norms: false,
             freqs: parent_opts.freqs && parent_opts.positions,
+            offsets: false,
             fielddata: None,
             phrase_field: None,
             prefix_field: None,
@@ -1893,18 +2853,22 @@ fn index_emitted_tokens(
         field.last_doc_pos = pos;
         value_first_token = false;
 
-        let start_utf16 = offset_base.saturating_add(*start_u16);
-        let end_utf16 = offset_base.saturating_add(*end_u16);
-        if end_utf16 > field.last_doc_utf16_offset_end {
-            field.last_doc_utf16_offset_end = end_utf16;
-        }
-
-        let pos_offset = field
-            .store_positions_offsets
-            .then_some((pos, start_utf16, end_utf16));
-        let (is_new_doc_for_term, added) = field
-            .term_dict
-            .add_occurrence(tok_text, doc_id, pos_offset)?;
+        let (is_new_doc_for_term, added) = if field.store_offsets {
+            let start_utf16 = offset_base.saturating_add(*start_u16);
+            let end_utf16 = offset_base.saturating_add(*end_u16);
+            if end_utf16 > field.last_doc_utf16_offset_end {
+                field.last_doc_utf16_offset_end = end_utf16;
+            }
+            field
+                .term_dict
+                .add_occurrence(tok_text, doc_id, Some((pos, start_utf16, end_utf16)))?
+        } else if field.store_positions {
+            field
+                .term_dict
+                .add_occurrence_position(tok_text, doc_id, pos)?
+        } else {
+            field.term_dict.add_occurrence(tok_text, doc_id, None)?
+        };
         bytes_delta += added;
         if (*pos_inc > 0 || !field.text_opts.discount_overlaps)
             && (field.text_opts.freqs || is_new_doc_for_term)
@@ -1976,9 +2940,9 @@ fn index_text_value(
     let mut value_has_token = false;
     let mut value_first_token = true;
     let had_doc_token = field.last_doc_has_pos;
-    let mut pipeline = analyzer.pipeline(text, scratch);
-
-    while let Some(tok) = pipeline.next_token() {
+    let store_offsets = field.store_offsets;
+    let store_positions = field.store_positions;
+    let visit = |tok: quorix_analysis::TokenRef<'_>| -> QuorixResult<()> {
         value_has_token = true;
 
         let pos = if !field.last_doc_has_pos {
@@ -1994,18 +2958,22 @@ fn index_text_value(
         field.last_doc_pos = pos;
         value_first_token = false;
 
-        let start_utf16 = offset_base.saturating_add(tok.start_utf16);
-        let end_utf16 = offset_base.saturating_add(tok.end_utf16);
-        if end_utf16 > field.last_doc_utf16_offset_end {
-            field.last_doc_utf16_offset_end = end_utf16;
-        }
-
-        let pos_offset = field
-            .store_positions_offsets
-            .then_some((pos, start_utf16, end_utf16));
-        let (is_new_doc_for_term, added) = field
-            .term_dict
-            .add_occurrence(tok.text, doc_id, pos_offset)?;
+        let (is_new_doc_for_term, added) = if store_offsets {
+            let start_utf16 = offset_base.saturating_add(tok.start_utf16);
+            let end_utf16 = offset_base.saturating_add(tok.end_utf16);
+            if end_utf16 > field.last_doc_utf16_offset_end {
+                field.last_doc_utf16_offset_end = end_utf16;
+            }
+            field
+                .term_dict
+                .add_occurrence(tok.text, doc_id, Some((pos, start_utf16, end_utf16)))?
+        } else if store_positions {
+            field
+                .term_dict
+                .add_occurrence_position(tok.text, doc_id, pos)?
+        } else {
+            field.term_dict.add_occurrence(tok.text, doc_id, None)?
+        };
         bytes_delta += added;
         // Lucene 10 discountOverlaps: only pos_inc > 0 counts toward length norms, unless the
         // field similarity turns it off. A field without frequencies counts each term once.
@@ -2018,6 +2986,12 @@ fn index_text_value(
         if is_new_doc_for_term {
             field.bm25_sum_doc_freq = field.bm25_sum_doc_freq.saturating_add(1);
         }
+        Ok(())
+    };
+    if store_offsets {
+        analyzer.try_for_each_token(text, scratch, visit)?;
+    } else {
+        analyzer.try_for_each_token_without_offsets(text, scratch, visit)?;
     }
 
     if value_has_token && !had_doc_token {
@@ -2039,7 +3013,11 @@ fn index_text_value(
 
 fn index_keyword_value(field: &mut FieldBuffer, doc_id: u32, keyword: &str) -> QuorixResult<usize> {
     let is_first_for_doc = mark_doc_value_seen(field, doc_id);
-    let (_is_new_doc, mut bytes_delta) = field.term_dict.add_occurrence(keyword, doc_id, None)?;
+    let mut bytes_delta = if field.skip_term_dict {
+        0
+    } else {
+        field.term_dict.add_occurrence(keyword, doc_id, None)?.1
+    };
 
     if let Some(DocValuesColumn::Keyword(dv)) = field.doc_values.as_mut() {
         dv.doc_ids.push(doc_id);
@@ -2284,21 +3262,23 @@ mod tests {
         // Tokens: "fast" (pos_inc=1), "quick" (pos_inc=0 synonym), "rust" (pos_inc=1), "search" (pos_inc=1 + gap 100).
         // Effective length under discountOverlaps=true must be 3 (not 4).
         assert_eq!(byte4_to_int(msg.norms()[0]), 3);
+        assert!(!msg.term_dict().has_offsets());
+        assert!(msg.to_field_info().has_positions && !msg.to_field_info().has_offsets);
         assert_eq!(
             msg.term_dict().positions_for_term_doc("fast", 0),
-            vec![(0, 0, 4)]
+            vec![(0, 0, 0)]
         );
         assert_eq!(
             msg.term_dict().positions_for_term_doc("quick", 0),
-            vec![(0, 0, 4)]
+            vec![(0, 0, 0)]
         );
         assert_eq!(
             msg.term_dict().positions_for_term_doc("rust", 0),
-            vec![(1, 5, 9)]
+            vec![(1, 0, 0)]
         );
         assert_eq!(
             msg.term_dict().positions_for_term_doc("search", 0),
-            vec![(102, 10, 16)]
+            vec![(102, 0, 0)]
         );
         assert_eq!(
             msg.to_bm25_stats().expect("bm25"),

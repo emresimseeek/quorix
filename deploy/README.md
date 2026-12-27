@@ -57,7 +57,7 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
 deletes the data. The nodes run the released image
-`ghcr.io/emresimseeek/quorix:1.0.8`; to use another one, set `QUORIX_IMAGE`.
+`ghcr.io/emresimseeek/quorix:1.1.0`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -95,9 +95,12 @@ done
 ### Kubernetes (Helm)
 
 ```bash
-helm install quorix deploy/helm/quorix --set replicaCount=3
+helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.1.0 --set replicaCount=3
 kubectl rollout status statefulset/quorix
 ```
+
+The chart is published with every release since 1.1.0, with the same version as the image. From a copy of the repository use
+`deploy/helm/quorix` in place of the `oci://` address, as the examples below do.
 
 `replicaCount` is `1` (default, one node, nothing else changes) or `3` and more. The chart refuses `2`, a
 cluster without persistent volumes, and a cluster with security but without transport certificates. It creates:
@@ -107,6 +110,7 @@ cluster without persistent volumes, and a cluster with security but without tran
   (`discovery.seed_hosts` and `cluster.initial_cluster_manager_nodes` name the first three pods);
 - pod anti-affinity (`cluster.podAntiAffinity`: `hard`, `soft` or `none`; with `hard`, a pod stays pending
   when no separate Kubernetes node is free) and a PodDisruptionBudget that allows one pod to be down;
+- a startup probe that gives a node one hour to recover its data after a crash (`probes.startup`);
 - a readiness probe that passes once the node has found its cluster manager, and a liveness probe that only
   asks whether the node answers, so a node that waits for a majority is taken out of the service but not
   restarted;
@@ -287,9 +291,27 @@ A node never gets index files from a node of a newer version. If a node that sti
 gets a new copy during the upgrade, that copy waits and the cluster stays `yellow`. `_cat/shards` then shows only
 replicas on nodes with the old version as not started: go on and upgrade one of these nodes next.
 
+### From 1.0.8
+
+Take a snapshot, because there is no other way back. Then upgrade node by node as above.
+
+Keep disk space free: segments that 1.0.8 wrote hold some parts compressed as one piece, and 1.1.0 unpacks them once into
+files beside the segment when a search needs them. For 15 GB of JSON the data directory grew from 11.8 to 17.3 GB. The space
+comes back when the segments are merged, for example by `POST /<index>/_forcemerge`.
+
+Until every node runs 1.1.0 (a stopped node counts until it is removed from the cluster), segments are written in the form
+that 1.0.8 can read, and what 1.0.8 cannot read is refused with an error: the analyzers `bert-uncased` and `mbert-uncased` in
+mappings, and `neural_sparse` with `analyzer` in the filter of an alias. A single node writes the new form at once.
+
+### Back to 1.0.8
+
+Only by restoring the snapshot that was taken before the upgrade, into an empty data directory. 1.0.8 does not start
+with segments that 1.1.0 has written (`unsupported format_version 4`); it leaves the files as they are, so 1.1.0 can be
+started again.
+
 ### From 1.0.7
 
-Upgrade node by node as above. Until every node runs 1.0.8 (a stopped node counts until it is removed from the
+Upgrade node by node as above. Until every node runs 1.0.8 or newer (a stopped node counts until it is removed from the
 cluster), what 1.0.7 cannot read is refused with an error:
 
 - search pipelines with `rerank` and `by_field`, with an empty `ml_opensearch.model_id`, with the normalization
@@ -298,7 +320,7 @@ cluster), what 1.0.7 cannot read is refused with an error:
 
 ### Back to 1.0.7
 
-A cluster can go back to 1.0.7 without a snapshot. Take one anyway before you start.
+A cluster with 1.0.8 can go back to 1.0.7 without a snapshot. Take one anyway before you start.
 
 1. Delete the search pipelines of the kinds above. 1.0.7 does not start while one of them exists; its log then names
    the pipeline (`replicated search pipeline [<id>] is corrupt`).

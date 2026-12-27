@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use quorix_common::{PrimaryTerm, QuorixError, QuorixResult, SegmentUlid, SeqNo, ShardKey};
 pub use quorix_http::RecoveredIndexData;
 use quorix_http::{
-    Bytes, CommitPin, NO_SEQ_NO_COVERAGE, NodePersistence, OpKind, RecoveryStore, ReplicatedOp,
-    SegmentFileStore, ShardWalBatch, WalBatchEntry, WalOp, WalOpKind,
+    Bytes, CommitOutcome, CommitPin, NO_SEQ_NO_COVERAGE, NodePersistence, OpKind, RecoveryStore,
+    ReplicatedOp, SegmentFileStore, ShardWalBatch, WalBatchEntry, WalOp, WalOpKind,
 };
 use quorix_index::{
     LiveDocs, MAX_DEL_FILE_BYTES, QsegWriteSummary, QsegWriter, del_filename, parse_del_filename,
@@ -56,9 +56,12 @@ struct ShardDiskHandle {
     /// generation that holds the first frame of the append). A commit that covers less than
     /// everything appended keeps the generations that still hold records above its coverage.
     wal_gen_max_seq: BTreeMap<u64, i64>,
-    /// Newest durable `.del` file of each segment, written by [`NodePersistence::persist_live_docs`]
-    /// or referenced by the recovered manifest. Every commit references them.
+    /// Newest durable `.del` file of each segment referenced by a committed manifest.
     del_refs: HashMap<SegmentUlid, DelRef>,
+    /// `.del` files written by [`NodePersistence::persist_live_docs`] waiting for the commit that
+    /// immediately follows; promoted into `del_refs` once the manifest is renamed/durable and
+    /// discarded if the commit fails before `atomic_rename`.
+    staged_del_refs: HashMap<SegmentUlid, DelRef>,
     /// Primary term of the index; every commit records it.
     primary_term: u64,
     /// Global checkpoint of a replicated index. Commits record it and keep the WAL files that
@@ -284,6 +287,99 @@ pub struct DiskNodePersistence {
     recoveries: RunningRecoveries,
     /// Returns `Some(number_of_shards)` for indices whose layout is split in cluster state.
     split_lookup: Mutex<Option<SplitLookup>>,
+    #[cfg(test)]
+    test_faults: Arc<TestFaults>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestFaults {
+    fail_next_atomic_rename: std::sync::atomic::AtomicBool,
+    fail_next_fsync_dir: std::sync::atomic::AtomicBool,
+    fail_next_read_dir: std::sync::atomic::AtomicBool,
+    fail_next_write_segment: std::sync::atomic::AtomicBool,
+    fail_next_open_mmap: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+struct FaultingNativeIo {
+    inner: Arc<NativeStorageIo>,
+    faults: Arc<TestFaults>,
+}
+
+#[cfg(test)]
+impl quorix_storage::StorageIo for FaultingNativeIo {
+    type File = <NativeStorageIo as quorix_storage::StorageIo>::File;
+
+    async fn open_direct(
+        &self,
+        path: &Path,
+        flags: quorix_storage::OpenFlags,
+    ) -> QuorixResult<Self::File> {
+        self.inner.open_direct(path, flags).await
+    }
+
+    async fn open_buffered(
+        &self,
+        path: &Path,
+        flags: quorix_storage::OpenFlags,
+    ) -> QuorixResult<Self::File> {
+        self.inner.open_buffered(path, flags).await
+    }
+
+    async fn mmap_read_only(&self, path: &Path) -> QuorixResult<quorix_storage::MmapSlice> {
+        self.inner.mmap_read_only(path).await
+    }
+
+    async fn preallocate_zeroed(&self, file: &Self::File, len: u64) -> QuorixResult<()> {
+        self.inner.preallocate_zeroed(file, len).await
+    }
+
+    async fn fsync_dir(&self, dir: &Path) -> QuorixResult<()> {
+        if self
+            .faults
+            .fail_next_fsync_dir
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(QuorixError::Io {
+                reason: "injected fsync_dir failure".to_owned(),
+                caused_by: None,
+            });
+        }
+        self.inner.fsync_dir(dir).await
+    }
+
+    async fn atomic_rename(&self, from: &Path, to: &Path) -> QuorixResult<()> {
+        if self
+            .faults
+            .fail_next_atomic_rename
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(QuorixError::Io {
+                reason: "injected atomic_rename failure".to_owned(),
+                caused_by: None,
+            });
+        }
+        self.inner.atomic_rename(from, to).await
+    }
+
+    async fn read_dir(&self, dir: &Path) -> QuorixResult<Vec<PathBuf>> {
+        if self
+            .faults
+            .fail_next_read_dir
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(QuorixError::Io {
+                reason: "injected read_dir failure".to_owned(),
+                caused_by: None,
+            });
+        }
+        self.inner.read_dir(dir).await
+    }
+
+    async fn remove_file(&self, path: &Path) -> QuorixResult<()> {
+        self.inner.remove_file(path).await
+    }
 }
 
 type SplitLookup = Arc<dyn Fn(quorix_common::IndexUuid) -> Option<u32> + Send + Sync>;
@@ -318,6 +414,8 @@ impl DiskNodePersistence {
             deleted: Mutex::new(HashSet::new()),
             recoveries: RunningRecoveries::default(),
             split_lookup: Mutex::new(None),
+            #[cfg(test)]
+            test_faults: Arc::new(TestFaults::default()),
         }
     }
 
@@ -712,6 +810,7 @@ impl DiskNodePersistence {
                 covered_min_wal_gen,
                 wal_gen_max_seq,
                 del_refs,
+                staged_del_refs: HashMap::new(),
                 primary_term,
                 global_checkpoint,
                 recovery_pins: RecoveryPins::default(),
@@ -813,6 +912,7 @@ impl DiskNodePersistence {
                 covered_min_wal_gen: 1,
                 wal_gen_max_seq: BTreeMap::new(),
                 del_refs: HashMap::new(),
+                staged_del_refs: HashMap::new(),
                 primary_term: 1,
                 global_checkpoint: None,
                 recovery_pins: RecoveryPins::default(),
@@ -831,15 +931,22 @@ impl DiskNodePersistence {
         Ok(true)
     }
 
+    /// Discards staged `.del` references from a failed pre-commit persistence step and removes
+    /// their pins so future unrelated commits never reference them.
+    fn discard_staged_del_refs(&self, key: ShardKey) {
+        let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = shards.get_mut(&key) {
+            for (_, del_ref) in h.staged_del_refs.drain() {
+                h.uncommitted.remove_name(&del_ref.file_name);
+            }
+        }
+    }
+
     /// Commits `active_segments` as the shard's segment set.
     ///
-    /// `max_seq_no` is `Some` when every operation up to it is complete in the active segments
-    /// (refresh and flush commits); the commit then advances the WAL coverage to it, and retires
-    /// only the WAL generations whose records are all covered. Operations above it may still be
-    /// buffered, so their records stay. `None` is for merge commits: writes acknowledged
-    /// meanwhile are not in any segment file, so the commit repeats the coverage of the last
-    /// covering commit and the WAL records after it stay replayable. A commit of a shard without
-    /// a handle (the shard was deleted meanwhile) is skipped.
+    /// Returns [`CommitOutcome::VisibleNotDurable`] when `atomic_rename` exposed the manifest but
+    /// `fsync_dir` failed, or [`CommitOutcome::DurableWithMaintenanceError`] when `fsync_dir`
+    /// succeeded but obsolete-file cleanup or WAL retirement failed afterwards.
     fn commit_manifest(
         &self,
         key: ShardKey,
@@ -847,6 +954,17 @@ impl DiskNodePersistence {
         max_seq_no: Option<u64>,
         primary_term: u64,
     ) -> QuorixResult<()> {
+        self.commit_manifest_with_outcome(key, active_segments, max_seq_no, primary_term)?
+            .into_result()
+    }
+
+    fn commit_manifest_with_outcome(
+        &self,
+        key: ShardKey,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        max_seq_no: Option<u64>,
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
         let (
             shard_dir,
             shard_uuid,
@@ -864,7 +982,7 @@ impl DiskNodePersistence {
             let Some(h) = shards.get_mut(&key) else {
                 if max_seq_no.is_none() || self.is_deleted(key) {
                     // The shard was deleted while its commit ran: nothing is left to commit.
-                    return Ok(());
+                    return Ok(CommitOutcome::Committed);
                 }
                 return Err(QuorixError::Internal {
                     reason: format!(
@@ -891,6 +1009,10 @@ impl DiskNodePersistence {
                 }
                 None => (h.covered_max_seq_no, h.covered_min_wal_gen),
             };
+            let mut effective_del_refs = h.del_refs.clone();
+            for (ulid, staged) in &h.staged_del_refs {
+                effective_del_refs.insert(*ulid, staged.clone());
+            }
             (
                 h.shard_dir.clone(),
                 h.shard_uuid,
@@ -899,7 +1021,7 @@ impl DiskNodePersistence {
                 h.uncommitted.clone(),
                 commit_max_seq_no,
                 min_wal_gen,
-                h.del_refs.clone(),
+                effective_del_refs,
                 h.primary_term.max(primary_term).max(1),
                 h.global_checkpoint,
                 h.recovery_pins.clone(),
@@ -929,15 +1051,19 @@ impl DiskNodePersistence {
             })
             .collect();
         let io = Arc::clone(&self.io);
+        #[cfg(test)]
+        let test_faults = Arc::clone(&self.test_faults);
         let buf_pool = Arc::clone(&self.buf_pool);
         let pins = (uncommitted.clone(), recovery_pins);
         let commit_dir = shard_dir.clone();
         let wal_keep = Arc::clone(&wal_handle);
-        if !uncommitted.is_empty() {
-            // Sync newly renamed .qseg entries once per commit instead of once per segment flush.
-            sync_dir(&shard_dir)?;
+        if !uncommitted.is_empty()
+            && let Err(err) = sync_dir(&shard_dir)
+        {
+            self.discard_staged_del_refs(key);
+            return Err(err.into());
         }
-        self.block_on(async move {
+        let commit_res = self.block_on(async move {
             let mut commit_meta = CommitMeta::new(
                 commit_gen,
                 shard_uuid,
@@ -950,8 +1076,15 @@ impl DiskNodePersistence {
             if let Some(global) = global_checkpoint.and_then(|g| SeqNo::from_raw(g).ok()) {
                 commit_meta = commit_meta.with_global_checkpoint(global);
             }
+            #[cfg(not(test))]
+            let commit_io = Arc::clone(&io);
+            #[cfg(test)]
+            let commit_io = Arc::new(FaultingNativeIo {
+                inner: Arc::clone(&io),
+                faults: test_faults,
+            });
             let commit_mgr = ShardCommitManager::new(
-                Arc::clone(&io),
+                commit_io,
                 Arc::clone(&buf_pool),
                 commit_dir,
                 shard_uuid,
@@ -966,14 +1099,40 @@ impl DiskNodePersistence {
             // issues the single full durability barrier (F_FULLFSYNC on macOS via
             // tmp_file.fsync() + fsync_dir()) before the manifest is durable. Segment files that
             // still wait for their manifest are pinned against cleanup.
-            let _ = commit_mgr
-                .commit_next(&commit_meta, &[], None, &BothPins(&pins.0, &pins.1))
-                .await?;
-            if min_wal_gen > 1 {
-                let _ = wal_handle.retire_before(min_wal_gen).await?;
+            commit_mgr
+                .commit_next_detailed(&commit_meta, &[], None, &BothPins(&pins.0, &pins.1))
+                .await
+        });
+        let (fsynced_dir, mut post_commit_err) = match commit_res {
+            Ok(report) => {
+                let err = report.post_commit_error.map(|reason| QuorixError::Io {
+                    reason,
+                    caused_by: None,
+                });
+                (true, err)
             }
-            Ok::<_, QuorixError>(())
-        })?;
+            Err(quorix_storage::CommitError::AfterRename(err)) => (false, Some(err)),
+            Err(quorix_storage::CommitError::BeforeCommit(err)) => {
+                self.discard_staged_del_refs(key);
+                return Err(err);
+            }
+        };
+        {
+            let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(h) = shards.get_mut(&key) {
+                for (ulid, del_ref) in h.staged_del_refs.drain() {
+                    h.del_refs.insert(ulid, del_ref);
+                }
+                if fsynced_dir && max_seq_no.is_some() {
+                    if commit_max_seq_no >= h.covered_max_seq_no {
+                        h.covered_max_seq_no = commit_max_seq_no;
+                        h.covered_min_wal_gen = h.covered_min_wal_gen.max(min_wal_gen);
+                    }
+                    // Retired generations need no more bookkeeping.
+                    h.wal_gen_max_seq.retain(|gen_no, _| *gen_no >= min_wal_gen);
+                }
+            }
+        }
         uncommitted.committed(
             active_segments,
             active_segments
@@ -981,21 +1140,17 @@ impl DiskNodePersistence {
                 .filter_map(|(ulid, ..)| del_refs.get(ulid))
                 .map(|d| d.file_name.as_str()),
         );
-        // The `.del` references of segments that left the segment set stay until
-        // `on_segments_retired` removes them together with the files.
-        if max_seq_no.is_some() {
-            let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(h) = shards.get_mut(&key) {
-                if commit_max_seq_no >= h.covered_max_seq_no {
-                    h.covered_max_seq_no = commit_max_seq_no;
-                    h.covered_min_wal_gen = h.covered_min_wal_gen.max(min_wal_gen);
-                }
-                // Retired generations need no more bookkeeping.
-                h.wal_gen_max_seq.retain(|gen_no, _| *gen_no >= min_wal_gen);
+        // Only retire WAL once `fsync_dir` made the manifest durable.
+        if fsynced_dir {
+            if commit_max_seq_no >= 0 {
+                self.discard_async_wal_through(key, u64::try_from(commit_max_seq_no).unwrap_or(0));
             }
-        }
-        if commit_max_seq_no >= 0 {
-            self.discard_async_wal_through(key, u64::try_from(commit_max_seq_no).unwrap_or(0));
+            if min_wal_gen > 1
+                && let Err(err) = self.block_on(wal_handle.retire_before(min_wal_gen))
+                && post_commit_err.is_none()
+            {
+                post_commit_err = Some(err);
+            }
         }
         if self.is_deleted(key) {
             // The shard was deleted while this commit ran and `on_index_deleted` could not stop
@@ -1005,7 +1160,11 @@ impl DiskNodePersistence {
             }
             let _ = std::fs::remove_dir_all(&shard_dir);
         }
-        Ok(())
+        Ok(match (fsynced_dir, post_commit_err) {
+            (false, Some(err)) => CommitOutcome::VisibleNotDurable(err),
+            (true, Some(err)) => CommitOutcome::DurableWithMaintenanceError(err),
+            (_, None) => CommitOutcome::Committed,
+        })
     }
 
     fn write_segments_and_commit(
@@ -1016,16 +1175,26 @@ impl DiskNodePersistence {
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: Option<u64>,
         primary_term: u64,
-    ) -> QuorixResult<()> {
+    ) -> QuorixResult<CommitOutcome> {
         if segs.is_empty() {
-            return Ok(());
+            return Ok(CommitOutcome::Committed);
         }
-        if !self.ensure_shard(index, key)? {
-            return Ok(());
+        match self.ensure_shard(index, key) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.discard_staged_del_refs(key);
+                return Ok(CommitOutcome::Committed);
+            }
+            Err(err) => {
+                self.discard_staged_del_refs(key);
+                return Err(err);
+            }
         }
         let shard_dir = {
             let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get(&key) else {
+                drop(shards);
+                self.discard_staged_del_refs(key);
                 return Err(QuorixError::Internal {
                     reason: format!("missing shard handle for index [{index}]"),
                     caused_by: None,
@@ -1038,7 +1207,13 @@ impl DiskNodePersistence {
         // macOS) before the single durability barrier inside commit_next.
         if segs.len() == 1 {
             let (ulid, _doc_count, qseg_bytes, _xxh3) = segs[0];
-            write_qseg_file_and_sync_data(&shard_dir.join(format!("seg_{ulid}.qseg")), qseg_bytes)?;
+            if let Err(err) = write_qseg_file_and_sync_data(
+                &shard_dir.join(format!("seg_{ulid}.qseg")),
+                qseg_bytes,
+            ) {
+                self.discard_staged_del_refs(key);
+                return Err(err);
+            }
         } else {
             let workers = segs.len().min(8);
             let chunk_size = segs.len().div_ceil(workers);
@@ -1071,14 +1246,20 @@ impl DiskNodePersistence {
                     .collect()
             });
             for res in results {
-                res?;
+                if let Err(err) = res {
+                    self.discard_staged_del_refs(key);
+                    return Err(err);
+                }
             }
         }
 
         // `write_qseg_file_and_sync_data` does not insert into `uncommitted`, so sync the
         // directory entry renames here before `commit_manifest` writes `commit_<gen>.qmeta`.
-        sync_dir(&shard_dir)?;
-        self.commit_manifest(key, active_segments, max_seq_no, primary_term)
+        if let Err(err) = sync_dir(&shard_dir) {
+            self.discard_staged_del_refs(key);
+            return Err(err.into());
+        }
+        self.commit_manifest_with_outcome(key, active_segments, max_seq_no, primary_term)
     }
 
     /// Writes an empty `commit_0000000000000001.qmeta` for a freshly created shard so a
@@ -1411,6 +1592,26 @@ impl NodePersistence for DiskNodePersistence {
         max_seq_no: u64,
         primary_term: u64,
     ) -> QuorixResult<()> {
+        self.on_segments_flushed_with_outcome(
+            index,
+            key,
+            segs,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )?
+        .into_result()
+    }
+
+    fn on_segments_flushed_with_outcome(
+        &self,
+        index: &str,
+        key: ShardKey,
+        segs: &[(SegmentUlid, u32, &[u8], u128)],
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
         self.write_segments_and_commit(
             index,
             key,
@@ -1432,6 +1633,30 @@ impl NodePersistence for DiskNodePersistence {
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         primary_term: u64,
     ) -> QuorixResult<()> {
+        self.on_merged_segment_flushed_with_outcome(
+            index,
+            key,
+            ulid,
+            doc_count,
+            qseg_bytes,
+            file_xxh3_128,
+            active_segments,
+            primary_term,
+        )?
+        .into_result()
+    }
+
+    fn on_merged_segment_flushed_with_outcome(
+        &self,
+        index: &str,
+        key: ShardKey,
+        ulid: SegmentUlid,
+        doc_count: u32,
+        qseg_bytes: &[u8],
+        file_xxh3_128: u128,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
         self.write_segments_and_commit(
             index,
             key,
@@ -1450,10 +1675,36 @@ impl NodePersistence for DiskNodePersistence {
         max_seq_no: u64,
         primary_term: u64,
     ) -> QuorixResult<()> {
-        if !self.ensure_shard(index, key)? {
-            return Ok(());
+        self.on_segments_replaced_with_outcome(
+            index,
+            key,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )?
+        .into_result()
+    }
+
+    fn on_segments_replaced_with_outcome(
+        &self,
+        index: &str,
+        key: ShardKey,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        match self.ensure_shard(index, key) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.discard_staged_del_refs(key);
+                return Ok(CommitOutcome::Committed);
+            }
+            Err(err) => {
+                self.discard_staged_del_refs(key);
+                return Err(err);
+            }
         }
-        self.commit_manifest(
+        self.commit_manifest_with_outcome(
             key,
             active_segments,
             (max_seq_no != NO_SEQ_NO_COVERAGE).then_some(max_seq_no),
@@ -1463,12 +1714,23 @@ impl NodePersistence for DiskNodePersistence {
 
     fn on_segments_merged(
         &self,
-        _index: &str,
+        index: &str,
         key: ShardKey,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         primary_term: u64,
     ) -> QuorixResult<()> {
-        self.commit_manifest(key, active_segments, None, primary_term)
+        self.on_segments_merged_with_outcome(index, key, active_segments, primary_term)?
+            .into_result()
+    }
+
+    fn on_segments_merged_with_outcome(
+        &self,
+        _index: &str,
+        key: ShardKey,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.commit_manifest_with_outcome(key, active_segments, None, primary_term)
     }
 
     fn segment_file_store(
@@ -1493,6 +1755,8 @@ impl NodePersistence for DiskNodePersistence {
         Ok(Some(Arc::new(ShardSegmentFiles {
             shard_dir,
             uncommitted,
+            #[cfg(test)]
+            test_faults: Arc::clone(&self.test_faults),
         })))
     }
 
@@ -1579,10 +1843,10 @@ impl NodePersistence for DiskNodePersistence {
         let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(h) = shards.get_mut(&key) {
             for (ulid, del_ref) in written {
-                if let Some(old) = h.del_refs.insert(ulid, del_ref)
-                    && old.file_name != h.del_refs[&ulid].file_name
+                if let Some(old) = h.staged_del_refs.insert(ulid, del_ref)
+                    && old.file_name != h.staged_del_refs[&ulid].file_name
                 {
-                    // A file that no commit referenced yet is not pinned anymore once it is
+                    // A staged file that no commit referenced yet is not pinned anymore once
                     // replaced; the cleanup of the next commit removes it.
                     uncommitted.remove_name(&old.file_name);
                 }
@@ -1753,7 +2017,12 @@ impl NodePersistence for DiskNodePersistence {
             };
             let del_files: Vec<String> = ulids
                 .iter()
-                .filter_map(|ulid| h.del_refs.remove(ulid))
+                .flat_map(|ulid| {
+                    h.staged_del_refs
+                        .remove(ulid)
+                        .into_iter()
+                        .chain(h.del_refs.remove(ulid))
+                })
                 .map(|d| d.file_name)
                 .collect();
             (
@@ -1770,11 +2039,19 @@ impl NodePersistence for DiskNodePersistence {
             if recovery_pins.is_pinned(&name) {
                 continue;
             }
-            let seg_path = shard_dir.join(name);
+            let seg_path = shard_dir.join(&name);
             match std::fs::remove_file(&seg_path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err.into()),
+            }
+            for suffix in quorix_storage::SEGMENT_SIDECAR_SUFFIXES {
+                let sidecar_path = shard_dir.join(format!("{name}{suffix}"));
+                match std::fs::remove_file(&sidecar_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
             }
         }
         // The live docs of a retired segment go with it; older generations are removed by the
@@ -1925,6 +2202,8 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 struct ShardSegmentFiles {
     shard_dir: PathBuf,
     uncommitted: UncommittedSegments,
+    #[cfg(test)]
+    test_faults: Arc<TestFaults>,
 }
 
 impl ShardSegmentFiles {
@@ -1938,17 +2217,58 @@ impl ShardSegmentFiles {
         tmp: &Path,
         path: &Path,
     ) -> QuorixResult<(QsegWriteSummary, Arc<quorix_index::qseg::QsegReader>)> {
-        let file = std::fs::File::create(tmp)?;
-        let mut out = std::io::BufWriter::with_capacity(SEGMENT_WRITE_BUF_BYTES, file);
-        let mut summary = writer.write_to_writer(&mut out)?;
-        let file = out
-            .into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?;
-        file.sync_data()?;
-        drop(file);
+        #[cfg(test)]
+        if self
+            .test_faults
+            .fail_next_write_segment
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            // Create the partial temp file first so the error cleanup path is exercised.
+            let _ = std::fs::File::create(tmp);
+            return Err(QuorixError::Io {
+                reason: "injected write_segment failure".to_owned(),
+                caused_by: None,
+            });
+        }
+        let mut summary = if writer.direct_prefix_matches_path(tmp) {
+            writer.write_in_place_to_path(tmp, SEGMENT_WRITE_BUF_BYTES)?
+        } else {
+            let file = std::fs::File::create(tmp)?;
+            let mut out = std::io::BufWriter::with_capacity(SEGMENT_WRITE_BUF_BYTES, file);
+            let summary = writer.write_to_writer(&mut out)?;
+            let file = out
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            file.sync_data()?;
+            drop(file);
+            summary
+        };
         std::fs::rename(tmp, path)?;
         // `commit_manifest` issues one directory sync before writing `commit_<gen>.qmeta`.
-        let qseg = quorix_index::qseg::QsegReader::open_path_mmap(path)?;
+        #[cfg(test)]
+        let open_res = if self
+            .test_faults
+            .fail_next_open_mmap
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            Err(QuorixError::Io {
+                reason: "injected open_path_mmap failure".to_owned(),
+                caused_by: None,
+            })
+        } else {
+            quorix_index::qseg::QsegReader::open_path_mmap(path).map_err(QuorixError::from)
+        };
+        #[cfg(not(test))]
+        let open_res =
+            quorix_index::qseg::QsegReader::open_path_mmap(path).map_err(QuorixError::from);
+        let qseg = match open_res {
+            Ok(qseg) => qseg,
+            Err(err) => {
+                // Remove the newly renamed file so a failed open leaves no orphan artifact.
+                let _ = std::fs::remove_file(path);
+                return Err(err);
+            }
+        };
         summary.path = path.to_path_buf();
         Ok((summary, Arc::new(qseg)))
     }
@@ -1977,7 +2297,16 @@ impl SegmentFileStore for ShardSegmentFiles {
         let path = self.final_path(ulid);
         let _ = std::fs::remove_file(qseg_temp_path(&path));
         let _ = std::fs::remove_file(&path);
+        for suffix in quorix_storage::SEGMENT_SIDECAR_SUFFIXES {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(os));
+        }
         self.uncommitted.remove(ulid);
+    }
+
+    fn spill_dir(&self) -> Option<&Path> {
+        Some(&self.shard_dir)
     }
 }
 
@@ -2613,6 +2942,7 @@ mod tests {
         let store = ShardSegmentFiles {
             shard_dir: dir.clone(),
             uncommitted: UncommittedSegments::default(),
+            test_faults: Arc::new(TestFaults::default()),
         };
         let ulid = SegmentUlid::from_bytes([9u8; 16]);
         let build = || {
@@ -2723,6 +3053,7 @@ mod tests {
         let store = ShardSegmentFiles {
             shard_dir: dir.clone(),
             uncommitted: UncommittedSegments::default(),
+            test_faults: Arc::new(TestFaults::default()),
         };
         let writer = QsegWriter::new(SegmentUlid::from_bytes([3u8; 16]), 1).expect("writer");
         assert!(store.write_segment(writer).is_err());
@@ -2871,6 +3202,12 @@ mod tests {
             .expect("persist live docs");
         let del_path = shard_dir.join(del_filename(merged_away, 1));
         assert!(del_path.exists());
+        let retired_qpos = shard_dir.join(format!("seg_{merged_away}.qseg.qpos"));
+        let retired_idtab = shard_dir.join(format!("seg_{merged_away}.qseg.idtab"));
+        let kept_qpos = shard_dir.join(format!("seg_{kept}.qseg.qpos"));
+        std::fs::write(&retired_qpos, b"sidecar").expect("write retired qpos");
+        std::fs::write(&retired_idtab, b"sidecar").expect("write retired idtab");
+        std::fs::write(&kept_qpos, b"sidecar").expect("write kept qpos");
 
         // The merge commit no longer lists the segment; its files go when it is retired.
         persistence
@@ -2884,6 +3221,9 @@ mod tests {
             "the live docs file of a retired segment must be removed with it"
         );
         assert!(!shard_dir.join(format!("seg_{merged_away}.qseg")).exists());
+        assert!(!retired_qpos.exists());
+        assert!(!retired_idtab.exists());
+        assert!(kept_qpos.exists());
         persistence.shutdown_all_wals().expect("shutdown wals");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3769,6 +4109,584 @@ mod tests {
             "recover_existing_index must never create a new empty shard directory"
         );
         persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn reopen_engine(
+        persistence: &Arc<DiskNodePersistence>,
+        store: &Arc<quorix_common::LocalWalMetadataStore>,
+        pools: &Arc<quorix_common::ThreadPoolRegistry>,
+        index_name: &str,
+        key: ShardKey,
+    ) -> Arc<quorix_http::SingleNodeEngine> {
+        let rec = persistence.recover_index(index_name, key).expect("recover");
+        let engine = quorix_http::SingleNodeEngine::with_store_and_persistence(
+            Arc::clone(store),
+            Arc::clone(pools),
+            8 * 1024 * 1024,
+            Some(Arc::clone(persistence) as Arc<dyn NodePersistence>),
+        )
+        .expect("reopen engine");
+        engine
+            .restore_unit_from_storage(index_name, key, rec.segment_paths, rec.live_docs, |path| {
+                persistence.open_qseg_mmap(path)
+            })
+            .expect("restore");
+        engine
+            .finish_unit_recovery(
+                index_name,
+                key.shard,
+                rec.committed_max_seq_no,
+                rec.primary_term,
+                rec.global_checkpoint,
+                rec.wal_records,
+                true,
+            )
+            .expect("finish recovery");
+        engine
+    }
+
+    fn active_wal_gens(shard_dir: &Path) -> Vec<u64> {
+        let wal_dir = shard_dir.join("wal");
+        let mut gens = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&wal_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(hex) = name
+                    .strip_prefix("wal_")
+                    .and_then(|s| s.strip_suffix(".qwal"))
+                    && let Ok(g) = u64::from_str_radix(hex, 16)
+                {
+                    gens.push(g);
+                }
+            }
+        }
+        gens.sort_unstable();
+        gens
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_disk_flush_keeps_wal_until_recovery_and_restart_sees_all_docs() {
+        let dir = temp_test_dir("failed-disk-flush-wal");
+        let io = Arc::new(
+            NativeStorageIo::new_with_blocking_workers(quorix_storage::ReactorConfig::default(), 2)
+                .expect("native io"),
+        );
+        let make_p = || {
+            Arc::new(DiskNodePersistence::new(
+                Arc::clone(&io),
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.clone()],
+                1024 * 1024,
+            ))
+        };
+        let p1 = make_p();
+        let store = Arc::new(quorix_common::LocalWalMetadataStore::in_memory(
+            IndexUuid::from_bytes([0xA1; 16]),
+            "disk-fault-test",
+        ));
+        let pools = Arc::new(
+            quorix_common::ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"),
+        );
+        let engine = quorix_http::SingleNodeEngine::with_store_and_persistence(
+            Arc::clone(&store),
+            Arc::clone(&pools),
+            8 * 1024 * 1024,
+            Some(Arc::clone(&p1) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        let meta = engine
+            .create_index(
+                "logs",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        let key = ShardKey::whole(meta.uuid);
+        let shard_dir = p1.shard_dir_for("logs", key);
+        let payload = "x".repeat(140 * 1024);
+        for i in 0..8 {
+            engine
+                .index_doc(
+                    "logs",
+                    Some(&format!("o{i}")),
+                    format!(r#"{{"p":"s","i":{i}}}"#).as_bytes(),
+                    &quorix_http::WriteOptions::default(),
+                )
+                .expect("index o");
+        }
+        engine.refresh_index("logs").expect("initial refresh");
+        let base_meta = latest_commit_meta(&shard_dir);
+        assert_eq!(base_meta.max_seq_no.as_i64(), 7);
+
+        // Rotate WAL into new generations with batch 2 so we can verify WAL trimming holds back
+        // until the kept buffer finally flushes.
+        for i in 0..10 {
+            engine
+                .index_doc(
+                    "logs",
+                    Some(&format!("n{i}")),
+                    format!(r#"{{"p":"{payload}","i":{i}}}"#).as_bytes(),
+                    &quorix_http::WriteOptions::default(),
+                )
+                .expect("index n");
+        }
+        engine
+            .delete_doc("logs", "o2", &quorix_http::WriteOptions::default())
+            .expect("delete o2");
+        let gens_before_fail = active_wal_gens(&shard_dir);
+        assert!(
+            gens_before_fail.len() >= 2,
+            "expected WAL rotation, got {gens_before_fail:?}"
+        );
+        let min_gen_before_fail = gens_before_fail[0];
+
+        p1.test_faults
+            .fail_next_write_segment
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(engine.refresh_index("logs").is_err(), "refresh must fail");
+        assert!(
+            std::fs::read_dir(&shard_dir)
+                .expect("read_dir")
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")),
+            "failed write_segment must remove its .tmp file"
+        );
+        assert_eq!(
+            latest_commit_meta(&shard_dir).max_seq_no.as_i64(),
+            base_meta.max_seq_no.as_i64(),
+            "failed flush must not advance committed max_seq_no"
+        );
+        assert!(
+            active_wal_gens(&shard_dir).contains(&min_gen_before_fail),
+            "WAL segment holding failed flush ops must not be retired"
+        );
+        assert!(
+            engine
+                .get_doc("logs", "n5", true, false)
+                .expect("get n5")
+                .is_some(),
+            "n5 must stay visible to realtime get"
+        );
+        assert!(
+            engine
+                .get_doc("logs", "o2", true, false)
+                .expect("get o2")
+                .is_none(),
+            "deleted o2 must stay deleted"
+        );
+
+        // Restart right after the failed flush: WAL replay must reconstruct all 17 live docs.
+        p1.shutdown_all_wals().expect("shutdown p1");
+        let p2 = make_p();
+        let engine2 = reopen_engine(&p2, &store, &pools, "logs", key);
+        for i in 0..10 {
+            assert!(
+                engine2
+                    .get_doc("logs", &format!("n{i}"), false, false)
+                    .expect("get n")
+                    .is_some(),
+                "n{i} missing after restart"
+            );
+        }
+        assert!(
+            engine2
+                .get_doc("logs", "o2", false, false)
+                .expect("get o2")
+                .is_none(),
+            "o2 resurrected after restart"
+        );
+
+        // Next refresh advances coverage and trims older WAL files.
+        engine2
+            .refresh_index("logs")
+            .expect("refresh after restart");
+        let recovered_meta = latest_commit_meta(&shard_dir);
+        assert!(
+            recovered_meta.max_seq_no.as_i64() >= 18,
+            "coverage must advance after flush succeeds: {}",
+            recovered_meta.max_seq_no.as_i64()
+        );
+        assert!(
+            recovered_meta.min_wal_gen > min_gen_before_fail,
+            "min_wal_gen must advance once flushed: {} vs {}",
+            recovered_meta.min_wal_gen,
+            min_gen_before_fail
+        );
+        assert!(
+            !active_wal_gens(&shard_dir).contains(&min_gen_before_fail),
+            "retired WAL segment must be removed once flushed"
+        );
+
+        p2.shutdown_all_wals().expect("shutdown p2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_commit_error_and_after_rename_keep_commit_across_merge_and_retry_cleanup() {
+        let dir = temp_test_dir("post-commit-and-after-rename");
+        let io = Arc::new(
+            NativeStorageIo::new_with_blocking_workers(quorix_storage::ReactorConfig::default(), 2)
+                .expect("native io"),
+        );
+        let make_p = || {
+            Arc::new(DiskNodePersistence::new(
+                Arc::clone(&io),
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.clone()],
+                1024 * 1024,
+            ))
+        };
+        let p = make_p();
+        let store = Arc::new(quorix_common::LocalWalMetadataStore::in_memory(
+            IndexUuid::from_bytes([0xA2; 16]),
+            "post-commit-test",
+        ));
+        let pools = Arc::new(
+            quorix_common::ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"),
+        );
+        let engine = quorix_http::SingleNodeEngine::with_store_and_persistence(
+            Arc::clone(&store),
+            Arc::clone(&pools),
+            8 * 1024 * 1024,
+            Some(Arc::clone(&p) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        let meta = engine
+            .create_index(
+                "logs",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        let key = ShardKey::whole(meta.uuid);
+        let shard_dir = p.shard_dir_for("logs", key);
+
+        // Part 1: post-commit cleanup error (`read_dir` fails after `fsync_dir`).
+        engine
+            .index_doc(
+                "logs",
+                Some("s0"),
+                br#"{"v":0}"#,
+                &quorix_http::WriteOptions::default(),
+            )
+            .expect("index s0");
+        engine.refresh_index("logs").expect("refresh 1");
+        engine
+            .index_doc(
+                "logs",
+                Some("s1"),
+                br#"{"v":1}"#,
+                &quorix_http::WriteOptions::default(),
+            )
+            .expect("index s1");
+        p.test_faults
+            .fail_next_read_dir
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            engine.refresh_index("logs").is_err(),
+            "post-commit cleanup error must be returned"
+        );
+        let meta_after_cleanup_err = latest_commit_meta(&shard_dir);
+        assert_eq!(
+            meta_after_cleanup_err.segments.len(),
+            2,
+            "manifest already contains both committed segments"
+        );
+        // Merge immediately after the failure must not discard committed segments.
+        engine
+            .forcemerge_indices(&["logs".to_owned()], Some(1), false, false)
+            .expect("forcemerge after post-commit error");
+
+        // Restart right after merge must load both documents without missing files.
+        p.shutdown_all_wals().expect("shutdown p");
+        let p2 = make_p();
+        let engine2 = reopen_engine(&p2, &store, &pools, "logs", key);
+        assert!(
+            engine2
+                .get_doc("logs", "s0", false, false)
+                .expect("s0")
+                .is_some()
+        );
+        assert!(
+            engine2
+                .get_doc("logs", "s1", false, false)
+                .expect("s1")
+                .is_some()
+        );
+
+        // Part 2: `fsync_dir` fails right after `atomic_rename` (`CommitError::AfterRename`).
+        let seq_before = latest_commit_meta(&shard_dir).max_seq_no.as_i64();
+        engine2
+            .index_doc(
+                "logs",
+                Some("s2"),
+                br#"{"v":2}"#,
+                &quorix_http::WriteOptions::default(),
+            )
+            .expect("index s2");
+        p2.test_faults
+            .fail_next_fsync_dir
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            engine2.refresh_index("logs").is_err(),
+            "fsync_dir failure after rename must be returned"
+        );
+        let renamed_meta = latest_commit_meta(&shard_dir);
+        assert_eq!(
+            renamed_meta.segments.len(),
+            2,
+            "renamed manifest references merged segment plus s2"
+        );
+        {
+            let shards = p2.shards.lock().expect("shards");
+            let h = shards.get(&key).expect("handle");
+            assert_eq!(
+                h.covered_max_seq_no, seq_before,
+                "covered_max_seq_no must not advance before fsync_dir succeeds"
+            );
+        }
+        let prev_segs: Vec<SegmentUlid> = renamed_meta
+            .segments
+            .iter()
+            .map(|s| SegmentUlid::from_bytes(s.segment_ulid.as_slice().try_into().expect("ulid")))
+            .collect();
+
+        // A merge whose manifest is renamed but fails `fsync_dir` (`VisibleNotDurable`) must NOT
+        // delete the segment files named by the previous durable manifest.
+        p2.test_faults
+            .fail_next_fsync_dir
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            engine2
+                .forcemerge_indices(&["logs".to_owned()], Some(1), false, false)
+                .is_err(),
+            "merge fsync_dir failure must be returned"
+        );
+        for ulid in &prev_segs {
+            assert!(
+                shard_dir.join(format!("seg_{ulid}.qseg")).exists(),
+                "merged input seg_{ulid}.qseg must stay on disk after VisibleNotDurable"
+            );
+        }
+        // Durable refresh afterwards must drain `deferred_retire` and delete the old input files.
+        engine2
+            .refresh_index("logs")
+            .expect("durable refresh drains deferred_retire");
+        for ulid in &prev_segs {
+            assert!(
+                !shard_dir.join(format!("seg_{ulid}.qseg")).exists(),
+                "deferred segment seg_{ulid}.qseg must be deleted after durable refresh"
+            );
+        }
+
+        // Simulate power loss where a non-durable merge manifest never reached disk: removing it
+        // leaves the previous durable manifest, and recovery must still open every document.
+        engine2
+            .index_doc(
+                "logs",
+                Some("s3"),
+                br#"{"v":3}"#,
+                &quorix_http::WriteOptions::default(),
+            )
+            .expect("index s3");
+        engine2.refresh_index("logs").expect("durable refresh s3");
+        let meta_before_loss = latest_commit_meta(&shard_dir);
+        let segs_before_loss: Vec<SegmentUlid> = meta_before_loss
+            .segments
+            .iter()
+            .map(|s| SegmentUlid::from_bytes(s.segment_ulid.as_slice().try_into().expect("ulid")))
+            .collect();
+        assert!(segs_before_loss.len() >= 2);
+        p2.test_faults
+            .fail_next_fsync_dir
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            engine2
+                .forcemerge_indices(&["logs".to_owned()], Some(1), false, false)
+                .is_err(),
+            "second merge fsync_dir failure must be returned"
+        );
+        for ulid in &segs_before_loss {
+            assert!(
+                shard_dir.join(format!("seg_{ulid}.qseg")).exists(),
+                "merged input seg_{ulid}.qseg must stay on disk after VisibleNotDurable"
+            );
+        }
+        let latest_after_merge = latest_commit_meta(&shard_dir);
+        assert!(latest_after_merge.commit_gen > meta_before_loss.commit_gen);
+        let non_durable_path = shard_dir.join(quorix_storage::commit_meta_filename(
+            latest_after_merge.commit_gen,
+        ));
+        std::fs::remove_file(&non_durable_path).expect("simulate old manifest surviving");
+        p2.shutdown_all_wals().expect("shutdown p2");
+
+        let p3 = make_p();
+        let engine3 = reopen_engine(&p3, &store, &pools, "logs", key);
+        for id in ["s0", "s1", "s2", "s3"] {
+            assert!(
+                engine3
+                    .get_doc("logs", id, false, false)
+                    .expect("get")
+                    .is_some(),
+                "{id} missing when previous manifest survived power loss"
+            );
+        }
+        p3.shutdown_all_wals().expect("shutdown p3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persist_live_docs_followed_by_before_commit_discards_staged_del_refs() {
+        let dir = temp_test_dir("staged-del-refs-before-commit");
+        let io = Arc::new(
+            NativeStorageIo::new_with_blocking_workers(quorix_storage::ReactorConfig::default(), 2)
+                .expect("native io"),
+        );
+        let persistence = DiskNodePersistence::new(
+            Arc::clone(&io),
+            AlignedBufPool::new(),
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            1024 * 1024,
+        );
+        let key = ShardKey::whole(IndexUuid::from_bytes([0xA3; 16]));
+        persistence
+            .on_index_created("logs", key)
+            .expect("create index");
+        let shard_dir = persistence.shard_dir_for("logs", key);
+
+        let s1 = SegmentUlid::from_bytes([1u8; 16]);
+        let s2 = SegmentUlid::from_bytes([2u8; 16]);
+        let s3 = SegmentUlid::from_bytes([3u8; 16]);
+        let s_merged = SegmentUlid::from_bytes([4u8; 16]);
+        let bytes = b"dummy-qseg-bytes-for-staged-del-refs-test";
+        let len = bytes.len() as u64;
+        persistence
+            .on_segments_flushed(
+                "logs",
+                key,
+                &[(s1, 10, bytes, 0), (s2, 10, bytes, 0), (s3, 10, bytes, 0)],
+                &[(s1, 10, len, 0), (s2, 10, len, 0), (s3, 10, len, 0)],
+                29,
+                1,
+            )
+            .expect("flush initial segments");
+
+        // Stage a gen-1 `.del` for s1, then fail the following manifest commit before rename.
+        let gen1_a = Arc::new(live_docs_with(s1, 10, &[0], 1));
+        persistence
+            .persist_live_docs("logs", key, &[gen1_a])
+            .expect("persist s1 del gen 1");
+        persistence
+            .test_faults
+            .fail_next_atomic_rename
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            persistence
+                .on_segments_replaced(
+                    "logs",
+                    key,
+                    &[(s1, 10, len, 0), (s2, 10, len, 0), (s3, 10, len, 0)],
+                    30,
+                    1,
+                )
+                .is_err(),
+            "before-commit rename failure must return Err"
+        );
+
+        // An unrelated merge of [s2, s3] -> s_merged must NOT commit the discarded s1 `.del`.
+        persistence
+            .on_merged_segment_flushed(
+                "logs",
+                key,
+                s_merged,
+                20,
+                bytes,
+                0,
+                &[(s1, 10, len, 0), (s_merged, 20, len, 0)],
+                1,
+            )
+            .expect("unrelated merge commit");
+        let after_merge = latest_commit_meta(&shard_dir);
+        let s1_ref = after_merge
+            .segments
+            .iter()
+            .find(|s| s.segment_ulid.as_slice() == s1.as_bytes())
+            .expect("s1 in manifest");
+        assert!(
+            s1_ref.del_filename.is_none(),
+            "discarded staged .del must not leak into unrelated merge commit: {:?}",
+            s1_ref.del_filename
+        );
+
+        // After rollback, the next refresh reuses del_gen=1 with both deletes [0, 1].
+        let gen1_b = Arc::new(live_docs_with(s1, 10, &[0, 1], 1));
+        persistence
+            .persist_live_docs("logs", key, &[Arc::clone(&gen1_b)])
+            .expect("persist s1 del gen 1 again");
+        persistence
+            .on_segments_replaced(
+                "logs",
+                key,
+                &[(s1, 10, len, 0), (s_merged, 20, len, 0)],
+                31,
+                1,
+            )
+            .expect("commit final");
+        let final_meta = latest_commit_meta(&shard_dir);
+        let s1_final = final_meta
+            .segments
+            .iter()
+            .find(|s| s.segment_ulid.as_slice() == s1.as_bytes())
+            .expect("s1 in final manifest");
+        assert_eq!(s1_final.live_doc_count, 8);
+        let (loaded, del_ref) = load_live_docs(&shard_dir, s1_final, s1)
+            .expect("load final del")
+            .expect("del present");
+        assert_eq!(loaded, *gen1_b);
+        assert_eq!(del_ref.deleted_count, 2);
+
+        persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_path_mmap_failure_removes_renamed_qseg_file() {
+        let dir = temp_test_dir("open-mmap-fail-cleanup");
+        let faults = Arc::new(TestFaults::default());
+        faults
+            .fail_next_open_mmap
+            .store(true, std::sync::atomic::Ordering::Release);
+        let store = ShardSegmentFiles {
+            shard_dir: dir.clone(),
+            uncommitted: UncommittedSegments::default(),
+            test_faults: faults,
+        };
+        let ulid = SegmentUlid::from_bytes([0xA4; 16]);
+        let mut writer = QsegWriter::new(ulid, 3).expect("writer");
+        writer
+            .add_section(
+                quorix_index::qseg::SectionKind::Postings,
+                vec![0x5Au8; 1024],
+            )
+            .expect("section");
+        assert!(store.write_segment(writer).is_err());
+        let path = dir.join(format!("seg_{ulid}.qseg"));
+        assert!(
+            !path.exists(),
+            "renamed .qseg must be removed when open_path_mmap fails"
+        );
+        assert!(
+            !qseg_temp_path(&path).exists(),
+            ".qseg.tmp must be removed when open_path_mmap fails"
+        );
+        assert!(
+            !store
+                .uncommitted
+                .is_pinned(&UncommittedSegments::file_name(ulid)),
+            "pin must be cleared on failure"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

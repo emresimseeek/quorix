@@ -1012,6 +1012,8 @@ fn segment_intersects_bbox(
 // WKT Parser
 // ---------------------------------------------------------------------------
 
+const MAX_GEOM_DEPTH: usize = 64;
+
 /// Parses a Well-Known Text (WKT) geometry string (`POINT`, `MULTIPOINT`, `LINESTRING`,
 /// `MULTILINESTRING`, `POLYGON`, `MULTIPOLYGON`, `ENVELOPE`/`BBOX`, `GEOMETRYCOLLECTION`).
 pub fn parse_wkt(input: &str) -> Result<Geometry, BkdError> {
@@ -1019,7 +1021,7 @@ pub fn parse_wkt(input: &str) -> Result<Geometry, BkdError> {
         input: input.trim(),
         pos: 0,
     };
-    let geom = p.parse_geometry()?;
+    let geom = p.parse_geometry(0)?;
     p.skip_ws();
     if p.pos != p.input.len() {
         return Err(BkdError::GeometryParseError {
@@ -1144,7 +1146,12 @@ impl<'a> WktParser<'a> {
         })
     }
 
-    fn parse_geometry(&mut self) -> Result<Geometry, BkdError> {
+    fn parse_geometry(&mut self, depth: usize) -> Result<Geometry, BkdError> {
+        if depth > MAX_GEOM_DEPTH {
+            return Err(BkdError::GeometryParseError {
+                reason: format!("WKT geometry nesting depth exceeded maximum ({MAX_GEOM_DEPTH})"),
+            });
+        }
         let kw = self.parse_word()?.to_ascii_uppercase();
         match kw.as_str() {
             "POINT" => {
@@ -1225,7 +1232,7 @@ impl<'a> WktParser<'a> {
                 self.expect_char('(')?;
                 let mut geoms = Vec::new();
                 loop {
-                    geoms.push(self.parse_geometry()?);
+                    geoms.push(self.parse_geometry(depth + 1)?);
                     if self.peek() == Some(',') {
                         self.expect_char(',')?;
                     } else {
@@ -1253,7 +1260,7 @@ pub fn parse_geojson(input: &str) -> Result<Geometry, BkdError> {
         bytes: input.trim().as_bytes(),
         pos: 0,
     };
-    let val = p.parse_value()?;
+    let val = p.parse_value(0)?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
         return Err(BkdError::GeometryParseError {
@@ -1284,7 +1291,12 @@ impl JsonParser<'_> {
         }
     }
 
-    fn parse_value(&mut self) -> Result<JsonVal, BkdError> {
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, BkdError> {
+        if depth > MAX_GEOM_DEPTH {
+            return Err(BkdError::GeometryParseError {
+                reason: format!("GeoJSON nesting depth exceeded maximum ({MAX_GEOM_DEPTH})"),
+            });
+        }
         self.skip_ws();
         let Some(&b) = self.bytes.get(self.pos) else {
             return Err(BkdError::GeometryParseError {
@@ -1293,8 +1305,8 @@ impl JsonParser<'_> {
         };
         match b {
             b'"' => Ok(JsonVal::Str(self.parse_string()?)),
-            b'[' => Ok(JsonVal::Arr(self.parse_array()?)),
-            b'{' => Ok(JsonVal::Obj(self.parse_object()?)),
+            b'[' => Ok(JsonVal::Arr(self.parse_array(depth + 1)?)),
+            b'{' => Ok(JsonVal::Obj(self.parse_object(depth + 1)?)),
             b'-' | b'0'..=b'9' => Ok(JsonVal::Num(self.parse_number()?)),
             b't' => {
                 self.consume_lit(b"true")?;
@@ -1379,7 +1391,7 @@ impl JsonParser<'_> {
         Ok(val)
     }
 
-    fn parse_array(&mut self) -> Result<Vec<JsonVal>, BkdError> {
+    fn parse_array(&mut self, depth: usize) -> Result<Vec<JsonVal>, BkdError> {
         self.pos += 1; // '['
         let mut out = Vec::new();
         self.skip_ws();
@@ -1388,7 +1400,7 @@ impl JsonParser<'_> {
             return Ok(out);
         }
         loop {
-            out.push(self.parse_value()?);
+            out.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.bytes.get(self.pos) {
                 Some(&b',') => self.pos += 1,
@@ -1405,7 +1417,7 @@ impl JsonParser<'_> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<Vec<(String, JsonVal)>, BkdError> {
+    fn parse_object(&mut self, depth: usize) -> Result<Vec<(String, JsonVal)>, BkdError> {
         self.pos += 1; // '{'
         let mut out = Vec::new();
         self.skip_ws();
@@ -1428,7 +1440,7 @@ impl JsonParser<'_> {
                 });
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let val = self.parse_value(depth)?;
             out.push((key, val));
             self.skip_ws();
             match self.bytes.get(self.pos) {
@@ -1598,5 +1610,29 @@ fn json_to_geometry(val: &JsonVal) -> Result<Geometry, BkdError> {
         other => Err(BkdError::GeometryParseError {
             reason: format!("unsupported GeoJSON type '{other}'"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_deeply_nested_wkt_and_geojson_collections() {
+        let wkt = format!(
+            "{}POINT(1 1){}",
+            "GEOMETRYCOLLECTION(".repeat(MAX_GEOM_DEPTH + 5),
+            ")".repeat(MAX_GEOM_DEPTH + 5)
+        );
+        let err = parse_wkt(&wkt).expect_err("deep WKT must be rejected");
+        assert!(err.to_string().contains("depth"), "unexpected: {err}");
+
+        let geojson = format!(
+            "{}{{\"type\":\"Point\",\"coordinates\":[1,1]}}{}",
+            "{\"type\":\"GeometryCollection\",\"geometries\":[".repeat(MAX_GEOM_DEPTH + 5),
+            "]}".repeat(MAX_GEOM_DEPTH + 5)
+        );
+        let err = parse_geojson(&geojson).expect_err("deep GeoJSON must be rejected");
+        assert!(err.to_string().contains("depth"), "unexpected: {err}");
     }
 }

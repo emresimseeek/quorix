@@ -1832,6 +1832,7 @@ struct SqsTree {
     top: Option<SqsTop>,
     current: Option<SqsOccur>,
     previous: Option<SqsOccur>,
+    depth: usize,
 }
 
 impl SqsTree {
@@ -1849,9 +1850,12 @@ impl SqsTree {
                 },
                 Some(top) => {
                     let occur = self.current.unwrap_or(default_occur);
-                    let mut clauses = if self.previous == Some(occur) && top.occur == Some(occur) {
+                    let mut clauses = if (self.previous == Some(occur) && top.occur == Some(occur))
+                        || self.depth >= MAX_QUERY_STRING_DEPTH
+                    {
                         top.clauses
                     } else {
+                        self.depth += 1;
                         vec![top.into_query()]
                     };
                     clauses.push(branch);

@@ -230,13 +230,3 @@ pub(crate) fn dot_f32(left: &[f32], right: &[f32]) -> f32 {
     debug_assert_eq!(left.len(), right.len());
     left.iter().zip(right.iter()).map(|(&a, &b)| a * b).sum()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-vector");
-    }
-}

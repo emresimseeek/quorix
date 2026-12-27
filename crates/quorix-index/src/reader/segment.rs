@@ -12,19 +12,16 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bytes::Bytes;
 use quorix_common::{
-    BoxFuture, CoarseMap, DlsFilter, EffectiveLiveDocs, FieldId, FixedBitset,
-    InternalSystemPrivilege, QuorixError, QuorixResult, SecurityContext, SegmentUlid,
+    BoxFuture, CircuitBreakerRegistry, CoarseMap, DlsFilter, EffectiveLiveDocs, FieldId,
+    FixedBitset, InternalSystemPrivilege, QuorixError, QuorixResult, SecurityContext, SegmentUlid,
     SliceBitsetView,
 };
-use quorix_storage::{AlignedBufPool, OpenFlags, RandomReadWrite, StorageIo};
+use quorix_storage::{AlignedBufPool, FileAdvice, OpenFlags, RandomReadWrite, StorageIo};
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::bkd::{BkdKeyKind, BkdNdKeyKind, BkdSectionReader};
+use crate::bkd::{BkdFieldDirEntry, BkdKeyKind, BkdNdKeyKind, BkdSectionReader};
 use crate::block_join::{BlockJoinReader, ScopedBlockJoin};
-use crate::doc_values::{
-    ColumnKind, DocValuesSectionReader, FieldColumnDirEntry, decode_doc_values_bytes,
-};
-use crate::dwpt::flush::decode_norms_bytes;
+use crate::doc_values::{ColumnKind, DocValuesSectionReader, FieldColumnDirEntry};
 use crate::dwpt::{
     NORMS_DIR_ENTRY_LEN as DWPT_NORMS_DIR_ENTRY_LEN, NORMS_HEADER_LEN as DWPT_NORMS_HEADER_LEN,
     NormsSectionReader as DwptNormsSectionReader, QsfzSectionReader as DwptQsfzSectionReader,
@@ -39,7 +36,7 @@ use crate::id_index::{
 };
 use crate::index_sort::{EarlyTermScanResult, IndexSortField, IndexSortSpec};
 use crate::merge::LiveDocs;
-use crate::norms_positions::{NormsReader, PositionsSectionReader, decode_positions_bytes};
+use crate::norms_positions::{NormsReader, POSITIONS_HEADER_LEN, PositionsSectionReader};
 use crate::postings::PostingsSectionReader;
 use crate::qseg::{FieldBm25Stats, FieldInfoEntry, FieldInfosProto, QsegReader, SectionKind};
 use crate::reader::scoped::{
@@ -47,6 +44,7 @@ use crate::reader::scoped::{
     ScopedPostings, ScopedStarTree, ScopedTermDict, ScopedVectorReader,
 };
 use crate::reader::seq_no_column::{SEQ_NO_FIELD_ID, SeqNoColumn};
+use crate::sidecar::{self, IdTableBacking, OwnedSectionBacking};
 use crate::star_tree::StarTreeReader;
 use crate::stored_fields::format::{
     BLOCK_INDEX_ENTRY_LEN, BlockIndexEntry, DEFAULT_MAX_UNCOMPRESSED_BLOCK_BYTES, DecodedBlock,
@@ -89,6 +87,17 @@ pub trait SegmentReader: Send + Sync {
         None
     }
 
+    /// Resolves a batch of primary `_id` strings for `doc_ids`, preserving caller order.
+    ///
+    /// Implementations backed by block-compressed ID tables sort lookups by block so each
+    /// compressed block is decoded at most once per call.
+    fn primary_ids_for_docs(&self, doc_ids: &[u32], sec: &SecurityContext) -> Vec<Option<&str>> {
+        doc_ids
+            .iter()
+            .map(|&doc_id| self.primary_id_for_doc(doc_id, sec))
+            .collect()
+    }
+
     /// Returns a strictly scoped view over `field_id` in Section 1 (`TERM_DICT_FST`), or `None`
     /// if absent or denied by FLS.
     fn term_dict(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedTermDict<'_>>;
@@ -104,6 +113,16 @@ pub trait SegmentReader: Send + Sync {
         field_id: FieldId,
         sec: &SecurityContext,
     ) -> Option<ScopedPositions<'_>>;
+
+    /// Checked variant of [`Self::positions_offsets`] that propagates circuit-breaker (`429`) or
+    /// corruption errors when a legacy compressed positions section must be materialized.
+    fn try_positions_offsets(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<ScopedPositions<'_>>> {
+        Ok(self.positions_offsets(field_id, sec))
+    }
 
     /// Returns a strictly scoped view over `field_id` in Section 4 (`DOC_VALUES`), or `None` if
     /// absent or denied by FLS.
@@ -136,6 +155,21 @@ pub trait SegmentReader: Send + Sync {
     fn index_token(&self) -> u64 {
         0
     }
+
+    /// Unique instance id of this segment reader (shared across `try_with_live_docs` clones),
+    /// used to scope and release cache entries when the reader drops. `0` means untracked.
+    fn cache_id(&self) -> u64 {
+        0
+    }
+
+    /// Opaque handle to the engine's per-node filter bitset cache, if bound.
+    fn filter_cache_slot(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
+
+    /// Registers a callback invoked once when the last reader clone for this segment drops.
+    /// Duplicate registrations for the same `token` are ignored.
+    fn register_drop_hook(&self, _token: usize, _hook: Box<dyn FnOnce() + Send + Sync>) {}
 
     /// Doc Values view for aggregations: a `date_nanos` column reads as epoch milliseconds
     /// (OpenSearch aggregates `date_nanos` at millisecond resolution); every other column is
@@ -378,9 +412,13 @@ impl<T> Drop for AppendOnlyStore<T> {
     }
 }
 
+enum ResolvedDlsBitset<'a> {
+    Borrowed(&'a FixedBitset),
+    Owned(Arc<FixedBitset>),
+}
+
 struct DlsBitsetCache {
     cached: AppendOnlyStore<(DlsCacheKey, Arc<FixedBitset>)>,
-    uncached_pins: AppendOnlyStore<Arc<FixedBitset>>,
 }
 
 impl fmt::Debug for DlsBitsetCache {
@@ -393,7 +431,6 @@ impl DlsBitsetCache {
     fn new() -> Self {
         Self {
             cached: AppendOnlyStore::new(),
-            uncached_pins: AppendOnlyStore::new(),
         }
     }
 
@@ -402,7 +439,7 @@ impl DlsBitsetCache {
         segment_ulid: SegmentUlid,
         sec: &SecurityContext,
         provider: &dyn DlsBitsetProvider,
-    ) -> Option<&'a FixedBitset> {
+    ) -> Option<ResolvedDlsBitset<'a>> {
         let DlsFilter::Predicate {
             expr_hash,
             raw_query_json,
@@ -427,17 +464,14 @@ impl DlsBitsetCache {
                     ))
                 },
             )?;
-            return Some(entry.1.as_ref());
+            return Some(ResolvedDlsBitset::Borrowed(entry.1.as_ref()));
         }
 
-        // High-cardinality `${user.*}` substitution MUST bypass the shared cache and invoke
-        // the provider on every call.
-        let bs = provider.dls_bitset(segment_ulid, sec)?;
-        let pinned = self.uncached_pins.get_or_insert(
-            |existing| Arc::ptr_eq(existing, &bs) || **existing == *bs,
-            || Some(Arc::clone(&bs)),
-        )?;
-        Some(pinned.as_ref())
+        // High-cardinality `${user.*}` substitution bypasses the shared cache and hands ownership
+        // to the caller's view so its memory is released when that view drops.
+        provider
+            .dls_bitset(segment_ulid, sec)
+            .map(ResolvedDlsBitset::Owned)
     }
 }
 
@@ -675,6 +709,7 @@ impl InMemoryQstfBackend {
         let verified_blocks = (0..block_count.div_ceil(64))
             .map(|_| AtomicU64::new(0))
             .collect();
+
         Ok(Self {
             qseg,
             index,
@@ -967,14 +1002,18 @@ enum CachedDocValuesEntry {
         entry: FieldColumnDirEntry,
         kind: ColumnKind,
         block_offsets: Box<[u64]>,
-        window_bounds: Box<[crate::doc_values::NumericWindowBounds]>,
+        window_index: OnceLock<Option<Box<crate::doc_values::reader::NumericWindowIndex>>>,
+        dict_stats: OnceLock<Option<Box<crate::doc_values::reader::TableDictStats>>>,
     },
     SortedKeyword {
         entry: FieldColumnDirEntry,
     },
 }
 
+type SegmentDropHook = (usize, Box<dyn FnOnce() + Send + Sync>);
+
 struct QsegSegmentInner {
+    cache_id: u64,
     qseg: Arc<QsegReader>,
     field_infos: Option<FieldInfosProto>,
     field_info_by_id: CoarseMap<u32, usize>,
@@ -985,14 +1024,23 @@ struct QsegSegmentInner {
     term_dict_entries: CoarseMap<u32, TermDictFieldDirEntry>,
     has_postings: bool,
     has_positions: bool,
-    positions_decoded: std::sync::OnceLock<Option<Arc<[u8]>>>,
-    doc_values_decoded: Option<Arc<[u8]>>,
+    positions_backing: OnceLock<OwnedSectionBacking>,
+    positions_init_lock: Mutex<()>,
+    doc_values_backing: Option<OwnedSectionBacking>,
     doc_values_cache: CoarseMap<u32, CachedDocValuesEntry>,
     doc_values_doc_count: u32,
     /// `_seq_no` as a numeric column, built from the `_id` index on first use.
     seq_no_column: OnceLock<Option<SeqNoColumn>>,
     /// Field information the `_seq_no` column reports: a `long` read from doc values.
     seq_no_info: FieldInfoEntry,
+    /// Circuit breakers consulted when falling back to heap allocations or building derived maps.
+    breakers: OnceLock<CircuitBreakerRegistry>,
+    /// Per-engine `QTD2` chunk and term-metadata caches bound by the owning engine.
+    term_dict_caches: OnceLock<Arc<crate::term_dict::TermDictCaches>>,
+    /// Opaque handle to the owning engine's segment filter bitset cache.
+    filter_cache_slot: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Callbacks run once when the last reader clone for this segment drops.
+    drop_hooks: Mutex<Vec<SegmentDropHook>>,
     /// `(field_id, scaling_factor)` of the `scaled_float` columns, supplied from the index
     /// mapping; empty until [`QsegSegmentReader::set_scaled_fields`] runs.
     scaled_fields: crate::arc_swap::ArcSwap<Vec<(u32, f64)>>,
@@ -1009,21 +1057,36 @@ struct QsegSegmentInner {
     random_score_salt: std::sync::atomic::AtomicI32,
     /// Number of the open index this reader belongs to.
     index_token: std::sync::atomic::AtomicU64,
-    bkd_fields: BTreeSet<u32>,
-    bkd_nd_fields: BTreeSet<u32>,
-    norms_decoded: Option<Arc<[u8]>>,
+    bkd_entries: CoarseMap<u32, BkdFieldDirEntry>,
+    bkd_nd_entries: CoarseMap<u32, BkdFieldDirEntry>,
+    norms_backing: Option<OwnedSectionBacking>,
     norms_spans: Box<[(u32, usize, usize)]>,
     has_block_join: bool,
     index_sort_spec: Option<IndexSortSpec>,
     has_id_index: bool,
     /// Bloom filter geometry of the `_id` table `(block_count, bits_per_key)`, `None` without one.
     id_bloom: Option<(u32, u8)>,
-    #[allow(clippy::type_complexity)]
-    doc_id_to_primary_id: OnceLock<Option<Box<[(u32, u32)]>>>,
+    doc_id_to_primary_id: OnceLock<IdTableBacking>,
+    id_table_init_lock: Mutex<()>,
     has_star_tree: bool,
     vector_section: Option<VectorSectionReader>,
     vector_section_offset: Option<u64>,
     stored_backend: Option<Box<dyn StoredFieldsBackend>>,
+}
+
+impl Drop for QsegSegmentInner {
+    fn drop(&mut self) {
+        if let Some(caches) = self.term_dict_caches.get() {
+            caches.evict_segment(self.cache_id);
+        }
+        let hooks = self
+            .drop_hooks
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (_, hook) in hooks.drain(..) {
+            hook();
+        }
+    }
 }
 
 impl fmt::Debug for QsegSegmentInner {
@@ -1043,6 +1106,7 @@ impl QsegSegmentInner {
     fn build(
         qseg: Arc<QsegReader>,
         explicit_stored_backend: Option<Box<dyn StoredFieldsBackend>>,
+        initial_breakers: Option<&CircuitBreakerRegistry>,
     ) -> QuorixResult<Self> {
         let field_infos = qseg.read_field_infos()?;
         let mut field_info_by_id = CoarseMap::new();
@@ -1079,69 +1143,82 @@ impl QsegSegmentInner {
 
         let has_positions = if let Some(pos_raw) = qseg.section_bytes(SectionKind::PositionsOffsets)
         {
-            let pos_decoded = decode_positions_bytes(pos_raw)?;
-            let _ = PositionsSectionReader::open(&pos_decoded)?;
+            if sidecar::parse_zstd_wrapper(SectionKind::PositionsOffsets, pos_raw)?.is_some() {
+                // Validate only the 32-byte `PositionsHeader` at open time instead of unpacking
+                // multi-gigabyte legacy `QPOZ` payloads onto the heap.
+                let mut prefix = [0u8; POSITIONS_HEADER_LEN];
+                let _ =
+                    sidecar::read_zstd_prefix(SectionKind::PositionsOffsets, pos_raw, &mut prefix)?;
+                let _ = PositionsSectionReader::open(&prefix)?;
+            } else {
+                let _ = PositionsSectionReader::open(pos_raw)?;
+            }
             true
         } else {
             false
         };
-        let positions_decoded = std::sync::OnceLock::new();
+        let positions_backing = OnceLock::new();
 
         let mut doc_values_cache = CoarseMap::new();
         let mut doc_values_doc_count = qseg.doc_count();
-        let mut doc_values_decoded: Option<Arc<[u8]>> = None;
-        if let Some(dv_raw) = qseg.section_bytes(SectionKind::DocValues) {
-            let dv_cow = decode_doc_values_bytes(dv_raw)?;
-            let owned = match dv_cow {
-                std::borrow::Cow::Borrowed(_) => None,
-                std::borrow::Cow::Owned(v) => Some(Arc::<[u8]>::from(v)),
-            };
-            let dv_bytes: &[u8] = owned.as_deref().unwrap_or(dv_raw);
-            let dv = DocValuesSectionReader::open(dv_bytes)?;
-            doc_values_doc_count = dv.doc_count();
-            if doc_values_doc_count != qseg.doc_count() {
-                return Err(QuorixError::StorageCorruption {
-                    reason: format!(
-                        "DOC_VALUES doc_count ({doc_values_doc_count}) does not match segment doc_count ({})",
-                        qseg.doc_count()
-                    ),
-                    caused_by: None,
-                });
-            }
-            // Verify column XXH3-64 checksums and pre-parse block offsets ONCE at open time.
-            dv.verify_all_columns()?;
-            for &entry in dv.directory() {
-                let kind = entry.kind()?;
-                if kind == ColumnKind::SortedKeyword {
-                    let _ = DocValuesSectionReader::sorted_keyword_column_unverified(
-                        dv_bytes,
-                        doc_values_doc_count,
-                        &entry,
-                    )?;
-                    doc_values_cache.insert(
-                        entry.field_id,
-                        CachedDocValuesEntry::SortedKeyword { entry },
-                    );
-                } else {
-                    let block_offsets = dv.parse_numeric_block_offsets(&entry)?;
-                    let window_bounds =
-                        dv.parse_numeric_window_bounds(&entry, kind, &block_offsets)?;
-                    doc_values_cache.insert(
-                        entry.field_id,
-                        CachedDocValuesEntry::Numeric {
-                            entry,
-                            kind,
-                            block_offsets,
-                            window_bounds,
-                        },
-                    );
+        let doc_values_backing = if qseg.section_bytes(SectionKind::DocValues).is_some() {
+            let backing =
+                sidecar::load_owned_section(&qseg, SectionKind::DocValues, initial_breakers)?;
+            {
+                let dv_bytes =
+                    backing
+                        .as_slice(&qseg, SectionKind::DocValues)
+                        .ok_or_else(|| QuorixError::StorageCorruption {
+                            reason: "DOC_VALUES section backing unavailable".to_owned(),
+                            caused_by: None,
+                        })?;
+                let dv = DocValuesSectionReader::open(dv_bytes)?;
+                doc_values_doc_count = dv.doc_count();
+                if doc_values_doc_count != qseg.doc_count() {
+                    return Err(QuorixError::StorageCorruption {
+                        reason: format!(
+                            "DOC_VALUES doc_count ({doc_values_doc_count}) does not match segment doc_count ({})",
+                            qseg.doc_count()
+                        ),
+                        caused_by: None,
+                    });
+                }
+                // Verify column XXH3-64 checksums and pre-parse block offsets ONCE at open time.
+                dv.verify_all_columns()?;
+                for &entry in dv.directory() {
+                    let kind = entry.kind()?;
+                    if kind == ColumnKind::SortedKeyword {
+                        let _ = DocValuesSectionReader::sorted_keyword_column_unverified(
+                            dv_bytes,
+                            doc_values_doc_count,
+                            &entry,
+                        )?;
+                        doc_values_cache.insert(
+                            entry.field_id,
+                            CachedDocValuesEntry::SortedKeyword { entry },
+                        );
+                    } else {
+                        let block_offsets = dv.parse_numeric_block_offsets(&entry)?;
+                        doc_values_cache.insert(
+                            entry.field_id,
+                            CachedDocValuesEntry::Numeric {
+                                entry,
+                                kind,
+                                block_offsets,
+                                window_index: OnceLock::new(),
+                                dict_stats: OnceLock::new(),
+                            },
+                        );
+                    }
                 }
             }
-            doc_values_decoded = owned;
-        }
+            Some(backing)
+        } else {
+            None
+        };
 
-        let mut bkd_fields = BTreeSet::new();
-        let mut bkd_nd_fields = BTreeSet::new();
+        let mut bkd_entries = CoarseMap::new();
+        let mut bkd_nd_entries = CoarseMap::new();
         if qseg.section_entry(SectionKind::BkdPoints).is_some() {
             let bkd = BkdSectionReader::open_from_qseg(&qseg)?;
             for entry in bkd.field_entries() {
@@ -1149,10 +1226,10 @@ impl QsegSegmentInner {
                 // Verify each BKD field checksum and inner tree once at open time.
                 if BkdKeyKind::try_from_u8(entry.key_kind).is_ok() {
                     let _ = bkd.field(fid)?;
-                    bkd_fields.insert(fid.as_u32());
+                    bkd_entries.insert(fid.as_u32(), *entry);
                 } else if BkdNdKeyKind::try_from_u8(entry.key_kind).is_ok() {
                     let _ = bkd.nd_field(fid)?;
-                    bkd_nd_fields.insert(fid.as_u32());
+                    bkd_nd_entries.insert(fid.as_u32(), *entry);
                 } else {
                     return Err(QuorixError::StorageCorruption {
                         reason: format!(
@@ -1165,18 +1242,20 @@ impl QsegSegmentInner {
             }
         }
 
-        let (norms_decoded, norms_spans) = match qseg.section_bytes(SectionKind::Norms) {
-            Some(raw_bytes) => {
-                let cow = decode_norms_bytes(raw_bytes)?;
-                let owned = match cow {
-                    std::borrow::Cow::Borrowed(_) => None,
-                    std::borrow::Cow::Owned(v) => Some(Arc::<[u8]>::from(v)),
-                };
-                let slice = owned.as_deref().unwrap_or(raw_bytes);
-                let spans = parse_norms_spans(slice, qseg.doc_count())?;
-                (owned, spans)
-            }
-            None => (None, Box::new([]) as Box<[(u32, usize, usize)]>),
+        let (norms_backing, norms_spans) = if qseg.section_bytes(SectionKind::Norms).is_some() {
+            let backing = sidecar::load_owned_section(&qseg, SectionKind::Norms, initial_breakers)?;
+            let spans = {
+                let slice = backing.as_slice(&qseg, SectionKind::Norms).ok_or_else(|| {
+                    QuorixError::StorageCorruption {
+                        reason: "NORMS section backing unavailable".to_owned(),
+                        caused_by: None,
+                    }
+                })?;
+                parse_norms_spans(slice, qseg.doc_count())?
+            };
+            (Some(backing), spans)
+        } else {
+            (None, Box::new([]) as Box<[(u32, usize, usize)]>)
         };
 
         let mut has_block_join = false;
@@ -1217,12 +1296,14 @@ impl QsegSegmentInner {
         let (vector_section, vector_section_offset) = match qseg.section_entry(SectionKind::Vectors)
         {
             Some(entry) => {
-                let reader = VectorSectionReader::from_qseg(&qseg).map_err(|err| {
-                    QuorixError::StorageCorruption {
-                        reason: err.to_string(),
-                        caused_by: None,
-                    }
-                })?;
+                let reader = VectorSectionReader::from_qseg_with_breakers(&qseg, initial_breakers)
+                    .map_err(|err| match err {
+                        crate::vectors::VectorSectionError::CircuitBreaking(cb) => cb,
+                        other => QuorixError::StorageCorruption {
+                            reason: other.to_string(),
+                            caused_by: None,
+                        },
+                    })?;
                 (reader, Some(entry.offset))
             }
             None => (None, None),
@@ -1264,7 +1345,12 @@ impl QsegSegmentInner {
             },
         };
 
+        qseg.advise_for_search();
+
+        static NEXT_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let cache_id = NEXT_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
+            cache_id,
             qseg,
             field_infos,
             field_info_by_id,
@@ -1275,12 +1361,23 @@ impl QsegSegmentInner {
             term_dict_entries,
             has_postings,
             has_positions,
-            positions_decoded,
-            doc_values_decoded,
+            positions_backing,
+            positions_init_lock: Mutex::new(()),
+            doc_values_backing,
             doc_values_cache,
             doc_values_doc_count,
             seq_no_column: OnceLock::new(),
             seq_no_info: crate::reader::seq_no_column::seq_no_field_info(),
+            breakers: {
+                let cell = OnceLock::new();
+                if let Some(reg) = initial_breakers {
+                    let _ = cell.set(reg.clone());
+                }
+                cell
+            },
+            term_dict_caches: OnceLock::new(),
+            filter_cache_slot: OnceLock::new(),
+            drop_hooks: Mutex::new(Vec::new()),
             scaled_fields: crate::arc_swap::ArcSwap::from_pointee(Vec::new()),
             field_aliases: crate::arc_swap::ArcSwap::from_pointee(std::collections::BTreeMap::new()),
             date_formats: crate::arc_swap::ArcSwap::from_pointee(std::collections::BTreeMap::new()),
@@ -1292,15 +1389,16 @@ impl QsegSegmentInner {
             ),
             random_score_salt: std::sync::atomic::AtomicI32::new(0),
             index_token: std::sync::atomic::AtomicU64::new(0),
-            bkd_fields,
-            bkd_nd_fields,
-            norms_decoded,
+            bkd_entries,
+            bkd_nd_entries,
+            norms_backing,
             norms_spans,
             has_block_join,
             index_sort_spec,
             has_id_index,
             id_bloom,
             doc_id_to_primary_id: OnceLock::new(),
+            id_table_init_lock: Mutex::new(()),
             has_star_tree,
             vector_section,
             vector_section_offset,
@@ -1313,13 +1411,87 @@ impl QsegSegmentInner {
             return None;
         }
         let reader = IdPrimaryIndexReader::from_qseg(&self.qseg).ok()?;
-        let max_doc = self.qseg.doc_count();
-        let table = self
-            .doc_id_to_primary_id
-            .get_or_init(|| reader.build_doc_id_offset_table(max_doc).ok())
-            .as_deref()?;
-        let &(offset, len) = table.get(doc_id as usize)?;
+        if reader.has_doc_table() {
+            return reader.id_for_doc_cached(self.qseg.segment_ulid(), doc_id);
+        }
+        let table = match self.doc_id_to_primary_id.get() {
+            Some(t) => t,
+            None => {
+                let _guard = self
+                    .id_table_init_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if self.doc_id_to_primary_id.get().is_none() {
+                    let loaded = sidecar::load_id_table(&self.qseg, &reader, self.breakers.get())
+                        .ok()
+                        .flatten()?;
+                    let _ = self.doc_id_to_primary_id.set(loaded);
+                }
+                self.doc_id_to_primary_id.get()?
+            }
+        };
+        let (offset, len) = table.get(doc_id)?;
         reader.id_from_offset(offset, len)
+    }
+
+    fn primary_ids_for_docs(
+        &self,
+        doc_ids: &[u32],
+        live_docs: &EffectiveLiveDocs<'_>,
+    ) -> Vec<Option<&str>> {
+        let mut out = vec![None; doc_ids.len()];
+        if !self.has_id_index || doc_ids.is_empty() {
+            return out;
+        }
+        let Ok(reader) = IdPrimaryIndexReader::from_qseg(&self.qseg) else {
+            return out;
+        };
+        if reader.has_doc_table() {
+            let mut live_ids = Vec::with_capacity(doc_ids.len());
+            let mut live_pos = Vec::with_capacity(doc_ids.len());
+            for (pos, &doc_id) in doc_ids.iter().enumerate() {
+                if live_docs.is_live(doc_id) {
+                    live_ids.push(doc_id);
+                    live_pos.push(pos);
+                }
+            }
+            if !live_ids.is_empty() {
+                let resolved = reader.ids_for_docs(self.qseg.segment_ulid(), &live_ids);
+                for (pos, id) in live_pos.into_iter().zip(resolved) {
+                    out[pos] = id;
+                }
+            }
+            return out;
+        }
+        let table = match self.doc_id_to_primary_id.get() {
+            Some(t) => t,
+            None => {
+                let _guard = self
+                    .id_table_init_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if self.doc_id_to_primary_id.get().is_none() {
+                    let Ok(Some(loaded)) =
+                        sidecar::load_id_table(&self.qseg, &reader, self.breakers.get())
+                    else {
+                        return out;
+                    };
+                    let _ = self.doc_id_to_primary_id.set(loaded);
+                }
+                let Some(t) = self.doc_id_to_primary_id.get() else {
+                    return out;
+                };
+                t
+            }
+        };
+        for (pos, &doc_id) in doc_ids.iter().enumerate() {
+            if live_docs.is_live(doc_id)
+                && let Some((offset, len)) = table.get(doc_id)
+            {
+                out[pos] = reader.id_from_offset(offset, len);
+            }
+        }
+        out
     }
 
     fn norms_slice(&self, field_id: FieldId) -> Option<&[u8]> {
@@ -1329,30 +1501,40 @@ impl QsegSegmentInner {
             .ok()?;
         let (_, offset, len) = self.norms_spans[idx];
         let bytes = self
-            .norms_decoded
-            .as_deref()
-            .or_else(|| self.qseg.section_bytes(SectionKind::Norms))?;
+            .norms_backing
+            .as_ref()
+            .and_then(|b| b.as_slice(&self.qseg, SectionKind::Norms))?;
         bytes.get(offset..offset + len)
     }
 
-    fn positions_bytes(&self) -> Option<&[u8]> {
-        if let Some(cached) = self.positions_decoded.get() {
-            return match cached {
-                Some(arc) => Some(arc.as_ref()),
-                None => self.qseg.section_bytes(SectionKind::PositionsOffsets),
-            };
+    fn positions_bytes_checked(&self) -> QuorixResult<Option<&[u8]>> {
+        if let Some(backing) = self.positions_backing.get() {
+            return Ok(backing.as_slice(&self.qseg, SectionKind::PositionsOffsets));
         }
-        let raw = self.qseg.section_bytes(SectionKind::PositionsOffsets)?;
-        let decoded = decode_positions_bytes(raw).ok()?;
-        let stored = match decoded {
-            std::borrow::Cow::Borrowed(_) => None,
-            std::borrow::Cow::Owned(v) => Some(Arc::<[u8]>::from(v)),
-        };
-        let _ = self.positions_decoded.set(stored);
-        match self.positions_decoded.get()? {
-            Some(arc) => Some(arc.as_ref()),
-            None => self.qseg.section_bytes(SectionKind::PositionsOffsets),
+        let _guard = self
+            .positions_init_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(backing) = self.positions_backing.get() {
+            return Ok(backing.as_slice(&self.qseg, SectionKind::PositionsOffsets));
         }
+        if self
+            .qseg
+            .section_bytes(SectionKind::PositionsOffsets)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let backing = sidecar::load_owned_section(
+            &self.qseg,
+            SectionKind::PositionsOffsets,
+            self.breakers.get(),
+        )?;
+        let _ = self.positions_backing.set(backing);
+        Ok(self
+            .positions_backing
+            .get()
+            .and_then(|b| b.as_slice(&self.qseg, SectionKind::PositionsOffsets)))
     }
 }
 
@@ -1444,6 +1626,7 @@ impl QsegSegmentReader {
                 .section_entry(SectionKind::StoredFields)
                 .expect("QSTF section present");
             let file = io.open_buffered(qseg_path, OpenFlags::read_only()).await?;
+            let _ = file.advise_read(FileAdvice::Random, 0, 0);
             let stored_reader =
                 StoredFieldsReader::open_from_qseg_entry(file, entry, buf_pool).await?;
             Self::from_qseg_with_stored_reader(qseg, stored_reader, live_docs, dls_provider)
@@ -1461,8 +1644,19 @@ impl QsegSegmentReader {
         live_docs: Option<Arc<LiveDocs>>,
         dls_provider: Option<Arc<dyn DlsBitsetProvider>>,
     ) -> QuorixResult<Self> {
+        Self::from_qseg_with_breakers(qseg, live_docs, dls_provider, None)
+    }
+
+    /// Like [`Self::from_qseg`], binding `breakers` before opening so any legacy-section heap
+    /// fallback counts against [`quorix_common::BreakerKind::Fielddata`].
+    pub fn from_qseg_with_breakers(
+        qseg: Arc<QsegReader>,
+        live_docs: Option<Arc<LiveDocs>>,
+        dls_provider: Option<Arc<dyn DlsBitsetProvider>>,
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> QuorixResult<Self> {
         validate_live_docs(&qseg, live_docs.as_deref())?;
-        let inner = Arc::new(QsegSegmentInner::build(qseg, None)?);
+        let inner = Arc::new(QsegSegmentInner::build(qseg, None, breakers)?);
         Ok(Self {
             inner,
             live_docs,
@@ -1500,13 +1694,19 @@ impl QsegSegmentReader {
             });
         }
         let backend: Box<dyn StoredFieldsBackend> = Box::new(BufferedQstfBackend(stored_reader));
-        let inner = Arc::new(QsegSegmentInner::build(qseg, Some(backend))?);
+        let inner = Arc::new(QsegSegmentInner::build(qseg, Some(backend), None)?);
         Ok(Self {
             inner,
             live_docs,
             dls_provider,
             dls_cache: Arc::new(DlsBitsetCache::new()),
         })
+    }
+
+    /// Marks this segment's mapping so clean page-cache pages of its backing file are dropped once
+    /// the last snapshot holding this reader finishes and drops it.
+    pub fn mark_evict_on_drop(&self) {
+        self.inner.qseg.mark_evict_on_drop();
     }
 
     /// Returns a zero-copy clone with updated `.del` [`LiveDocs`], sharing all immutable section
@@ -1539,7 +1739,15 @@ impl QsegSegmentReader {
     /// field lookup by an alias name resolves to the column of its target. Shared by all clones
     /// of this reader and replaces any earlier setting.
     pub fn set_field_aliases(&self, aliases: &std::collections::BTreeMap<String, String>) {
-        self.inner.field_aliases.store(Arc::new(aliases.clone()));
+        self.set_field_aliases_shared(&Arc::new(aliases.clone()));
+    }
+
+    /// Shares an existing `alias` map across readers without cloning the map per segment.
+    pub fn set_field_aliases_shared(
+        &self,
+        aliases: &Arc<std::collections::BTreeMap<String, String>>,
+    ) {
+        self.inner.field_aliases.store(Arc::clone(aliases));
     }
 
     /// Sets the shard salt of `random_score`: `index name hash << 10 | shard id`. Shared by all
@@ -1551,17 +1759,60 @@ impl QsegSegmentReader {
     }
 
     /// Sets the number of the open index this reader belongs to. Shared by all clones of this
-    /// reader.
+    /// reader. Published last with `Release` so readers that already carry this token have every
+    /// other index setting visible.
     pub fn set_index_token(&self, token: u64) {
         self.inner
             .index_token
-            .store(token, std::sync::atomic::Ordering::Relaxed);
+            .store(token, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Binds circuit breakers for lazy fallback allocations and derived tables (first call wins).
+    pub fn set_breakers(&self, breakers: CircuitBreakerRegistry) {
+        let _ = self.inner.breakers.set(breakers);
+    }
+
+    /// Binds per-engine `QTD2` chunk and term-metadata caches (first call wins).
+    pub fn set_term_dict_caches(&self, caches: Arc<crate::term_dict::TermDictCaches>) {
+        let _ = self.inner.term_dict_caches.set(caches);
+    }
+
+    /// Binds the owning engine's opaque segment filter cache handle (first call wins).
+    pub fn set_filter_cache_slot(&self, slot: Arc<dyn std::any::Any + Send + Sync>) {
+        let _ = self.inner.filter_cache_slot.set(slot);
+    }
+
+    /// Unique instance id of this reader's immutable segment state.
+    #[must_use]
+    pub fn cache_id(&self) -> u64 {
+        self.inner.cache_id
+    }
+
+    /// Registers a drop hook executed once when the last clone of this reader drops.
+    pub fn register_drop_hook(&self, token: usize, hook: Box<dyn FnOnce() + Send + Sync>) {
+        let mut hooks = self
+            .inner
+            .drop_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if hooks.iter().any(|(existing, _)| *existing == token) {
+            return;
+        }
+        hooks.push((token, hook));
     }
 
     /// Declares the explicit `format` of the mapping's `date` fields (`field path -> format`),
     /// used to render their values and bucket keys. Shared by all clones of this reader.
     pub fn set_date_formats(&self, formats: &std::collections::BTreeMap<String, String>) {
-        self.inner.date_formats.store(Arc::new(formats.clone()));
+        self.set_date_formats_shared(&Arc::new(formats.clone()));
+    }
+
+    /// Shares an existing date-format map across readers without cloning the map per segment.
+    pub fn set_date_formats_shared(
+        &self,
+        formats: &Arc<std::collections::BTreeMap<String, String>>,
+    ) {
+        self.inner.date_formats.store(Arc::clone(formats));
     }
 
     /// Declares the normalizer filter lists of the mapping's normalized `keyword` fields
@@ -1570,15 +1821,33 @@ impl QsegSegmentReader {
         &self,
         normalizers: &std::collections::BTreeMap<String, String>,
     ) {
+        self.set_keyword_normalizers_shared(&Arc::new(normalizers.clone()));
+    }
+
+    /// Shares an existing keyword-normalizer map across readers without cloning the map per
+    /// segment.
+    pub fn set_keyword_normalizers_shared(
+        &self,
+        normalizers: &Arc<std::collections::BTreeMap<String, String>>,
+    ) {
         self.inner
             .keyword_normalizers
-            .store(Arc::new(normalizers.clone()));
+            .store(Arc::clone(normalizers));
     }
 
     /// Declares the values of the mapping's `constant_keyword` fields (`field path -> value`).
     /// Shared by all clones of this reader.
     pub fn set_constant_keywords(&self, values: &std::collections::BTreeMap<String, String>) {
-        self.inner.constant_keywords.store(Arc::new(values.clone()));
+        self.set_constant_keywords_shared(&Arc::new(values.clone()));
+    }
+
+    /// Shares an existing `constant_keyword` map across readers without cloning the map per
+    /// segment.
+    pub fn set_constant_keywords_shared(
+        &self,
+        values: &Arc<std::collections::BTreeMap<String, String>>,
+    ) {
+        self.inner.constant_keywords.store(Arc::clone(values));
     }
 
     /// Panicking convenience wrapper around [`Self::try_with_live_docs`] for validated `.del`
@@ -1695,11 +1964,16 @@ impl QsegSegmentReader {
             .seq_no_column
             .get_or_init(|| {
                 let ids = IdPrimaryIndexReader::from_qseg(&self.inner.qseg).ok()?;
-                SeqNoColumn::build(&ids, self.inner.qseg.doc_count())
+                SeqNoColumn::build_from_qseg(
+                    &self.inner.qseg,
+                    &ids,
+                    self.inner.qseg.doc_count(),
+                    self.inner.breakers.get(),
+                )
             })
             .as_ref()?;
         let num = DocValuesSectionReader::open_numeric_column_cached(
-            &column.bytes,
+            column.bytes(),
             column.doc_count,
             &column.entry,
             ColumnKind::NumericI64,
@@ -1729,12 +2003,10 @@ impl QsegSegmentReader {
             .is_some_and(|entry| sec.is_field_allowed(&entry.name))
     }
 
-    fn resolve_dls_view(&self, sec: &SecurityContext) -> Option<SliceBitsetView<'_>> {
+    fn resolve_dls_bitset(&self, sec: &SecurityContext) -> Option<ResolvedDlsBitset<'_>> {
         let provider = self.dls_provider.as_deref()?;
-        let bs = self
-            .dls_cache
-            .resolve(self.inner.qseg.segment_ulid(), sec, provider)?;
-        Some(bs.as_view())
+        self.dls_cache
+            .resolve(self.inner.qseg.segment_ulid(), sec, provider)
     }
 
     fn postings_section_reader(&self) -> Option<PostingsSectionReader<'_>> {
@@ -1750,20 +2022,37 @@ impl SegmentReader for QsegSegmentReader {
         self.inner.qseg.segment_ulid()
     }
 
+    fn cache_id(&self) -> u64 {
+        self.inner.cache_id
+    }
+
+    fn filter_cache_slot(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
+        self.inner.filter_cache_slot.get()
+    }
+
+    fn register_drop_hook(&self, token: usize, hook: Box<dyn FnOnce() + Send + Sync>) {
+        QsegSegmentReader::register_drop_hook(self, token, hook);
+    }
+
     fn effective_live_docs(&self, sec: &SecurityContext) -> EffectiveLiveDocs<'_> {
         let max_doc = self.inner.qseg.doc_count();
         let live_view = self.live_docs.as_deref().and_then(LiveDocs::live_bitset);
         if !sec.has_dls() {
             return EffectiveLiveDocs::from_parts(max_doc, live_view, None);
         }
-        let Some(dls_view) = self.resolve_dls_view(sec) else {
+        match self.resolve_dls_bitset(sec) {
             // Fail closed: active DLS without a resolved bitset exposes zero documents.
-            return EffectiveLiveDocs::SingleMask {
+            None => EffectiveLiveDocs::SingleMask {
                 max_doc,
                 mask: SliceBitsetView::empty(),
-            };
-        };
-        EffectiveLiveDocs::from_parts(max_doc, live_view, Some(dls_view))
+            },
+            Some(ResolvedDlsBitset::Borrowed(bs)) => {
+                EffectiveLiveDocs::from_parts(max_doc, live_view, Some(bs.as_view()))
+            }
+            Some(ResolvedDlsBitset::Owned(bs)) => {
+                EffectiveLiveDocs::from_parts_owned(max_doc, live_view, bs)
+            }
+        }
     }
 
     fn doc_count_internal(&self, _priv: &InternalSystemPrivilege) -> u32 {
@@ -1791,13 +2080,27 @@ impl SegmentReader for QsegSegmentReader {
         self.inner.primary_id_for_doc(doc_id)
     }
 
+    fn primary_ids_for_docs(&self, doc_ids: &[u32], sec: &SecurityContext) -> Vec<Option<&str>> {
+        if !self.inner.has_id_index || doc_ids.is_empty() {
+            return vec![None; doc_ids.len()];
+        }
+        let live_docs = self.effective_live_docs(sec);
+        self.inner.primary_ids_for_docs(doc_ids, &live_docs)
+    }
+
     fn term_dict(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedTermDict<'_>> {
         if !self.is_field_id_allowed(field_id, sec) {
             return None;
         }
         let &entry = self.inner.term_dict_entries.get(&field_id.as_u32())?;
         let section_bytes = self.inner.qseg.section_bytes(SectionKind::TermDictFst)?;
-        let field_reader = FieldTermDictReader::from_entry(section_bytes, entry).ok()?;
+        let field_reader = FieldTermDictReader::from_entry_with_caches(
+            section_bytes,
+            entry,
+            self.inner.cache_id,
+            self.inner.term_dict_caches.get(),
+        )
+        .ok()?;
         let postings = self.postings_section_reader();
         let live_docs = self.effective_live_docs(sec);
         Some(ScopedTermDict::new(
@@ -1826,11 +2129,19 @@ impl SegmentReader for QsegSegmentReader {
         field_id: FieldId,
         sec: &SecurityContext,
     ) -> Option<ScopedPositions<'_>> {
+        self.try_positions_offsets(field_id, sec).ok().flatten()
+    }
+
+    fn try_positions_offsets(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<ScopedPositions<'_>>> {
         if !self.is_field_id_allowed(field_id, sec) || !self.inner.has_positions {
-            return None;
+            return Ok(None);
         }
         if self.inner.has_term_dict && !self.inner.term_dict_fields.contains(&field_id.as_u32()) {
-            return None;
+            return Ok(None);
         }
         if let Some(&idx) = self.inner.field_info_by_id.get(&field_id.as_u32())
             && let Some(entry) = self
@@ -1840,13 +2151,17 @@ impl SegmentReader for QsegSegmentReader {
                 .and_then(|infos| infos.fields.get(idx))
             && !entry.has_positions
         {
-            return None;
+            return Ok(None);
         }
-        let pos_bytes = self.inner.positions_bytes()?;
-        let reader = PositionsSectionReader::open(pos_bytes).ok()?;
+        let Some(pos_bytes) = self.inner.positions_bytes_checked()? else {
+            return Ok(None);
+        };
+        let reader = PositionsSectionReader::open(pos_bytes)?;
         let postings = self.postings_section_reader();
         let live_docs = self.effective_live_docs(sec);
-        Some(ScopedPositions::new(field_id, reader, postings, live_docs))
+        Ok(Some(ScopedPositions::new(
+            field_id, reader, postings, live_docs,
+        )))
     }
 
     fn doc_values(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedDocValues<'_>> {
@@ -1859,9 +2174,9 @@ impl SegmentReader for QsegSegmentReader {
         let cached = self.inner.doc_values_cache.get(&field_id.as_u32())?;
         let dv_bytes = self
             .inner
-            .doc_values_decoded
-            .as_deref()
-            .or_else(|| self.inner.qseg.section_bytes(SectionKind::DocValues))?;
+            .doc_values_backing
+            .as_ref()
+            .and_then(|b| b.as_slice(&self.inner.qseg, SectionKind::DocValues))?;
         let live_docs = self.effective_live_docs(sec);
         let dls_active = sec.has_dls();
         match cached {
@@ -1880,15 +2195,17 @@ impl SegmentReader for QsegSegmentReader {
                 entry,
                 kind,
                 block_offsets,
-                window_bounds,
+                window_index,
+                dict_stats,
             } => {
-                let num = DocValuesSectionReader::open_numeric_column_cached(
+                let num = DocValuesSectionReader::open_numeric_column_lazy(
                     dv_bytes,
                     self.inner.doc_values_doc_count,
                     entry,
                     *kind,
                     block_offsets,
-                    window_bounds,
+                    window_index,
+                    dict_stats,
                 );
                 let dv = ScopedDocValues::new_numeric(num, live_docs, dls_active);
                 if *kind != ColumnKind::NumericI64 {
@@ -1904,27 +2221,25 @@ impl SegmentReader for QsegSegmentReader {
     }
 
     fn bkd_tree(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedBkdReader<'_>> {
-        if !self.is_field_id_allowed(field_id, sec)
-            || !self.inner.bkd_fields.contains(&field_id.as_u32())
-        {
+        if !self.is_field_id_allowed(field_id, sec) {
             return None;
         }
-        let section = BkdSectionReader::open_from_qseg(&self.inner.qseg).ok()?;
+        let &entry = self.inner.bkd_entries.get(&field_id.as_u32())?;
+        let bytes = self.inner.qseg.section_bytes(SectionKind::BkdPoints)?;
         // Checksum and inner tree were verified once at open time.
-        let field_reader = section.field_verified_before(field_id).ok()??;
+        let field_reader = BkdSectionReader::open_entry_verified_before(bytes, entry).ok()?;
         let live_docs = self.effective_live_docs(sec);
         Some(ScopedBkdReader::new(field_reader, live_docs, sec.has_dls()))
     }
 
     fn bkd_nd(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedBkdNdReader<'_>> {
-        if !self.is_field_id_allowed(field_id, sec)
-            || !self.inner.bkd_nd_fields.contains(&field_id.as_u32())
-        {
+        if !self.is_field_id_allowed(field_id, sec) {
             return None;
         }
-        let section = BkdSectionReader::open_from_qseg(&self.inner.qseg).ok()?;
+        let &entry = self.inner.bkd_nd_entries.get(&field_id.as_u32())?;
+        let bytes = self.inner.qseg.section_bytes(SectionKind::BkdPoints)?;
         // Checksum and inner tree were verified once at open time.
-        let field_reader = section.nd_field_verified_before(field_id).ok()??;
+        let field_reader = BkdSectionReader::open_nd_entry_verified_before(bytes, entry).ok()?;
         let live_docs = self.effective_live_docs(sec);
         Some(ScopedBkdNdReader::new(
             field_reader,
@@ -2038,7 +2353,7 @@ impl SegmentReader for QsegSegmentReader {
     fn index_token(&self) -> u64 {
         self.inner
             .index_token
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn date_format(&self, field_id: FieldId, sec: &SecurityContext) -> Option<String> {

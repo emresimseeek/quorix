@@ -38,7 +38,7 @@ use crate::ast::{
 };
 use crate::executor::execute_sub_aggs;
 use crate::histogram::DocBucketDedup;
-use crate::match_source::{MatchSource, matches_or_none};
+use crate::match_source::{MatchSource, SegmentMatches, matches_or_none};
 use crate::parallel::{MonotonicDocCursor, should_parallelize};
 use crate::traits::{AggContext, AggMemoryTracker};
 
@@ -1448,6 +1448,7 @@ pub(crate) fn execute_terms_agg_matched(
             ctx,
             tracker,
             fill_mask,
+            matches,
             min_doc_count,
             &filters,
         )
@@ -1488,6 +1489,9 @@ fn execute_keyword_terms(
         };
         let results = parallel_map_indices(segments.len(), |seg_idx| {
             let seg_matches = matches_or_none(source, seg_idx);
+            if seg_matches.is_empty() {
+                return Ok((None, 0_u64));
+            }
             let mut cursor = seg_matches.cursor();
             let segment = segments[seg_idx].as_ref();
             let max_doc = segment.effective_live_docs(sec).max_doc();
@@ -1979,6 +1983,589 @@ fn add_uncounted_numbers(
     Ok(())
 }
 
+const NUMERIC_DIRECT_SLOTS: usize = 256;
+
+/// Stack-backed direct-mapped counter for single-valued numeric `terms` aggregations.
+///
+/// Low-cardinality fields (such as HTTP status codes) accumulate purely in a 4 KiB L1-resident
+/// stack table with zero heap allocations and zero hashing per lookup after the first hit.
+/// Collisions pin the incumbent slot and spill directly to a breaker-tracked `HashMap` so hot
+/// keys never thrash.
+struct DirectNumericCounts {
+    keys: [u64; NUMERIC_DIRECT_SLOTS],
+    counts: [u64; NUMERIC_DIRECT_SLOTS],
+    occupied: [u64; NUMERIC_DIRECT_SLOTS / 64],
+    overflow: HashMap<u64, u64>,
+    reserved_keys: usize,
+}
+
+impl DirectNumericCounts {
+    const ENTRY_BYTES: u64 = (core::mem::size_of::<u64>() * 2 + 8) as u64;
+
+    fn new() -> Self {
+        Self {
+            keys: [0_u64; NUMERIC_DIRECT_SLOTS],
+            counts: [0_u64; NUMERIC_DIRECT_SLOTS],
+            occupied: [0_u64; NUMERIC_DIRECT_SLOTS / 64],
+            overflow: HashMap::new(),
+            reserved_keys: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn inc(&mut self, key: u64, tracker: &mut AggMemoryTracker<'_>) -> QuorixResult<()> {
+        self.add(key, 1, tracker)
+    }
+
+    #[inline(always)]
+    fn add(
+        &mut self,
+        key: u64,
+        delta: u64,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<()> {
+        let idx = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        let word = idx >> 6;
+        let bit = 1_u64 << (idx & 63);
+        let occ = self.occupied[word];
+        if occ & bit != 0 {
+            if self.keys[idx] == key {
+                self.counts[idx] += delta;
+                return Ok(());
+            }
+            return self.add_overflow(key, delta, tracker);
+        }
+        self.occupied[word] = occ | bit;
+        self.keys[idx] = key;
+        self.counts[idx] = delta;
+        Ok(())
+    }
+
+    #[cold]
+    fn add_overflow(
+        &mut self,
+        key: u64,
+        delta: u64,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<()> {
+        *self.overflow.entry(key).or_insert(0) += delta;
+        if self.overflow.len() > self.reserved_keys {
+            let growth = (self.overflow.len() - self.reserved_keys) as u64;
+            tracker.reserve(growth.saturating_mul(Self::ENTRY_BYTES))?;
+            self.reserved_keys = self.overflow.len();
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.overflow.len() + 16);
+        for (word_idx, mut word) in self.occupied.into_iter().enumerate() {
+            let base = word_idx << 6;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let idx = base + bit;
+                out.push((self.keys[idx], self.counts[idx]));
+                word &= word - 1;
+            }
+        }
+        out.extend(self.overflow.drain());
+        out
+    }
+}
+
+#[inline]
+fn raw_key_to_bucket_key(raw: u64, kind: ColumnKind, unify_f64: bool) -> AnyBucketKey {
+    if unify_f64 {
+        return AnyBucketKey::Numeric(NumericBucketKey::F64Bits(raw));
+    }
+    let nk = match kind {
+        ColumnKind::NumericI64 => NumericBucketKey::I64(raw as i64),
+        ColumnKind::DateMillis => NumericBucketKey::DateMillis(raw as i64),
+        ColumnKind::NumericU64 => NumericBucketKey::U64(raw),
+        ColumnKind::NumericF64 => NumericBucketKey::F64Bits(raw),
+        ColumnKind::Boolean => NumericBucketKey::Bool(raw != 0),
+        ColumnKind::SortedKeyword => unreachable!("keyword columns use execute_keyword_terms"),
+    };
+    AnyBucketKey::Numeric(nk)
+}
+
+#[inline]
+fn accumulate_batch_i64(
+    table: &mut DirectNumericCounts,
+    presence: &[u64; MICRO_BATCH_WORDS],
+    vals: &[i64; MICRO_BATCH_DOCS],
+    unify_f64: bool,
+    tracker: &mut AggMemoryTracker<'_>,
+) -> QuorixResult<()> {
+    for (word_idx, &w_bits) in presence.iter().enumerate() {
+        let base = word_idx << 6;
+        if w_bits == u64::MAX {
+            if unify_f64 {
+                for &v in &vals[base..base + 64] {
+                    table.inc((v as f64).to_bits(), tracker)?;
+                }
+            } else {
+                for &v in &vals[base..base + 64] {
+                    table.inc(v as u64, tracker)?;
+                }
+            }
+            continue;
+        }
+        let mut w = w_bits;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            let v = vals[base + bit];
+            let k = if unify_f64 {
+                (v as f64).to_bits()
+            } else {
+                v as u64
+            };
+            table.inc(k, tracker)?;
+            w &= w - 1;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn accumulate_batch_u64(
+    table: &mut DirectNumericCounts,
+    presence: &[u64; MICRO_BATCH_WORDS],
+    vals: &[u64; MICRO_BATCH_DOCS],
+    unify_f64: bool,
+    tracker: &mut AggMemoryTracker<'_>,
+) -> QuorixResult<()> {
+    for (word_idx, &w_bits) in presence.iter().enumerate() {
+        let base = word_idx << 6;
+        if w_bits == u64::MAX {
+            if unify_f64 {
+                for &v in &vals[base..base + 64] {
+                    table.inc((v as f64).to_bits(), tracker)?;
+                }
+            } else {
+                for &v in &vals[base..base + 64] {
+                    table.inc(v, tracker)?;
+                }
+            }
+            continue;
+        }
+        let mut w = w_bits;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            let v = vals[base + bit];
+            let k = if unify_f64 { (v as f64).to_bits() } else { v };
+            table.inc(k, tracker)?;
+            w &= w - 1;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn accumulate_batch_f64(
+    table: &mut DirectNumericCounts,
+    presence: &[u64; MICRO_BATCH_WORDS],
+    vals: &[f64; MICRO_BATCH_DOCS],
+    tracker: &mut AggMemoryTracker<'_>,
+) -> QuorixResult<()> {
+    for (word_idx, &w_bits) in presence.iter().enumerate() {
+        let base = word_idx << 6;
+        if w_bits == u64::MAX {
+            for &v in &vals[base..base + 64] {
+                table.inc(v.to_bits(), tracker)?;
+            }
+            continue;
+        }
+        let mut w = w_bits;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            table.inc(vals[base + bit].to_bits(), tracker)?;
+            w &= w - 1;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn accumulate_batch_bool(
+    table: &mut DirectNumericCounts,
+    presence: &[u64; MICRO_BATCH_WORDS],
+    vals: &[bool; MICRO_BATCH_DOCS],
+    tracker: &mut AggMemoryTracker<'_>,
+) -> QuorixResult<()> {
+    for (word_idx, &w_bits) in presence.iter().enumerate() {
+        let base = word_idx << 6;
+        if w_bits == u64::MAX {
+            for &v in &vals[base..base + 64] {
+                table.inc(u64::from(v), tracker)?;
+            }
+            continue;
+        }
+        let mut w = w_bits;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            table.inc(u64::from(vals[base + bit]), tracker)?;
+            w &= w - 1;
+        }
+    }
+    Ok(())
+}
+
+struct SegmentNumericCounts {
+    kind: ColumnKind,
+    entries: Vec<(u64, u64)>,
+    missing: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_segment_numeric_single_valued(
+    seg_idx: usize,
+    segment: &dyn SegmentReader,
+    dv: &ScopedDocValues<'_>,
+    sec: &SecurityContext,
+    unify_f64: bool,
+    track_missing: bool,
+    tracker: &mut AggMemoryTracker<'_>,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+    seg_matches: Option<&SegmentMatches>,
+) -> QuorixResult<SegmentNumericCounts> {
+    let max_doc = segment.effective_live_docs(sec).max_doc();
+    let kind = dv.column_kind();
+    let mut mask = SelectionMask::new_empty();
+    let mut presence = [0_u64; MICRO_BATCH_WORDS];
+    let mut table = DirectNumericCounts::new();
+    let mut missing = 0_u64;
+    let mut base_doc = 0_u32;
+
+    if let Some(m) = seg_matches
+        && m.is_empty()
+    {
+        return Ok(SegmentNumericCounts {
+            kind,
+            entries: table.finish(),
+            missing: 0,
+        });
+    }
+
+    match kind {
+        ColumnKind::NumericI64 | ColumnKind::DateMillis => {
+            if seg_matches.is_some_and(SegmentMatches::is_all) && dv.is_all_live() {
+                let mut pending_err: Option<QuorixError> = None;
+                if let Some(present) = dv.accumulate_segment_terms_i64(|v, count| {
+                    if pending_err.is_some() {
+                        return;
+                    }
+                    let k = if unify_f64 {
+                        (v as f64).to_bits()
+                    } else {
+                        v as u64
+                    };
+                    if let Err(err) = table.add(k, count, tracker) {
+                        pending_err = Some(err);
+                    }
+                })? {
+                    if let Some(err) = pending_err {
+                        return Err(err);
+                    }
+                    if track_missing {
+                        missing = u64::from(max_doc).saturating_sub(present);
+                    }
+                    return Ok(SegmentNumericCounts {
+                        kind,
+                        entries: table.finish(),
+                        missing,
+                    });
+                }
+            }
+
+            let mut vals = [0_i64; MICRO_BATCH_DOCS];
+            let block_cursor = seg_matches.map(SegmentMatches::cursor);
+            let all_live = dv.is_all_live();
+            let all_ones_mask = [u64::MAX; MICRO_BATCH_WORDS];
+            let block_count = (max_doc as usize).div_ceil(4096);
+            if let Some(mut cursor) = block_cursor {
+                for block_idx in 0..block_count {
+                    let block_base = (block_idx as u32) * 4096;
+                    let block_valid = (max_doc - block_base).min(4096);
+                    if all_live && cursor.block_is_all(block_base, max_doc) {
+                        let mut pending_err: Option<QuorixError> = None;
+                        if let Some(present) =
+                            dv.accumulate_block_terms_i64(block_idx, |v, count| {
+                                if pending_err.is_some() {
+                                    return;
+                                }
+                                let k = if unify_f64 {
+                                    (v as f64).to_bits()
+                                } else {
+                                    v as u64
+                                };
+                                if let Err(err) = table.add(k, count, tracker) {
+                                    pending_err = Some(err);
+                                }
+                            })?
+                        {
+                            if let Some(err) = pending_err {
+                                return Err(err);
+                            }
+                            if track_missing {
+                                missing = missing
+                                    .saturating_add(u64::from(block_valid).saturating_sub(present));
+                            }
+                            continue;
+                        }
+                    }
+                    for sub in 0..4_u32 {
+                        let doc = block_base + sub * MICRO_BATCH_DOCS as u32;
+                        if doc >= max_doc {
+                            break;
+                        }
+                        let win_state = cursor.fill_or_all(doc, max_doc, &mut mask);
+                        if matches!(win_state, crate::match_source::WindowMatch::Empty) {
+                            continue;
+                        }
+                        let caller_words =
+                            if matches!(win_state, crate::match_source::WindowMatch::All) {
+                                &all_ones_mask
+                            } else {
+                                mask.as_words()
+                            };
+                        let (eff_mask, active) = if track_missing {
+                            let win_mask = SelectionMask::from_words(*caller_words);
+                            effective_mask_1024(segment, sec, doc, &win_mask)
+                        } else {
+                            (*caller_words, 1)
+                        };
+                        if active > 0 {
+                            let mut pending_err: Option<QuorixError> = None;
+                            if let Some(present) =
+                                dv.accumulate_terms_batch_1024_i64(doc, &eff_mask, |v, count| {
+                                    if pending_err.is_some() {
+                                        return;
+                                    }
+                                    let k = if unify_f64 {
+                                        (v as f64).to_bits()
+                                    } else {
+                                        v as u64
+                                    };
+                                    if let Err(err) = table.add(k, count, tracker) {
+                                        pending_err = Some(err);
+                                    }
+                                })?
+                            {
+                                if let Some(err) = pending_err {
+                                    return Err(err);
+                                }
+                                if track_missing {
+                                    missing = missing
+                                        .saturating_add(u64::from(active.saturating_sub(present)));
+                                }
+                            } else {
+                                let present = dv.extract_batch_1024_i64(
+                                    doc,
+                                    &eff_mask,
+                                    &mut presence,
+                                    &mut vals,
+                                )?;
+                                if track_missing {
+                                    missing = missing
+                                        .saturating_add(u64::from(active.saturating_sub(present)));
+                                }
+                                if present > 0 {
+                                    accumulate_batch_i64(
+                                        &mut table, &presence, &vals, unify_f64, tracker,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                while base_doc < max_doc {
+                    mask.clear_all();
+                    fill_mask(seg_idx, base_doc, &mut mask);
+                    let remaining = (max_doc - base_doc) as usize;
+                    if remaining < MICRO_BATCH_DOCS {
+                        mask.mask_tail(remaining);
+                    }
+                    if !mask.is_empty() {
+                        let (eff_mask, active) = if track_missing {
+                            effective_mask_1024(segment, sec, base_doc, &mask)
+                        } else {
+                            (*mask.as_words(), 1)
+                        };
+                        if active > 0 {
+                            let mut pending_err: Option<QuorixError> = None;
+                            if let Some(present) = dv.accumulate_terms_batch_1024_i64(
+                                base_doc,
+                                &eff_mask,
+                                |v, count| {
+                                    if pending_err.is_some() {
+                                        return;
+                                    }
+                                    let k = if unify_f64 {
+                                        (v as f64).to_bits()
+                                    } else {
+                                        v as u64
+                                    };
+                                    if let Err(err) = table.add(k, count, tracker) {
+                                        pending_err = Some(err);
+                                    }
+                                },
+                            )? {
+                                if let Some(err) = pending_err {
+                                    return Err(err);
+                                }
+                                if track_missing {
+                                    missing = missing
+                                        .saturating_add(u64::from(active.saturating_sub(present)));
+                                }
+                            } else {
+                                let present = dv.extract_batch_1024_i64(
+                                    base_doc,
+                                    &eff_mask,
+                                    &mut presence,
+                                    &mut vals,
+                                )?;
+                                if track_missing {
+                                    missing = missing
+                                        .saturating_add(u64::from(active.saturating_sub(present)));
+                                }
+                                if present > 0 {
+                                    accumulate_batch_i64(
+                                        &mut table, &presence, &vals, unify_f64, tracker,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                        break;
+                    };
+                    base_doc = next;
+                }
+            }
+        }
+        ColumnKind::NumericU64 => {
+            let mut vals = [0_u64; MICRO_BATCH_DOCS];
+            while base_doc < max_doc {
+                mask.clear_all();
+                fill_mask(seg_idx, base_doc, &mut mask);
+                let remaining = (max_doc - base_doc) as usize;
+                if remaining < MICRO_BATCH_DOCS {
+                    mask.mask_tail(remaining);
+                }
+                if !mask.is_empty() {
+                    let (eff_mask, active) = if track_missing {
+                        effective_mask_1024(segment, sec, base_doc, &mask)
+                    } else {
+                        (*mask.as_words(), 1)
+                    };
+                    if active > 0 {
+                        let present = dv.extract_batch_1024_u64(
+                            base_doc,
+                            &eff_mask,
+                            &mut presence,
+                            &mut vals,
+                        )?;
+                        if track_missing {
+                            missing =
+                                missing.saturating_add(u64::from(active.saturating_sub(present)));
+                        }
+                        if present > 0 {
+                            accumulate_batch_u64(&mut table, &presence, &vals, unify_f64, tracker)?;
+                        }
+                    }
+                }
+                let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                    break;
+                };
+                base_doc = next;
+            }
+        }
+        ColumnKind::NumericF64 => {
+            let mut vals = [0_f64; MICRO_BATCH_DOCS];
+            while base_doc < max_doc {
+                mask.clear_all();
+                fill_mask(seg_idx, base_doc, &mut mask);
+                let remaining = (max_doc - base_doc) as usize;
+                if remaining < MICRO_BATCH_DOCS {
+                    mask.mask_tail(remaining);
+                }
+                if !mask.is_empty() {
+                    let (eff_mask, active) = if track_missing {
+                        effective_mask_1024(segment, sec, base_doc, &mask)
+                    } else {
+                        (*mask.as_words(), 1)
+                    };
+                    if active > 0 {
+                        let present = dv.extract_batch_1024_f64(
+                            base_doc,
+                            &eff_mask,
+                            &mut presence,
+                            &mut vals,
+                        )?;
+                        if track_missing {
+                            missing =
+                                missing.saturating_add(u64::from(active.saturating_sub(present)));
+                        }
+                        if present > 0 {
+                            accumulate_batch_f64(&mut table, &presence, &vals, tracker)?;
+                        }
+                    }
+                }
+                let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                    break;
+                };
+                base_doc = next;
+            }
+        }
+        ColumnKind::Boolean => {
+            let mut vals = [false; MICRO_BATCH_DOCS];
+            while base_doc < max_doc {
+                mask.clear_all();
+                fill_mask(seg_idx, base_doc, &mut mask);
+                let remaining = (max_doc - base_doc) as usize;
+                if remaining < MICRO_BATCH_DOCS {
+                    mask.mask_tail(remaining);
+                }
+                if !mask.is_empty() {
+                    let (eff_mask, active) = if track_missing {
+                        effective_mask_1024(segment, sec, base_doc, &mask)
+                    } else {
+                        (*mask.as_words(), 1)
+                    };
+                    if active > 0 {
+                        let present = dv.extract_batch_1024_bool(
+                            base_doc,
+                            &eff_mask,
+                            &mut presence,
+                            &mut vals,
+                        )?;
+                        if track_missing {
+                            missing =
+                                missing.saturating_add(u64::from(active.saturating_sub(present)));
+                        }
+                        if present > 0 {
+                            accumulate_batch_bool(&mut table, &presence, &vals, tracker)?;
+                        }
+                    }
+                }
+                let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                    break;
+                };
+                base_doc = next;
+            }
+        }
+        ColumnKind::SortedKeyword => {}
+    }
+
+    Ok(SegmentNumericCounts {
+        kind,
+        entries: table.finish(),
+        missing,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_numeric_terms(
     spec: &TermsAggSpec,
@@ -1989,6 +2576,7 @@ fn execute_numeric_terms(
     ctx: AggContext<'_>,
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+    matches: Option<&MatchSource>,
     min_doc_count: u64,
     filters: &CompiledFilterPair,
 ) -> QuorixResult<TermsResult> {
@@ -2043,198 +2631,86 @@ fn execute_numeric_terms(
     let mut doc_lists: HashMap<AnyBucketKey, Vec<Vec<u32>>> = HashMap::new();
     let mut reserved_keys = 0_usize;
     let key_entry_bytes = (core::mem::size_of::<AnyBucketKey>() + 16) as u64;
-    let mut mask = SelectionMask::new_empty();
-    let mut dedup = DocBucketDedup::default();
 
-    for (seg_idx, segment) in segments.iter().enumerate() {
-        let max_doc = segment.effective_live_docs(sec).max_doc();
-        if max_doc == 0 {
-            continue;
-        }
-        let dv_opt = segment
-            .field_id_by_name(&spec.field, sec)
-            .and_then(|fid| segment.agg_doc_values(fid, sec));
-        let Some(dv) = dv_opt else {
-            if track_missing {
-                let mut base_doc = 0_u32;
-                while base_doc < max_doc {
-                    mask.clear_all();
-                    fill_mask(seg_idx, base_doc, &mut mask);
-                    let remaining = (max_doc - base_doc) as usize;
-                    if remaining < MICRO_BATCH_DOCS {
-                        mask.mask_tail(remaining);
-                    }
-                    if !mask.is_empty() {
-                        let (eff_mask, active) =
-                            effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
-                        if active > 0 {
-                            *counts.entry(AnyBucketKey::Missing).or_insert(0) += u64::from(active);
-                            if collect_docs {
-                                let seg_lists = doc_lists
-                                    .entry(AnyBucketKey::Missing)
-                                    .or_insert_with(|| vec![Vec::new(); segments.len()]);
-                                for (w_idx, &w_bits) in eff_mask.iter().enumerate() {
-                                    let mut w = w_bits;
-                                    let base = base_doc + ((w_idx as u32) << 6);
-                                    while w != 0 {
-                                        let bit = w.trailing_zeros();
-                                        seg_lists[seg_idx].push(base + bit);
-                                        w &= w - 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
-                        break;
-                    };
-                    base_doc = next;
+    let all_single_valued = !collect_docs
+        && segments.iter().all(|segment| {
+            segment
+                .field_id_by_name(&spec.field, sec)
+                .and_then(|fid| segment.agg_doc_values(fid, sec))
+                .is_none_or(|dv| {
+                    !dv.is_multi_valued() && dv.column_kind() != ColumnKind::SortedKeyword
+                })
+        });
+
+    if all_single_valued {
+        let mut total_missing = 0_u64;
+        if should_parallelize(segments, sec) {
+            let owned_source;
+            let source: &MatchSource = match matches {
+                Some(m) => m,
+                None => {
+                    owned_source = MatchSource::from_fill_mask(segments, sec, fill_mask);
+                    &owned_source
                 }
-            }
-            continue;
-        };
-
-        dedup.start_segment(segment.as_ref(), &spec.field, sec);
-        let mut base_doc = 0_u32;
-        while base_doc < max_doc {
-            mask.clear_all();
-            fill_mask(seg_idx, base_doc, &mut mask);
-            let remaining = (max_doc - base_doc) as usize;
-            if remaining < MICRO_BATCH_DOCS {
-                mask.mask_tail(remaining);
-            }
-            if !mask.is_empty() {
-                let (eff_mask, active) =
-                    effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
-                if active > 0 {
-                    let mut present_mask = [0_u64; MICRO_BATCH_WORDS];
-                    match dv.column_kind() {
-                        ColumnKind::NumericI64 | ColumnKind::DateMillis => {
-                            let is_date = dv.column_kind() == ColumnKind::DateMillis;
-                            dv.for_each_batch_1024_i64(base_doc, &eff_mask, |doc_id, vals| {
-                                if track_missing {
-                                    let rel = (doc_id - base_doc) as usize;
-                                    present_mask[rel >> 6] |= 1_u64 << (rel & 63);
-                                }
-                                for &v in vals {
-                                    if !dedup.first_time(doc_id, v) {
-                                        continue;
-                                    }
-                                    let nk = if unify_f64 {
-                                        NumericBucketKey::from_f64(v as f64)
-                                    } else if is_date {
-                                        NumericBucketKey::DateMillis(v)
-                                    } else {
-                                        NumericBucketKey::I64(v)
-                                    };
-                                    let k = AnyBucketKey::Numeric(nk);
-                                    *counts.entry(k.clone()).or_insert(0) += 1;
-                                    if collect_docs {
-                                        doc_lists
-                                            .entry(k)
-                                            .or_insert_with(|| vec![Vec::new(); segments.len()])
-                                            [seg_idx]
-                                            .push(doc_id);
-                                    }
-                                }
-                            })?;
-                        }
-                        ColumnKind::NumericU64 => {
-                            dv.for_each_batch_1024_u64(base_doc, &eff_mask, |doc_id, vals| {
-                                if track_missing {
-                                    let rel = (doc_id - base_doc) as usize;
-                                    present_mask[rel >> 6] |= 1_u64 << (rel & 63);
-                                }
-                                for &v in vals {
-                                    if !dedup.first_time(doc_id, v as i64) {
-                                        continue;
-                                    }
-                                    let k = AnyBucketKey::Numeric(if unify_f64 {
-                                        NumericBucketKey::from_f64(v as f64)
-                                    } else {
-                                        NumericBucketKey::U64(v)
-                                    });
-                                    *counts.entry(k.clone()).or_insert(0) += 1;
-                                    if collect_docs {
-                                        doc_lists
-                                            .entry(k)
-                                            .or_insert_with(|| vec![Vec::new(); segments.len()])
-                                            [seg_idx]
-                                            .push(doc_id);
-                                    }
-                                }
-                            })?;
-                        }
-                        ColumnKind::NumericF64 => {
-                            dv.for_each_batch_1024_f64(base_doc, &eff_mask, |doc_id, vals| {
-                                if track_missing {
-                                    let rel = (doc_id - base_doc) as usize;
-                                    present_mask[rel >> 6] |= 1_u64 << (rel & 63);
-                                }
-                                for &v in vals {
-                                    if !dedup.first_time(doc_id, v.to_bits() as i64) {
-                                        continue;
-                                    }
-                                    let k = AnyBucketKey::Numeric(NumericBucketKey::from_f64(v));
-                                    *counts.entry(k.clone()).or_insert(0) += 1;
-                                    if collect_docs {
-                                        doc_lists
-                                            .entry(k)
-                                            .or_insert_with(|| vec![Vec::new(); segments.len()])
-                                            [seg_idx]
-                                            .push(doc_id);
-                                    }
-                                }
-                            })?;
-                        }
-                        ColumnKind::Boolean => {
-                            dv.for_each_batch_1024_bool(base_doc, &eff_mask, |doc_id, vals| {
-                                if track_missing {
-                                    let rel = (doc_id - base_doc) as usize;
-                                    present_mask[rel >> 6] |= 1_u64 << (rel & 63);
-                                }
-                                for &v in vals {
-                                    if !dedup.first_time(doc_id, i64::from(v)) {
-                                        continue;
-                                    }
-                                    let k = AnyBucketKey::Numeric(NumericBucketKey::Bool(v));
-                                    *counts.entry(k.clone()).or_insert(0) += 1;
-                                    if collect_docs {
-                                        doc_lists
-                                            .entry(k)
-                                            .or_insert_with(|| vec![Vec::new(); segments.len()])
-                                            [seg_idx]
-                                            .push(doc_id);
-                                    }
-                                }
-                            })?;
-                        }
-                        ColumnKind::SortedKeyword => {}
-                    }
-
+            };
+            let results = parallel_map_indices(segments.len(), |seg_idx| {
+                let segment = segments[seg_idx].as_ref();
+                let max_doc = segment.effective_live_docs(sec).max_doc();
+                if max_doc == 0 {
+                    return Ok((None, 0_u64));
+                }
+                let seg_matches = matches_or_none(source, seg_idx);
+                if seg_matches.is_empty() {
+                    return Ok((None, 0_u64));
+                }
+                let mut cursor = seg_matches.cursor();
+                let dv_opt = segment
+                    .field_id_by_name(&spec.field, sec)
+                    .and_then(|fid| segment.agg_doc_values(fid, sec));
+                let Some(dv) = dv_opt else {
+                    let mut missing = 0_u64;
                     if track_missing {
-                        let m = count_missing_docs(&eff_mask, &present_mask);
-                        if m > 0 {
-                            *counts.entry(AnyBucketKey::Missing).or_insert(0) += m;
-                            if collect_docs {
-                                let seg_lists = doc_lists
-                                    .entry(AnyBucketKey::Missing)
-                                    .or_insert_with(|| vec![Vec::new(); segments.len()]);
-                                for (w_idx, (&e, &p)) in
-                                    eff_mask.iter().zip(present_mask.iter()).enumerate()
-                                {
-                                    let mut w = e & !p;
-                                    let base = base_doc + ((w_idx as u32) << 6);
-                                    while w != 0 {
-                                        let bit = w.trailing_zeros();
-                                        seg_lists[seg_idx].push(base + bit);
-                                        w &= w - 1;
-                                    }
-                                }
+                        let mut window_mask = SelectionMask::new_empty();
+                        for win_idx in 0..(max_doc as usize).div_ceil(MICRO_BATCH_DOCS) {
+                            let base_doc = (win_idx as u32) * MICRO_BATCH_DOCS as u32;
+                            if !cursor.fill(base_doc, max_doc, &mut window_mask) {
+                                continue;
                             }
+                            let (_, active) =
+                                effective_mask_1024(segment, sec, base_doc, &window_mask);
+                            missing = missing.saturating_add(u64::from(active));
                         }
                     }
-
+                    return Ok((None, missing));
+                };
+                let mut local_tracker = AggMemoryTracker::new(ctx.breaker());
+                let mut planned = |_seg: usize, base_doc: u32, mask: &mut SelectionMask| {
+                    cursor.fill(base_doc, max_doc, mask);
+                };
+                let seg_counts = count_segment_numeric_single_valued(
+                    seg_idx,
+                    segment,
+                    &dv,
+                    sec,
+                    unify_f64,
+                    track_missing,
+                    &mut local_tracker,
+                    &mut planned,
+                    Some(&seg_matches),
+                )?;
+                Ok((
+                    Some((seg_counts.kind, seg_counts.entries)),
+                    seg_counts.missing,
+                ))
+            });
+            for result in results {
+                let (seg_res, seg_missing) = result?;
+                total_missing = total_missing.saturating_add(seg_missing);
+                if let Some((kind, entries)) = seg_res {
+                    for (raw, c) in entries {
+                        let k = raw_key_to_bucket_key(raw, kind, unify_f64);
+                        *counts.entry(k).or_insert(0) += c;
+                    }
                     if counts.len() > reserved_keys {
                         let delta = (counts.len() - reserved_keys) as u64;
                         tracker.reserve(delta.saturating_mul(key_entry_bytes))?;
@@ -2242,13 +2718,580 @@ fn execute_numeric_terms(
                     }
                 }
             }
-            let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
-                break;
+        } else {
+            let mut mask = SelectionMask::new_empty();
+            for (seg_idx, segment) in segments.iter().enumerate() {
+                let max_doc = segment.effective_live_docs(sec).max_doc();
+                if max_doc == 0 {
+                    continue;
+                }
+                let dv_opt = segment
+                    .field_id_by_name(&spec.field, sec)
+                    .and_then(|fid| segment.agg_doc_values(fid, sec));
+                let Some(dv) = dv_opt else {
+                    if track_missing {
+                        let mut base_doc = 0_u32;
+                        while base_doc < max_doc {
+                            mask.clear_all();
+                            fill_mask(seg_idx, base_doc, &mut mask);
+                            let remaining = (max_doc - base_doc) as usize;
+                            if remaining < MICRO_BATCH_DOCS {
+                                mask.mask_tail(remaining);
+                            }
+                            if !mask.is_empty() {
+                                let (_, active) =
+                                    effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
+                                total_missing = total_missing.saturating_add(u64::from(active));
+                            }
+                            let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                                break;
+                            };
+                            base_doc = next;
+                        }
+                    }
+                    continue;
+                };
+                let seg_counts = count_segment_numeric_single_valued(
+                    seg_idx,
+                    segment.as_ref(),
+                    &dv,
+                    sec,
+                    unify_f64,
+                    track_missing,
+                    tracker,
+                    fill_mask,
+                    matches.and_then(|m| m.segment(seg_idx)),
+                )?;
+                total_missing = total_missing.saturating_add(seg_counts.missing);
+                for (raw, c) in seg_counts.entries {
+                    let k = raw_key_to_bucket_key(raw, seg_counts.kind, unify_f64);
+                    *counts.entry(k).or_insert(0) += c;
+                }
+                if counts.len() > reserved_keys {
+                    let delta = (counts.len() - reserved_keys) as u64;
+                    tracker.reserve(delta.saturating_mul(key_entry_bytes))?;
+                    reserved_keys = counts.len();
+                }
+            }
+        }
+        if total_missing > 0 {
+            *counts.entry(AnyBucketKey::Missing).or_insert(0) += total_missing;
+            if counts.len() > reserved_keys {
+                let delta = (counts.len() - reserved_keys) as u64;
+                tracker.reserve(delta.saturating_mul(key_entry_bytes))?;
+                reserved_keys = counts.len();
+            }
+        }
+    } else {
+        let mut mask = SelectionMask::new_empty();
+        let mut dedup = DocBucketDedup::default();
+
+        for (seg_idx, segment) in segments.iter().enumerate() {
+            let max_doc = segment.effective_live_docs(sec).max_doc();
+            if max_doc == 0 {
+                continue;
+            }
+            let dv_opt = segment
+                .field_id_by_name(&spec.field, sec)
+                .and_then(|fid| segment.agg_doc_values(fid, sec));
+            let Some(dv) = dv_opt else {
+                if track_missing {
+                    let mut base_doc = 0_u32;
+                    while base_doc < max_doc {
+                        mask.clear_all();
+                        fill_mask(seg_idx, base_doc, &mut mask);
+                        let remaining = (max_doc - base_doc) as usize;
+                        if remaining < MICRO_BATCH_DOCS {
+                            mask.mask_tail(remaining);
+                        }
+                        if !mask.is_empty() {
+                            let (eff_mask, active) =
+                                effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
+                            if active > 0 {
+                                *counts.entry(AnyBucketKey::Missing).or_insert(0) +=
+                                    u64::from(active);
+                                if collect_docs {
+                                    let seg_lists = doc_lists
+                                        .entry(AnyBucketKey::Missing)
+                                        .or_insert_with(|| vec![Vec::new(); segments.len()]);
+                                    for (w_idx, &w_bits) in eff_mask.iter().enumerate() {
+                                        let mut w = w_bits;
+                                        let base = base_doc + ((w_idx as u32) << 6);
+                                        while w != 0 {
+                                            let bit = w.trailing_zeros();
+                                            seg_lists[seg_idx].push(base + bit);
+                                            w &= w - 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                            break;
+                        };
+                        base_doc = next;
+                    }
+                }
+                continue;
             };
-            base_doc = next;
+
+            dedup.start_segment(segment.as_ref(), &spec.field, sec);
+            let mut base_doc = 0_u32;
+            while base_doc < max_doc {
+                mask.clear_all();
+                fill_mask(seg_idx, base_doc, &mut mask);
+                let remaining = (max_doc - base_doc) as usize;
+                if remaining < MICRO_BATCH_DOCS {
+                    mask.mask_tail(remaining);
+                }
+                if !mask.is_empty() {
+                    let (eff_mask, active) =
+                        effective_mask_1024(segment.as_ref(), sec, base_doc, &mask);
+                    if active > 0 {
+                        let mut present_mask = [0_u64; MICRO_BATCH_WORDS];
+                        match dv.column_kind() {
+                            ColumnKind::NumericI64 | ColumnKind::DateMillis => {
+                                let is_date = dv.column_kind() == ColumnKind::DateMillis;
+                                dv.for_each_batch_1024_i64(base_doc, &eff_mask, |doc_id, vals| {
+                                    if track_missing {
+                                        let rel = (doc_id - base_doc) as usize;
+                                        present_mask[rel >> 6] |= 1_u64 << (rel & 63);
+                                    }
+                                    for &v in vals {
+                                        if !dedup.first_time(doc_id, v) {
+                                            continue;
+                                        }
+                                        let nk = if unify_f64 {
+                                            NumericBucketKey::from_f64(v as f64)
+                                        } else if is_date {
+                                            NumericBucketKey::DateMillis(v)
+                                        } else {
+                                            NumericBucketKey::I64(v)
+                                        };
+                                        let k = AnyBucketKey::Numeric(nk);
+                                        *counts.entry(k.clone()).or_insert(0) += 1;
+                                        if collect_docs {
+                                            doc_lists.entry(k).or_insert_with(|| {
+                                                vec![Vec::new(); segments.len()]
+                                            })[seg_idx]
+                                                .push(doc_id);
+                                        }
+                                    }
+                                })?;
+                            }
+                            ColumnKind::NumericU64 => {
+                                dv.for_each_batch_1024_u64(base_doc, &eff_mask, |doc_id, vals| {
+                                    if track_missing {
+                                        let rel = (doc_id - base_doc) as usize;
+                                        present_mask[rel >> 6] |= 1_u64 << (rel & 63);
+                                    }
+                                    for &v in vals {
+                                        if !dedup.first_time(doc_id, v as i64) {
+                                            continue;
+                                        }
+                                        let k = AnyBucketKey::Numeric(if unify_f64 {
+                                            NumericBucketKey::from_f64(v as f64)
+                                        } else {
+                                            NumericBucketKey::U64(v)
+                                        });
+                                        *counts.entry(k.clone()).or_insert(0) += 1;
+                                        if collect_docs {
+                                            doc_lists.entry(k).or_insert_with(|| {
+                                                vec![Vec::new(); segments.len()]
+                                            })[seg_idx]
+                                                .push(doc_id);
+                                        }
+                                    }
+                                })?;
+                            }
+                            ColumnKind::NumericF64 => {
+                                dv.for_each_batch_1024_f64(base_doc, &eff_mask, |doc_id, vals| {
+                                    if track_missing {
+                                        let rel = (doc_id - base_doc) as usize;
+                                        present_mask[rel >> 6] |= 1_u64 << (rel & 63);
+                                    }
+                                    for &v in vals {
+                                        if !dedup.first_time(doc_id, v.to_bits() as i64) {
+                                            continue;
+                                        }
+                                        let k =
+                                            AnyBucketKey::Numeric(NumericBucketKey::from_f64(v));
+                                        *counts.entry(k.clone()).or_insert(0) += 1;
+                                        if collect_docs {
+                                            doc_lists.entry(k).or_insert_with(|| {
+                                                vec![Vec::new(); segments.len()]
+                                            })[seg_idx]
+                                                .push(doc_id);
+                                        }
+                                    }
+                                })?;
+                            }
+                            ColumnKind::Boolean => {
+                                dv.for_each_batch_1024_bool(
+                                    base_doc,
+                                    &eff_mask,
+                                    |doc_id, vals| {
+                                        if track_missing {
+                                            let rel = (doc_id - base_doc) as usize;
+                                            present_mask[rel >> 6] |= 1_u64 << (rel & 63);
+                                        }
+                                        for &v in vals {
+                                            if !dedup.first_time(doc_id, i64::from(v)) {
+                                                continue;
+                                            }
+                                            let k =
+                                                AnyBucketKey::Numeric(NumericBucketKey::Bool(v));
+                                            *counts.entry(k.clone()).or_insert(0) += 1;
+                                            if collect_docs {
+                                                doc_lists.entry(k).or_insert_with(|| {
+                                                    vec![Vec::new(); segments.len()]
+                                                })[seg_idx]
+                                                    .push(doc_id);
+                                            }
+                                        }
+                                    },
+                                )?;
+                            }
+                            ColumnKind::SortedKeyword => {}
+                        }
+
+                        if track_missing {
+                            let m = count_missing_docs(&eff_mask, &present_mask);
+                            if m > 0 {
+                                *counts.entry(AnyBucketKey::Missing).or_insert(0) += m;
+                                if collect_docs {
+                                    let seg_lists = doc_lists
+                                        .entry(AnyBucketKey::Missing)
+                                        .or_insert_with(|| vec![Vec::new(); segments.len()]);
+                                    for (w_idx, (&e, &p)) in
+                                        eff_mask.iter().zip(present_mask.iter()).enumerate()
+                                    {
+                                        let mut w = e & !p;
+                                        let base = base_doc + ((w_idx as u32) << 6);
+                                        while w != 0 {
+                                            let bit = w.trailing_zeros();
+                                            seg_lists[seg_idx].push(base + bit);
+                                            w &= w - 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if counts.len() > reserved_keys {
+                            let delta = (counts.len() - reserved_keys) as u64;
+                            tracker.reserve(delta.saturating_mul(key_entry_bytes))?;
+                            reserved_keys = counts.len();
+                        }
+                    }
+                }
+                let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                    break;
+                };
+                base_doc = next;
+            }
         }
     }
 
+    // With `min_doc_count: 0` every value of the field is a term, matched or not.
+    finalize_numeric_terms(
+        spec,
+        sub_aggs,
+        col_kind,
+        unify_f64,
+        date_format.as_deref(),
+        segments,
+        sec,
+        ctx,
+        tracker,
+        min_doc_count,
+        filters,
+        counts,
+        doc_lists,
+        reserved_keys,
+        key_entry_bytes,
+    )
+}
+
+/// Prepared state for fusing a single-valued `i64`/`DateMillis` `terms` aggregation into a shared
+/// sibling pass over `segments`.
+pub(crate) struct FusedI64TermsPlan<'a> {
+    pub(crate) name: String,
+    pub(crate) spec: &'a TermsAggSpec,
+    pub(crate) col_kind: ColumnKind,
+    pub(crate) date_format: Option<String>,
+    pub(crate) filters: CompiledFilterPair,
+    pub(crate) min_doc_count: u64,
+    pub(crate) value_type: Option<&'a str>,
+    pub(crate) track_missing: bool,
+}
+
+impl<'a> FusedI64TermsPlan<'a> {
+    pub(crate) fn try_new(
+        name: &str,
+        spec: &'a TermsAggSpec,
+        value_type: Option<&'a str>,
+        sub_aggs: &AggTree,
+        segments: &[Arc<dyn SegmentReader>],
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<Self>> {
+        if spec.script.is_some()
+            || !sub_aggs.is_empty()
+            || spec.field.is_empty()
+            || spec.field == "_index"
+        {
+            return Ok(None);
+        }
+        let mut col_kind: Option<ColumnKind> = None;
+        for segment in segments {
+            let Some(dv) = segment
+                .field_id_by_name(&spec.field, sec)
+                .and_then(|fid| segment.agg_doc_values(fid, sec))
+            else {
+                continue;
+            };
+            if dv.is_multi_valued() {
+                return Ok(None);
+            }
+            let kind = dv.column_kind();
+            match kind {
+                ColumnKind::NumericI64 | ColumnKind::DateMillis => {
+                    col_kind.get_or_insert(kind);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(col_kind) = col_kind else {
+            return Ok(None);
+        };
+        crate::term_filters::reject_pattern_on_non_string(
+            name,
+            &spec.field,
+            spec.include.as_ref(),
+            spec.exclude.as_ref(),
+            segments,
+            sec,
+        )?;
+        crate::range_values::reject_range_field(segments, &spec.field, sec, "terms")?;
+        let allow_zero = sec.can_use_min_doc_count_zero();
+        let min_doc_count = effective_final_min_doc_count(spec, allow_zero);
+        let date_format = (col_kind == ColumnKind::DateMillis)
+            .then(|| {
+                segments.iter().find_map(|s| {
+                    let fid = s.field_id_by_name(&spec.field, sec)?;
+                    s.date_format(fid, sec)
+                })
+            })
+            .flatten();
+        let filters = if col_kind == ColumnKind::DateMillis
+            && (matches!(spec.include, Some(TermsFilter::Values(_)))
+                || matches!(spec.exclude, Some(TermsFilter::Values(_))))
+        {
+            CompiledFilterPair::from_options(
+                crate::term_filters::dates_to_millis(spec.include.as_ref(), date_format.as_deref())
+                    .as_ref(),
+                crate::term_filters::dates_to_millis(spec.exclude.as_ref(), date_format.as_deref())
+                    .as_ref(),
+            )?
+        } else {
+            CompiledFilterPair::compile(spec)?
+        };
+        Ok(Some(Self {
+            name: name.to_owned(),
+            spec,
+            col_kind,
+            date_format,
+            filters,
+            min_doc_count,
+            value_type,
+            track_missing: spec.missing.is_some(),
+        }))
+    }
+
+    pub(crate) fn finalize(
+        &self,
+        entries: Vec<(u64, u64)>,
+        total_missing: u64,
+        segments: &[Arc<dyn SegmentReader>],
+        sec: &SecurityContext,
+        ctx: AggContext<'_>,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<TermsResult> {
+        let mut counts: HashMap<AnyBucketKey, u64> = HashMap::new();
+        for (raw, c) in entries {
+            let k = raw_key_to_bucket_key(raw, self.col_kind, false);
+            *counts.entry(k).or_insert(0) += c;
+        }
+        if total_missing > 0 {
+            *counts.entry(AnyBucketKey::Missing).or_insert(0) += total_missing;
+        }
+        let key_entry_bytes = (core::mem::size_of::<AnyBucketKey>() + 16) as u64;
+        let reserved_keys = counts.len();
+        tracker.reserve((reserved_keys as u64).saturating_mul(key_entry_bytes))?;
+        let empty_sub = AggTree::default();
+        let mut result = finalize_numeric_terms(
+            self.spec,
+            &empty_sub,
+            self.col_kind,
+            false,
+            self.date_format.as_deref(),
+            segments,
+            sec,
+            ctx,
+            tracker,
+            self.min_doc_count,
+            &self.filters,
+            counts,
+            HashMap::new(),
+            reserved_keys,
+            key_entry_bytes,
+        )?;
+        crate::term_filters::apply_value_type(&mut result, self.value_type);
+        Ok(result)
+    }
+}
+
+/// Per-worker accumulator used by [`FusedI64TermsPlan`].
+pub(crate) struct FusedI64TermsAcc {
+    table: DirectNumericCounts,
+    pub(crate) missing: u64,
+}
+
+impl FusedI64TermsAcc {
+    pub(crate) fn new() -> Self {
+        Self {
+            table: DirectNumericCounts::new(),
+            missing: 0,
+        }
+    }
+
+    pub(crate) fn try_segment_all(
+        &mut self,
+        dv: &ScopedDocValues<'_>,
+        max_doc: u32,
+        track_missing: bool,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<bool> {
+        let mut pending_err: Option<QuorixError> = None;
+        let Some(present) = dv.accumulate_segment_terms_i64(|v, count| {
+            if pending_err.is_none()
+                && let Err(err) = self.table.add(v as u64, count, tracker)
+            {
+                pending_err = Some(err);
+            }
+        })?
+        else {
+            return Ok(false);
+        };
+        if let Some(err) = pending_err {
+            return Err(err);
+        }
+        if track_missing {
+            self.missing = self
+                .missing
+                .saturating_add(u64::from(max_doc).saturating_sub(present));
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn try_block_all(
+        &mut self,
+        dv: &ScopedDocValues<'_>,
+        block_idx: usize,
+        block_valid: u32,
+        track_missing: bool,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<bool> {
+        let mut pending_err: Option<QuorixError> = None;
+        let Some(present) = dv.accumulate_block_terms_i64(block_idx, |v, count| {
+            if pending_err.is_none()
+                && let Err(err) = self.table.add(v as u64, count, tracker)
+            {
+                pending_err = Some(err);
+            }
+        })?
+        else {
+            return Ok(false);
+        };
+        if let Some(err) = pending_err {
+            return Err(err);
+        }
+        if track_missing {
+            self.missing = self
+                .missing
+                .saturating_add(u64::from(block_valid).saturating_sub(present));
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_window(
+        &mut self,
+        dv: &ScopedDocValues<'_>,
+        base_doc: u32,
+        eff_mask: &[u64; MICRO_BATCH_WORDS],
+        active: u32,
+        track_missing: bool,
+        presence: &mut [u64; MICRO_BATCH_WORDS],
+        vals: &mut [i64; MICRO_BATCH_DOCS],
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<()> {
+        let mut pending_err: Option<QuorixError> = None;
+        if let Some(present) =
+            dv.accumulate_terms_batch_1024_i64(base_doc, eff_mask, |v, count| {
+                if pending_err.is_none()
+                    && let Err(err) = self.table.add(v as u64, count, tracker)
+                {
+                    pending_err = Some(err);
+                }
+            })?
+        {
+            if let Some(err) = pending_err {
+                return Err(err);
+            }
+            if track_missing {
+                self.missing = self
+                    .missing
+                    .saturating_add(u64::from(active.saturating_sub(present)));
+            }
+        } else {
+            let present = dv.extract_batch_1024_i64(base_doc, eff_mask, presence, vals)?;
+            if track_missing {
+                self.missing = self
+                    .missing
+                    .saturating_add(u64::from(active.saturating_sub(present)));
+            }
+            if present > 0 {
+                accumulate_batch_i64(&mut self.table, presence, vals, false, tracker)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> (Vec<(u64, u64)>, u64) {
+        (self.table.finish(), self.missing)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_numeric_terms(
+    spec: &TermsAggSpec,
+    sub_aggs: &AggTree,
+    col_kind: ColumnKind,
+    unify_f64: bool,
+    date_format: Option<&str>,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    tracker: &mut AggMemoryTracker<'_>,
+    min_doc_count: u64,
+    filters: &CompiledFilterPair,
+    mut counts: HashMap<AnyBucketKey, u64>,
+    mut doc_lists: HashMap<AnyBucketKey, Vec<Vec<u32>>>,
+    mut reserved_keys: usize,
+    key_entry_bytes: u64,
+) -> QuorixResult<TermsResult> {
+    let collect_docs = !sub_aggs.is_empty();
     // With `min_doc_count: 0` every value of the field is a term, matched or not.
     if min_doc_count == 0 {
         for segment in segments {
@@ -2295,7 +3338,7 @@ fn execute_numeric_terms(
         let (bucket_key, key_as_string, filter_str) = match &k {
             AnyBucketKey::Numeric(nk) => (
                 nk.to_bucket_key(),
-                nk.key_as_string(date_format.as_deref()),
+                nk.key_as_string(date_format),
                 nk.filter_string(),
             ),
             AnyBucketKey::Missing => {

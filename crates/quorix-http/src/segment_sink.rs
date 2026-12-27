@@ -19,15 +19,16 @@ use quorix_common::{
     SegmentUlid,
 };
 use quorix_index::bkd::{
-    BkdKeyKind, BkdNdFieldBuilder, BkdNdKeyKind, BkdSectionWriter, encode_geo_point,
+    BkdFieldBuilder, BkdKeyKind, BkdNdFieldBuilder, BkdNdKeyKind, BkdSectionWriter,
+    encode_geo_point,
 };
 use quorix_index::doc_values::DocValuesSectionWriter;
 use quorix_index::dwpt::{
     DocValuesColumn, DwptBuffer, DwptFieldKind, DwptFlushSink, FieldBuffer, FlushedSegmentInfo,
-    encode_norms_section, encode_stored_fields_qstf_shared,
+    TermDecodeEvent, encode_norms_section, encode_stored_fields_qstf_shared,
 };
 use quorix_index::id_index::{IdEntry, IdPrimaryIndexWriter};
-use quorix_index::norms_positions::{IndexOptions, PositionOccurrence, PositionsSectionWriter};
+use quorix_index::norms_positions::{IndexOptions, PositionsSectionWriter};
 use quorix_index::postings::{PostingInput, PostingsSectionWriter, encode_feature_code};
 use quorix_index::qseg::{QsegReader, QsegWriteSummary, QsegWriter, SectionKind};
 use quorix_index::stored_fields::StoredDictCache;
@@ -55,6 +56,12 @@ pub trait SegmentFileStore: Send + Sync {
 
     /// Removes a segment file written by [`Self::write_segment`] that was never committed.
     fn discard_segment(&self, ulid: SegmentUlid);
+
+    /// Directory where in-progress merges may stage temporary `*.tmp` section files beside the
+    /// final segment. Returns `None` for in-memory stores.
+    fn spill_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -76,6 +83,9 @@ struct SinkRegistry {
     nested_knn_parents: BTreeMap<String, (String, String)>,
     /// Sort of the index; flushed segments are written in this order.
     index_sort: Option<Arc<quorix_index::IndexSortPlan>>,
+    /// Decides whether flushed and merged segments write `QIDIDX02` v4 with an inline doc table.
+    /// Defaults to `true` when unset (single-node behavior).
+    id_doc_table_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// [`DwptFlushSink`] producing fully searchable in-memory `.qseg` v1.2 bundles.
@@ -135,6 +145,26 @@ impl SearchSegmentSink {
             .clone()
     }
 
+    /// Installs the gate deciding whether new and merged segments write `QIDIDX02` v4.
+    pub fn set_id_doc_table_gate(&self, gate: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.registry
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .id_doc_table_gate = Some(gate);
+    }
+
+    /// Returns `true` when new and merged segments may write `QIDIDX02` v4.
+    #[must_use]
+    pub fn id_doc_table_enabled(&self) -> bool {
+        let gate = self
+            .registry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .id_doc_table_gate
+            .clone();
+        gate.is_none_or(|g| g())
+    }
+
     /// Takes the `(file_len, file_xxh3_128)` recorded when `ulid` was flushed.
     pub fn take_flushed_meta(&self, ulid: SegmentUlid) -> Option<(u64, u128)> {
         self.registry
@@ -170,6 +200,13 @@ impl SearchSegmentSink {
                 Some((*ulid, reader.doc_count(), *len))
             })
             .collect()
+    }
+
+    /// Total byte length of all flushed segments not yet taken by a refresh.
+    #[must_use]
+    pub fn unregistered_bytes(&self) -> u64 {
+        let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());
+        guard.flushed_meta.values().map(|&(len, _)| len).sum()
     }
 
     /// Whether every segment of `ulids` is flushed, unregistered and mergeable.
@@ -237,6 +274,23 @@ impl SearchSegmentSink {
             .readers
             .get(&ulid)
             .cloned()
+    }
+
+    /// Restores unregistered flush metadata (and captured heap bytes, if any) after a refresh
+    /// failed before the manifest was committed.
+    pub fn restore_flushed(
+        &self,
+        ulid: SegmentUlid,
+        meta: (u64, u128),
+        captured: Option<(Arc<[u8]>, u128)>,
+    ) {
+        let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+        if guard.readers.contains_key(&ulid) {
+            guard.flushed_meta.insert(ulid, meta);
+            if let Some(bytes) = captured {
+                guard.captured.insert(ulid, bytes);
+            }
+        }
     }
 
     /// Takes captured raw `.qseg` bytes and `file_xxh3_128` for `ulid` (if capture is enabled).
@@ -444,8 +498,6 @@ fn add_inverted_sections(
     let mut positions = PositionsSectionWriter::new();
     let mut term_dict = TermDictSectionWriter::new();
     let mut any = false;
-    let mut flat_occs: Vec<PositionOccurrence> = Vec::new();
-    let mut doc_spans: Vec<(u32, usize, usize)> = Vec::new();
     let mut inputs: Vec<PostingInput> = Vec::new();
     for field in dwpt.fields() {
         if matches!(
@@ -496,60 +548,84 @@ fn add_inverted_sections(
         if arena.term_count() == 0 {
             continue;
         }
-        let emit_positions = field.kind() == DwptFieldKind::Text && arena.position_count() > 0;
+        let emit_positions = field.kind() == DwptFieldKind::Text
+            && field.stores_positions()
+            && arena.position_count() > 0;
+        let emit_offsets = emit_positions && field.stores_offsets() && arena.has_offsets();
+        let index_options = if emit_offsets {
+            IndexOptions::Offsets
+        } else {
+            IndexOptions::Positions
+        };
         let has_freqs = field.kind() != DwptFieldKind::Text || field.text_options().freqs;
-        let mut entries: Vec<(Vec<u8>, TermMeta)> = Vec::with_capacity(arena.term_count());
+        let mut entries: Vec<(u32, TermMeta)> = Vec::with_capacity(arena.term_count());
         // Documents with a value; a field with one value per document has as many as postings.
         let mut field_docs = 0_u64;
         let mut seen = field
             .is_multi_valued()
             .then(|| quorix_common::FixedBitset::new_empty(doc_count));
         for term_id in arena.sorted_term_ids() {
-            let Some(term) = arena.term_str(term_id) else {
+            if arena.term_str(term_id).is_none() {
                 continue;
-            };
-            inputs.clear();
-            if emit_positions {
-                flat_occs.clear();
-                doc_spans.clear();
             }
-            arena.for_each_posting_with_positions_by_id(term_id, |doc_id, tf, pos_iter| {
-                inputs.push(PostingInput::new(doc_id, tf, norm_for(field, doc_id)));
-                if emit_positions {
-                    let start = flat_occs.len();
-                    for (pos, start_utf16, end_utf16) in pos_iter {
-                        flat_occs.push(PositionOccurrence {
-                            position: pos,
-                            start_utf16: Some(start_utf16),
-                            end_utf16: Some(end_utf16),
-                        });
+            let (posting_meta, pos_meta_opt) = if emit_positions {
+                let mut p_stream = postings.begin_term(has_freqs);
+                let mut pos_stream = positions.begin_term_mem(index_options).map_err(internal)?;
+                let visited = arena.decode_term_by_id(term_id, |ev| match ev {
+                    TermDecodeEvent::DocStart(doc_id) => {
+                        pos_stream.begin_doc(doc_id).map_err(internal)
                     }
-                    if flat_occs.len() > start {
-                        doc_spans.push((doc_id, start, flat_occs.len()));
+                    TermDecodeEvent::Occ(pos_delta, offset) => {
+                        let off = emit_offsets.then(|| offset.unwrap_or((0, 0)));
+                        pos_stream.push_delta(pos_delta, off).map_err(internal)
                     }
+                    TermDecodeEvent::DocEnd(doc_id, tf) => {
+                        match &mut seen {
+                            Some(seen) => seen.set(doc_id),
+                            None => field_docs += 1,
+                        }
+                        p_stream
+                            .push(doc_id, tf, norm_for(field, doc_id))
+                            .map_err(internal)
+                    }
+                })?;
+                if visited == 0 {
+                    continue;
                 }
-            });
-            if inputs.is_empty() {
-                continue;
-            }
-            match &mut seen {
-                Some(seen) => inputs.iter().for_each(|input| seen.set(input.doc_id)),
-                None => field_docs += inputs.len() as u64,
-            }
-            let posting_meta = postings.write_term(&inputs, has_freqs).map_err(internal)?;
+                let posting_meta = p_stream.finish().map_err(internal)?;
+                let pos_meta = pos_stream.finish().map_err(internal)?;
+                (
+                    posting_meta,
+                    (pos_meta.total_term_freq > 0).then_some(pos_meta),
+                )
+            } else {
+                let mut p_stream = postings.begin_term(has_freqs);
+                let mut err: Option<QuorixError> = None;
+                let visited = arena.for_each_posting_by_id(term_id, |doc_id, tf| {
+                    if err.is_some() {
+                        return;
+                    }
+                    match &mut seen {
+                        Some(seen) => seen.set(doc_id),
+                        None => field_docs += 1,
+                    }
+                    if let Err(e) = p_stream.push(doc_id, tf, norm_for(field, doc_id)) {
+                        err = Some(internal(e));
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                if visited == 0 {
+                    continue;
+                }
+                (p_stream.finish().map_err(internal)?, None)
+            };
             let mut meta = TermMeta::from(&posting_meta);
-            if emit_positions && !doc_spans.is_empty() {
-                let pos_meta = positions
-                    .write_term(
-                        IndexOptions::Offsets,
-                        doc_spans
-                            .iter()
-                            .map(|&(doc_id, s, e)| (doc_id, &flat_occs[s..e])),
-                    )
-                    .map_err(internal)?;
+            if let Some(pos_meta) = pos_meta_opt {
                 meta = meta.with_positions_meta(&pos_meta).map_err(internal)?;
             }
-            entries.push((term.as_bytes().to_vec(), meta));
+            entries.push((term_id, meta));
         }
         if entries.is_empty() {
             continue;
@@ -563,7 +639,9 @@ fn add_inverted_sections(
             .write_field(
                 field.field_id().as_u32(),
                 field_docs,
-                entries.iter().map(|(k, m)| (k.as_slice(), *m)),
+                entries
+                    .iter()
+                    .filter_map(|&(id, m)| arena.term_bytes(id).map(|b| (b, m))),
             )
             .map_err(internal)?;
         any = true;
@@ -596,11 +674,11 @@ fn uninvert_text_terms<'a>(
         if !filter.accepts(entry.doc_freq, docs_with_field) {
             continue;
         }
-        for (doc_id, _) in arena.postings_for_term(term) {
+        arena.for_each_posting_by_id(term_id, |doc_id, _| {
             if let Some(row) = rows.get_mut(doc_id as usize) {
                 row.push(term);
             }
-        }
+        });
     }
     rows
 }
@@ -688,24 +766,33 @@ fn add_doc_values_section(
                     continue;
                 }
                 if field_types.get(field.name()) == Some(&FieldType::GeoPoint) {
-                    let mut rows: Vec<Vec<u64>> = vec![Vec::new(); doc_count as usize];
-                    for (idx, doc_id) in kw.doc_ids.iter().enumerate() {
-                        if let (Some(raw), Some(slot)) =
-                            (kw.value_at(idx), rows.get_mut(*doc_id as usize))
-                            && let Some((lat, lon)) = parse_geo_point_lat_lon(raw)
-                            && let Ok(key) = encode_geo_point(lat, lon)
-                        {
-                            slot.push(u64::from_be_bytes(key));
-                        }
-                    }
                     if multi_valued {
+                        let mut rows: Vec<Vec<u64>> = vec![Vec::new(); doc_count as usize];
+                        for (idx, doc_id) in kw.doc_ids.iter().enumerate() {
+                            if let (Some(raw), Some(slot)) =
+                                (kw.value_at(idx), rows.get_mut(*doc_id as usize))
+                                && let Some((lat, lon)) = parse_geo_point_lat_lon(raw)
+                                && let Ok(key) = encode_geo_point(lat, lon)
+                            {
+                                slot.push(u64::from_be_bytes(key));
+                            }
+                        }
                         dv.add_multi_u64_column(id, &rows).map_err(internal)?;
                     } else {
-                        let single: Vec<Option<u64>> =
-                            rows.iter().map(|r| r.first().copied()).collect();
+                        let mut single: Vec<Option<u64>> = vec![None; doc_count as usize];
+                        for (idx, doc_id) in kw.doc_ids.iter().enumerate() {
+                            if let (Some(raw), Some(slot)) =
+                                (kw.value_at(idx), single.get_mut(*doc_id as usize))
+                                && slot.is_none()
+                                && let Some((lat, lon)) = parse_geo_point_lat_lon(raw)
+                                && let Ok(key) = encode_geo_point(lat, lon)
+                            {
+                                *slot = Some(u64::from_be_bytes(key));
+                            }
+                        }
                         dv.add_u64_column(id, &single).map_err(internal)?;
                     }
-                } else {
+                } else if multi_valued {
                     let mut rows: Vec<Vec<&[u8]>> = vec![Vec::new(); doc_count as usize];
                     for (idx, doc_id) in kw.doc_ids.iter().enumerate() {
                         if let (Some(value), Some(slot)) =
@@ -714,15 +801,20 @@ fn add_doc_values_section(
                             slot.push(value.as_bytes());
                         }
                     }
-                    if multi_valued {
-                        dv.add_sorted_keyword_multi_column(id, &rows)
-                            .map_err(internal)?;
-                    } else {
-                        let single: Vec<Option<&[u8]>> =
-                            rows.iter().map(|r| r.first().copied()).collect();
-                        dv.add_sorted_keyword_column(id, &single)
-                            .map_err(internal)?;
+                    dv.add_sorted_keyword_multi_column(id, &rows)
+                        .map_err(internal)?;
+                } else {
+                    let mut single: Vec<Option<&[u8]>> = vec![None; doc_count as usize];
+                    for (idx, doc_id) in kw.doc_ids.iter().enumerate() {
+                        if let (Some(value), Some(slot)) =
+                            (kw.value_at(idx), single.get_mut(*doc_id as usize))
+                            && slot.is_none()
+                        {
+                            *slot = Some(value.as_bytes());
+                        }
                     }
+                    dv.add_sorted_keyword_column(id, &single)
+                        .map_err(internal)?;
                 }
             }
         }
@@ -742,6 +834,9 @@ fn add_bkd_section(
     let mut bkd = BkdSectionWriter::new();
     let mut any = false;
     for field in dwpt.fields() {
+        if !field.is_indexed() {
+            continue;
+        }
         if let Some(points) = field.bkd_points() {
             let kind = match field.kind() {
                 DwptFieldKind::Long => BkdKeyKind::I64,
@@ -754,6 +849,57 @@ fn add_bkd_section(
                 .map_err(internal)?;
             any = true;
             continue;
+        }
+        // Build 1D numeric/date BKD trees straight from doc values when doc values are enabled
+        // so DWPT does not buffer every point twice.
+        if let Some(col) = field.doc_values() {
+            match (field.kind(), col) {
+                (DwptFieldKind::Long, DocValuesColumn::Long(nv)) if !nv.doc_ids.is_empty() => {
+                    let mut builder = BkdFieldBuilder::new(field.field_id(), BkdKeyKind::I64);
+                    for (&doc_id, &val) in nv.doc_ids.iter().zip(&nv.values) {
+                        builder.add_i64(doc_id, val).map_err(internal)?;
+                    }
+                    bkd.add_field_builder(builder).map_err(internal)?;
+                    any = true;
+                    continue;
+                }
+                (DwptFieldKind::Date, DocValuesColumn::Long(nv)) if !nv.doc_ids.is_empty() => {
+                    let mut builder =
+                        BkdFieldBuilder::new(field.field_id(), BkdKeyKind::DateMillis);
+                    for (&doc_id, &val) in nv.doc_ids.iter().zip(&nv.values) {
+                        builder.add_date_millis(doc_id, val).map_err(internal)?;
+                    }
+                    bkd.add_field_builder(builder).map_err(internal)?;
+                    any = true;
+                    continue;
+                }
+                (DwptFieldKind::UnsignedLong, DocValuesColumn::UnsignedLong(nv))
+                    if !nv.doc_ids.is_empty() =>
+                {
+                    let mut builder = BkdFieldBuilder::new(field.field_id(), BkdKeyKind::U64);
+                    for (&doc_id, &val) in nv.doc_ids.iter().zip(&nv.values) {
+                        builder.add_u64(doc_id, val).map_err(internal)?;
+                    }
+                    bkd.add_field_builder(builder).map_err(internal)?;
+                    any = true;
+                    continue;
+                }
+                (DwptFieldKind::Double, DocValuesColumn::Double(nv)) if !nv.doc_ids.is_empty() => {
+                    let mut builder = BkdFieldBuilder::new(field.field_id(), BkdKeyKind::F64);
+                    let mut count = 0usize;
+                    for (&doc_id, &val) in nv.doc_ids.iter().zip(&nv.values) {
+                        if builder.add_f64(doc_id, val).map_err(internal)? {
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        bkd.add_field_builder(builder).map_err(internal)?;
+                        any = true;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
         }
         if field.kind() == DwptFieldKind::Keyword
             && let Some(DocValuesColumn::Keyword(kw)) = field.doc_values()
@@ -1218,6 +1364,7 @@ fn build_writer_with_mapping_types(
     field_types: &BTreeMap<String, FieldType>,
     raw_field_types: &BTreeMap<String, FieldType>,
     stored_dicts: &StoredDictCache,
+    write_doc_table: bool,
 ) -> QuorixResult<BuiltSegmentWriter> {
     let mut field_infos = dwpt.build_field_infos();
     for entry in &mut field_infos.fields {
@@ -1269,7 +1416,7 @@ fn build_writer_with_mapping_types(
     for (id, entry) in dedup {
         id_writer.add(id, entry)?;
     }
-    id_writer.write_to_qseg(&mut writer)?;
+    id_writer.write_to_qseg_with_doc_table(&mut writer, write_doc_table)?;
     writer.set_field_stats(bm25_stats.clone());
     writer.set_min_max_stats(min_max_stats.clone());
     Ok(BuiltSegmentWriter {
@@ -1290,6 +1437,7 @@ fn rewrite_flushed_segment(
     knn_configs: &BTreeMap<String, (usize, String)>,
     nested_knn_parents: &BTreeMap<String, (String, String)>,
     superseded_doc_ids: &[u32],
+    write_doc_table: bool,
 ) -> QuorixResult<(QsegWriter, Option<Vec<u32>>)> {
     let (bytes, summary) = writer.into_bytes()?;
     let qseg = Arc::new(QsegReader::open_owned(bytes)?);
@@ -1306,6 +1454,10 @@ fn rewrite_flushed_segment(
         Arc::clone(&qseg),
         live,
     )?];
+    let options = quorix_index::CompactionOptions {
+        id_doc_table: write_doc_table,
+        ..quorix_index::CompactionOptions::default()
+    };
     let result = match plan {
         Some(plan) => {
             let keys = quorix_index::sort_keys_from_qseg(&qseg, plan)?;
@@ -1314,14 +1466,10 @@ fn rewrite_flushed_segment(
                 summary.segment_ulid,
                 &plan.spec,
                 &[keys],
-                &quorix_index::CompactionOptions::default(),
+                &options,
             )?
         }
-        None => quorix_index::compact_segments(
-            &inputs,
-            summary.segment_ulid,
-            &quorix_index::CompactionOptions::default(),
-        )?,
+        None => quorix_index::compact_segments(&inputs, summary.segment_ulid, &options)?,
     };
     let quorix_index::CompactionResult::Merged {
         mut writer, remap, ..
@@ -1351,7 +1499,7 @@ fn rewrite_flushed_segment(
 }
 
 impl DwptFlushSink for SearchSegmentSink {
-    fn flush_dwpt(&self, dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
+    fn flush_dwpt(&self, dwpt: &DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
         let bytes_flushed = dwpt.estimated_bytes();
         let MappingSnapshot {
             field_types,
@@ -1359,6 +1507,7 @@ impl DwptFlushSink for SearchSegmentSink {
             knn_configs,
             nested_knn_parents,
         } = self.snapshot_mapping_info();
+        let write_doc_table = self.id_doc_table_enabled();
         let BuiltSegmentWriter {
             mut writer,
             field_infos,
@@ -1366,15 +1515,16 @@ impl DwptFlushSink for SearchSegmentSink {
             min_max_stats,
             superseded_doc_ids,
         } = build_writer_with_mapping_types(
-            &dwpt,
+            dwpt,
             &field_types,
             &raw_field_types,
             &self.stored_dicts,
+            write_doc_table,
         )?;
-        add_inverted_sections(&dwpt, &mut writer)?;
-        add_doc_values_section(&dwpt, &field_types, &mut writer)?;
-        add_bkd_section(&dwpt, &field_types, &mut writer)?;
-        add_vector_section(&dwpt, &knn_configs, &nested_knn_parents, &mut writer)?;
+        add_inverted_sections(dwpt, &mut writer)?;
+        add_doc_values_section(dwpt, &field_types, &mut writer)?;
+        add_bkd_section(dwpt, &field_types, &mut writer)?;
+        add_vector_section(dwpt, &knn_configs, &nested_knn_parents, &mut writer)?;
         if let Some(root_bits) = dwpt.block_join_parent_bitset() {
             let mut bj = quorix_index::block_join::BlockJoinWriter::from_root_bitset(root_bits)
                 .map_err(internal)?;
@@ -1391,6 +1541,7 @@ impl DwptFlushSink for SearchSegmentSink {
                 &knn_configs,
                 &nested_knn_parents,
                 &superseded_doc_ids,
+                write_doc_table,
             )?,
         };
         let (file_store, capture_bytes) = {
@@ -1480,7 +1631,7 @@ mod tests {
                 .expect("index doc");
         }
         let sink = SearchSegmentSink::new();
-        let info = sink.flush_dwpt(dwpt).expect("flush dwpt");
+        let info = sink.flush_dwpt(&dwpt).expect("flush dwpt");
         assert_eq!(info.doc_count, doc_count);
     }
 
@@ -1501,7 +1652,7 @@ mod tests {
             dwpt.index_document(&doc, SeqNo::new(u64::from(i)).expect("seq"), 1)
                 .expect("index doc");
         }
-        sink.flush_dwpt(dwpt).expect("flush dwpt").segment_ulid
+        sink.flush_dwpt(&dwpt).expect("flush dwpt").segment_ulid
     }
 
     #[test]
@@ -1586,7 +1737,7 @@ mod tests {
             dwpt.index_document(&doc, SeqNo::new(seq).expect("seq"), 1)
                 .expect("index doc");
         }
-        let info = sink.flush_dwpt(dwpt).expect("flush dwpt");
+        let info = sink.flush_dwpt(&dwpt).expect("flush dwpt");
         assert_eq!(
             info.doc_count, 2,
             "superseded intra-segment doc must be dropped"

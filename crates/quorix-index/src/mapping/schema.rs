@@ -1493,9 +1493,68 @@ struct RenderedIndexEntry<'a> {
     mappings: RenderedMappingBody<'a>,
 }
 
+/// Maximum JSON container nesting depth accepted by mapping parsers before `serde_json` runs.
+/// Individual mapping object depth is still enforced by `index.mapping.depth.limit` (default 20).
+pub const MAX_MAPPING_JSON_DEPTH: usize = 1_000;
+
+/// Deserializes mapping JSON after [`check_json_depth`] has verified it stays within the outer
+/// limit, allowing deep `index.mapping.depth.limit` configurations beyond `serde_json`'s default
+/// 128-level recursion cap.
+pub fn deserialize_mapping_json<T: serde::de::DeserializeOwned>(
+    json: &[u8],
+) -> Result<T, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_slice(json);
+    de.disable_recursion_limit();
+    let value = T::deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
+}
+
+/// Rejects JSON payloads nested deeper than `max_depth` without recursing.
+pub fn check_json_depth(
+    index_name: Option<&str>,
+    json: &[u8],
+    max_depth: usize,
+) -> QuorixResult<()> {
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in json {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(QuorixError::MapperParsing {
+                        reason: format!("JSON nesting depth exceeded maximum ({max_depth})"),
+                        index: index_name.map(str::to_owned),
+                        caused_by: None,
+                    });
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Returns `true` when the raw create-index JSON enables `index.knn`.
 fn settings_knn_enabled(json: &[u8]) -> bool {
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(json) else {
+    if check_json_depth(None, json, MAX_MAPPING_JSON_DEPTH).is_err() {
+        return false;
+    }
+    let Ok(root) = deserialize_mapping_json::<serde_json::Value>(json) else {
         return false;
     };
     let Some(settings) = root.get("settings").and_then(serde_json::Value::as_object) else {
@@ -1529,7 +1588,9 @@ fn classify_mapping_parse_error(
     if let Some(unknown) = unknown_parameter_error(index_name, json, err) {
         return unknown;
     }
-    if let Ok(root) = serde_json::from_slice::<serde_json::Value>(json) {
+    if check_json_depth(None, json, MAX_MAPPING_JSON_DEPTH).is_ok()
+        && let Ok(root) = deserialize_mapping_json::<serde_json::Value>(json)
+    {
         let mappings = if is_update {
             Some(&root)
         } else {
@@ -1626,7 +1687,8 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
     if json.iter().all(u8::is_ascii_whitespace) {
         return Err(mapper_err(index_name, "mapping body must not be empty"));
     }
-    let raw: RawMappingBody = serde_json::from_slice(json)
+    check_json_depth(Some(index_name), json, MAX_MAPPING_JSON_DEPTH)?;
+    let raw: RawMappingBody = deserialize_mapping_json(json)
         .map_err(|err| classify_mapping_parse_error(index_name, json, &err, false))?;
 
     let mut mapping = IndexMapping::new();
@@ -1748,8 +1810,9 @@ fn parse_create_index_mapping_mode(
     if json.iter().all(u8::is_ascii_whitespace) {
         return Ok(IndexMapping::default());
     }
+    check_json_depth(Some(index_name), json, MAX_MAPPING_JSON_DEPTH)?;
     let index_knn = settings_knn_enabled(json);
-    let raw: RawCreateIndexBody = serde_json::from_slice(json)
+    let raw: RawCreateIndexBody = deserialize_mapping_json(json)
         .map_err(|err| classify_mapping_parse_error(index_name, json, &err, false))?;
     let _ = (&raw.settings, &raw.aliases);
 
@@ -1855,7 +1918,8 @@ pub fn parse_put_mapping_delta_with_knn(
             caused_by: None,
         });
     }
-    if let Ok(serde_json::Value::Object(root)) = serde_json::from_slice::<serde_json::Value>(json)
+    check_json_depth(Some(index_name), json, MAX_MAPPING_JSON_DEPTH)?;
+    if let Ok(serde_json::Value::Object(root)) = deserialize_mapping_json::<serde_json::Value>(json)
         && root.len() == 1
         && root.contains_key("_doc")
     {
@@ -1863,7 +1927,7 @@ pub fn parse_put_mapping_delta_with_knn(
             reason: "Types cannot be provided in put mapping requests".to_owned(),
         });
     }
-    let raw: RawMappingBody = serde_json::from_slice(json)
+    let raw: RawMappingBody = deserialize_mapping_json(json)
         .map_err(|err| classify_mapping_parse_error(index_name, json, &err, true))?;
 
     if let Some(source) = raw.source.as_ref() {
@@ -3737,7 +3801,10 @@ fn find_semantic_missing_model(json: &[u8]) -> Option<String> {
         }
         None
     }
-    let root: serde_json::Value = serde_json::from_slice(json).ok()?;
+    if check_json_depth(None, json, MAX_MAPPING_JSON_DEPTH).is_err() {
+        return None;
+    }
+    let root: serde_json::Value = deserialize_mapping_json(json).ok()?;
     walk(&root, "")
 }
 
@@ -3774,9 +3841,12 @@ fn unknown_parameter_error(
         }
         None
     }
+    if check_json_depth(None, json, MAX_MAPPING_JSON_DEPTH).is_err() {
+        return None;
+    }
     let text = err.to_string();
     let key = text.strip_prefix("unknown field `")?.split('`').next()?;
-    let root: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let root: serde_json::Value = deserialize_mapping_json(json).ok()?;
     if let Some(value) = root.get("mappings").and_then(|mappings| mappings.get(key)) {
         let shown = match value {
             serde_json::Value::String(text) => text.clone(),
@@ -5695,6 +5765,43 @@ fn mapper_err(index_name: &str, reason: impl Into<String>) -> QuorixError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_deeply_nested_mapping_json() {
+        let stack_test = std::thread::Builder::new()
+            .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
+            .spawn(|| {
+                let depth = MAX_MAPPING_JSON_DEPTH + 10;
+                let deep = format!(
+                    r#"{{"mappings":{}{}{}}}"#,
+                    r#"{"properties":{"a":"#.repeat(depth),
+                    r#"{"type":"text"}"#,
+                    "}}".repeat(depth)
+                );
+                let err = parse_create_index_mapping("idx", deep.as_bytes()).unwrap_err();
+                assert_eq!(err.status_code(), 400);
+                let err_update = parse_mapping_body("idx", deep.as_bytes()).unwrap_err();
+                assert_eq!(err_update.status_code(), 400);
+                let err_delta = parse_put_mapping_delta(
+                    "idx",
+                    IndexUuid::from_bytes([1; 16]),
+                    &IndexMapping::new(),
+                    deep.as_bytes(),
+                )
+                .unwrap_err();
+                assert_eq!(err_delta.status_code(), 400);
+
+                let ok_300 = format!(
+                    r#"{{"mappings":{}{}{},"settings":{{"index.mapping.depth.limit":1000}}}}"#,
+                    r#"{"properties":{"a":"#.repeat(300),
+                    r#"{"type":"text"}"#,
+                    "}}".repeat(300)
+                );
+                assert!(parse_create_index_mapping("idx", ok_300.as_bytes()).is_ok());
+            })
+            .expect("spawn");
+        stack_test.join().expect("thread must not overflow");
+    }
 
     #[test]
     fn an_unknown_mapping_parameter_is_named_by_its_field_and_type() {

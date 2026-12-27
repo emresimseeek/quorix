@@ -27,10 +27,6 @@ mod tests {
     #[test]
     fn batches_of_two_over_five_shards() {
         assert_eq!(phases(5, 2), 4);
-    }
-
-    #[test]
-    fn default_batch_is_a_single_reduce() {
         assert_eq!(phases(5, 512), 1);
     }
 }

@@ -556,23 +556,61 @@ fn regexp_lucene_syntax_intervals_intersection_complement() {
 
 #[test]
 fn regexp_pathological_pattern_fails_with_too_complex() {
-    let q = parse_query_dsl(
-        r#"{ "regexp": { "code": { "value": ".*a.{20}", "max_determinized_states": 10000 } } }"#,
-    )
-    .unwrap();
-    let sec = SecurityContext::unrestricted();
-    let analyzers = AnalyzerRegistry::with_builtins();
+    let handle = std::thread::Builder::new()
+        .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
+        .spawn(|| {
+            let q = parse_query_dsl(
+                r#"{ "regexp": { "code": { "value": ".*a.{20}", "max_determinized_states": 10000 } } }"#,
+            )
+            .unwrap();
+            let sec = SecurityContext::unrestricted();
+            let analyzers = AnalyzerRegistry::with_builtins();
 
-    // Even on an empty shard, pathological regex must fail immediately with 400 too_complex_to_determinize_exception.
-    let err =
-        execute_query_on_shard(&q, &[], &sec, &analyzers, QueryExecOptions::default()).unwrap_err();
+            // Even on an empty shard, pathological regex must fail immediately with 400 too_complex_to_determinize_exception.
+            let err =
+                execute_query_on_shard(&q, &[], &sec, &analyzers, QueryExecOptions::default())
+                    .unwrap_err();
 
-    assert!(matches!(err, QuorixError::TooComplexToDeterminize { .. }));
-    assert_eq!(err.status_code(), 400);
-    assert_eq!(
-        err.to_envelope().error.error_type,
-        "too_complex_to_determinize_exception"
-    );
+            assert!(matches!(err, QuorixError::TooComplexToDeterminize { .. }));
+            assert_eq!(err.status_code(), 400);
+            assert_eq!(
+                err.to_envelope().error.error_type,
+                "too_complex_to_determinize_exception"
+            );
+
+            // Nested repeat counts must fail immediately even when the request asks for a huge state limit.
+            let nested_repeat = parse_query_dsl(
+                r#"{ "regexp": { "code": { "value": "((a{1,900}){1,900}){1,900}b", "max_determinized_states": 100000000 } } }"#,
+            )
+            .unwrap();
+            let err = execute_query_on_shard(
+                &nested_repeat,
+                &[],
+                &sec,
+                &analyzers,
+                QueryExecOptions::default(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, QuorixError::TooComplexToDeterminize { .. }));
+            assert_eq!(err.status_code(), 400);
+
+            // Deeply nested groups must fail cleanly while iterative complements and 1k/2k repeats succeed.
+            let groups = format!("{}a{}", "(".repeat(5_000), ")".repeat(5_000));
+            let err =
+                quorix_query::compile_regexp(&groups, RegexpFlags::ALL, false, 10_000).unwrap_err();
+            assert!(matches!(err, QuorixError::TooComplexToDeterminize { .. }));
+
+            let comps = format!("{}a", "~".repeat(200));
+            assert!(quorix_query::compile_regexp(&comps, RegexpFlags::ALL, false, 10_000).is_ok());
+            assert!(
+                quorix_query::compile_regexp("a{1,1000}b", RegexpFlags::ALL, false, 10_000).is_ok()
+            );
+            assert!(
+                quorix_query::compile_regexp("a{1,2000}b", RegexpFlags::ALL, false, 10_000).is_ok()
+            );
+        })
+        .expect("spawn");
+    handle.join().expect("thread must not overflow");
 }
 
 #[test]

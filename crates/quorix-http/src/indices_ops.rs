@@ -13,7 +13,7 @@ use quorix_common::{
     ClusterStateDelta, FieldMapping, FieldType, IndexMetadata, IndexSettings, IndexSettingsUpdate,
     QuorixError, QuorixResult, SecurityContext, SegmentUlid, ShardKey, wildcard_match,
 };
-use quorix_index::{SegmentReader, render_mapping_json_with_analyzers};
+use quorix_index::{QsegSegmentReader, SegmentReader, render_mapping_json_with_analyzers};
 use quorix_query::{Query, parse_query_dsl};
 use quorix_search::ScoreExplanation;
 
@@ -1029,6 +1029,21 @@ impl SingleNodeEngine {
         let sec = SecurityContext::unrestricted();
         let mut all_docs: Vec<CopiedDoc> = Vec::new();
         for src_shard in src_units {
+            // Hold `refresh_lock` and refresh first so no concurrent `cut()` holds documents
+            // outside `segments`, `unregistered_segments`, DWPT buffers, and `pending`.
+            let refresh_guard = src_shard.lock_refresh();
+            let is_open = {
+                let state = Self::lock(&src_shard);
+                check_not_closed(&state.metadata).is_ok()
+            };
+            if is_open {
+                Self::run_refresh_with_guard(
+                    &src_shard,
+                    &refresh_guard,
+                    self.persistence.as_deref(),
+                    false,
+                )?;
+            }
             let mut state = Self::lock(&src_shard);
             let mut collected: BTreeMap<String, (Vec<u8>, Option<String>)> = BTreeMap::new();
             for seg in &state.segments {
@@ -1053,14 +1068,66 @@ impl SingleNodeEngine {
                     }
                 }
             }
-            // Overlay pending (unrefreshed) live docs and remove tombstoned docs per unit so
-            // the same `_id` under two routings in different units is preserved.
+            // Overlay auto-flushed segments that no refresh has registered yet, respecting live
+            // version map entries so deleted or superseded documents are not resurrected.
             let vmap = src_shard.pool.live_version_map();
-            for (id, pending) in &state.pending {
-                if let Some(entry) = vmap.get(id)
-                    && entry.deleted
+            for (ulid, _, _) in state.sink.unregistered_segments() {
+                let Some(flushed) = state.sink.reader(ulid) else {
+                    continue;
+                };
+                let reader = QsegSegmentReader::from_qseg(flushed, None, None)?;
+                let id_idx = reader.id_primary_index(&sec);
+                let mut pairs = Vec::new();
+                for item in id_idx.iter() {
+                    let Ok((id, entry)) = item else {
+                        continue;
+                    };
+                    if let Some(live) = vmap.get(id) {
+                        if live.deleted {
+                            collected.remove(id);
+                            continue;
+                        }
+                        if live.segment_ulid != Some(ulid) {
+                            continue;
+                        }
+                    }
+                    pairs.push((id.to_owned(), entry.doc_id));
+                }
+                if pairs.is_empty() {
+                    continue;
+                }
+                let doc_ids: Vec<u32> = pairs.iter().map(|(_, d)| *d).collect();
+                let sources = futures_lite_block_on_stored_sources(&reader, &doc_ids, &sec)?;
+                for ((id, doc), src_opt) in pairs.into_iter().zip(sources) {
+                    if let Some(bytes) = src_opt {
+                        let routing = crate::join_field::routing_of(&reader, doc, &sec);
+                        collected.insert(id, (bytes.to_vec(), routing));
+                    }
+                }
+            }
+            // Bulk writes keep unrefreshed sources solely in DWPT buffers until flushed.
+            src_shard.pool.collect_unflushed_sources(|id, seq_no, src| {
+                if let Some(entry) = vmap.get(&id)
+                    && !entry.deleted
+                    && entry.segment_ulid.is_none()
+                    && entry.seq_no.as_i64() == seq_no
                 {
-                    collected.remove(id);
+                    collected.insert(id, (src, None));
+                }
+            });
+            // Overlay pending (unrefreshed) live docs (keeping any explicit routing) and remove
+            // tombstoned docs per unit so the same `_id` under two routings in different units is
+            // preserved.
+            for (id, pending) in &state.pending {
+                if let Some(entry) = vmap.get(id) {
+                    if entry.deleted {
+                        collected.remove(id);
+                    } else if entry.seq_no.as_i64() == pending.seq_no {
+                        collected.insert(
+                            id.clone(),
+                            (pending.source.to_vec(), pending.routing.clone()),
+                        );
+                    }
                 } else {
                     collected.insert(
                         id.clone(),
@@ -1106,10 +1173,12 @@ impl SingleNodeEngine {
         for unit in 0..unit_count {
             let src_shard = self.shard_unit(source, unit)?;
             {
+                let refresh_guard = src_shard.lock_refresh();
                 let mut state = Self::lock(&src_shard);
                 state.commit_pending = true;
                 Self::refresh_locked_with(
                     &src_shard,
+                    &refresh_guard,
                     &mut state,
                     self.persistence.as_deref(),
                     true,
@@ -1967,8 +2036,17 @@ impl SingleNodeEngine {
                     .shard(idx)
                     .ok()
                     .map(|shard| Arc::clone(&Self::lock(&shard).metadata));
+                let registry = self.analyzers_for_index(idx);
                 if let Some(meta) = meta.as_deref()
                     && let Err(err) = crate::validate_query::check_against_mapping(meta, &query)
+                {
+                    return Some(crate::validate_query::exception_text(&err));
+                }
+                if let Err(err) = quorix_search::rewrite_neural_sparse_queries_with_analyzers(
+                    &query,
+                    Some(&registry),
+                    None,
+                ) && !matches!(err, QuorixError::IllegalArgument { ref reason } if reason.contains("cannot be called"))
                 {
                     return Some(crate::validate_query::exception_text(&err));
                 }
@@ -2039,6 +2117,14 @@ impl SingleNodeEngine {
                                     &meta.mapping,
                                 )
                                 .unwrap_or(unit_query);
+                                let unit_query =
+                                    quorix_search::rewrite_neural_sparse_queries_with_analyzers(
+                                        &unit_query,
+                                        Some(&registry),
+                                        None,
+                                    )
+                                    .map(|(q, _)| q)
+                                    .unwrap_or(unit_query);
                                 quorix_search::lucene::query_text(
                                     &unit_query,
                                     &meta.mapping,
@@ -2075,6 +2161,13 @@ impl SingleNodeEngine {
                         }
                         let query = crate::engine::rewrite_query_for_index(&query, &meta.mapping)
                             .unwrap_or(query);
+                        let query = quorix_search::rewrite_neural_sparse_queries_with_analyzers(
+                            &query,
+                            Some(&registry),
+                            None,
+                        )
+                        .map(|(q, _)| q)
+                        .unwrap_or(query);
                         quorix_search::lucene::query_text(
                             &query,
                             &meta.mapping,
@@ -2186,8 +2279,12 @@ impl SingleNodeEngine {
         // The query a search of this index runs.
         self.rewrite_index_field(&scope, 0, &mut query, sec)?;
         let query = crate::engine::rewrite_query_for_index(&query, &meta.mapping)?;
-        let query =
-            self.rewrite_neural_for_search_with_mapping(&query, Some(&meta.mapping), false)?;
+        let query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+            &query,
+            Some(&meta.mapping),
+            Some(&analyzers),
+            false,
+        )?;
         let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
             &query,
             &seg_refs,

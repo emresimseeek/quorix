@@ -16,7 +16,10 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use quorix_common::{EffectiveLiveDocs, FieldId, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{
+    BreakerKind, CircuitBreakerRegistry, EffectiveLiveDocs, FieldId, MemoryReservation,
+    QuorixError, QuorixResult, SecurityContext,
+};
 use quorix_storage::{AlignedBufPool, PAGE_SIZE, RandomReadWrite, crc32c};
 use quorix_vector::{
     AsyncFp32Rescorer, BinaryHammingStore, CentroidRotator, DistanceMetric, FastScanBackend,
@@ -88,6 +91,8 @@ pub enum VectorSectionError {
     InvalidFormat(String),
     /// Header CRC32C or trailing XXH3-64 checksum did not match.
     ChecksumMismatch(String),
+    /// Decoding would exceed the configured `knn` or parent circuit breaker.
+    CircuitBreaking(QuorixError),
     /// Underlying `quorix-vector` error.
     Vector(VectorError),
 }
@@ -98,6 +103,7 @@ impl fmt::Display for VectorSectionError {
             Self::InvalidArgument(msg) => write!(f, "invalid vector section argument: {msg}"),
             Self::InvalidFormat(msg) => write!(f, "invalid vector section format: {msg}"),
             Self::ChecksumMismatch(msg) => write!(f, "vector section checksum mismatch: {msg}"),
+            Self::CircuitBreaking(err) => write!(f, "{err}"),
             Self::Vector(err) => write!(f, "vector error: {err}"),
         }
     }
@@ -903,11 +909,86 @@ pub struct VectorSectionReader {
     hnsw_fields: Vec<HnswFieldReader>,
     binary_fields: Vec<BinaryHammingFieldReader>,
     on_disk_qvec_fields: Vec<OnDiskQvecFieldRef>,
+    heap_bytes: usize,
+    _reservation: Option<Arc<MemoryReservation>>,
+}
+
+fn estimate_section_heap_bytes(
+    payload: &[u8],
+    field_count: usize,
+) -> Result<usize, VectorSectionError> {
+    let overflow = || VectorSectionError::InvalidFormat("vector heap estimate overflow".to_owned());
+    let mut total = 0usize;
+    for i in 0..field_count {
+        let entry_off = VECTOR_SECTION_HEADER_LEN + i * VECTOR_FIELD_ENTRY_LEN;
+        let layout = VectorLayoutKind::from_u32(read_u32_le(payload, entry_off)?)?;
+        let dim = read_u32_le(payload, entry_off + 8)? as usize;
+        let vector_count = read_u32_le(payload, entry_off + 12)? as usize;
+        let blocks_offset = read_u32_le(payload, entry_off + 44)? as usize;
+        let blocks_len = read_u32_le(payload, entry_off + 48)? as usize;
+        if layout == VectorLayoutKind::OnDiskQvec {
+            continue;
+        }
+        let doc_ids_bytes = vector_count.checked_mul(4).ok_or_else(overflow)?;
+        total = total.checked_add(doc_ids_bytes).ok_or_else(overflow)?;
+        let field_bytes = match layout {
+            VectorLayoutKind::FlatFastScan => {
+                let centroid = dim.checked_mul(4).ok_or_else(overflow)?;
+                let factors = vector_count
+                    .checked_mul(std::mem::size_of::<RaBitQFactors>())
+                    .ok_or_else(overflow)?;
+                centroid
+                    .checked_add(factors)
+                    .and_then(|v| v.checked_add(blocks_len))
+                    .ok_or_else(overflow)?
+            }
+            VectorLayoutKind::InMemoryHnsw => {
+                if blocks_len < HNSW_FIELD_META_LEN {
+                    return Err(VectorSectionError::InvalidFormat(
+                        "truncated HNSW field metadata".to_owned(),
+                    ));
+                }
+                let meta_slice = payload
+                    .get(blocks_offset..blocks_offset.saturating_add(blocks_len))
+                    .ok_or_else(|| {
+                        VectorSectionError::InvalidFormat(
+                            "HNSW field payload out of bounds".to_owned(),
+                        )
+                    })?;
+                let index_len = read_u64_le(meta_slice, 0)? as usize;
+                let index_end = HNSW_FIELD_META_LEN
+                    .checked_add(index_len)
+                    .ok_or_else(overflow)?;
+                let index_slice =
+                    meta_slice
+                        .get(HNSW_FIELD_META_LEN..index_end)
+                        .ok_or_else(|| {
+                            VectorSectionError::InvalidFormat(
+                                "HNSW index bytes out of bounds".to_owned(),
+                            )
+                        })?;
+                HnswIndex::encoded_heap_bytes(index_slice)?
+            }
+            VectorLayoutKind::BinaryHamming => blocks_len,
+            VectorLayoutKind::OnDiskQvec => 0,
+        };
+        total = total.checked_add(field_bytes).ok_or_else(overflow)?;
+    }
+    Ok(total)
 }
 
 impl VectorSectionReader {
     /// Decodes and validates checksums for a Section 6 byte slice.
     pub fn decode(bytes: &[u8]) -> Result<Self, VectorSectionError> {
+        Self::decode_with_breakers(bytes, None)
+    }
+
+    /// Decodes Section 6, reserving its vector-scaled heap footprint against [`BreakerKind::Knn`]
+    /// (and [`BreakerKind::Parent`]) before allocating any per-vector arrays.
+    pub fn decode_with_breakers(
+        bytes: &[u8],
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> Result<Self, VectorSectionError> {
         let min_len = VECTOR_SECTION_HEADER_LEN + VECTOR_SECTION_TRAILER_LEN;
         if bytes.len() < min_len {
             return Err(VectorSectionError::InvalidFormat(format!(
@@ -952,6 +1033,14 @@ impl VectorSectionReader {
         }
 
         let payload = &bytes[..payload_end];
+        let heap_bytes = estimate_section_heap_bytes(payload, field_count)?;
+        let reservation = match breakers {
+            Some(reg) if heap_bytes > 0 => Some(Arc::new(
+                reg.reserve(BreakerKind::Knn, heap_bytes as u64)
+                    .map_err(VectorSectionError::CircuitBreaking)?,
+            )),
+            _ => None,
+        };
         let mut fields = Vec::new();
         let mut hnsw_fields = Vec::new();
         let mut binary_fields = Vec::new();
@@ -1238,15 +1327,31 @@ impl VectorSectionReader {
             hnsw_fields,
             binary_fields,
             on_disk_qvec_fields,
+            heap_bytes,
+            _reservation: reservation,
         })
+    }
+
+    /// Vector-scaled heap bytes held by decoded `doc_ids`, graphs, codes, and factors.
+    #[must_use]
+    pub const fn heap_bytes(&self) -> usize {
+        self.heap_bytes
     }
 
     /// Reads Section 6 (`VECTORS`) from `reader`, returning `Ok(None)` if absent.
     pub fn from_qseg(reader: &QsegReader) -> Result<Option<Self>, VectorSectionError> {
+        Self::from_qseg_with_breakers(reader, None)
+    }
+
+    /// Reads Section 6 (`VECTORS`) from `reader`, accounting its heap allocation in `breakers`.
+    pub fn from_qseg_with_breakers(
+        reader: &QsegReader,
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> Result<Option<Self>, VectorSectionError> {
         let Some(bytes) = reader.section_bytes(SectionKind::Vectors) else {
             return Ok(None);
         };
-        Self::decode(bytes).map(Some)
+        Self::decode_with_breakers(bytes, breakers).map(Some)
     }
 
     /// Looks up a decoded flat FastScan field reader by name.

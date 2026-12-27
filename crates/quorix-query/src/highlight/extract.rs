@@ -1,17 +1,17 @@
 //! Query term extraction and dual-path UTF-16 offset resolution (`POSITIONS_OFFSETS` fast path
 //! with automatic `quorix-analysis` re-analysis fallback).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
-use quorix_common::{InternalSystemPrivilege, QuorixResult, SecurityContext};
+use quorix_common::{QuorixResult, SecurityContext};
 use quorix_index::{PositionOccurrence, SegmentReader};
 
 use crate::automaton::{Dfa, Fuzziness, bounded_edit_distance, compile_regexp, compile_wildcard};
 use crate::dsl::{FuzzyOptions, FuzzyQuery, IntervalRule, MultiMatchType, Query, SpanQuery};
 use crate::multi_field::parse_field_boost_spec;
 
-use super::utf16::utf16_span_to_byte_range;
+use super::utf16::Utf16Cursor;
 
 /// Resolved match occurrence inside a field's source text.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,7 +28,7 @@ pub struct HighlightSpan {
     pub term_id: usize,
     /// Canonical matched term string.
     pub term: String,
-    /// Weight (IDF-derived when segment stats are available, otherwise `1.0`).
+    /// Constant term weight (`1.0`); unified sentence/word scoring computes within-document weights.
     pub weight: f32,
 }
 
@@ -107,7 +107,6 @@ pub(super) struct PhraseSpec {
     pub(super) slop: u32,
     /// Position of each token relative to the first one.
     pub(super) rel_pos: Vec<i64>,
-    term_ids: Vec<usize>,
 }
 
 impl ExtractedQueryTerms {
@@ -214,19 +213,16 @@ impl ExtractedQueryTerms {
             });
             let first_pos = i64::from(toks[0].1);
             let mut tokens = Vec::with_capacity(toks.len());
-            let mut term_ids = Vec::with_capacity(toks.len());
             let mut rel_pos = Vec::with_capacity(toks.len());
             for (t, pos, _, _) in toks {
-                let id = self.intern_phrase_term(t.clone());
+                let _ = self.intern_phrase_term(t.clone());
                 tokens.push(t);
-                term_ids.push(id);
                 rel_pos.push(i64::from(pos) - first_pos);
             }
             self.phrases.push(PhraseSpec {
                 tokens,
                 slop,
                 rel_pos,
-                term_ids,
             });
         }
     }
@@ -412,6 +408,21 @@ impl ExtractedQueryTerms {
         self.free_terms.contains(term) || self.matches_pattern(term).is_some()
     }
 
+    /// Returns `(term_id, is_exact)` when a non-phrase clause matches `term`.
+    pub(super) fn match_free_term(&self, term: &str) -> Option<(usize, bool)> {
+        if self.free_terms.contains(term)
+            && let Some(&id) = self.exact_terms.get(term)
+        {
+            return Some((id, true));
+        }
+        self.matches_pattern(term).map(|id| (id, false))
+    }
+
+    /// Returns the assigned `term_id` for an exact term (including phrase-only terms).
+    pub(super) fn match_exact_id(&self, term: &str) -> Option<usize> {
+        self.exact_terms.get(term).copied()
+    }
+
     /// Multi-token phrases of the query.
     pub(super) fn phrase_specs(&self) -> &[PhraseSpec] {
         &self.phrases
@@ -508,13 +519,13 @@ pub fn shingle_analyzer(size: usize, base: &str) -> String {
     format!("{SHINGLE_PREFIX}{size}:{base}")
 }
 
-enum AnalyzerKind<'a> {
+pub(super) enum AnalyzerKind<'a> {
     Plain(&'a str),
     SaytRoot(&'a str),
     Shingle(usize, &'a str),
 }
 
-fn analyzer_kind(name: &str) -> AnalyzerKind<'_> {
+pub(super) fn analyzer_kind(name: &str) -> AnalyzerKind<'_> {
     if let Some(rest) = name.strip_prefix(SAYT_ROOT_PREFIX) {
         return AnalyzerKind::SaytRoot(rest);
     }
@@ -1231,18 +1242,18 @@ pub fn extract_spans_from_positions_offsets(
     if !info.has_offsets {
         return Ok(None);
     }
-    let Some(pos_view) = seg.positions_offsets(fid, sec) else {
+    let Some(pos_view) = seg.try_positions_offsets(fid, sec)? else {
         return Ok(None);
     };
     let Some(dict) = seg.term_dict(fid, sec) else {
         return Ok(None);
     };
 
-    let priv_token =
-        InternalSystemPrivilege::acquire_audited_internal("quorix-query::highlighter_idf");
-    let max_doc = f64::from(seg.doc_count_internal(&priv_token).max(1));
-
-    let mut spans = Vec::new();
+    let has_mtq = !extracted.prefixes.is_empty()
+        || !extracted.wildcards.is_empty()
+        || !extracted.regexps.is_empty()
+        || !extracted.fuzzies.is_empty();
+    let mut raw: Vec<(u32, u32, usize, String)> = Vec::new();
     let mut occs: Vec<PositionOccurrence> = Vec::new();
     let mut seen_terms: HashSet<String> = HashSet::new();
 
@@ -1251,33 +1262,22 @@ pub fn extract_spans_from_positions_offsets(
         let Some(meta) = dict.seek_exact(term.as_bytes())? else {
             continue;
         };
-        let weight = compute_idf_weight(max_doc, f64::from(meta.doc_freq));
         let mut reader = pos_view.open_term(&meta)?;
         if reader.read_doc_occurrences(doc_id, &mut occs)? {
             for occ in &occs {
                 if let (Some(s_u16), Some(e_u16)) = (occ.start_utf16, occ.end_utf16)
-                    && let Some((s_b, e_b)) = utf16_span_to_byte_range(text, s_u16, e_u16)
+                    && e_u16 > s_u16
                 {
-                    spans.push(HighlightSpan {
-                        start_utf16: s_u16,
-                        end_utf16: e_u16,
-                        start_byte: s_b,
-                        end_byte: e_b,
-                        term_id,
-                        term: term.clone(),
-                        weight,
-                    });
+                    raw.push((s_u16, e_u16, term_id, term.clone()));
                 }
             }
         }
-        seen_terms.insert(term.clone());
+        if has_mtq {
+            seen_terms.insert(term.clone());
+        }
     }
 
     // 2. Scan prefixes / wildcards / regexps / fuzzies if present.
-    let has_mtq = !extracted.prefixes.is_empty()
-        || !extracted.wildcards.is_empty()
-        || !extracted.regexps.is_empty()
-        || !extracted.fuzzies.is_empty();
     if has_mtq {
         let mut iter = dict.iter_all();
         while let Some((term_bytes, meta)) = iter.next_ref()? {
@@ -1290,34 +1290,41 @@ pub fn extract_spans_from_positions_offsets(
             let Some(term_id) = extracted.matches_term(term_str) else {
                 continue;
             };
-            let weight = compute_idf_weight(max_doc, f64::from(meta.doc_freq));
             let mut reader = pos_view.open_term(&meta)?;
             if reader.read_doc_occurrences(doc_id, &mut occs)? {
                 for occ in &occs {
                     if let (Some(s_u16), Some(e_u16)) = (occ.start_utf16, occ.end_utf16)
-                        && let Some((s_b, e_b)) = utf16_span_to_byte_range(text, s_u16, e_u16)
+                        && e_u16 > s_u16
                     {
-                        spans.push(HighlightSpan {
-                            start_utf16: s_u16,
-                            end_utf16: e_u16,
-                            start_byte: s_b,
-                            end_byte: e_b,
-                            term_id,
-                            term: term_str.to_owned(),
-                            weight,
-                        });
+                        raw.push((s_u16, e_u16, term_id, term_str.to_owned()));
                     }
                 }
             }
         }
     }
 
+    raw.sort_by_key(|&(s_u16, e_u16, term_id, _)| (s_u16, e_u16, term_id));
+    let mut cursor = Utf16Cursor::new(text);
+    let mut spans = Vec::with_capacity(raw.len());
+    for (s_u16, e_u16, term_id, term) in raw {
+        if let Some((s_b, e_b)) = cursor.span_to_byte_range(s_u16, e_u16) {
+            spans.push(HighlightSpan {
+                start_utf16: s_u16,
+                end_utf16: e_u16,
+                start_byte: s_b,
+                end_byte: e_b,
+                term_id,
+                term,
+                weight: 1.0,
+            });
+        }
+    }
     spans.sort_by_key(|s| (s.start_byte, s.end_byte, s.term_id));
     Ok(Some(spans))
 }
 
-/// Fallback path: re-analyzes `text` on the fly using `AnalyzerRegistry` and collects UTF-16
-/// match spans safely converted to UTF-8 byte ranges.
+/// Fallback path: streams `text` through `AnalyzerRegistry`, allocates only for matching tokens,
+/// and converts UTF-16 match spans to UTF-8 byte ranges in one forward pass.
 #[must_use]
 pub fn extract_spans_by_reanalysis(
     text: &str,
@@ -1325,53 +1332,197 @@ pub fn extract_spans_by_reanalysis(
     registry: &AnalyzerRegistry,
     analyzer_name: &str,
 ) -> Vec<HighlightSpan> {
-    let tokens = analyze_to_tokens(registry, analyzer_name, text);
-    if tokens.is_empty() {
+    extract_spans_multi(text, &[extracted], registry, analyzer_name, None)
+}
+
+/// Analyzes `text` once for all query term sets sharing `analyzer_name`, verifies phrase clauses
+/// in the same pass, and stops early at `max_offset` when set.
+pub(super) fn extract_spans_multi(
+    text: &str,
+    queries: &[&ExtractedQueryTerms],
+    registry: &AnalyzerRegistry,
+    analyzer_name: &str,
+    max_offset: Option<usize>,
+) -> Vec<HighlightSpan> {
+    if queries.is_empty() {
         return Vec::new();
     }
+    let any_phrases = queries.iter().any(|q| !q.phrase_specs().is_empty());
+    let phrase_terms: HashSet<&str> = if any_phrases {
+        queries
+            .iter()
+            .flat_map(|q| q.phrase_specs().iter())
+            .flat_map(|p| p.tokens.iter().map(String::as_str))
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
-    let mut spans = Vec::new();
-    for (tok, _pos, start_u16, end_u16) in &tokens {
-        if let Some(term_id) = extracted.matches_term(tok)
-            && let Some((start_byte, end_byte)) =
-                utf16_span_to_byte_range(text, *start_u16, *end_u16)
-        {
+    let mut raw: Vec<(u32, u32, usize, String, i64, usize)> = Vec::new();
+    let mut phrase_tokens: Vec<super::plain::PhraseTok> = Vec::new();
+    match analyzer_kind(analyzer_name) {
+        AnalyzerKind::Plain(name) | AnalyzerKind::SaytRoot(name) => {
+            let Some(analyzer) = registry.get(name).or_else(|| registry.get("standard")) else {
+                return Vec::new();
+            };
+            let buf_cap = if analyzer.char_filter_count() > 0 || analyzer.has_stream_filter() {
+                text.len()
+            } else {
+                64
+            };
+            let mut scratch = AnalysisScratch::with_capacity(
+                buf_cap,
+                16,
+                analyzer.char_filter_count(),
+                analyzer.token_filter_count(),
+            );
+            let mut stream = analyzer.pipeline(text, &mut scratch);
+            let mut prev_pos = 0_i64;
+            while let Some(tok) = stream.next_token() {
+                if let Some(limit) = max_offset
+                    && tok.start_utf16 as usize > limit
+                {
+                    break;
+                }
+                let abs_pos = prev_pos + i64::from(tok.pos_inc);
+                prev_pos = abs_pos;
+                let pos = abs_pos - 1;
+                if tok.end_utf16 > tok.start_utf16 {
+                    if any_phrases && phrase_terms.contains(tok.text) {
+                        phrase_tokens.push(super::plain::PhraseTok {
+                            term: tok.text.to_owned(),
+                            pos,
+                            start_u16: tok.start_utf16 as usize,
+                        });
+                    }
+                    for (q_idx, q) in queries.iter().enumerate() {
+                        if let Some(term_id) = q.matches_term(tok.text) {
+                            raw.push((
+                                tok.start_utf16,
+                                tok.end_utf16,
+                                term_id,
+                                tok.text.to_owned(),
+                                pos,
+                                q_idx,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        AnalyzerKind::Shingle(size, base) => {
+            let Some(analyzer) = registry.get(base).or_else(|| registry.get("standard")) else {
+                return Vec::new();
+            };
+            let buf_cap = if analyzer.char_filter_count() > 0 || analyzer.has_stream_filter() {
+                text.len()
+            } else {
+                64
+            };
+            let mut scratch = AnalysisScratch::with_capacity(
+                buf_cap,
+                16,
+                analyzer.char_filter_count(),
+                analyzer.token_filter_count(),
+            );
+            let mut stream = analyzer.pipeline(text, &mut scratch);
+            let mut window: VecDeque<(String, u32, u32, i64)> = VecDeque::with_capacity(size);
+            let mut joined = String::new();
+            let mut prev_pos = 0_i64;
+            while let Some(tok) = stream.next_token() {
+                if let Some(limit) = max_offset
+                    && tok.start_utf16 as usize > limit
+                    && window.front().is_none_or(|w| w.1 as usize > limit)
+                {
+                    break;
+                }
+                let abs_pos = prev_pos + i64::from(tok.pos_inc);
+                prev_pos = abs_pos;
+                let pos = abs_pos - 1;
+                if any_phrases && tok.end_utf16 > tok.start_utf16 && phrase_terms.contains(tok.text)
+                {
+                    phrase_tokens.push(super::plain::PhraseTok {
+                        term: tok.text.to_owned(),
+                        pos,
+                        start_u16: tok.start_utf16 as usize,
+                    });
+                }
+                if window.len() == size {
+                    window.pop_front();
+                }
+                window.push_back((tok.text.to_owned(), tok.start_utf16, tok.end_utf16, pos));
+                if window.len() == size {
+                    let start_u16 = window[0].1;
+                    let end_u16 = window[size - 1].2;
+                    let start_pos = window[0].3;
+                    if end_u16 > start_u16 && max_offset.is_none_or(|l| start_u16 as usize <= l) {
+                        joined.clear();
+                        for (idx, (t, _, _, _)) in window.iter().enumerate() {
+                            if idx > 0 {
+                                joined.push(' ');
+                            }
+                            joined.push_str(t);
+                        }
+                        for (q_idx, q) in queries.iter().enumerate() {
+                            if let Some(term_id) = q.matches_term(&joined) {
+                                raw.push((
+                                    start_u16,
+                                    end_u16,
+                                    term_id,
+                                    joined.clone(),
+                                    start_pos,
+                                    q_idx,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if any_phrases {
+        type PhraseRanges = std::collections::HashMap<String, Vec<(i64, i64)>>;
+        let ranges_per_query: Vec<Option<PhraseRanges>> = queries
+            .iter()
+            .map(|q| {
+                (!q.phrase_specs().is_empty())
+                    .then(|| super::plain::phrase_ranges_from_positions(q, &phrase_tokens))
+            })
+            .collect();
+        raw.retain(|(_, _, _, term, pos, q_idx)| {
+            let q = queries[*q_idx];
+            if q.phrase_specs().is_empty() || q.matches_free_term(term) {
+                return true;
+            }
+            ranges_per_query[*q_idx]
+                .as_ref()
+                .and_then(|map| map.get(term.as_str()))
+                .is_some_and(|spans| spans.iter().any(|&(a, b)| a <= *pos && *pos <= b))
+        });
+        if raw.is_empty() {
+            return Vec::new();
+        }
+    }
+    raw.sort_by_key(|&(s_u16, e_u16, term_id, _, _, _)| (s_u16, e_u16, term_id));
+    let mut cursor = Utf16Cursor::new(text);
+    let mut spans = Vec::with_capacity(raw.len());
+    for (start_u16, end_u16, term_id, term, _, _) in raw {
+        if let Some((start_byte, end_byte)) = cursor.span_to_byte_range(start_u16, end_u16) {
             spans.push(HighlightSpan {
-                start_utf16: *start_u16,
-                end_utf16: *end_u16,
+                start_utf16: start_u16,
+                end_utf16: end_u16,
                 start_byte,
                 end_byte,
                 term_id,
-                term: tok.clone(),
+                term,
                 weight: 1.0,
             });
         }
     }
-
-    // Phrase-only refinement: if we have phrases and also single terms, ensure matched phrase
-    // tokens stay present (all phrase terms were already interned in `exact_terms`).
-    if !extracted.phrases.is_empty() {
-        let mut by_term: HashMap<&str, Vec<(u32, u32, u32)>> = HashMap::new();
-        for (tok, pos, s, e) in &tokens {
-            by_term
-                .entry(tok.as_str())
-                .or_default()
-                .push((*pos, *s, *e));
-        }
-        for phrase in &extracted.phrases {
-            if phrase.tokens.len() <= 1 {
-                continue;
-            }
-            let _ = (&phrase.slop, &phrase.term_ids, &by_term);
-        }
-    }
-
     spans.sort_by_key(|s| (s.start_byte, s.end_byte, s.term_id));
     spans
-}
-
-#[inline]
-fn compute_idf_weight(max_doc: f64, doc_freq: f64) -> f32 {
-    let idf = ((max_doc - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
-    (idf.max(0.1)) as f32
 }

@@ -14,14 +14,15 @@ use quorix_common::{
     BitsetView, BoxFuture, CancellationToken, InternalSystemPrivilege, MemoryReservation, PoolKind,
     QuorixError, QuorixResult, SecurityContext, SegmentUlid, ThreadPoolRegistry,
 };
-use quorix_index::{ColumnKind, SegmentReader};
+use quorix_index::{BkdKeyKind, BkdRangeQuery, ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::parallel::{InFlightSearchGuard, adaptive_worker_count, parallel_run_workers};
 use quorix_query::{
     AnalyzerRegistry, BoolQuery, HybridDocHit, HybridFusionConfig, HybridQuery, MICRO_BATCH_DOCS,
     MICRO_BATCH_WORDS, PARALLEL_MIN_SEGMENT_DOCS, PreparedShardPlan, Query, QueryExecOptions,
-    TopKSearchOptions, TotalHits, TotalHitsRelation, TrackTotalHits, WindowGate,
-    execute_query_to_bitset, execute_top_k_on_shard, fuse_subquery_hits, parallel_map_indices,
-    parallel_worker_count,
+    RangeQuery, ScorePruning, TopKSearchOptions, TotalHits, TotalHitsRelation, TrackTotalHits,
+    WindowGate, execute_query_to_bitset, execute_top_k_on_shard, fuse_subquery_hits,
+    normalize_range_for_segment, numeric_term_to_bkd_exact, parallel_map_indices,
+    parallel_worker_count, query_can_match_segment,
 };
 
 use crate::collapse::{GroupedHits, group_key, keep_first_of_group};
@@ -32,10 +33,10 @@ use crate::response::{CountResponse, SearchHitDocument, SearchResponse, SortValu
 use crate::sort::{
     RescoreStep, SegmentIdResolver, SortCandidate, apply_missing_sort_sentinels,
     cast_custom_missing, compare_candidates, compare_id_to_key, compare_key_prefix,
-    effective_sort_specs, effective_sort_specs_with_shard_doc, extract_docvalue_fields,
-    extract_script_fields, extract_window_sort_keys_deferring_ids, is_after_cursor,
-    is_fast_score_only_sort, is_id_sort_spec, normalize_search_after_missing_sentinels,
-    sort_needs_score, validate_search_after,
+    compare_sort_value, effective_sort_specs, effective_sort_specs_with_shard_doc,
+    extract_docvalue_fields, extract_script_fields, extract_window_sort_keys_deferring_ids,
+    is_after_cursor, is_fast_score_only_sort, is_id_sort_spec,
+    normalize_search_after_missing_sentinels, sort_needs_score, validate_search_after,
 };
 use crate::source_filter::SourceProjector;
 use crate::tasks::{ACTION_SEARCH, TASK_TYPE_TRANSPORT, TaskRegistry, TaskSpec};
@@ -701,6 +702,8 @@ impl LocalSearchCoordinator {
                 } else {
                     Vec::new()
                 };
+            let cross_shard_threshold =
+                shared_threshold_for_shards(segments, shards, sec, force_shard_doc);
             let run = |idx: usize| {
                 let (range, request) = &shards[idx];
                 let stats = (request.dfs_statistics && request.global_stats.is_none())
@@ -715,6 +718,8 @@ impl LocalSearchCoordinator {
                     sec,
                     &eff_cancel,
                     force_shard_doc,
+                    cross_shard_threshold.clone(),
+                    range.start,
                 )
             };
             let phases: Vec<QuorixResult<QueryPhase>> = if u64::from(total_docs)
@@ -902,6 +907,8 @@ impl LocalSearchCoordinator {
         sec: &SecurityContext,
         eff_cancel: &CancellationToken,
         force_shard_doc: bool,
+        shared_override: Option<Arc<SharedSortThreshold>>,
+        seg_base: usize,
     ) -> QuorixResult<QueryPhase> {
         let graph_request;
         let request = match quorix_query::graph_match::expand_graph_queries(
@@ -1088,71 +1095,214 @@ impl LocalSearchCoordinator {
 
             let priv_token =
                 InternalSystemPrivilege::acquire_audited_internal("quorix-search::doc_offsets");
-            let total_docs: u64 = segments
-                .iter()
-                .map(|seg| u64::from(seg.doc_count_internal(&priv_token)))
-                .sum();
+            let mut total_docs = 0_u64;
+            let mut max_seg_docs = 0_u64;
+            for seg in segments {
+                let d = u64::from(seg.doc_count_internal(&priv_token));
+                total_docs = total_docs.saturating_add(d);
+                if d > max_seg_docs {
+                    max_seg_docs = d;
+                }
+            }
 
             let track_total_hits = request.track_total_hits;
-            let shared_threshold = (sort_specs.len() == 1
-                && request.collapse.is_none()
-                && !needs_score
-                && search_after.is_none()
-                && min_score.is_none()
-                && matches!(
-                    sort_specs[0].missing,
-                    SortMissing::First | SortMissing::Last
-                ))
-            .then(|| {
-                Arc::new(SharedSortThreshold::new(
-                    sort_specs[0].order,
-                    track_total_hits,
-                ))
-            });
-
             let group_base_offset = offsets.first().copied().unwrap_or(0);
             let shard_ordinal = request.shard_ordinal;
-            let mut timed_out = false;
-            let per_seg_results = if segments.len() <= 1 {
-                let mut out = Vec::with_capacity(segments.len());
-                for (seg_idx, seg) in segments.iter().enumerate() {
-                    let result = eval_single_segment_sorted(
-                        seg_idx,
-                        offsets[seg_idx],
-                        group_base_offset,
-                        shard_ordinal,
-                        seg.as_ref(),
-                        &plan,
-                        &sort_specs,
-                        request.collapse.as_deref(),
-                        search_after.as_deref().map(Vec::as_slice),
-                        min_score,
-                        needs_score,
-                        k,
-                        track_total_hits,
-                        shared_threshold.as_deref(),
-                        segments.len() == 1,
-                        sec,
-                        analyzers,
-                        eff_cancel,
-                    );
-                    match result {
-                        Ok(seg_res) => out.push(seg_res),
-                        Err(err) if is_timeout(&err) => {
-                            timed_out = true;
-                            break;
-                        }
-                        Err(err) => return Err(err),
+            let const_score = plan.constant_score();
+            let monotonic_mode = if request.collapse.is_none()
+                && !request.explain
+                && request.derived.is_empty()
+                && request.rescore.is_empty()
+                && (const_score.is_some() || (!needs_score && min_score.is_none()))
+            {
+                classify_monotonic_forward_sort(&sort_specs, const_score)
+            } else {
+                None
+            };
+            if let Some(mode) = monotonic_mode {
+                let mut timed_out = false;
+                let (winners, total_matched, max_score) = match eval_monotonic_doc_order(
+                    segments,
+                    offsets,
+                    group_base_offset,
+                    shard_ordinal,
+                    &plan,
+                    &sort_specs,
+                    mode,
+                    search_after.as_deref().map(Vec::as_slice),
+                    min_score,
+                    needs_score,
+                    k,
+                    track_total_hits,
+                    sec,
+                    analyzers,
+                    eff_cancel,
+                ) {
+                    Ok(res) => res,
+                    Err(err) if is_timeout(&err) => {
+                        timed_out = true;
+                        (Vec::new(), 0, None)
                     }
-                }
-                out
-            } else if total_docs >= PARALLEL_MIN_SEGMENT_DOCS
-                && parallel_worker_count(segments.len()) > 1
+                    Err(err) => return Err(err),
+                };
+                check_not_cancelled(eff_cancel)?;
+                let total_matched = if let quorix_query::Query::Knn(knn) = &request.query
+                    && let Some(knn_k) = knn.k
+                {
+                    total_matched.min(knn_k as u64)
+                } else {
+                    total_matched
+                };
+                let total_hits = match request.track_total_hits {
+                    TrackTotalHits::Accurate => TotalHits {
+                        value: total_matched,
+                        relation: TotalHitsRelation::Eq,
+                    },
+                    TrackTotalHits::Count(cap) => {
+                        if total_matched > cap {
+                            TotalHits {
+                                value: cap,
+                                relation: TotalHitsRelation::Gte,
+                            }
+                        } else {
+                            TotalHits {
+                                value: total_matched,
+                                relation: TotalHitsRelation::Eq,
+                            }
+                        }
+                    }
+                };
+                return Ok(QueryPhase {
+                    winners,
+                    total_hits,
+                    max_score,
+                    explain_plan: None,
+                    timed_out,
+                });
+            }
+            let shared_threshold = if let Some(shared) = shared_override {
+                Some(shared)
+            } else {
+                (sort_specs.len() == 1
+                    && request.collapse.is_none()
+                    && !needs_score
+                    && search_after.is_none()
+                    && min_score.is_none()
+                    && matches!(
+                        sort_specs[0].missing,
+                        SortMissing::First | SortMissing::Last
+                    ))
+                .then(|| {
+                    Arc::new(SharedSortThreshold::new(
+                        sort_specs[0].order,
+                        track_total_hits,
+                    ))
+                })
+            };
+
+            let score_order = sort_specs
+                .first()
+                .is_none_or(|s| s.field == SortField::Score && s.order == SortOrder::Desc);
+            let max_over_all = needs_score && (search_after.is_none() || !score_order);
+            let skip_counts_and_max = request.collapse.is_none()
+                && track_total_hits == TrackTotalHits::Count(0)
+                && !max_over_all;
+            let lead_cursor_spec = if search_after.is_some()
+                && request.collapse.is_none()
+                && !needs_score
+                && sort_specs
+                    .first()
+                    .is_some_and(|s| matches!(s.missing, SortMissing::First | SortMissing::Last))
+            {
+                sort_specs.first()
+            } else {
+                None
+            };
+
+            // Skip segments whose BKD bounds prove zero matches, and order remaining segments
+            // by sort-field extreme so the most competitive segments tighten the shared threshold
+            // and hit `track_total_hits` caps earliest.
+            let mut active_indices: Vec<usize> = (0..segments.len())
+                .filter(|&i| {
+                    query_can_match_segment(plan.optimized_query(), segments[i].as_ref(), sec)
+                })
+                .collect();
+            if let Some(spec) = lead_cursor_spec
+                && let Some(cursor) = search_after.as_deref()
+                && let Some(cursor_val) = cursor.first()
+                && skip_counts_and_max
+            {
+                active_indices.retain(|&i| {
+                    segment_can_follow_cursor(segments[i].as_ref(), spec, cursor_val, sec)
+                });
+            }
+            let order_by_extreme = active_indices.len() > 1
+                && !sort_specs.is_empty()
+                && ((sort_specs.len() == 1 && shared_threshold.is_some())
+                    || (lead_cursor_spec.is_some() && skip_counts_and_max));
+            if order_by_extreme {
+                let spec = &sort_specs[0];
+                let desc = matches!(spec.order, SortOrder::Desc);
+                let extremes: Vec<(usize, Option<u64>)> = active_indices
+                    .iter()
+                    .map(|&i| {
+                        let ext = if search_after.is_some() {
+                            segment_sort_start_extreme(segments[i].as_ref(), spec, sec)
+                        } else {
+                            segment_sort_extreme(segments[i].as_ref(), spec, sec)
+                        };
+                        (i, ext)
+                    })
+                    .collect();
+                let mut ordered = extremes;
+                ordered.sort_by(|&(ia, ea), &(ib, eb)| match (ea, eb) {
+                    (None, None) => ia.cmp(&ib),
+                    (None, Some(_)) => Ordering::Less,
+                    (Some(_), None) => Ordering::Greater,
+                    (Some(a), Some(b)) => {
+                        let ord = if desc { b.cmp(&a) } else { a.cmp(&b) };
+                        ord.then_with(|| ia.cmp(&ib))
+                    }
+                });
+                active_indices = ordered.into_iter().map(|(i, _)| i).collect();
+            }
+
+            let score_pruning = if skip_counts_and_max
+                && score_order
+                && search_after.is_some()
+                && k > 0
+                && sort_specs[1..].iter().all(|s| {
+                    matches!(s.field, SortField::Doc | SortField::ShardDoc)
+                        && s.order == SortOrder::Asc
+                }) {
+                let max_docs: Vec<u32> = active_indices
+                    .iter()
+                    .map(|&i| segments[i].doc_count_internal(&priv_token))
+                    .collect();
+                Some(ScorePruning::for_segments(0, &max_docs))
+            } else {
+                None
+            };
+
+            let mut timed_out = false;
+            let non_largest_docs = total_docs.saturating_sub(max_seg_docs);
+            let run_inline_for_cursor = search_after.is_some()
+                && skip_counts_and_max
+                && (score_pruning.is_some() || lead_cursor_spec.is_some());
+            let per_seg_results = if active_indices.is_empty() {
+                Vec::new()
+            } else if !run_inline_for_cursor
+                && active_indices.len() > 1
+                && total_docs >= PARALLEL_MIN_SEGMENT_DOCS
+                && non_largest_docs >= PARALLEL_MIN_SEGMENT_DOCS / 2
+                && parallel_worker_count(active_indices.len()) > 1
             {
                 let shared_ref = shared_threshold.as_deref();
-                let results = parallel_map_indices(segments.len(), |seg_idx| {
+                let results = parallel_map_indices(active_indices.len(), |pos| {
+                    let seg_idx = active_indices[pos];
                     eval_single_segment_sorted(
                         seg_idx,
+                        seg_base,
                         offsets[seg_idx],
                         group_base_offset,
                         shard_ordinal,
@@ -1167,12 +1317,15 @@ impl LocalSearchCoordinator {
                         track_total_hits,
                         shared_ref,
                         false,
+                        None,
+                        0,
+                        None,
                         sec,
                         analyzers,
                         eff_cancel,
                     )
                 });
-                let mut collected = Vec::with_capacity(segments.len());
+                let mut collected = Vec::with_capacity(active_indices.len());
                 for result in results {
                     match result {
                         Ok(seg_res) => collected.push(seg_res),
@@ -1182,79 +1335,90 @@ impl LocalSearchCoordinator {
                 }
                 collected
             } else {
-                let search_pool = self.pools.pool(PoolKind::Search);
-                let mut handles = Vec::with_capacity(segments.len());
-                for (seg_idx, seg) in segments.iter().enumerate() {
-                    let seg_arc = Arc::clone(seg);
-                    let plan_arc = Arc::clone(&plan);
-                    let sort_arc = Arc::clone(&sort_specs);
-                    let cursor_arc = search_after.clone();
-                    let collapse = request.collapse.clone();
-                    let shared_clone = shared_threshold.clone();
-                    let sec_clone = sec.clone();
-                    let analyzers_clone = analyzers.clone();
-                    let cancel_clone = eff_cancel.clone();
-                    let seg_offset = offsets[seg_idx];
-
-                    let handle = search_pool.try_execute(move || {
-                        eval_single_segment_sorted(
-                            seg_idx,
-                            seg_offset,
-                            group_base_offset,
-                            shard_ordinal,
-                            seg_arc.as_ref(),
-                            &plan_arc,
-                            &sort_arc,
-                            collapse.as_deref(),
-                            cursor_arc.as_deref().map(Vec::as_slice),
-                            min_score,
-                            needs_score,
-                            k,
-                            track_total_hits,
-                            shared_clone.as_deref(),
-                            false,
-                            &sec_clone,
-                            &analyzers_clone,
-                            &cancel_clone,
-                        )
-                    });
-                    match handle {
-                        Ok(h) => handles.push(h),
-                        Err(err) => {
-                            // Signal cancellation to in-flight sibling segment tasks on 429 saturation.
-                            eff_cancel.cancel();
-                            for h in handles {
-                                let _ = h.wait();
+                // Keep small or heavily skewed segment sets inline so tiny pieces do not pay
+                // thread-pool dispatch overhead and segments tighten the shared bound in order.
+                let single_segment = segments.len() == 1;
+                let mut out = Vec::with_capacity(active_indices.len());
+                let mut running_heap: BinaryHeap<WorstFirst<'_>> =
+                    if run_inline_for_cursor && lead_cursor_spec.is_some() && k > 0 {
+                        BinaryHeap::with_capacity(k.min(4096).saturating_add(1))
+                    } else {
+                        BinaryHeap::new()
+                    };
+                for (pos, &seg_idx) in active_indices.iter().enumerate() {
+                    let global_lead_bottom = if run_inline_for_cursor
+                        && let Some(spec) = lead_cursor_spec
+                        && running_heap.len() >= k
+                        && let Some(worst) = running_heap.peek()
+                    {
+                        if let Some(fid) =
+                            segment_lead_field_id(segments[seg_idx].as_ref(), spec, sec)
+                            && let Some(dv) = segments[seg_idx].doc_values(fid, sec)
+                            && let Some(bottom_u64) = worst
+                                .cand
+                                .sort_keys
+                                .first()
+                                .and_then(|v| lead_sortable(dv.raw_column_kind(), v))
+                        {
+                            if !segment_can_beat_bottom(
+                                segments[seg_idx].as_ref(),
+                                fid,
+                                dv.raw_column_kind(),
+                                spec,
+                                0,
+                                (bottom_u64, usize::MAX, u32::MAX),
+                                sec,
+                            ) {
+                                continue;
                             }
-                            return Err(err);
+                            Some(bottom_u64)
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    let result = eval_single_segment_sorted(
+                        seg_idx,
+                        seg_base,
+                        offsets[seg_idx],
+                        group_base_offset,
+                        shard_ordinal,
+                        segments[seg_idx].as_ref(),
+                        &plan,
+                        &sort_specs,
+                        request.collapse.as_deref(),
+                        search_after.as_deref().map(Vec::as_slice),
+                        min_score,
+                        needs_score,
+                        k,
+                        track_total_hits,
+                        shared_threshold.as_deref(),
+                        single_segment,
+                        score_pruning.as_ref(),
+                        pos,
+                        global_lead_bottom,
+                        sec,
+                        analyzers,
+                        eff_cancel,
+                    );
+                    match result {
+                        Ok(seg_res) => {
+                            if run_inline_for_cursor && lead_cursor_spec.is_some() && k > 0 {
+                                for cand in &seg_res.hits {
+                                    push_bounded(&mut running_heap, cand.clone(), &sort_specs, k);
+                                }
+                            }
+                            out.push(seg_res);
+                        }
+                        Err(err) if is_timeout(&err) => {
+                            timed_out = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
-
-                let mut collected = Vec::with_capacity(handles.len());
-                let mut first_err: Option<QuorixError> = None;
-                for h in handles {
-                    match h.wait() {
-                        Ok(Ok(seg_res)) => collected.push(seg_res),
-                        Ok(Err(e)) if is_timeout(&e) => timed_out = true,
-                        Ok(Err(e)) => {
-                            eff_cancel.cancel();
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                        Err(e) => {
-                            eff_cancel.cancel();
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = first_err {
-                    return Err(err);
-                }
-                collected
+                out
             };
 
             check_not_cancelled(eff_cancel)?;
@@ -1291,13 +1455,22 @@ impl LocalSearchCoordinator {
                 sorted.truncate(k);
             }
 
-            let total_matched = if let quorix_query::Query::Knn(knn) = &request.query
+            let mut total_matched = if let quorix_query::Query::Knn(knn) = &request.query
                 && let Some(knn_k) = knn.k
             {
                 total_matched.min(knn_k as u64)
             } else {
                 total_matched
             };
+            if search_after.is_some()
+                && skip_counts_and_max
+                && total_matched == 0
+                && sorted.is_empty()
+                && !timed_out
+                && has_any_match_in_segments(segments, &plan, sec, analyzers, eff_cancel)?
+            {
+                total_matched = 1;
+            }
             let total_hits = match request.track_total_hits {
                 TrackTotalHits::Accurate => TotalHits {
                     value: total_matched,
@@ -1467,19 +1640,35 @@ impl LocalSearchCoordinator {
             },
         )?);
 
-        if segments.len() == 1 {
-            let mut count = 0_u64;
-            plan.eval_segment_windows(
-                segments[0].as_ref(),
-                sec,
-                analyzers,
-                false,
-                Some(&eff_cancel),
-                |_base_doc, out_mask, _scores| {
-                    count = count.saturating_add(u64::from(out_mask.count_ones()));
-                    Ok(())
-                },
-            )?;
+        let active_segments: Vec<&Arc<dyn SegmentReader>> = segments
+            .iter()
+            .filter(|seg| query_can_match_segment(plan.optimized_query(), seg.as_ref(), sec))
+            .collect();
+        if active_segments.is_empty() {
+            return Ok(CountResponse {
+                count: 0,
+                timed_out: false,
+            });
+        }
+        if active_segments.len() == 1 {
+            let count =
+                if let Some(exact) = plan.fast_filter_count(active_segments[0].as_ref(), sec)? {
+                    exact
+                } else {
+                    let mut count = 0_u64;
+                    plan.eval_segment_windows(
+                        active_segments[0].as_ref(),
+                        sec,
+                        analyzers,
+                        false,
+                        Some(&eff_cancel),
+                        |_base_doc, out_mask, _scores| {
+                            count = count.saturating_add(u64::from(out_mask.count_ones()));
+                            Ok(())
+                        },
+                    )?;
+                    count
+                };
             return Ok(CountResponse {
                 count,
                 timed_out: false,
@@ -1487,8 +1676,8 @@ impl LocalSearchCoordinator {
         }
 
         let search_pool = self.pools.pool(PoolKind::Search);
-        let mut handles = Vec::with_capacity(segments.len());
-        for seg in segments {
+        let mut handles = Vec::with_capacity(active_segments.len());
+        for seg in active_segments {
             let seg_arc = Arc::clone(seg);
             let plan_arc = Arc::clone(&plan);
             let sec_clone = sec.clone();
@@ -1496,6 +1685,9 @@ impl LocalSearchCoordinator {
             let cancel_clone = eff_cancel.clone();
 
             let handle = search_pool.try_execute(move || {
+                if let Some(exact) = plan_arc.fast_filter_count(seg_arc.as_ref(), &sec_clone)? {
+                    return Ok::<u64, QuorixError>(exact);
+                }
                 let mut seg_count = 0_u64;
                 plan_arc.eval_segment_windows(
                     seg_arc.as_ref(),
@@ -1683,6 +1875,8 @@ impl LocalSearchCoordinator {
                         sec,
                         &cancel,
                         false,
+                        None,
+                        0,
                     )?;
                     if parts.len() > 1 {
                         unscale_sort_keys(&mut phase.winners, &sub_req);
@@ -1951,6 +2145,8 @@ impl LocalSearchCoordinator {
                         sec,
                         eff_cancel,
                         false,
+                        None,
+                        0,
                     )?;
                     if phase.total_hits.relation == TotalHitsRelation::Gte
                         || phase.total_hits.value > phase.winners.len() as u64
@@ -2238,12 +2434,33 @@ fn fetch_hits(
     }
 
     // Resolve `_id`, `docvalue_fields`, and optional `explain` for each winning hit.
+    let mut batched_ids: Vec<Option<String>> = vec![None; winners.len()];
+    if resolve_ids && !winners.is_empty() {
+        let mut by_seg: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
+        for (pos, w) in winners.iter().enumerate() {
+            by_seg
+                .entry(w.segment_index)
+                .or_default()
+                .push((pos, w.doc_id));
+        }
+        for (seg_idx, entries) in by_seg {
+            let doc_ids: Vec<u32> = entries.iter().map(|&(_, d)| d).collect();
+            let resolved = segments[seg_idx].primary_ids_for_docs(&doc_ids, sec);
+            for ((winner_pos, _), maybe_id) in entries.into_iter().zip(resolved) {
+                if let Some(id) = maybe_id {
+                    batched_ids[winner_pos] = Some(id.to_owned());
+                }
+            }
+        }
+    }
     let mut hits = Vec::with_capacity(winners.len());
     let mut id_cache: BTreeMap<(usize, u32), String> = BTreeMap::new();
     for (pos, w) in winners.into_iter().enumerate() {
         let seg = segments[w.segment_index].as_ref();
         let id = if !resolve_ids {
             String::new()
+        } else if let Some(resolved) = batched_ids[pos].take() {
+            resolved
         } else if let Some(cached) = id_cache.get(&(w.segment_index, w.doc_id)) {
             cached.clone()
         } else {
@@ -2731,6 +2948,7 @@ fn push_down_hybrid_filter(sub_query: &Query, shared_filter: Option<&Query>) -> 
 #[allow(clippy::too_many_arguments)]
 fn eval_primitive_window_typed<'a, T: Copy + Default>(
     seg_idx: usize,
+    seg_base: usize,
     dv: &quorix_index::ScopedDocValues<'_>,
     plan: &PreparedShardPlan,
     segment: &dyn SegmentReader,
@@ -2752,6 +2970,7 @@ fn eval_primitive_window_typed<'a, T: Copy + Default>(
     to_sortable: impl Fn(T) -> u64,
     to_key: impl Fn(T) -> PrimitiveKey,
 ) -> QuorixResult<(BinaryHeap<PrimitiveWorst<'a>>, u64)> {
+    let global_seg = seg_base + seg_idx;
     let mut heap: BinaryHeap<PrimitiveWorst<'a>> =
         BinaryHeap::with_capacity(k.min(4096).saturating_add(1));
     let desc = matches!(spec.order, SortOrder::Desc);
@@ -2787,7 +3006,7 @@ fn eval_primitive_window_typed<'a, T: Copy + Default>(
                 desc,
                 missing_first,
                 b_val,
-                seg_idx,
+                global_seg,
                 b_seg,
                 b_doc,
             ),
@@ -2849,7 +3068,7 @@ fn eval_primitive_window_typed<'a, T: Copy + Default>(
                             desc,
                             missing_first,
                             b_val,
-                            seg_idx,
+                            global_seg,
                             b_seg,
                             b_doc,
                         ),
@@ -2880,7 +3099,7 @@ fn eval_primitive_window_typed<'a, T: Copy + Default>(
                                 && !candidate_can_beat_bottom(
                                     desc,
                                     to_sortable(value),
-                                    seg_idx,
+                                    global_seg,
                                     doc_id,
                                     bottom,
                                 )
@@ -2910,7 +3129,7 @@ fn eval_primitive_window_typed<'a, T: Copy + Default>(
                                 && !candidate_can_beat_bottom(
                                     desc,
                                     to_sortable(value),
-                                    seg_idx,
+                                    global_seg,
                                     doc_id,
                                     bottom,
                                 )
@@ -2935,13 +3154,13 @@ fn eval_primitive_window_typed<'a, T: Copy + Default>(
                     && let Some(worst) = heap.peek()
                     && let Some(s) = primitive_key_sortable(worst.cand.key)
                 {
-                    let cand_bottom = (s, worst.cand.segment_index, worst.cand.doc_id);
+                    let cand_bottom = (s, seg_base + worst.cand.segment_index, worst.cand.doc_id);
                     local_bottom.set(Some(match local_bottom.get() {
                         Some(lb) if !is_strictly_better_bottom(desc, cand_bottom, lb) => lb,
                         _ => cand_bottom,
                     }));
                     if let Some(shared) = shared_threshold {
-                        shared.tighten(s, worst.cand.segment_index, worst.cand.doc_id);
+                        shared.tighten(s, seg_base + worst.cand.segment_index, worst.cand.doc_id);
                     }
                 }
                 let missing_could_matter =
@@ -2979,6 +3198,7 @@ fn eval_primitive_window_typed<'a, T: Copy + Default>(
 #[allow(clippy::too_many_arguments)]
 fn eval_primitive_window_range<'a>(
     seg_idx: usize,
+    seg_base: usize,
     segment: &dyn SegmentReader,
     fid: quorix_common::FieldId,
     kind: ColumnKind,
@@ -3022,6 +3242,7 @@ fn eval_primitive_window_range<'a>(
     match kind {
         ColumnKind::NumericF64 => eval_primitive_window_typed(
             seg_idx,
+            seg_base,
             &dv,
             plan,
             segment,
@@ -3041,6 +3262,7 @@ fn eval_primitive_window_range<'a>(
         ),
         ColumnKind::NumericI64 | ColumnKind::DateMillis => eval_primitive_window_typed(
             seg_idx,
+            seg_base,
             &dv,
             plan,
             segment,
@@ -3060,6 +3282,7 @@ fn eval_primitive_window_range<'a>(
         ),
         ColumnKind::NumericU64 => eval_primitive_window_typed(
             seg_idx,
+            seg_base,
             &dv,
             plan,
             segment,
@@ -3135,6 +3358,7 @@ fn read_primitive_point(
 #[allow(clippy::too_many_arguments)]
 fn eval_sorted_bkd_walk<'a>(
     seg_idx: usize,
+    seg_base: usize,
     segment: &dyn SegmentReader,
     fid: quorix_common::FieldId,
     kind: ColumnKind,
@@ -3145,6 +3369,7 @@ fn eval_sorted_bkd_walk<'a>(
     sec: &SecurityContext,
     cancel: &CancellationToken,
 ) -> QuorixResult<Option<(BinaryHeap<PrimitiveWorst<'a>>, u64)>> {
+    let global_seg = seg_base + seg_idx;
     if k == 0
         || (k as u64).saturating_mul(4) > BKD_WALK_MAX_POINTS
         || !matches!(spec.missing, SortMissing::Last)
@@ -3246,7 +3471,7 @@ fn eval_sorted_bkd_walk<'a>(
                 if key_strictly_worse(desc, key, canonical(b.0)) {
                     continue;
                 }
-                if !is_f64 && !candidate_can_beat_bottom(desc, key, seg_idx, doc_id, b) {
+                if !is_f64 && !candidate_can_beat_bottom(desc, key, global_seg, doc_id, b) {
                     continue;
                 }
             }
@@ -3257,7 +3482,7 @@ fn eval_sorted_bkd_walk<'a>(
                 return Ok(None);
             }
             if let Some(b) = bottom
-                && !candidate_can_beat_bottom(desc, sortable, seg_idx, doc_id, b)
+                && !candidate_can_beat_bottom(desc, sortable, global_seg, doc_id, b)
             {
                 continue;
             }
@@ -3275,7 +3500,7 @@ fn eval_sorted_bkd_walk<'a>(
                 && let Some(worst) = heap.peek()
                 && let Some(s) = primitive_key_sortable(worst.cand.key)
             {
-                let cand_bottom = (s, worst.cand.segment_index, worst.cand.doc_id);
+                let cand_bottom = (s, seg_base + worst.cand.segment_index, worst.cand.doc_id);
                 bottom = Some(match bottom {
                     Some(lb) if !is_strictly_better_bottom(desc, cand_bottom, lb) => lb,
                     _ => cand_bottom,
@@ -3296,11 +3521,1038 @@ fn eval_sorted_bkd_walk<'a>(
             && let Some(worst) = heap.peek()
             && let Some(s) = primitive_key_sortable(worst.cand.key)
         {
-            shared.tighten(s, worst.cand.segment_index, worst.cand.doc_id);
+            shared.tighten(s, seg_base + worst.cand.segment_index, worst.cand.doc_id);
         }
         shared.record_hits(matched);
     }
     Ok(Some((heap, matched)))
+}
+
+/// Hard cap on points visited by a sort-order BKD walk before switching to filter-first or the
+/// bulk window evaluator when a cost estimate is wrong (e.g. correlated filters).
+const ADAPTIVE_WALK_HARD_LIMIT: u64 = 2_000_000;
+/// Bounded per-worker buffer for collecting and sorting `doc_id`s in filter-first execution (1 MiB).
+const FILTER_FIRST_DOC_BUF_CAP: usize = 262_144;
+/// Fallback walk limit when exact point counts are unavailable (deletions or DLS active).
+const ADAPTIVE_WALK_FALLBACK_LIMIT: u64 = 65_536;
+
+#[inline]
+fn sortable_to_primitive_key(kind: ColumnKind, sortable: u64) -> PrimitiveKey {
+    match kind {
+        ColumnKind::NumericI64 | ColumnKind::DateMillis => {
+            PrimitiveKey::I64((sortable ^ (1_u64 << 63)) as i64)
+        }
+        ColumnKind::NumericU64 => PrimitiveKey::U64(sortable),
+        _ => PrimitiveKey::Missing,
+    }
+}
+
+/// Returns a shared [`SharedSortThreshold`] when every shard uses the same single numeric/date
+/// sort without scoring, cursor, or collapse.
+fn shared_threshold_for_shards(
+    segments: &[Arc<dyn SegmentReader>],
+    shards: &[(Range<usize>, &SearchRequest)],
+    sec: &SecurityContext,
+    force_shard_doc: bool,
+) -> Option<Arc<SharedSortThreshold>> {
+    if shards.len() <= 1 || force_shard_doc {
+        return None;
+    }
+    let (_, first) = shards.first()?;
+    if first.sort.len() != 1
+        || first.collapse.is_some()
+        || !first.derived.is_empty()
+        || sort_needs_score(&first.sort)
+        || first.track_scores
+        || first.min_score.is_some()
+        || first.explain
+        || first.search_after.is_some()
+        || unwrap_hybrid_query(&first.query).is_some()
+    {
+        return None;
+    }
+    let spec = &first.sort[0];
+    if spec.nested.is_some()
+        || spec.numeric_type.is_some()
+        || spec.scaled_float_factor.is_some()
+        || !matches!(spec.missing, SortMissing::First | SortMissing::Last)
+    {
+        return None;
+    }
+    let SortField::Field(name) = &spec.field else {
+        return None;
+    };
+    let mut common_type: Option<String> = None;
+    for (range, req) in shards {
+        if req.sort.len() != 1
+            || req.collapse.is_some()
+            || !req.derived.is_empty()
+            || req.track_scores
+            || req.min_score.is_some()
+            || req.explain
+            || req.search_after.is_some()
+            || req.track_total_hits != first.track_total_hits
+            || unwrap_hybrid_query(&req.query).is_some()
+        {
+            return None;
+        }
+        let other = &req.sort[0];
+        if other.field != spec.field
+            || other.order != spec.order
+            || other.missing != spec.missing
+            || other.nested.is_some()
+            || other.numeric_type.is_some()
+            || other.scaled_float_factor.is_some()
+        {
+            return None;
+        }
+        for seg in &segments[range.clone()] {
+            let Some(fid) = seg.field_id_by_name(name, sec) else {
+                continue;
+            };
+            let Some(fi) = seg.field_info(fid, sec) else {
+                continue;
+            };
+            if !matches!(
+                fi.field_type.as_str(),
+                "byte"
+                    | "short"
+                    | "integer"
+                    | "long"
+                    | "unsigned_long"
+                    | "date"
+                    | "float"
+                    | "half_float"
+                    | "double"
+            ) {
+                return None;
+            }
+            match &common_type {
+                None => common_type = Some(fi.field_type.clone()),
+                Some(t) if t != &fi.field_type => return None,
+                Some(_) => {}
+            }
+            break;
+        }
+    }
+    common_type?;
+    Some(Arc::new(SharedSortThreshold::new(
+        spec.order,
+        first.track_total_hits,
+    )))
+}
+
+/// Conservative segment sort extreme (`max` for `desc`, `min` for `asc`) from DLS-scoped BKD
+/// metadata, or `None` when unknown or unsafe.
+fn segment_sort_extreme(
+    segment: &dyn SegmentReader,
+    spec: &SortSpec,
+    sec: &SecurityContext,
+) -> Option<u64> {
+    if spec.nested.is_some()
+        || spec.numeric_type.is_some()
+        || spec.scaled_float_factor.is_some()
+        || !matches!(spec.missing, SortMissing::First | SortMissing::Last)
+    {
+        return None;
+    }
+    let SortField::Field(name) = &spec.field else {
+        return None;
+    };
+    let fid = segment.field_id_by_name(name, sec)?;
+    if is_cast(segment, fid, spec, sec)
+        || segment
+            .field_info(fid, sec)
+            .is_some_and(|fi| fi.field_type == "date_nanos")
+    {
+        return None;
+    }
+    let dv = segment.doc_values(fid, sec)?;
+    if dv.is_multi_valued() {
+        return None;
+    }
+    let kind = dv.raw_column_kind();
+    drop(dv);
+    let bkd = segment.bkd_tree(fid, sec)?;
+    let key_kind_ok = matches!(
+        (kind, bkd.key_kind()),
+        (ColumnKind::NumericF64, BkdKeyKind::F64)
+            | (
+                ColumnKind::NumericI64 | ColumnKind::DateMillis,
+                BkdKeyKind::I64 | BkdKeyKind::DateMillis
+            )
+            | (ColumnKind::NumericU64, BkdKeyKind::U64)
+    );
+    if !key_kind_ok || !bkd.is_single_valued() {
+        return None;
+    }
+    if matches!(spec.missing, SortMissing::First) {
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-search::seg_sort_bound");
+        if bkd.doc_count_shortcut() != Some(segment.doc_count_internal(&priv_token)) {
+            return None;
+        }
+    }
+    let packed = if matches!(spec.order, SortOrder::Desc) {
+        bkd.max_packed()?
+    } else {
+        bkd.min_packed()?
+    };
+    Some(u64::from_be_bytes(packed))
+}
+
+fn segment_can_beat_bottom(
+    segment: &dyn SegmentReader,
+    fid: quorix_common::FieldId,
+    kind: ColumnKind,
+    spec: &SortSpec,
+    global_seg: usize,
+    bottom: (u64, usize, u32),
+    sec: &SecurityContext,
+) -> bool {
+    let Some(bkd) = segment.bkd_tree(fid, sec) else {
+        return true;
+    };
+    let is_f64 = matches!(kind, ColumnKind::NumericF64);
+    let key_kind_ok = matches!(
+        (kind, bkd.key_kind()),
+        (ColumnKind::NumericF64, BkdKeyKind::F64)
+            | (
+                ColumnKind::NumericI64 | ColumnKind::DateMillis,
+                BkdKeyKind::I64 | BkdKeyKind::DateMillis
+            )
+            | (ColumnKind::NumericU64, BkdKeyKind::U64)
+    );
+    if !key_kind_ok || !bkd.is_single_valued() {
+        return true;
+    }
+    if matches!(spec.missing, SortMissing::First) {
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-search::seg_sort_skip");
+        if bkd.doc_count_shortcut() != Some(segment.doc_count_internal(&priv_token)) {
+            return true;
+        }
+    }
+    let desc = matches!(spec.order, SortOrder::Desc);
+    let Some(packed) = (if desc {
+        bkd.max_packed()
+    } else {
+        bkd.min_packed()
+    }) else {
+        return true;
+    };
+    let extreme = u64::from_be_bytes(packed);
+    let bound = if is_f64 && bottom.0 == SORTABLE_NEG_ZERO {
+        SORTABLE_POS_ZERO
+    } else {
+        bottom.0
+    };
+    if key_strictly_worse(desc, extreme, bound) {
+        return false;
+    }
+    if extreme == bound {
+        if is_f64 {
+            return true;
+        }
+        return global_seg <= bottom.1;
+    }
+    true
+}
+
+/// Single-valued exact integer/date `term` filter compiled for O(1) doc-values probes and
+/// zero-allocation BKD leaf streaming.
+enum ExactNumericTerm<'a> {
+    Empty,
+    I64 {
+        dv: ScopedDocValues<'a>,
+        bkd: quorix_index::ScopedBkdReader<'a>,
+        target: i64,
+        bkd_q: BkdRangeQuery,
+    },
+    U64 {
+        dv: ScopedDocValues<'a>,
+        bkd: quorix_index::ScopedBkdReader<'a>,
+        target: u64,
+        bkd_q: BkdRangeQuery,
+    },
+}
+
+impl ExactNumericTerm<'_> {
+    fn exact_count(&self) -> Option<u64> {
+        match self {
+            Self::Empty => Some(0),
+            Self::I64 { bkd, bkd_q, .. } | Self::U64 { bkd, bkd_q, .. } => {
+                bkd.point_count_shortcut()?;
+                bkd.count_range(bkd_q).ok()
+            }
+        }
+    }
+
+    fn matches_doc(&self, doc_id: u32) -> QuorixResult<bool> {
+        Ok(match self {
+            Self::Empty => false,
+            Self::I64 { dv, target, .. } => dv.iter_doc_values_i64(doc_id)?.next() == Some(*target),
+            Self::U64 { dv, target, .. } => dv.iter_doc_values_u64(doc_id)?.next() == Some(*target),
+        })
+    }
+
+    fn for_each_live_doc(&self, on_doc: impl FnMut(u32)) -> QuorixResult<()> {
+        match self {
+            Self::Empty => Ok(()),
+            Self::I64 { bkd, bkd_q, .. } | Self::U64 { bkd, bkd_q, .. } => {
+                Ok(bkd.for_each_live_doc_in_range(bkd_q, on_doc)?)
+            }
+        }
+    }
+}
+
+fn compile_exact_numeric_term<'a>(
+    term: &quorix_query::TermQuery,
+    segment: &'a dyn SegmentReader,
+    sec: &'a SecurityContext,
+) -> Option<ExactNumericTerm<'a>> {
+    let Some(fid) = segment.field_id_by_name(&term.field, sec) else {
+        return Some(ExactNumericTerm::Empty);
+    };
+    let field_type = segment.field_info(fid, sec)?.field_type.as_str();
+    if field_type == "date_nanos"
+        || (field_type == "date"
+            && !matches!(
+                term.value,
+                quorix_query::TermValue::Int(_) | quorix_query::TermValue::Uint(_)
+            ))
+    {
+        return None;
+    }
+    let dv = segment.doc_values(fid, sec)?;
+    if dv.is_multi_valued() {
+        return None;
+    }
+    let bkd = segment.bkd_tree(fid, sec)?;
+    if !bkd.is_single_valued() {
+        return None;
+    }
+    let bkd_q = numeric_term_to_bkd_exact(&term.value, bkd.key_kind())?;
+    let (lo, hi) = bkd_q.to_inclusive_u64()?;
+    if lo != hi {
+        return None;
+    }
+    match (dv.raw_column_kind(), bkd.key_kind()) {
+        (ColumnKind::NumericI64, BkdKeyKind::I64)
+        | (ColumnKind::DateMillis, BkdKeyKind::DateMillis) => Some(ExactNumericTerm::I64 {
+            dv,
+            bkd,
+            target: (lo ^ (1_u64 << 63)) as i64,
+            bkd_q,
+        }),
+        (ColumnKind::NumericU64, BkdKeyKind::U64) => Some(ExactNumericTerm::U64 {
+            dv,
+            bkd,
+            target: lo,
+            bkd_q,
+        }),
+        _ => None,
+    }
+}
+
+fn extract_sorted_range_clauses<'q>(
+    query: &'q Query,
+    sort_field: &str,
+    sort_ranges: &mut Vec<&'q RangeQuery>,
+    terms: &mut Vec<&'q quorix_query::TermQuery>,
+    always_empty: &mut bool,
+) -> bool {
+    match query {
+        Query::MatchAll(_) => true,
+        Query::MatchNone(_) => {
+            *always_empty = true;
+            true
+        }
+        Query::ConstantScore(cs) => {
+            extract_sorted_range_clauses(&cs.filter, sort_field, sort_ranges, terms, always_empty)
+        }
+        Query::Range(r) if r.field == sort_field => {
+            sort_ranges.push(r);
+            true
+        }
+        Query::Term(t) => {
+            terms.push(t);
+            true
+        }
+        Query::Bool(b) if b.should.is_empty() && b.must_not.is_empty() => {
+            b.must.iter().chain(&b.filter).all(|c| {
+                extract_sorted_range_clauses(c, sort_field, sort_ranges, terms, always_empty)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn sortable_bounds_to_bkd_query(kind: BkdKeyKind, lo: u64, hi: u64) -> BkdRangeQuery {
+    match kind {
+        BkdKeyKind::I64 => BkdRangeQuery::from_i64(
+            std::ops::Bound::Included((lo ^ (1_u64 << 63)) as i64),
+            std::ops::Bound::Included((hi ^ (1_u64 << 63)) as i64),
+        ),
+        BkdKeyKind::DateMillis => BkdRangeQuery::from_date_millis(
+            std::ops::Bound::Included((lo ^ (1_u64 << 63)) as i64),
+            std::ops::Bound::Included((hi ^ (1_u64 << 63)) as i64),
+        ),
+        BkdKeyKind::U64 => {
+            BkdRangeQuery::from_u64(std::ops::Bound::Included(lo), std::ops::Bound::Included(hi))
+        }
+        BkdKeyKind::F64 => unreachable!("float sorts use the bulk window evaluator"),
+    }
+}
+
+/// Adaptive cost-based executor for single-field integer/date sorts combined with a `range` filter
+/// on the sort field and optional exact numeric/date `term` filters:
+/// - **Plan 1 (`ts-walk`)**: jumps to the starting leaf of `[walk_lo, walk_hi]` in the sort
+///   field's 1D BKD tree, walks leaves in sort order, checks filters via O(1) doc-values point
+///   reads, commits exact hit counts at strict inner-tree split boundaries, and stops early once
+///   the heap bottom and `track_total_hits` cap allow.
+/// - **Plan 2 (`filter-first`)**: when the rarest filter is cheaper than the estimated walk (or
+///   when Plan 1 exceeds its visited-points limit due to correlation), streams live `doc_id`s from
+///   that filter in bounded 1 MiB sorted chunks and checks the sort column sequentially through
+///   cached 4096-doc blocks.
+/// - When Plan 1 exceeds its limit and no sparse filter exists, returns `Ok(None)` without
+///   mutating `shared_threshold` so `eval_single_segment_sorted_primitive` finishes with SIMD
+///   doc-values scanning.
+#[allow(clippy::too_many_arguments)]
+fn eval_adaptive_sorted_range_filter<'a>(
+    seg_idx: usize,
+    seg_base: usize,
+    segment: &'a dyn SegmentReader,
+    plan: &PreparedShardPlan,
+    sort_specs: &'a [SortSpec],
+    search_after: Option<&[SortValue]>,
+    min_score: Option<f32>,
+    needs_score: bool,
+    k: usize,
+    track_total_hits: TrackTotalHits,
+    shared_threshold: Option<&SharedSortThreshold>,
+    sec: &'a SecurityContext,
+    cancel: &CancellationToken,
+) -> QuorixResult<Option<SegmentHeapResult>> {
+    if k == 0
+        || needs_score
+        || search_after.is_some()
+        || min_score.is_some()
+        || sort_specs.len() != 1
+    {
+        return Ok(None);
+    }
+    let spec = &sort_specs[0];
+    if spec.nested.is_some()
+        || spec.numeric_type.is_some()
+        || spec.scaled_float_factor.is_some()
+        || !matches!(spec.missing, SortMissing::First | SortMissing::Last)
+    {
+        return Ok(None);
+    }
+    let SortField::Field(sort_field_name) = &spec.field else {
+        return Ok(None);
+    };
+    let Some(sort_fid) = segment.field_id_by_name(sort_field_name, sec) else {
+        return Ok(None);
+    };
+    if segment
+        .field_info(sort_fid, sec)
+        .is_some_and(|fi| fi.field_type == "date_nanos")
+    {
+        return Ok(None);
+    }
+    let Some(dv_sort) = segment.doc_values(sort_fid, sec) else {
+        return Ok(None);
+    };
+    if dv_sort.is_multi_valued() {
+        return Ok(None);
+    }
+    let sort_kind = dv_sort.raw_column_kind();
+    if !matches!(
+        sort_kind,
+        ColumnKind::NumericI64 | ColumnKind::DateMillis | ColumnKind::NumericU64
+    ) {
+        return Ok(None);
+    }
+    let Some(bkd_sort) = segment.bkd_tree(sort_fid, sec) else {
+        return Ok(None);
+    };
+    let key_kind_ok = matches!(
+        (sort_kind, bkd_sort.key_kind()),
+        (
+            ColumnKind::NumericI64 | ColumnKind::DateMillis,
+            BkdKeyKind::I64 | BkdKeyKind::DateMillis
+        ) | (ColumnKind::NumericU64, BkdKeyKind::U64)
+    );
+    if !key_kind_ok || !bkd_sort.is_single_valued() || bkd_sort.leaf_count() == 0 {
+        return Ok(None);
+    }
+
+    let mut sort_ranges = Vec::new();
+    let mut raw_terms = Vec::new();
+    let mut always_empty = false;
+    if !extract_sorted_range_clauses(
+        plan.optimized_query(),
+        sort_field_name,
+        &mut sort_ranges,
+        &mut raw_terms,
+        &mut always_empty,
+    ) || sort_ranges.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let mut walk_lo = 0_u64;
+    let mut walk_hi = u64::MAX;
+    for r in sort_ranges {
+        let Some((norm, touches_zero)) = normalize_range_for_segment(r, sort_fid, segment, sec)
+        else {
+            return Ok(None);
+        };
+        if touches_zero {
+            return Ok(None);
+        }
+        let Some(bq) = norm.to_bkd_query(bkd_sort.key_kind()) else {
+            return Ok(None);
+        };
+        match bq.to_inclusive_u64() {
+            Some((lo, hi)) => {
+                walk_lo = walk_lo.max(lo);
+                walk_hi = walk_hi.min(hi);
+            }
+            None => {
+                walk_lo = 1;
+                walk_hi = 0;
+            }
+        }
+    }
+
+    let mut extra_filters = Vec::with_capacity(raw_terms.len());
+    for term in raw_terms {
+        let Some(f) = compile_exact_numeric_term(term, segment, sec) else {
+            return Ok(None);
+        };
+        if matches!(f, ExactNumericTerm::Empty) {
+            always_empty = true;
+            continue;
+        }
+        extra_filters.push(f);
+    }
+    if always_empty || walk_lo > walk_hi {
+        return Ok(Some(SegmentHeapResult {
+            hits: Vec::new(),
+            matched_count: 0,
+            max_score: None,
+        }));
+    }
+    if let (Some(min_p), Some(max_p)) = (bkd_sort.min_packed(), bkd_sort.max_packed()) {
+        walk_lo = walk_lo.max(u64::from_be_bytes(min_p));
+        walk_hi = walk_hi.min(u64::from_be_bytes(max_p));
+        if walk_lo > walk_hi {
+            return Ok(Some(SegmentHeapResult {
+                hits: Vec::new(),
+                matched_count: 0,
+                max_score: None,
+            }));
+        }
+    }
+
+    let shortcut_max_doc = bkd_sort.point_count_shortcut();
+    let range_est = if shortcut_max_doc.is_some() {
+        let sort_bkd_q = sortable_bounds_to_bkd_query(bkd_sort.key_kind(), walk_lo, walk_hi);
+        let cnt = bkd_sort.count_range(&sort_bkd_q)?;
+        if cnt == 0 {
+            return Ok(Some(SegmentHeapResult {
+                hits: Vec::new(),
+                matched_count: 0,
+                max_score: None,
+            }));
+        }
+        Some(cnt)
+    } else {
+        None
+    };
+
+    let mut rarest_idx: Option<usize> = None;
+    let mut min_f_est: u64 = u64::MAX;
+    let mut p_others: f64 = 1.0;
+    if let Some(max_doc) = shortcut_max_doc {
+        let denom = max_doc.max(1) as f64;
+        for (i, f) in extra_filters.iter().enumerate() {
+            if let Some(cnt) = f.exact_count() {
+                if cnt == 0 {
+                    return Ok(Some(SegmentHeapResult {
+                        hits: Vec::new(),
+                        matched_count: 0,
+                        max_score: None,
+                    }));
+                }
+                if cnt < min_f_est {
+                    min_f_est = cnt;
+                    rarest_idx = Some(i);
+                }
+                p_others *= (cnt as f64 / denom).clamp(1.0 / denom, 1.0);
+            }
+        }
+    }
+
+    let total_hits_cap = match track_total_hits {
+        TrackTotalHits::Accurate => None,
+        TrackTotalHits::Count(c) => Some(c),
+    };
+    let exact_total_override = if extra_filters.is_empty() {
+        range_est
+    } else {
+        None
+    };
+    let plan2_eligible =
+        shortcut_max_doc.is_some_and(|max_doc| rarest_idx.is_some() && min_f_est <= max_doc / 4);
+
+    let (choose_plan1, walk_limit) = if let (Some(max_doc), Some(r_est)) =
+        (shortcut_max_doc, range_est)
+    {
+        if extra_filters.is_empty() {
+            (true, u64::MAX)
+        } else {
+            let need_hits = match total_hits_cap {
+                None => r_est,
+                Some(cap) => {
+                    let already =
+                        shared_threshold.map_or(0, |s| s.global_hits.load(AtomicOrdering::Relaxed));
+                    if already > cap {
+                        0
+                    } else {
+                        cap.saturating_add(1).saturating_sub(already).max(k as u64)
+                    }
+                }
+            };
+            let est_walk = if total_hits_cap.is_none() {
+                r_est
+            } else {
+                let target_hits = need_hits.max(k as u64) as f64;
+                ((target_hits / p_others.max(1.0 / max_doc.max(1) as f64)).ceil() as u64).min(r_est)
+            };
+            if est_walk <= min_f_est && est_walk <= ADAPTIVE_WALK_HARD_LIMIT {
+                let limit = min_f_est
+                    .min(est_walk.saturating_mul(2).max(ADAPTIVE_WALK_FALLBACK_LIMIT))
+                    .min(ADAPTIVE_WALK_HARD_LIMIT);
+                (true, limit)
+            } else if plan2_eligible {
+                (false, 0)
+            } else {
+                return Ok(None);
+            }
+        }
+    } else {
+        (true, ADAPTIVE_WALK_FALLBACK_LIMIT)
+    };
+
+    let desc = matches!(spec.order, SortOrder::Desc);
+    let global_seg = seg_base + seg_idx;
+    // Defer `shared_threshold` writes when Plan 1 may fall back to the bulk evaluator so counts
+    // are never double-reported on a switch.
+    let live_shared = if plan2_eligible {
+        shared_threshold
+    } else {
+        None
+    };
+    let mut heap: BinaryHeap<PrimitiveWorst<'a>> =
+        BinaryHeap::with_capacity(k.min(4096).saturating_add(1));
+    let mut bottom: Option<(u64, usize, u32)> =
+        shared_threshold.and_then(SharedSortThreshold::load_bottom);
+    let mut committed_hits = 0_u64;
+    let mut held_hits = 0_u64;
+    let mut committed_bound: Option<u64> = None;
+
+    let can_skip_hits = |local_total: u64| -> bool {
+        if let Some(sh) = shared_threshold {
+            sh.can_skip_uncounted()
+        } else if let Some(cap) = total_hits_cap {
+            local_total > cap
+        } else {
+            false
+        }
+    };
+
+    let mut switched_range: Option<(u64, u64)> = None;
+    if choose_plan1 {
+        let leaf_count = bkd_sort.leaf_count();
+        let start_leaf = if desc {
+            bkd_sort.find_last_leaf_le(walk_hi)
+        } else {
+            bkd_sort.find_first_leaf_ge(walk_lo)
+        };
+        let end_leaf = if desc {
+            bkd_sort.find_first_leaf_ge(walk_lo)
+        } else {
+            bkd_sort.find_last_leaf_le(walk_hi)
+        };
+        let mut docs: Vec<u32> = Vec::new();
+        let mut keys: Vec<u64> = Vec::new();
+        let mut walked = 0_u64;
+        let mut cur_leaf = start_leaf;
+
+        loop {
+            cancel.check()?;
+            if (desc && cur_leaf < end_leaf) || (!desc && cur_leaf > end_leaf) {
+                if held_hits > 0 {
+                    committed_hits = committed_hits.saturating_add(held_hits);
+                    if exact_total_override.is_none()
+                        && let Some(sh) = live_shared
+                    {
+                        sh.record_hits(held_hits);
+                    }
+                }
+                break;
+            }
+            if cur_leaf >= leaf_count {
+                break;
+            }
+            walked = walked.saturating_add(
+                bkd_sort.read_live_leaf_points(cur_leaf, &mut docs, &mut keys)? as u64,
+            );
+            if let Some(sb) = shared_threshold.and_then(SharedSortThreshold::load_bottom) {
+                bottom = Some(match bottom {
+                    Some(lb) if !is_strictly_better_bottom(desc, sb, lb) => lb,
+                    _ => sb,
+                });
+            }
+            let skip_uncounted = exact_total_override.is_some()
+                || can_skip_hits(committed_hits.saturating_add(held_hits));
+            let leaf_extreme = if desc {
+                keys.iter().copied().max()
+            } else {
+                keys.iter().copied().min()
+            };
+            if skip_uncounted
+                && let (Some(ext), Some(b)) = (leaf_extreme, bottom)
+                && key_strictly_worse(desc, ext, b.0)
+            {
+                if held_hits > 0 {
+                    committed_hits = committed_hits.saturating_add(held_hits);
+                    if exact_total_override.is_none()
+                        && let Some(sh) = live_shared
+                    {
+                        sh.record_hits(held_hits);
+                    }
+                }
+                break;
+            }
+
+            let raw_split = if desc {
+                if cur_leaf > end_leaf {
+                    bkd_sort.find_split_between(cur_leaf - 1)
+                } else {
+                    None
+                }
+            } else if cur_leaf < end_leaf {
+                bkd_sort.find_split_between(cur_leaf)
+            } else {
+                None
+            };
+            let split = raw_split.filter(|&s| if desc { s >= walk_lo } else { s <= walk_hi });
+            let mut beyond_split = 0_u64;
+            let mut eq_split = 0_u64;
+
+            for (&doc_id, &key) in docs.iter().zip(keys.iter()) {
+                if key < walk_lo || key > walk_hi {
+                    continue;
+                }
+                if skip_uncounted
+                    && let Some(b) = bottom
+                    && !candidate_can_beat_bottom(desc, key, global_seg, doc_id, b)
+                {
+                    continue;
+                }
+                let mut ok = true;
+                for f in &extra_filters {
+                    if !f.matches_doc(doc_id)? {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                match split {
+                    Some(s) if key == s => eq_split = eq_split.saturating_add(1),
+                    _ => beyond_split = beyond_split.saturating_add(1),
+                }
+                if heap.len() == k
+                    && let Some(b) = bottom
+                    && !candidate_can_beat_bottom(desc, key, global_seg, doc_id, b)
+                {
+                    continue;
+                }
+                push_primitive_bounded(
+                    &mut heap,
+                    PrimitiveCandidate {
+                        segment_index: seg_idx,
+                        doc_id,
+                        key: sortable_to_primitive_key(sort_kind, key),
+                    },
+                    spec,
+                    k,
+                );
+                if heap.len() == k
+                    && let Some(worst) = heap.peek()
+                    && let Some(ws) = primitive_key_sortable(worst.cand.key)
+                {
+                    let cand_bottom = (ws, seg_base + worst.cand.segment_index, worst.cand.doc_id);
+                    bottom = Some(match bottom {
+                        Some(lb) if !is_strictly_better_bottom(desc, cand_bottom, lb) => lb,
+                        _ => cand_bottom,
+                    });
+                }
+            }
+
+            match split {
+                None => {
+                    let flush = held_hits
+                        .saturating_add(beyond_split)
+                        .saturating_add(eq_split);
+                    committed_hits = committed_hits.saturating_add(flush);
+                    if exact_total_override.is_none()
+                        && let Some(sh) = live_shared
+                    {
+                        sh.record_hits(flush);
+                    }
+                    break;
+                }
+                Some(s) => {
+                    let advances = committed_bound.is_none_or(|c| if desc { s < c } else { s > c });
+                    if advances {
+                        let flush = held_hits.saturating_add(beyond_split);
+                        committed_hits = committed_hits.saturating_add(flush);
+                        held_hits = eq_split;
+                        committed_bound = Some(s);
+                        if exact_total_override.is_none()
+                            && let Some(sh) = live_shared
+                        {
+                            sh.record_hits(flush);
+                        }
+                    } else {
+                        held_hits = held_hits.saturating_add(eq_split);
+                    }
+                }
+            }
+
+            if heap.len() == k
+                && let Some(sh) = live_shared
+                && let Some(c) = committed_bound
+                && let Some(worst) = heap.peek()
+                && let Some(ws) = primitive_key_sortable(worst.cand.key)
+                && if desc { ws > c } else { ws < c }
+            {
+                sh.tighten(ws, seg_base + worst.cand.segment_index, worst.cand.doc_id);
+            }
+
+            if walked >= walk_limit {
+                let skip_after = exact_total_override.is_some()
+                    || can_skip_hits(committed_hits.saturating_add(held_hits));
+                if skip_after
+                    && let (Some(s), Some(b)) = (split, bottom)
+                    && key_strictly_worse(desc, s, b.0)
+                {
+                    break;
+                }
+                if !plan2_eligible {
+                    return Ok(None);
+                }
+                if let Some(c) = committed_bound {
+                    heap.retain(|w| {
+                        primitive_key_sortable(w.cand.key)
+                            .is_some_and(|ws| if desc { ws > c } else { ws < c })
+                    });
+                    let (rem_lo, rem_hi) = if desc {
+                        (walk_lo, c.min(walk_hi))
+                    } else {
+                        (c.max(walk_lo), walk_hi)
+                    };
+                    if rem_lo <= rem_hi {
+                        switched_range = Some((rem_lo, rem_hi));
+                    }
+                } else {
+                    heap.clear();
+                    switched_range = Some((walk_lo, walk_hi));
+                }
+                bottom = shared_threshold.and_then(SharedSortThreshold::load_bottom);
+                if heap.len() == k
+                    && let Some(worst) = heap.peek()
+                    && let Some(ws) = primitive_key_sortable(worst.cand.key)
+                {
+                    let cand_bottom = (ws, seg_base + worst.cand.segment_index, worst.cand.doc_id);
+                    bottom = Some(match bottom {
+                        Some(lb) if !is_strictly_better_bottom(desc, cand_bottom, lb) => lb,
+                        _ => cand_bottom,
+                    });
+                }
+                break;
+            }
+
+            if desc {
+                if cur_leaf == 0 {
+                    break;
+                }
+                cur_leaf -= 1;
+            } else {
+                cur_leaf += 1;
+            }
+        }
+
+        if let Some(exact) = exact_total_override {
+            if let Some(sh) = shared_threshold {
+                if heap.len() == k
+                    && let Some(worst) = heap.peek()
+                    && let Some(ws) = primitive_key_sortable(worst.cand.key)
+                {
+                    sh.tighten(ws, seg_base + worst.cand.segment_index, worst.cand.doc_id);
+                }
+                sh.record_hits(exact);
+            }
+            return Ok(Some(primitive_heap_result(heap, exact)));
+        }
+        if switched_range.is_none() {
+            if live_shared.is_none()
+                && let Some(sh) = shared_threshold
+            {
+                if heap.len() == k
+                    && let Some(worst) = heap.peek()
+                    && let Some(ws) = primitive_key_sortable(worst.cand.key)
+                {
+                    sh.tighten(ws, seg_base + worst.cand.segment_index, worst.cand.doc_id);
+                }
+                sh.record_hits(committed_hits);
+            }
+            return Ok(Some(primitive_heap_result(heap, committed_hits)));
+        }
+    }
+
+    let (rem_lo, rem_hi) = switched_range.unwrap_or((walk_lo, walk_hi));
+    let Some(driver_idx) = rarest_idx else {
+        return Ok(None);
+    };
+    let driver = &extra_filters[driver_idx];
+    let mut doc_buf: Vec<u32> =
+        Vec::with_capacity((min_f_est as usize).min(FILTER_FIRST_DOC_BUF_CAP));
+    let mut rem_hits = 0_u64;
+    let mut pending_shared = 0_u64;
+    let mut flush_err: Option<QuorixError> = None;
+
+    let mut process_batch = |buf: &mut Vec<u32>| -> QuorixResult<()> {
+        cancel.check()?;
+        buf.sort_unstable();
+        for &doc_id in buf.iter() {
+            let maybe_sort = match sort_kind {
+                ColumnKind::NumericI64 | ColumnKind::DateMillis => dv_sort
+                    .iter_doc_values_i64(doc_id)?
+                    .next()
+                    .map(|v| (i64_to_sortable_u64(v), PrimitiveKey::I64(v))),
+                ColumnKind::NumericU64 => dv_sort
+                    .iter_doc_values_u64(doc_id)?
+                    .next()
+                    .map(|v| (v, PrimitiveKey::U64(v))),
+                _ => None,
+            };
+            let Some((sortable, pkey)) = maybe_sort else {
+                continue;
+            };
+            if sortable < rem_lo || sortable > rem_hi {
+                continue;
+            }
+            let mut ok = true;
+            for (i, f) in extra_filters.iter().enumerate() {
+                if i == driver_idx {
+                    continue;
+                }
+                if !f.matches_doc(doc_id)? {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            rem_hits = rem_hits.saturating_add(1);
+            pending_shared = pending_shared.saturating_add(1);
+            if pending_shared >= 64 {
+                if let Some(sh) = shared_threshold {
+                    sh.record_hits(pending_shared);
+                }
+                pending_shared = 0;
+            }
+            if let Some(sb) = shared_threshold.and_then(SharedSortThreshold::load_bottom) {
+                bottom = Some(match bottom {
+                    Some(lb) if !is_strictly_better_bottom(desc, sb, lb) => lb,
+                    _ => sb,
+                });
+            }
+            if heap.len() == k
+                && let Some(b) = bottom
+                && !candidate_can_beat_bottom(desc, sortable, global_seg, doc_id, b)
+            {
+                continue;
+            }
+            push_primitive_bounded(
+                &mut heap,
+                PrimitiveCandidate {
+                    segment_index: seg_idx,
+                    doc_id,
+                    key: pkey,
+                },
+                spec,
+                k,
+            );
+            if heap.len() == k
+                && let Some(worst) = heap.peek()
+                && let Some(ws) = primitive_key_sortable(worst.cand.key)
+            {
+                let cand_bottom = (ws, seg_base + worst.cand.segment_index, worst.cand.doc_id);
+                bottom = Some(match bottom {
+                    Some(lb) if !is_strictly_better_bottom(desc, cand_bottom, lb) => lb,
+                    _ => cand_bottom,
+                });
+                if let Some(sh) = shared_threshold {
+                    sh.tighten(ws, seg_base + worst.cand.segment_index, worst.cand.doc_id);
+                }
+            }
+        }
+        buf.clear();
+        Ok(())
+    };
+
+    driver.for_each_live_doc(|doc_id| {
+        if flush_err.is_some() {
+            return;
+        }
+        doc_buf.push(doc_id);
+        if doc_buf.len() >= FILTER_FIRST_DOC_BUF_CAP
+            && let Err(e) = process_batch(&mut doc_buf)
+        {
+            flush_err = Some(e);
+        }
+    })?;
+    if let Some(e) = flush_err {
+        if pending_shared > 0
+            && let Some(sh) = shared_threshold
+        {
+            sh.record_hits(pending_shared);
+        }
+        return Err(e);
+    }
+    if !doc_buf.is_empty() {
+        process_batch(&mut doc_buf)?;
+    }
+    if pending_shared > 0
+        && let Some(sh) = shared_threshold
+    {
+        sh.record_hits(pending_shared);
+    }
+    Ok(Some(primitive_heap_result(
+        heap,
+        committed_hits.saturating_add(rem_hits),
+    )))
 }
 
 /// Whether `numeric_type` of `spec` changes the values of the field before they are compared.
@@ -3325,6 +4577,7 @@ fn is_cast(
 #[allow(clippy::too_many_arguments)]
 fn eval_single_segment_sorted_primitive(
     seg_idx: usize,
+    seg_base: usize,
     segment: &dyn SegmentReader,
     plan: &PreparedShardPlan,
     sort_specs: &[SortSpec],
@@ -3381,9 +4634,23 @@ fn eval_single_segment_sorted_primitive(
         return Ok(None);
     }
 
+    // Segment-level bound skip once the shared hit cap is passed.
+    if let Some(shared) = shared_threshold
+        && shared.can_skip_uncounted()
+        && let Some(bottom) = shared.load_bottom()
+        && !segment_can_beat_bottom(segment, fid, kind, spec, seg_base + seg_idx, bottom, sec)
+    {
+        return Ok(Some(SegmentHeapResult {
+            hits: Vec::new(),
+            matched_count: 0,
+            max_score: None,
+        }));
+    }
+
     // Value-order walk over the 1D tree on the calling thread, before any window fan-out.
     let walked = eval_sorted_bkd_walk(
         seg_idx,
+        seg_base,
         segment,
         fid,
         kind,
@@ -3429,6 +4696,7 @@ fn eval_single_segment_sorted_primitive(
             let end_win = start_win.saturating_add(chunk_wins).min(window_count);
             eval_primitive_window_range(
                 seg_idx,
+                seg_base,
                 segment,
                 fid,
                 kind,
@@ -3458,6 +4726,7 @@ fn eval_single_segment_sorted_primitive(
     } else {
         eval_primitive_window_range(
             seg_idx,
+            seg_base,
             segment,
             fid,
             kind,
@@ -3498,9 +4767,774 @@ fn primitive_heap_result(
     }
 }
 
+#[derive(Clone, Copy)]
+enum MonotonicDocKey {
+    None,
+    Doc,
+    DocAndShardDoc,
+    ShardDoc,
+}
+
+#[derive(Clone, Copy)]
+enum MonotonicForwardMode {
+    Doc {
+        const_score: Option<f32>,
+        has_shard_doc: bool,
+    },
+    ShardDoc {
+        const_score: Option<f32>,
+    },
+    ConstScore {
+        const_score: f32,
+        doc_key: MonotonicDocKey,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ShardCursor {
+    All,
+    None,
+    FromLocalDoc(u32),
+}
+
+fn classify_monotonic_forward_sort(
+    sort_specs: &[SortSpec],
+    const_score: Option<f32>,
+) -> Option<MonotonicForwardMode> {
+    match sort_specs {
+        [s0] if s0.field == SortField::Doc && s0.order == SortOrder::Asc => {
+            Some(MonotonicForwardMode::Doc {
+                const_score,
+                has_shard_doc: false,
+            })
+        }
+        [s0, s1]
+            if s0.field == SortField::Doc
+                && s0.order == SortOrder::Asc
+                && s1.field == SortField::ShardDoc
+                && s1.order == SortOrder::Asc =>
+        {
+            Some(MonotonicForwardMode::Doc {
+                const_score,
+                has_shard_doc: true,
+            })
+        }
+        [s0] if s0.field == SortField::ShardDoc && s0.order == SortOrder::Asc => {
+            Some(MonotonicForwardMode::ShardDoc { const_score })
+        }
+        [s0] if s0.field == SortField::Score && s0.order == SortOrder::Desc => {
+            Some(MonotonicForwardMode::ConstScore {
+                const_score: const_score?,
+                doc_key: MonotonicDocKey::None,
+            })
+        }
+        [s0, s1]
+            if s0.field == SortField::Score
+                && s0.order == SortOrder::Desc
+                && s1.field == SortField::ShardDoc
+                && s1.order == SortOrder::Asc =>
+        {
+            Some(MonotonicForwardMode::ConstScore {
+                const_score: const_score?,
+                doc_key: MonotonicDocKey::ShardDoc,
+            })
+        }
+        [s0, s1]
+            if s0.field == SortField::Score
+                && s0.order == SortOrder::Desc
+                && s1.field == SortField::Doc
+                && s1.order == SortOrder::Asc =>
+        {
+            Some(MonotonicForwardMode::ConstScore {
+                const_score: const_score?,
+                doc_key: MonotonicDocKey::Doc,
+            })
+        }
+        [s0, s1, s2]
+            if s0.field == SortField::Score
+                && s0.order == SortOrder::Desc
+                && s1.field == SortField::Doc
+                && s1.order == SortOrder::Asc
+                && s2.field == SortField::ShardDoc
+                && s2.order == SortOrder::Asc =>
+        {
+            Some(MonotonicForwardMode::ConstScore {
+                const_score: const_score?,
+                doc_key: MonotonicDocKey::DocAndShardDoc,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn shard_doc_cursor(cursor_val: &SortValue, shard_ordinal: u32) -> Option<ShardCursor> {
+    let (cs, cd) = match cursor_val {
+        SortValue::ShardDoc(v) | SortValue::I64(v) => {
+            if *v < 0 {
+                return Some(ShardCursor::All);
+            }
+            let raw = *v as u64;
+            (raw >> 32, raw as u32)
+        }
+        SortValue::U64(raw) => (*raw >> 32, *raw as u32),
+        _ => return None,
+    };
+    let ord = u64::from(shard_ordinal);
+    if ord < cs {
+        Some(ShardCursor::None)
+    } else if ord > cs {
+        Some(ShardCursor::All)
+    } else {
+        Some(
+            cd.checked_add(1)
+                .map_or(ShardCursor::None, ShardCursor::FromLocalDoc),
+        )
+    }
+}
+
+fn doc_cursor(cursor_val: &SortValue) -> Option<ShardCursor> {
+    let doc = match cursor_val {
+        SortValue::Doc(d) => *d,
+        SortValue::I64(v) => {
+            if *v < 0 {
+                return Some(ShardCursor::All);
+            }
+            if *v >= i64::from(u32::MAX) {
+                return Some(ShardCursor::None);
+            }
+            *v as u32
+        }
+        SortValue::U64(v) => {
+            if *v >= u64::from(u32::MAX) {
+                return Some(ShardCursor::None);
+            }
+            *v as u32
+        }
+        _ => return None,
+    };
+    Some(
+        doc.checked_add(1)
+            .map_or(ShardCursor::None, ShardCursor::FromLocalDoc),
+    )
+}
+
+fn doc_and_shard_doc_cursor(
+    doc_val: &SortValue,
+    shard_doc_val: &SortValue,
+    shard_ordinal: u32,
+) -> Option<ShardCursor> {
+    let base = doc_cursor(doc_val)?;
+    let ShardCursor::FromLocalDoc(next_doc) = base else {
+        return Some(base);
+    };
+    let cursor_doc = next_doc - 1;
+    let here = SortValue::ShardDoc((i64::from(shard_ordinal) << 32) | i64::from(cursor_doc));
+    match compare_sort_value(&here, shard_doc_val, &SortSpec::shard_doc_asc()) {
+        Ordering::Greater => Some(ShardCursor::FromLocalDoc(cursor_doc)),
+        Ordering::Less | Ordering::Equal => Some(base),
+    }
+}
+
+fn resolve_monotonic_cursor(
+    mode: MonotonicForwardMode,
+    search_after: Option<&[SortValue]>,
+    shard_ordinal: u32,
+    sort_specs: &[SortSpec],
+) -> Option<ShardCursor> {
+    let Some(cursor) = search_after else {
+        return Some(ShardCursor::All);
+    };
+    match mode {
+        MonotonicForwardMode::Doc {
+            has_shard_doc: false,
+            ..
+        } => doc_cursor(cursor.first()?),
+        MonotonicForwardMode::Doc {
+            has_shard_doc: true,
+            ..
+        } => doc_and_shard_doc_cursor(cursor.first()?, cursor.get(1)?, shard_ordinal),
+        MonotonicForwardMode::ShardDoc { .. } => shard_doc_cursor(cursor.first()?, shard_ordinal),
+        MonotonicForwardMode::ConstScore {
+            const_score,
+            doc_key,
+        } => {
+            let ord = compare_sort_value(
+                &SortValue::Score(const_score),
+                cursor.first()?,
+                &sort_specs[0],
+            );
+            match ord {
+                Ordering::Greater => Some(ShardCursor::All),
+                Ordering::Less => Some(ShardCursor::None),
+                Ordering::Equal => match doc_key {
+                    MonotonicDocKey::None => Some(ShardCursor::None),
+                    MonotonicDocKey::Doc => doc_cursor(cursor.get(1)?),
+                    MonotonicDocKey::ShardDoc => shard_doc_cursor(cursor.get(1)?, shard_ordinal),
+                    MonotonicDocKey::DocAndShardDoc => {
+                        doc_and_shard_doc_cursor(cursor.get(1)?, cursor.get(2)?, shard_ordinal)
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn build_monotonic_candidate(
+    mode: MonotonicForwardMode,
+    seg_idx: usize,
+    doc_id: u32,
+    local_doc: u32,
+    shard_ordinal: u32,
+    needs_score: bool,
+) -> SortCandidate {
+    let score = match mode {
+        MonotonicForwardMode::ConstScore { const_score, .. } => const_score,
+        MonotonicForwardMode::Doc { const_score, .. }
+        | MonotonicForwardMode::ShardDoc { const_score } => {
+            if needs_score {
+                const_score.unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        }
+    };
+    let shard_doc = (i64::from(shard_ordinal) << 32) | i64::from(local_doc);
+    let sort_keys = match mode {
+        MonotonicForwardMode::Doc {
+            has_shard_doc: false,
+            ..
+        } => vec![SortValue::Doc(local_doc)],
+        MonotonicForwardMode::Doc {
+            has_shard_doc: true,
+            ..
+        } => vec![SortValue::Doc(local_doc), SortValue::ShardDoc(shard_doc)],
+        MonotonicForwardMode::ShardDoc { .. } => vec![SortValue::ShardDoc(shard_doc)],
+        MonotonicForwardMode::ConstScore {
+            const_score,
+            doc_key: MonotonicDocKey::None,
+        } => vec![SortValue::Score(const_score)],
+        MonotonicForwardMode::ConstScore {
+            const_score,
+            doc_key: MonotonicDocKey::Doc,
+        } => vec![SortValue::Score(const_score), SortValue::Doc(local_doc)],
+        MonotonicForwardMode::ConstScore {
+            const_score,
+            doc_key: MonotonicDocKey::ShardDoc,
+        } => vec![
+            SortValue::Score(const_score),
+            SortValue::ShardDoc(shard_doc),
+        ],
+        MonotonicForwardMode::ConstScore {
+            const_score,
+            doc_key: MonotonicDocKey::DocAndShardDoc,
+        } => vec![
+            SortValue::Score(const_score),
+            SortValue::Doc(local_doc),
+            SortValue::ShardDoc(shard_doc),
+        ],
+    };
+    SortCandidate {
+        segment_index: seg_idx,
+        doc_id,
+        score,
+        sort_keys,
+        rescore_trace: None,
+    }
+}
+
+fn has_any_match_in_segments(
+    segments: &[Arc<dyn SegmentReader>],
+    plan: &PreparedShardPlan,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    cancel: &CancellationToken,
+) -> QuorixResult<bool> {
+    let priv_token =
+        InternalSystemPrivilege::acquire_audited_internal("quorix-search::cursor_probe");
+    for seg in segments {
+        cancel.check()?;
+        if !query_can_match_segment(plan.optimized_query(), seg.as_ref(), sec) {
+            continue;
+        }
+        if plan.unfiltered_match_all_boost().is_some() {
+            let live = seg.effective_live_docs(sec);
+            if live.next_live(0).is_some() {
+                return Ok(true);
+            }
+            continue;
+        }
+        let max_doc = seg.doc_count_internal(&priv_token);
+        let win_count = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+        let found = Cell::new(false);
+        let _ = plan.eval_segment_window_range_gated(
+            seg.as_ref(),
+            0,
+            0,
+            win_count,
+            sec,
+            analyzers,
+            cancel,
+            false,
+            Some(&mut |_| {
+                if found.get() {
+                    WindowGate::Stop
+                } else {
+                    WindowGate::Run
+                }
+            }),
+            |_, out_mask, _| {
+                if !out_mask.is_empty() {
+                    found.set(true);
+                }
+                Ok(())
+            },
+        )?;
+        if found.get() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_monotonic_doc_order(
+    segments: &[Arc<dyn SegmentReader>],
+    offsets: &[u32],
+    group_base_offset: u32,
+    shard_ordinal: u32,
+    plan: &PreparedShardPlan,
+    sort_specs: &[SortSpec],
+    mode: MonotonicForwardMode,
+    search_after: Option<&[SortValue]>,
+    min_score: Option<f32>,
+    needs_score: bool,
+    k: usize,
+    track_total_hits: TrackTotalHits,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    cancel: &CancellationToken,
+) -> QuorixResult<(Vec<SortCandidate>, u64, Option<f32>)> {
+    let const_score = match mode {
+        MonotonicForwardMode::ConstScore { const_score, .. } => Some(const_score),
+        MonotonicForwardMode::Doc { const_score, .. }
+        | MonotonicForwardMode::ShardDoc { const_score } => const_score,
+    };
+    if let Some(threshold) = min_score
+        && let Some(cs) = const_score
+        && cs < threshold
+    {
+        return Ok((Vec::new(), 0, None));
+    }
+
+    let Some(cursor) = resolve_monotonic_cursor(mode, search_after, shard_ordinal, sort_specs)
+    else {
+        // Unexpected cursor value type: fall back cleanly to the generic path.
+        let mut total_matched = 0_u64;
+        let mut max_score: Option<f32> = None;
+        let mut global_heap: BinaryHeap<WorstFirst<'_>> =
+            BinaryHeap::with_capacity(k.min(4096).saturating_add(1));
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            if !query_can_match_segment(plan.optimized_query(), seg.as_ref(), sec) {
+                continue;
+            }
+            let res = eval_single_segment_sorted(
+                seg_idx,
+                0,
+                offsets[seg_idx],
+                group_base_offset,
+                shard_ordinal,
+                seg.as_ref(),
+                plan,
+                sort_specs,
+                None,
+                search_after,
+                min_score,
+                needs_score,
+                k,
+                track_total_hits,
+                None,
+                segments.len() == 1,
+                None,
+                0,
+                None,
+                sec,
+                analyzers,
+                cancel,
+            )?;
+            total_matched = total_matched.saturating_add(res.matched_count);
+            if let Some(ms) = res.max_score {
+                max_score = Some(max_score.map_or(ms, |cur| cur.max(ms)));
+            }
+            for cand in res.hits {
+                push_bounded(&mut global_heap, cand, sort_specs, k);
+            }
+        }
+        let mut winners: Vec<SortCandidate> = global_heap.into_iter().map(|w| w.cand).collect();
+        winners.sort_by(|a, b| compare_candidates(a, b, sort_specs));
+        return Ok((winners, total_matched, max_score));
+    };
+
+    let stop_cap = match track_total_hits {
+        TrackTotalHits::Count(cap) => Some(cap),
+        TrackTotalHits::Accurate => None,
+    };
+    let need_exact_total = stop_cap != Some(0);
+    let score_order = matches!(mode, MonotonicForwardMode::ConstScore { .. });
+    let max_over_all = needs_score && (search_after.is_none() || !score_order);
+    let is_match_all = plan.unfiltered_match_all_boost().is_some();
+
+    let priv_token =
+        InternalSystemPrivilege::acquire_audited_internal("quorix-search::doc_offsets");
+    let mut hits: Vec<SortCandidate> = Vec::with_capacity(k.min(4096));
+    let mut total_matched = 0_u64;
+    let mut skipped_any = false;
+    let mut matched_after_cursor = false;
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        cancel.check()?;
+        let done_hits = hits.len() >= k;
+        let done_count = if need_exact_total {
+            stop_cap.is_some_and(|cap| total_matched > cap)
+        } else {
+            (k > 0 && done_hits) || total_matched > 0
+        };
+        if done_hits && done_count {
+            break;
+        }
+        let doc_count = seg.doc_count_internal(&priv_token);
+        if doc_count == 0 {
+            continue;
+        }
+        let local_seg_offset = offsets[seg_idx].saturating_sub(group_base_offset);
+        let seg_end = local_seg_offset.saturating_add(doc_count);
+        let seg_start_doc = match cursor {
+            ShardCursor::None => None,
+            ShardCursor::All => Some(0_u32),
+            ShardCursor::FromLocalDoc(d) => {
+                if d >= seg_end {
+                    None
+                } else {
+                    Some(d.saturating_sub(local_seg_offset))
+                }
+            }
+        };
+        if seg_start_doc.is_none_or(|d| d > 0) {
+            skipped_any = true;
+        }
+
+        if is_match_all {
+            let live_docs = seg.effective_live_docs(sec);
+            if let Some(mut from_doc) = seg_start_doc
+                && hits.len() < k
+            {
+                let mut taken_here = 0_u64;
+                while hits.len() < k {
+                    if (taken_here & 1023) == 0 {
+                        cancel.check()?;
+                    }
+                    let Some(doc_id) = live_docs.next_live(from_doc) else {
+                        break;
+                    };
+                    let local_doc = local_seg_offset.saturating_add(doc_id);
+                    hits.push(build_monotonic_candidate(
+                        mode,
+                        seg_idx,
+                        doc_id,
+                        local_doc,
+                        shard_ordinal,
+                        needs_score,
+                    ));
+                    matched_after_cursor = true;
+                    if !need_exact_total {
+                        total_matched = total_matched.saturating_add(1);
+                    }
+                    taken_here = taken_here.saturating_add(1);
+                    match doc_id.checked_add(1) {
+                        Some(next) => from_doc = next,
+                        None => break,
+                    }
+                }
+            }
+            if need_exact_total || (!matched_after_cursor && total_matched == 0) {
+                total_matched = total_matched.saturating_add(u64::from(live_docs.count_ones()));
+            }
+            continue;
+        }
+
+        if !query_can_match_segment(plan.optimized_query(), seg.as_ref(), sec) {
+            continue;
+        }
+        let win_count = (doc_count as usize).div_ceil(MICRO_BATCH_DOCS);
+
+        let count_range = |start_win: usize, end_win: usize, count: &mut u64| -> QuorixResult<()> {
+            if start_win >= end_win {
+                return Ok(());
+            }
+            let cur = Cell::new(*count);
+            let _ = plan.eval_segment_window_range_gated(
+                seg.as_ref(),
+                seg_idx,
+                start_win,
+                end_win,
+                sec,
+                analyzers,
+                cancel,
+                false,
+                Some(&mut |_| {
+                    if need_exact_total {
+                        if stop_cap.is_some_and(|cap| cur.get() > cap) {
+                            WindowGate::Stop
+                        } else {
+                            WindowGate::Run
+                        }
+                    } else if cur.get() > 0 {
+                        WindowGate::Stop
+                    } else {
+                        WindowGate::Run
+                    }
+                }),
+                |_, out_mask, _| {
+                    cur.set(cur.get().saturating_add(u64::from(out_mask.count_ones())));
+                    Ok(())
+                },
+            )?;
+            *count = cur.get();
+            Ok(())
+        };
+
+        let Some(first_doc) = seg_start_doc else {
+            if need_exact_total && stop_cap.is_none_or(|cap| total_matched <= cap) {
+                count_range(0, win_count, &mut total_matched)?;
+            }
+            continue;
+        };
+
+        if hits.len() < k {
+            let start_win = first_doc as usize / MICRO_BATCH_DOCS;
+            if need_exact_total && start_win > 0 && stop_cap.is_none_or(|cap| total_matched <= cap)
+            {
+                count_range(0, start_win, &mut total_matched)?;
+            }
+            let cur_matched = Cell::new(total_matched);
+            let cur_hits = Cell::new(hits.len());
+            let _ = plan.eval_segment_window_range_gated(
+                seg.as_ref(),
+                seg_idx,
+                start_win,
+                win_count,
+                sec,
+                analyzers,
+                cancel,
+                false,
+                Some(&mut |_| {
+                    let hits_done = cur_hits.get() >= k;
+                    let count_done = if need_exact_total {
+                        stop_cap.is_some_and(|cap| cur_matched.get() > cap)
+                    } else {
+                        (k > 0 && hits_done) || cur_matched.get() > 0
+                    };
+                    if hits_done && count_done {
+                        WindowGate::Stop
+                    } else {
+                        WindowGate::Run
+                    }
+                }),
+                |base_doc, out_mask, _| {
+                    if out_mask.is_empty() {
+                        return Ok(());
+                    }
+                    if need_exact_total {
+                        cur_matched.set(
+                            cur_matched
+                                .get()
+                                .saturating_add(u64::from(out_mask.count_ones())),
+                        );
+                    }
+                    if hits.len() >= k {
+                        return Ok(());
+                    }
+                    out_mask.for_each_active(|rel| {
+                        let doc_id = base_doc + u32::from(rel);
+                        if doc_id < first_doc {
+                            return;
+                        }
+                        matched_after_cursor = true;
+                        if !need_exact_total {
+                            cur_matched.set(cur_matched.get().saturating_add(1));
+                        }
+                        if hits.len() < k {
+                            let local_doc = local_seg_offset.saturating_add(doc_id);
+                            hits.push(build_monotonic_candidate(
+                                mode,
+                                seg_idx,
+                                doc_id,
+                                local_doc,
+                                shard_ordinal,
+                                needs_score,
+                            ));
+                            cur_hits.set(hits.len());
+                        }
+                    });
+                    Ok(())
+                },
+            )?;
+            total_matched = cur_matched.get();
+        } else if need_exact_total && stop_cap.is_none_or(|cap| total_matched <= cap) {
+            count_range(0, win_count, &mut total_matched)?;
+        }
+    }
+
+    if !need_exact_total
+        && hits.is_empty()
+        && total_matched == 0
+        && skipped_any
+        && has_any_match_in_segments(segments, plan, sec, analyzers, cancel)?
+    {
+        total_matched = 1;
+    }
+
+    let max_score = if needs_score {
+        let cs = const_score.unwrap_or(0.0);
+        if max_over_all {
+            (total_matched > 0).then_some(cs)
+        } else {
+            matched_after_cursor.then_some(cs)
+        }
+    } else {
+        None
+    };
+
+    Ok((hits, total_matched, max_score))
+}
+
+fn segment_lead_field_id(
+    segment: &dyn SegmentReader,
+    spec: &SortSpec,
+    sec: &SecurityContext,
+) -> Option<quorix_common::FieldId> {
+    if spec.nested.is_some()
+        || spec.numeric_type.is_some()
+        || spec.scaled_float_factor.is_some()
+        || !matches!(spec.missing, SortMissing::First | SortMissing::Last)
+    {
+        return None;
+    }
+    let SortField::Field(name) = &spec.field else {
+        return None;
+    };
+    let fid = segment.field_id_by_name(name, sec)?;
+    if is_cast(segment, fid, spec, sec)
+        || segment
+            .field_info(fid, sec)
+            .is_some_and(|fi| fi.field_type == "date_nanos")
+    {
+        return None;
+    }
+    let dv = segment.doc_values(fid, sec)?;
+    if dv.is_multi_valued() {
+        return None;
+    }
+    matches!(
+        dv.raw_column_kind(),
+        ColumnKind::NumericI64 | ColumnKind::DateMillis | ColumnKind::NumericU64
+    )
+    .then_some(fid)
+}
+
+fn segment_sort_start_extreme(
+    segment: &dyn SegmentReader,
+    spec: &SortSpec,
+    sec: &SecurityContext,
+) -> Option<u64> {
+    let fid = segment_lead_field_id(segment, spec, sec)?;
+    let dv = segment.doc_values(fid, sec)?;
+    let kind = dv.raw_column_kind();
+    drop(dv);
+    let bkd = segment.bkd_tree(fid, sec)?;
+    let key_kind_ok = matches!(
+        (kind, bkd.key_kind()),
+        (
+            ColumnKind::NumericI64 | ColumnKind::DateMillis,
+            BkdKeyKind::I64 | BkdKeyKind::DateMillis
+        ) | (ColumnKind::NumericU64, BkdKeyKind::U64)
+    );
+    if !key_kind_ok || !bkd.is_single_valued() {
+        return None;
+    }
+    if matches!(spec.missing, SortMissing::First) {
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-search::seg_sort_start");
+        if bkd.doc_count_shortcut() != Some(segment.doc_count_internal(&priv_token)) {
+            return None;
+        }
+    }
+    let packed = if matches!(spec.order, SortOrder::Desc) {
+        bkd.max_packed()?
+    } else {
+        bkd.min_packed()?
+    };
+    Some(u64::from_be_bytes(packed))
+}
+
+fn segment_can_follow_cursor(
+    segment: &dyn SegmentReader,
+    spec: &SortSpec,
+    cursor_val: &SortValue,
+    sec: &SecurityContext,
+) -> bool {
+    let Some(fid) = segment_lead_field_id(segment, spec, sec) else {
+        return true;
+    };
+    let Some(dv) = segment.doc_values(fid, sec) else {
+        return true;
+    };
+    let kind = dv.raw_column_kind();
+    drop(dv);
+    let Some(cursor_key) = lead_cursor_sortable(kind, cursor_val) else {
+        return true;
+    };
+    let Some(bkd) = segment.bkd_tree(fid, sec) else {
+        return true;
+    };
+    let key_kind_ok = matches!(
+        (kind, bkd.key_kind()),
+        (
+            ColumnKind::NumericI64 | ColumnKind::DateMillis,
+            BkdKeyKind::I64 | BkdKeyKind::DateMillis
+        ) | (ColumnKind::NumericU64, BkdKeyKind::U64)
+    );
+    if !key_kind_ok || !bkd.is_single_valued() {
+        return true;
+    }
+    let missing_first = matches!(spec.missing, SortMissing::First);
+    let Some(cursor_u64) = cursor_key else {
+        if missing_first {
+            return true;
+        }
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-search::seg_cursor_miss");
+        return bkd.doc_count_shortcut() != Some(segment.doc_count_internal(&priv_token));
+    };
+    if !missing_first {
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-search::seg_cursor_miss");
+        if bkd.doc_count_shortcut() != Some(segment.doc_count_internal(&priv_token)) {
+            return true;
+        }
+    }
+    if matches!(spec.order, SortOrder::Desc) {
+        bkd.min_packed()
+            .is_none_or(|p| u64::from_be_bytes(p) <= cursor_u64)
+    } else {
+        bkd.max_packed()
+            .is_none_or(|p| u64::from_be_bytes(p) >= cursor_u64)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_single_segment_sorted<'a>(
     seg_idx: usize,
+    seg_base: usize,
     seg_doc_offset: u32,
     group_base_offset: u32,
     shard_ordinal: u32,
@@ -3515,13 +5549,36 @@ fn eval_single_segment_sorted<'a>(
     track_total_hits: TrackTotalHits,
     shared_threshold: Option<&SharedSortThreshold>,
     single_segment: bool,
+    score_pruning: Option<&ScorePruning>,
+    pruning_seg_idx: usize,
+    global_lead_bottom: Option<u64>,
     sec: &'a SecurityContext,
     analyzers: &AnalyzerRegistry,
     cancel: &CancellationToken,
 ) -> QuorixResult<SegmentHeapResult> {
     if collapse.is_none()
+        && let Some(result) = eval_adaptive_sorted_range_filter(
+            seg_idx,
+            seg_base,
+            segment,
+            plan,
+            sort_specs,
+            search_after,
+            min_score,
+            needs_score,
+            k,
+            track_total_hits,
+            shared_threshold,
+            sec,
+            cancel,
+        )?
+    {
+        return Ok(result);
+    }
+    if collapse.is_none()
         && let Some(result) = eval_single_segment_sorted_primitive(
             seg_idx,
+            seg_base,
             segment,
             plan,
             sort_specs,
@@ -3567,13 +5624,67 @@ fn eval_single_segment_sorted<'a>(
     };
     let lead_desc = lead_spec.is_some_and(|s| matches!(s.order, SortOrder::Desc));
     let lead_missing_first = lead_spec.is_some_and(|s| matches!(s.missing, SortMissing::First));
+    let lead_cursor = match (&lead_dv, search_after) {
+        (Some((_, kind)), Some(cursor)) => {
+            cursor.first().and_then(|v| lead_cursor_sortable(*kind, v))
+        }
+        _ => None,
+    };
+    let skip_counts_and_max =
+        collapse.is_none() && track_total_hits == TrackTotalHits::Count(0) && !max_over_all;
+    let priv_token =
+        InternalSystemPrivilege::acquire_audited_internal("quorix-query::prepared_windows");
+    let win_count = (segment.doc_count_internal(&priv_token) as usize).div_ceil(MICRO_BATCH_DOCS);
+    let local_bottom_cell = Cell::new(None::<u64>);
+    let mut gate = |base_doc: u32| -> WindowGate {
+        if skip_counts_and_max
+            && k > 0
+            && let Some((dv, _)) = &lead_dv
+        {
+            if let Some(cursor_key) = lead_cursor
+                && !dv.window_can_follow_cursor(base_doc, lead_desc, lead_missing_first, cursor_key)
+            {
+                return WindowGate::Skip;
+            }
+            let effective_bottom = match (local_bottom_cell.get(), global_lead_bottom) {
+                (Some(local_b), Some(global_b)) => {
+                    if lead_desc {
+                        Some(local_b.max(global_b))
+                    } else {
+                        Some(local_b.min(global_b))
+                    }
+                }
+                (Some(b), None) | (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(bottom) = effective_bottom
+                && !dv.window_can_beat_sort_bottom(
+                    base_doc,
+                    lead_desc,
+                    lead_missing_first,
+                    bottom,
+                    0,
+                    usize::MAX,
+                    u32::MAX,
+                )
+            {
+                return WindowGate::Skip;
+            }
+        }
+        WindowGate::Run
+    };
 
-    plan.eval_segment_windows(
+    plan.eval_segment_window_range_gated_pruned(
         segment,
+        pruning_seg_idx,
+        0,
+        win_count,
         sec,
         analyzers,
+        cancel,
         needs_score,
-        Some(cancel),
+        score_pruning,
+        Some(&mut gate),
         |base_doc, out_mask, out_scores| {
             // Apply optional `min_score` filter before sorting/counting.
             let effective_mask = if let Some(threshold) = min_score {
@@ -3593,25 +5704,40 @@ fn eval_single_segment_sorted<'a>(
             }
 
             if let Some((dv, kind)) = &lead_dv
-                && top.len() >= k
-                && let Some(worst) = top.worst()
-                && let Some(bottom) = worst
-                    .sort_keys
-                    .first()
-                    .and_then(|v| lead_sortable(*kind, v))
-                && !dv.window_can_beat_sort_bottom(
-                    base_doc,
-                    lead_desc,
-                    lead_missing_first,
-                    bottom,
-                    0,
-                    usize::MAX,
-                    u32::MAX,
-                )
+                && k > 0
             {
-                matched_count =
-                    matched_count.saturating_add(u64::from(effective_mask.count_ones()));
-                return Ok(());
+                if let Some(cursor_key) = lead_cursor
+                    && !dv.window_can_follow_cursor(
+                        base_doc,
+                        lead_desc,
+                        lead_missing_first,
+                        cursor_key,
+                    )
+                {
+                    matched_count =
+                        matched_count.saturating_add(u64::from(effective_mask.count_ones()));
+                    return Ok(());
+                }
+                if top.len() >= k
+                    && let Some(worst) = top.worst()
+                    && let Some(bottom) = worst
+                        .sort_keys
+                        .first()
+                        .and_then(|v| lead_sortable(*kind, v))
+                    && !dv.window_can_beat_sort_bottom(
+                        base_doc,
+                        lead_desc,
+                        lead_missing_first,
+                        bottom,
+                        0,
+                        usize::MAX,
+                        u32::MAX,
+                    )
+                {
+                    matched_count =
+                        matched_count.saturating_add(u64::from(effective_mask.count_ones()));
+                    return Ok(());
+                }
             }
 
             extract_window_sort_keys_deferring_ids(
@@ -3727,6 +5853,22 @@ fn eval_single_segment_sorted<'a>(
                     rescore_trace: None,
                 };
                 top.push(cand, sort_specs, k);
+                if top.len() >= k
+                    && let Some(worst) = top.worst()
+                {
+                    if let Some((_, kind)) = &lead_dv {
+                        local_bottom_cell.set(
+                            worst
+                                .sort_keys
+                                .first()
+                                .and_then(|v| lead_sortable(*kind, v)),
+                        );
+                    }
+                    if let Some(pruning) = score_pruning {
+                        pruning.mark_total_proven();
+                        pruning.publish_bottom(worst.score, pruning_seg_idx, worst.doc_id);
+                    }
+                }
             });
 
             Ok(())
@@ -3784,6 +5926,16 @@ fn lead_sortable(kind: ColumnKind, value: &SortValue) -> Option<u64> {
         (ColumnKind::NumericU64, SortValue::U64(v)) => Some(*v),
         _ => None,
     }
+}
+
+/// Outer `Some(Some(k))` for finite cursor values, `Some(None)` for `Missing`, `None` when
+/// pruning cannot safely interpret the cursor value.
+#[inline]
+fn lead_cursor_sortable(kind: ColumnKind, value: &SortValue) -> Option<Option<u64>> {
+    if matches!(value, SortValue::Missing) {
+        return Some(None);
+    }
+    lead_sortable(kind, value).map(Some)
 }
 
 #[inline]

@@ -428,6 +428,10 @@ impl SegmentReader for DerivedOverlaySegment {
         self.inner.primary_id_for_doc(doc_id, sec)
     }
 
+    fn primary_ids_for_docs(&self, doc_ids: &[u32], sec: &SecurityContext) -> Vec<Option<&str>> {
+        self.inner.primary_ids_for_docs(doc_ids, sec)
+    }
+
     fn term_dict(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedTermDict<'_>> {
         match self.route(field_id) {
             Some((overlay, id)) => overlay.term_dict(id, sec),
@@ -450,6 +454,17 @@ impl SegmentReader for DerivedOverlaySegment {
         match self.route(field_id) {
             Some((overlay, id)) => overlay.positions_offsets(id, sec),
             None => self.inner.positions_offsets(field_id, sec),
+        }
+    }
+
+    fn try_positions_offsets(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<ScopedPositions<'_>>> {
+        match self.route(field_id) {
+            Some((overlay, id)) => overlay.try_positions_offsets(id, sec),
+            None => self.inner.try_positions_offsets(field_id, sec),
         }
     }
 

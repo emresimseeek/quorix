@@ -267,6 +267,7 @@ impl QsegHeaderTrailerVerifier {
                 filename: seg.qseg_filename.clone(),
                 reason: err.to_string(),
             })?;
+        let _ = file.advise_read(crate::mmap_slice::FileAdvice::Sequential, 0, 0);
 
         let file_len =
             file.len()

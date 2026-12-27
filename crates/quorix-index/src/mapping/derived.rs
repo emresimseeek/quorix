@@ -276,6 +276,7 @@ pub fn parse_derived_mappings_from_body(
         derived: Option<BTreeMap<String, DerivedFieldSpec>>,
     }
 
+    super::schema::check_json_depth(None, trimmed, super::schema::MAX_MAPPING_JSON_DEPTH)?;
     let env: Envelope = serde_json::from_slice(trimmed)
         .map_err(|err| mapper_err(format!("failed to parse derived mappings: {err}")))?;
 

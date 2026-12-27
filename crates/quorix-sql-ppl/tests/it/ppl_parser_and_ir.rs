@@ -355,3 +355,31 @@ fn syntax_and_semantic_errors_carry_line_col_envelopes() {
     let sem_dedup = parse_and_lower_ppl("source=logs-* | dedup 0 host").expect_err("dedup 0");
     assert_eq!(sem_dedup.kind, SqlErrorKind::SemanticCheckException);
 }
+
+#[test]
+fn balances_logical_chains_and_rejects_deep_arithmetic_chains() {
+    let handle = std::thread::Builder::new()
+        .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
+        .spawn(|| {
+            let and_q = format!("source=d | where {}n=1", "n=1 and ".repeat(4_000));
+            assert!(parse_and_lower_ppl(&and_q).is_ok());
+
+            let or_q = format!("source=d | where {}n=1", "n=1 or ".repeat(4_000));
+            assert!(parse_and_lower_ppl(&or_q).is_ok());
+
+            let ok_plus = format!("source=d | eval x = {}1", "1 + ".repeat(150));
+            assert!(parse_ppl(&ok_plus).is_ok());
+
+            let plus_q = format!("source=d | eval x = {}1", "1 + ".repeat(20_000));
+            let err = parse_ppl(&plus_q).expect_err("long + chain must fail");
+            assert_eq!(err.kind, SqlErrorKind::SyntaxCheckException);
+            assert!(err.reason.contains("chained operators"));
+
+            let pipes_q = format!("source=d{}", " | where n=1".repeat(5_000));
+            let err = parse_ppl(&pipes_q).expect_err("deep pipeline must fail");
+            assert_eq!(err.kind, SqlErrorKind::SyntaxCheckException);
+            assert!(err.reason.contains("stages"));
+        })
+        .expect("spawn");
+    handle.join().expect("thread must not overflow");
+}

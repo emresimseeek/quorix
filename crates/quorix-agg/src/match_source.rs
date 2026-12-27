@@ -19,7 +19,10 @@ use crate::parallel::MonotonicDocCursor;
 #[derive(Clone)]
 enum Repr {
     All,
-    Bitset(Arc<FixedBitset>),
+    Bitset {
+        bits: Arc<FixedBitset>,
+        ones: Option<u64>,
+    },
     SortedIds(Arc<[u32]>),
     /// Pre-filled windows (already tail-masked), produced from a caller `FnMut` closure.
     Windows(Arc<[SelectionMask]>),
@@ -45,7 +48,16 @@ impl SegmentMatches {
     /// Matches are the set bits of `bits`.
     #[must_use]
     pub fn bitset(bits: Arc<FixedBitset>) -> Self {
-        Self(Repr::Bitset(bits))
+        Self(Repr::Bitset { bits, ones: None })
+    }
+
+    /// Matches are the set bits of `bits`, whose popcount is already known to be `ones`.
+    #[must_use]
+    pub fn bitset_counted(bits: Arc<FixedBitset>, ones: u64) -> Self {
+        Self(Repr::Bitset {
+            bits,
+            ones: Some(ones),
+        })
     }
 
     /// Matches are `ids`, which must be strictly ascending.
@@ -65,7 +77,7 @@ impl SegmentMatches {
     #[must_use]
     pub fn to_bitset(&self, max_doc: u32) -> Arc<FixedBitset> {
         match &self.0 {
-            Repr::Bitset(bits) if bits.len_bits() == max_doc => Arc::clone(bits),
+            Repr::Bitset { bits, .. } if bits.len_bits() == max_doc => Arc::clone(bits),
             Repr::All => Arc::new(FixedBitset::new_all_set(max_doc)),
             _ => {
                 let mut bits = FixedBitset::new_empty(max_doc);
@@ -82,10 +94,39 @@ impl SegmentMatches {
     pub fn cursor(&self) -> MatchCursor<'_> {
         MatchCursor(match &self.0 {
             Repr::All => CursorRepr::All,
-            Repr::Bitset(bits) => CursorRepr::Bitset(bits),
+            Repr::Bitset { bits, .. } => CursorRepr::Bitset(bits),
             Repr::SortedIds(ids) => CursorRepr::Ids(MonotonicDocCursor::new(ids)),
             Repr::Windows(windows) => CursorRepr::Windows(windows),
         })
+    }
+
+    /// Returns `true` when this match source is known in O(1) to match zero documents.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match &self.0 {
+            Repr::SortedIds(ids) => ids.is_empty(),
+            Repr::Windows(windows) => windows.is_empty(),
+            Repr::All | Repr::Bitset { .. } => false,
+        }
+    }
+
+    /// Returns `true` when every live document of the segment matches.
+    #[must_use]
+    pub const fn is_all(&self) -> bool {
+        matches!(self.0, Repr::All)
+    }
+
+    /// Number of matching documents intersected with `live` (never counts deleted or DLS-hidden
+    /// documents for [`SegmentMatches::all`]).
+    #[must_use]
+    pub fn count_live<L: BitsetView>(&self, live: &L) -> u64 {
+        match &self.0 {
+            Repr::All => u64::from(live.count_ones()),
+            Repr::Bitset { ones: Some(n), .. } => *n,
+            Repr::Bitset { bits, ones: None } => u64::from(bits.count_ones()),
+            Repr::SortedIds(ids) => ids.len() as u64,
+            Repr::Windows(windows) => windows.iter().map(|w| u64::from(w.count_ones())).sum(),
+        }
     }
 
     /// Number of matching documents in a segment of `max_doc` documents.
@@ -93,7 +134,8 @@ impl SegmentMatches {
     pub fn count(&self, max_doc: u32) -> u64 {
         match &self.0 {
             Repr::All => u64::from(max_doc),
-            Repr::Bitset(bits) => u64::from(bits.count_ones()),
+            Repr::Bitset { ones: Some(n), .. } => *n,
+            Repr::Bitset { bits, ones: None } => u64::from(bits.count_ones()),
             Repr::SortedIds(ids) => ids.len() as u64,
             Repr::Windows(windows) => windows.iter().map(|w| u64::from(w.count_ones())).sum(),
         }
@@ -105,7 +147,7 @@ impl SegmentMatches {
         match &self.0 {
             Repr::SortedIds(ids) => Cow::Borrowed(ids),
             Repr::All => Cow::Owned((0..max_doc).collect()),
-            Repr::Bitset(bits) => {
+            Repr::Bitset { bits, .. } => {
                 let mut out = Vec::with_capacity(bits.count_ones() as usize);
                 for (word_idx, &word) in bits.as_words().iter().enumerate() {
                     let mut w = word;
@@ -142,10 +184,133 @@ enum CursorRepr<'a> {
     Windows(&'a [SelectionMask]),
 }
 
+/// Classification of a 1024-doc window read from [`MatchCursor::fill_or_all`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMatch {
+    /// No document in the window matches.
+    Empty,
+    /// Every valid document in `[base_doc, min(base_doc + 1024, max_doc))` matches (`mask` is not
+    /// written).
+    All,
+    /// Matching documents were written into `mask` (tail-masked to `max_doc`).
+    Mask,
+}
+
 /// Reads one segment's matches window by window; cheap to create, one per worker.
 pub struct MatchCursor<'a>(CursorRepr<'a>);
 
 impl MatchCursor<'_> {
+    /// Like [`Self::fill`], but returns [`WindowMatch::All`] without writing `mask` when every
+    /// valid document of the window matches.
+    #[inline]
+    pub fn fill_or_all(
+        &mut self,
+        base_doc: u32,
+        max_doc: u32,
+        mask: &mut SelectionMask,
+    ) -> WindowMatch {
+        if base_doc >= max_doc {
+            return WindowMatch::Empty;
+        }
+        let remaining = (max_doc - base_doc) as usize;
+        match &mut self.0 {
+            CursorRepr::All => WindowMatch::All,
+            CursorRepr::Bitset(bits) => {
+                let start = (base_doc >> 6) as usize;
+                let mut acc_or = 0_u64;
+                let mut acc_and = u64::MAX;
+                for (i, dst) in mask.as_words_mut().iter_mut().enumerate() {
+                    let word = bits.word(start + i);
+                    *dst = word;
+                    acc_or |= word;
+                    acc_and &= word;
+                }
+                if acc_or == 0 {
+                    return WindowMatch::Empty;
+                }
+                if acc_and == u64::MAX {
+                    return WindowMatch::All;
+                }
+                if remaining < MICRO_BATCH_DOCS {
+                    mask.mask_tail(remaining);
+                    return if mask.is_empty() {
+                        WindowMatch::Empty
+                    } else {
+                        WindowMatch::Mask
+                    };
+                }
+                WindowMatch::Mask
+            }
+            CursorRepr::Ids(cursor) => {
+                mask.clear_all();
+                if !cursor.fill_window(base_doc, mask) {
+                    return WindowMatch::Empty;
+                }
+                if remaining < MICRO_BATCH_DOCS {
+                    mask.mask_tail(remaining);
+                    return if mask.is_empty() {
+                        WindowMatch::Empty
+                    } else {
+                        WindowMatch::Mask
+                    };
+                }
+                WindowMatch::Mask
+            }
+            CursorRepr::Windows(windows) => {
+                let Some(pre) = windows.get((base_doc as usize) / MICRO_BATCH_DOCS) else {
+                    return WindowMatch::Empty;
+                };
+                if pre.is_empty() {
+                    return WindowMatch::Empty;
+                }
+                if remaining >= MICRO_BATCH_DOCS && pre.as_words().iter().all(|&w| w == u64::MAX) {
+                    return WindowMatch::All;
+                }
+                *mask = *pre;
+                if remaining < MICRO_BATCH_DOCS {
+                    mask.mask_tail(remaining);
+                    return if mask.is_empty() {
+                        WindowMatch::Empty
+                    } else {
+                        WindowMatch::Mask
+                    };
+                }
+                WindowMatch::Mask
+            }
+        }
+    }
+
+    /// Returns `true` when every valid document in the 4096-doc block starting at
+    /// `block_base_doc` matches.
+    #[inline]
+    pub fn block_is_all(&self, block_base_doc: u32, max_doc: u32) -> bool {
+        if block_base_doc >= max_doc {
+            return false;
+        }
+        let valid = (max_doc - block_base_doc).min(4096) as usize;
+        match &self.0 {
+            CursorRepr::All => true,
+            CursorRepr::Bitset(bits) => {
+                let start_word = (block_base_doc >> 6) as usize;
+                let full_words = valid / 64;
+                let rem = valid % 64;
+                for i in 0..full_words {
+                    if bits.word(start_word + i) != u64::MAX {
+                        return false;
+                    }
+                }
+                if rem != 0 {
+                    let tail = (1_u64 << rem) - 1;
+                    if (bits.word(start_word + full_words) & tail) != tail {
+                        return false;
+                    }
+                }
+                true
+            }
+            CursorRepr::Ids(_) | CursorRepr::Windows(_) => false,
+        }
+    }
+
     /// Overwrites `mask` with the matches inside `[base_doc, base_doc + 1024)` and returns whether
     /// any bit is set. Bits at or past `max_doc` are cleared.
     #[inline]

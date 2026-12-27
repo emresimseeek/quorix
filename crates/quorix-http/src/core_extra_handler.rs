@@ -657,6 +657,9 @@ fn op_search_shards(
             });
         }
     }
+    let (_, preference) = crate::routing_ops::parse_preference_checked(
+        ctx.query.extra.get("preference").map(String::as_str),
+    )?;
     let mut out = Vec::with_capacity(512);
     let aliases = crate::routing_ops::search_shards_aliases(
         &engine.metadata_store().current_state(),
@@ -668,7 +671,8 @@ fn op_search_shards(
         &indices,
         &resolved.index_shards,
         &aliases,
-    );
+        &preference,
+    )?;
     Ok(crate::server::json_response(
         StatusCode::OK,
         hyper::body::Bytes::from(out),

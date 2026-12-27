@@ -45,8 +45,21 @@ async fn start_local_cluster(
     let c = QuorixNode::start(attach(config("c", dir, vec![seed], Ports::default())))
         .await
         .expect("start c");
+    let wanted_placement =
+        quorix_common::reported_placement_version(quorix_common::SPLIT_INDICES_ENABLED);
     wait_for("three local nodes formed", || async {
-        formed(&a, 3) && formed(&b, 3) && formed(&c, 3)
+        [&a, &b, &c].iter().all(|via| {
+            let state = via.cluster_core().expect("cluster").state();
+            formed(via, 3)
+                && state.placement_version >= wanted_placement
+                && [&a, &b, &c].iter().all(|node| {
+                    let own = node.cluster_core().expect("cluster").describe();
+                    state
+                        .nodes
+                        .get(&own.id)
+                        .is_some_and(|known| known.process_id == own.process_id)
+                })
+        })
     })
     .await;
     (a, b, c)

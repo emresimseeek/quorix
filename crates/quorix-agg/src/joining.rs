@@ -226,7 +226,7 @@ fn reserve_docs(tracker: &mut AggMemoryTracker<'_>, count: usize) -> QuorixResul
 /// or less. `on_path` keeps those of one nested path when the segment records it.
 fn nested_children_for_parent(
     bj: &quorix_index::ScopedBlockJoin<'_>,
-    live: EffectiveLiveDocs<'_>,
+    live: &EffectiveLiveDocs<'_>,
     level: usize,
     parent: u32,
     on_path: Option<&quorix_common::FixedBitset>,
@@ -289,7 +289,7 @@ where
             }
             docs.extend(nested_children_for_parent(
                 &bj,
-                live,
+                &live,
                 level,
                 doc,
                 on_path.as_ref(),

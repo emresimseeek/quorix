@@ -818,8 +818,18 @@ impl QuorixNode {
             self.logger
                 .info("quorix-cli", "indices_flushed", &[("status", "durable")]);
             // Capture plugin progress made by background work since the last REST mutation.
+            // Only the cluster manager writes plugin state in a cluster; losing leadership right
+            // before shutdown must not fail shutdown or overwrite the new leader.
             if let Some(engine) = self.engine.as_ref() {
-                engine.plugin_registry().persist_all_plugin_state()?;
+                let cluster = engine.cluster();
+                if !cluster.is_clustered()
+                    || cluster.cluster_manager() == Some(cluster.local_node_id())
+                {
+                    match engine.plugin_registry().persist_all_plugin_state() {
+                        Ok(()) | Err(QuorixError::NotLeader { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
             }
         }
 
@@ -1046,6 +1056,7 @@ fn register_alone(
         "true".to_owned(),
     );
     attributes.insert(quorix_common::COMPAT_108_ATTR.to_owned(), "true".to_owned());
+    attributes.insert(quorix_common::COMPAT_110_ATTR.to_owned(), "true".to_owned());
     let node = ClusterNode {
         id: node_id.clone(),
         raft_id: ClusterNode::raft_id_for(node_id),

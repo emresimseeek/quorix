@@ -1506,3 +1506,167 @@ fn stale_state_keeps_files_until_caught_up_then_removes_moved_and_deleted_copies
         "files must survive when copy moved away and back before catch-up"
     );
 }
+
+#[test]
+fn plugin_state_follows_last_raft_entry_after_two_local_writes() {
+    use std::sync::Mutex;
+
+    use quorix_common::{ApplyOutcome, BoxFuture, ClusterState};
+
+    use crate::engine::SyncMetadataStore;
+
+    // Exposes a selectable committed snapshot while forwarding writes to the underlying store,
+    // letting the test deliver state K (S_616) and then state K+1 (S_745) to `apply_cluster_state`
+    // after both writes have already completed locally.
+    struct StepStore {
+        inner: Arc<LocalWalMetadataStore>,
+        view: Mutex<Arc<ClusterState>>,
+    }
+
+    impl MetadataStore for StepStore {
+        fn current_state(&self) -> Arc<ClusterState> {
+            Arc::clone(&self.view.lock().unwrap())
+        }
+
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.inner.last_leader_contact_ms()
+        }
+
+        fn is_caught_up(&self) -> bool {
+            true
+        }
+
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_security_epoch(epoch, timeout)
+        }
+
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<ApplyOutcome>> {
+            self.inner.apply_delta(delta)
+        }
+
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.inner.subscribe()
+        }
+
+        fn wait_for_state_version(
+            &self,
+            version: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_state_version(version, timeout)
+        }
+    }
+
+    impl SyncMetadataStore for StepStore {
+        fn apply_delta_sync(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<ApplyOutcome> {
+            self.inner.apply_delta_sync(delta)
+        }
+    }
+
+    let raw = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "plugin-order",
+    ));
+    let step = Arc::new(StepStore {
+        inner: Arc::clone(&raw),
+        view: Mutex::new(raw.current_state()),
+    });
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::clone(&step) as Arc<dyn SyncMetadataStore>),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    let id_a: NodeId = "node-a".parse().expect("id");
+    engine.set_cluster(Arc::new(StandaloneCluster::new(id_a)));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let admin = quorix_common::SecurityContext::unrestricted();
+    let put_transform = |desc: &str| {
+        let body = json!({"transform": {
+            "description": desc, "source_index": "src", "target_index": "dst",
+            "schedule": {"interval": {"period": 1, "unit": "Minutes"}},
+            "enabled": true, "continuous": false, "page_size": 100,
+            "data_selection_query": {"match_all": {}},
+            "groups": [{"terms": {"source_field": "host.keyword", "target_field": "host"}}],
+            "aggregations": [{"sum": {"source_field": "v", "target_field": "total"}}]}}
+        );
+        let req = quorix_plugins::PluginRequest {
+            method: "PUT".to_owned(),
+            path: "/_plugins/_transform/per_host".to_owned(),
+            query: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+            body: body.to_string().into_bytes(),
+            path_params: std::collections::BTreeMap::new(),
+        };
+        rt.block_on(engine.plugin_registry().dispatch(req, &admin))
+            .expect("route matched")
+            .expect("dispatch ok")
+    };
+    let get_description = || -> String {
+        let req = quorix_plugins::PluginRequest {
+            method: "GET".to_owned(),
+            path: "/_plugins/_transform/per_host".to_owned(),
+            query: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+            body: Vec::new(),
+            path_params: std::collections::BTreeMap::new(),
+        };
+        let resp = rt
+            .block_on(engine.plugin_registry().dispatch(req, &admin))
+            .expect("route matched")
+            .expect("get ok");
+        let val: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+        val["transform"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    // Commit S_1 (state K) and S_2 (state K+1) before the follower observes either state.
+    assert_eq!(put_transform("s-616").status, 201);
+    let state_k = raw.current_state();
+    assert_eq!(put_transform("s-745").status, 200);
+    let state_k1 = raw.current_state();
+
+    *step.view.lock().unwrap() = state_k;
+    engine.apply_cluster_state().expect("apply state K");
+    *step.view.lock().unwrap() = state_k1;
+    engine.apply_cluster_state().expect("apply state K+1");
+    assert_eq!(
+        get_description(),
+        "s-745",
+        "node must end with state K+1 instead of reverting to K and skipping K+1"
+    );
+
+    // A newer remote commit at K+2 must still be applied.
+    let remote_raw = raw
+        .current_state()
+        .custom_value("plugin_state", "rollup")
+        .expect("rollup state")
+        .replace("s-745", "s-999");
+    raw.apply_delta_sync(ClusterStateDelta::PutCustom {
+        kind: "plugin_state".to_owned(),
+        id: "rollup".to_owned(),
+        value: remote_raw,
+    })
+    .expect("remote write K+2");
+    *step.view.lock().unwrap() = raw.current_state();
+    engine.apply_cluster_state().expect("apply state K+2");
+    assert_eq!(get_description(), "s-999");
+}

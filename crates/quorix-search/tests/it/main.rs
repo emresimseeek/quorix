@@ -1,5 +1,6 @@
 //! Integration tests of `quorix-search`: one program, one module per topic.
 
+mod adaptive_sorted_range;
 mod async_search;
 mod derived_fields;
 mod explain_join;

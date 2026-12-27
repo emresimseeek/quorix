@@ -52,6 +52,7 @@ fn breakers() -> CircuitBreakerRegistry {
 
 struct Node {
     addr: SocketAddr,
+    conn: tokio::sync::Mutex<Option<hyper::client::conn::http1::SendRequest<FullBytesBody>>>,
     handle: Option<ServerHandle>,
     engine: Arc<SingleNodeEngine>,
 }
@@ -71,19 +72,30 @@ impl Node {
         let handle = server.start(handler);
         Self {
             addr,
+            conn: tokio::sync::Mutex::new(None),
             handle: Some(handle),
             engine,
         }
     }
 
     async fn send(&self, method: Method, uri: &str, body: &str) -> (StatusCode, Value) {
-        let stream = TcpStream::connect(self.addr).await.expect("connect");
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .expect("handshake");
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let mut conn = self.conn.lock().await;
+        if let Some(sender) = conn.as_mut()
+            && (sender.is_closed() || sender.ready().await.is_err())
+        {
+            *conn = None;
+        }
+        if conn.is_none() {
+            let stream = TcpStream::connect(self.addr).await.expect("connect");
+            let (sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .expect("handshake");
+            tokio::spawn(async move {
+                let _ = driver.await;
+            });
+            *conn = Some(sender);
+        }
+        let sender = conn.as_mut().expect("connection initialized");
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
@@ -95,14 +107,22 @@ impl Node {
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
         let resp = sender.send_request(req).await.expect("send");
+        let close = resp
+            .headers()
+            .get(hyper::header::CONNECTION)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"close"));
         let status = resp.status();
         let bytes = read_response_bytes(resp.into_body()).await;
+        if close {
+            *conn = None;
+        }
         let json: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|e| panic!("invalid JSON from {uri} ({status}): {e}: {:?}", bytes));
         (status, json)
     }
 
     async fn shutdown(mut self) {
+        *self.conn.lock().await = None;
         if let Some(handle) = self.handle.take() {
             handle.shutdown_and_wait().await.expect("shutdown");
         }

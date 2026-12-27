@@ -3,7 +3,7 @@
 //! Asserts that total `.qseg` size stays `<= 130 B/doc` (extrapolating to `<= 124 MiB` for 1M
 //! documents, beating OpenSearch 3.10.1's `142.6 MiB`) and verifies full round-trip parity for
 //! `IdPrimaryIndex` (`QIDIDX02`), `TermDictFst` (`QTD2`), `StoredFields` (`QSF2` 256 KiB),
-//! `DocValues` (`QDV2`), `Norms` (`QNRZ`), and `PositionsOffsets` (`QPOZ`).
+//! `DocValues` (`QDV1`), `Norms` (`QNRM`), and raw `PositionsOffsets` (`QPOS`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -356,7 +356,7 @@ fn products_10k_qseg_disk_footprint_and_round_trip() {
         "expected <= 130 B/doc (<= 124 MiB @ 1M), got {bytes_per_doc:.2} B/doc ({projected_1m_mib:.2} MiB @ 1M)"
     );
 
-    // Full round-trip verification via QsegSegmentReader (transparently decompresses QDV2/QNRZ/QPOZ).
+    // Full round-trip verification via QsegSegmentReader (maps raw QPOS, QDV1, and QNRM).
     let seg =
         QsegSegmentReader::from_qseg(Arc::clone(&qseg), None, None).expect("open segment reader");
     let sec = SecurityContext::unrestricted();
@@ -385,7 +385,7 @@ fn products_10k_qseg_disk_footprint_and_round_trip() {
         );
     }
 
-    // 3. DocValues (QDV2) cached read parity.
+    // 3. DocValues (raw QDV1) cached read parity.
     let price_dv = seg.doc_values(FieldId::new(3), &sec).expect("price dv");
     assert_eq!(
         price_dv.iter_doc_values_f64(0).expect("f64 iter").next(),
@@ -404,7 +404,7 @@ fn products_10k_qseg_disk_footprint_and_round_trip() {
             .is_some()
     );
 
-    // 4. Norms (QNRZ) decoded parity.
+    // 4. Norms (raw QNRM) read parity.
     let raw_norms = encode_norms_section(&dwpt).expect("dwpt norms");
     assert!(!raw_norms.is_empty());
     let norms_bytes = quorix_index::decode_norms_bytes(
@@ -415,7 +415,7 @@ fn products_10k_qseg_disk_footprint_and_round_trip() {
     let nr = NormsReader::open(&norms_bytes).expect("open norms");
     assert_eq!(nr.decoded_length(FieldId::new(0), 0), Some(4));
 
-    // 5. PositionsOffsets (QPOZ) lazy decode parity.
+    // 5. PositionsOffsets (raw QPOS) borrowed read parity.
     let pos_bytes = quorix_index::decode_positions_bytes(
         qseg.section_bytes(SectionKind::PositionsOffsets)
             .expect("pos section"),

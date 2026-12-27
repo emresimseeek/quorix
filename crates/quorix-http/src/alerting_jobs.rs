@@ -215,6 +215,7 @@ pub(crate) fn run_bounded(
         let release = key.clone();
         let spawned = std::thread::Builder::new()
             .name("quorix-job".to_owned())
+            .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
             .spawn(move || {
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(job));
                 dirty.store(true, Ordering::Release);

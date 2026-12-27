@@ -635,3 +635,34 @@ async fn full_text_match_pushdown_populates_score_column() {
         assert!(scores.value(i) > 0.0, "expected positive BM25 _score");
     }
 }
+
+#[test]
+fn sql_executes_conditions_with_500_terms() {
+    // The planner goes down one level of the stack per term, so this needs the threads of the server.
+    std::thread::Builder::new()
+        .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
+        .spawn(|| {
+            let exec = QuorixSqlExecutor::new();
+            exec.register_index(
+                "http_logs",
+                vec![build_http_logs_segment(&sample_logs())],
+                SecurityContext::unrestricted(),
+                BTreeSet::new(),
+            )
+            .expect("register_index");
+            let terms: Vec<String> = (0..500)
+                .map(|i| format!("status <> {}", 1000 + i))
+                .collect();
+            let sql = format!("SELECT status FROM http_logs WHERE {}", terms.join(" AND "));
+            let batches = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(exec.execute_sql(&sql))
+                .expect("execute_sql");
+            assert!(batches.iter().map(|b| b.num_rows()).sum::<usize>() > 0);
+        })
+        .expect("spawn")
+        .join()
+        .expect("500 terms");
+}

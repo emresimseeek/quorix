@@ -697,6 +697,13 @@ impl SingleNodeEngine {
                         .write()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&name);
+                    let mut req_cache = self
+                        .request_cache
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for key in &dropped_keys {
+                        req_cache.evict_index(key.uuid);
+                    }
                 }
             }
         }
@@ -903,7 +910,7 @@ impl SingleNodeEngine {
         keep(self.follow_knn_models(of(KIND_KNN_MODEL)));
         keep(self.follow_ml_state(of(KIND_ML_STATE)));
         keep(self.follow_security(of(KIND_SECURITY), state.security_epoch));
-        keep(self.follow_plugins(of(KIND_PLUGIN_STATE)));
+        keep(self.follow_plugins(of(KIND_PLUGIN_STATE), state.state_version));
         keep(self.follow_sql_settings(of(KIND_SQL_SETTINGS)));
         keep(self.follow_datasources(of(KIND_DATASOURCE)));
         keep(self.follow_snapshot_repositories(of(KIND_SNAPSHOT_REPOSITORY)));
@@ -1168,15 +1175,13 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    fn follow_plugins(&self, plugins: &Changes<'_>) -> QuorixResult<()> {
+    fn follow_plugins(&self, plugins: &Changes<'_>, state_version: u64) -> QuorixResult<()> {
         for (name, raw) in &plugins.upserts {
-            let own = self
-                .follow
-                .own
-                .consume(&custom_key(KIND_PLUGIN_STATE, name), Some(raw));
-            if !own {
-                self.plugin_registry.restore_plugin_state(name, raw)?;
-            }
+            // Never skip via `OwnWrites`: an earlier commit seen after a newer local write
+            // would revert memory and cause the newer entry to be skipped. Version tracking inside
+            // `PluginRegistry` ignores stale states without dropping newer updates.
+            self.plugin_registry
+                .restore_plugin_state_at(name, raw, Some(state_version))?;
         }
         Ok(())
     }

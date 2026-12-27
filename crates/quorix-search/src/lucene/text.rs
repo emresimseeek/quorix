@@ -491,12 +491,16 @@ pub(crate) fn interval_text(
     }
 }
 
+const MAX_REGEXP_TEXT_DEPTH: usize = 500;
+const MAX_REGEXP_TEXT_REPEATS: usize = 256;
+
 /// Formats a pattern the way Lucene's `RegExp.toString()` does (for example `fo.*` -> `"fo"(.)*`).
 fn lucene_regexp_text(pattern: &str) -> String {
     let chars: Vec<char> = pattern.chars().collect();
     let mut parser = RegexpTextParser {
         chars: &chars,
         pos: 0,
+        depth: 0,
     };
     parser.parse_union().unwrap_or_else(|| pattern.to_owned())
 }
@@ -504,9 +508,20 @@ fn lucene_regexp_text(pattern: &str) -> String {
 struct RegexpTextParser<'a> {
     chars: &'a [char],
     pos: usize,
+    depth: usize,
 }
 
 impl RegexpTextParser<'_> {
+    fn with_depth(&mut self, f: impl FnOnce(&mut Self) -> Option<String>) -> Option<String> {
+        if self.depth >= MAX_REGEXP_TEXT_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -599,7 +614,7 @@ impl RegexpTextParser<'_> {
             '@' => Some("@".to_owned()),
             '#' => Some("#".to_owned()),
             '(' => {
-                let inner = self.parse_union()?;
+                let inner = self.with_depth(Self::parse_union)?;
                 if self.bump()? != ')' {
                     return None;
                 }
@@ -616,7 +631,7 @@ impl RegexpTextParser<'_> {
                 None
             }
             '~' => {
-                let inner = self.parse_complex_or_single()?;
+                let inner = self.with_depth(Self::parse_complex_or_single)?;
                 Some(format!("~({inner})"))
             }
             '[' => {
@@ -659,7 +674,12 @@ impl RegexpTextParser<'_> {
 
     fn apply_repeat(&mut self, base: &str) -> Option<String> {
         let mut current: Option<String> = None;
+        let mut count = 0usize;
         loop {
+            count += 1;
+            if count > MAX_REGEXP_TEXT_REPEATS {
+                return None;
+            }
             let next = match self.peek() {
                 Some('?') => {
                     self.bump();
@@ -723,5 +743,19 @@ fn interval_filter_text(
         IntervalFilter::Overlapping(r) => format!("OVERLAPPING({source},{})", of(r)),
         IntervalFilter::NotOverlapping(r) => format!("NON_OVERLAPPING({source},{})", of(r)),
         IntervalFilter::Script(script) => format!("FILTER({})({source})", script.source),
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn regexp_text_formatter_falls_back_on_deep_input() {
+        let groups = format!("{}a{}", "(".repeat(20_000), ")".repeat(20_000));
+        assert_eq!(lucene_regexp_text(&groups), groups);
+
+        let repeats = format!("a{}", "?".repeat(20_000));
+        assert_eq!(lucene_regexp_text(&repeats), repeats);
     }
 }

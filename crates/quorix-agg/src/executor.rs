@@ -454,6 +454,427 @@ where
     execute_aggs_inner(tree, segments, sec, ctx, None, fill_mask)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn execute_fused_siblings(
+    terms_plans: &[crate::terms::FusedI64TermsPlan<'_>],
+    histo_plans: &[crate::histogram::FusedFixedUtcHistoPlan<'_>],
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    tracker: &mut AggMemoryTracker<'_>,
+    matches: Option<&MatchSource>,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+    out: &mut BTreeMap<String, AggResult>,
+) -> QuorixResult<()> {
+    struct FusedWorkerOutcome {
+        terms: Vec<(Vec<(u64, u64)>, u64)>,
+        histos: Vec<crate::histogram::FixedBucketScan>,
+    }
+
+    let owned_source;
+    let source: &MatchSource = match matches {
+        Some(m) => m,
+        None => {
+            owned_source = MatchSource::from_fill_mask(segments, sec, fill_mask);
+            &owned_source
+        }
+    };
+
+    // Group histogram consumers that share the same field so multi-bucket crossing windows decode
+    // that column once per 1024-doc batch. Allocate cache slots only for fields with >= 2 users.
+    let mut histo_field_group: Vec<Option<usize>> = Vec::with_capacity(histo_plans.len());
+    let mut histo_group_fields: Vec<&str> = Vec::new();
+    let mut histo_group_counts: Vec<usize> = Vec::new();
+    for plan in histo_plans {
+        let field = plan.spec.field.as_str();
+        if let Some(pos) = histo_group_fields.iter().position(|&f| f == field) {
+            histo_group_counts[pos] += 1;
+            histo_field_group.push(Some(pos));
+        } else {
+            histo_group_fields.push(field);
+            histo_group_counts.push(1);
+            histo_field_group.push(Some(histo_group_fields.len() - 1));
+        }
+    }
+    let mut shared_slot_for_group: Vec<Option<usize>> = vec![None; histo_group_fields.len()];
+    let mut histo_shared_slots = 0_usize;
+    for (g, &cnt) in histo_group_counts.iter().enumerate() {
+        if cnt >= 2 {
+            shared_slot_for_group[g] = Some(histo_shared_slots);
+            histo_shared_slots += 1;
+        }
+    }
+    for slot in &mut histo_field_group {
+        *slot = slot.and_then(|g| shared_slot_for_group[g]);
+    }
+
+    let scan_range = |seg_idx: usize,
+                      segment: &Arc<dyn SegmentReader>,
+                      win_range: std::ops::Range<usize>,
+                      local_tracker: &mut AggMemoryTracker<'_>|
+     -> QuorixResult<FusedWorkerOutcome> {
+        let mut terms_accs: Vec<crate::terms::FusedI64TermsAcc> = (0..terms_plans.len())
+            .map(|_| crate::terms::FusedI64TermsAcc::new())
+            .collect();
+        let mut histo_accs: Vec<crate::histogram::FusedFixedUtcHistoAcc> = (0..histo_plans.len())
+            .map(|_| crate::histogram::FusedFixedUtcHistoAcc::new())
+            .collect();
+        let max_doc = segment.effective_live_docs(sec).max_doc();
+        let seg_matches = matches_or_none(source, seg_idx);
+        if max_doc == 0 || seg_matches.is_empty() || win_range.is_empty() {
+            let mut terms_out = Vec::with_capacity(terms_accs.len());
+            for acc in terms_accs {
+                terms_out.push(acc.finish());
+            }
+            let mut histos_out = Vec::with_capacity(histo_accs.len());
+            for acc in histo_accs {
+                histos_out.push(acc.finish(local_tracker)?);
+            }
+            return Ok(FusedWorkerOutcome {
+                terms: terms_out,
+                histos: histos_out,
+            });
+        }
+
+        let terms_dvs: Vec<Option<quorix_index::ScopedDocValues<'_>>> = terms_plans
+            .iter()
+            .map(|p| {
+                segment
+                    .field_id_by_name(&p.spec.field, sec)
+                    .and_then(|fid| segment.agg_doc_values(fid, sec))
+            })
+            .collect();
+        let histo_dvs: Vec<Option<quorix_index::ScopedDocValues<'_>>> = histo_plans
+            .iter()
+            .map(|p| {
+                segment
+                    .field_id_by_name(&p.spec.field, sec)
+                    .and_then(|fid| segment.agg_doc_values(fid, sec))
+            })
+            .collect();
+
+        let total_windows = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+        let full_seg =
+            seg_matches.is_all() && win_range.start == 0 && win_range.end >= total_windows;
+        let mut term_done = vec![false; terms_plans.len()];
+        let mut histo_done = vec![false; histo_plans.len()];
+
+        for (i, plan) in terms_plans.iter().enumerate() {
+            let Some(ref dv) = terms_dvs[i] else {
+                if !plan.track_missing {
+                    term_done[i] = true;
+                }
+                continue;
+            };
+            if full_seg
+                && dv.is_all_live()
+                && terms_accs[i].try_segment_all(dv, max_doc, plan.track_missing, local_tracker)?
+            {
+                term_done[i] = true;
+            }
+        }
+        for (i, plan) in histo_plans.iter().enumerate() {
+            let Some(ref dv) = histo_dvs[i] else {
+                histo_done[i] = true;
+                continue;
+            };
+            if full_seg
+                && dv.is_all_live()
+                && histo_accs[i].try_segment_all_sorted(dv, plan, local_tracker)?
+            {
+                histo_done[i] = true;
+            }
+        }
+
+        let need_terms = term_done.iter().any(|&d| !d);
+        let need_histos = histo_done.iter().any(|&d| !d);
+        if need_terms || need_histos {
+            let mut cursor = seg_matches.cursor();
+            let mut window_mask = SelectionMask::new_empty();
+            let all_ones = [u64::MAX; MICRO_BATCH_WORDS];
+            let mut presence = [0_u64; MICRO_BATCH_WORDS];
+            let mut vals = [0_i64; MICRO_BATCH_DOCS];
+            let mut shared_decoded: Vec<([u64; MICRO_BATCH_WORDS], [i64; MICRO_BATCH_DOCS], bool)> =
+                if histo_shared_slots > 0 {
+                    vec![
+                        ([0_u64; MICRO_BATCH_WORDS], [0_i64; MICRO_BATCH_DOCS], false);
+                        histo_shared_slots
+                    ]
+                } else {
+                    Vec::new()
+                };
+            let mut block_term_done = vec![false; terms_plans.len()];
+
+            let start_win = win_range.start;
+            let end_win = win_range.end.min(total_windows);
+            let mut win_idx = start_win;
+            while win_idx < end_win {
+                // Handle full aligned 4096-doc blocks together so `terms` hits cached block counts.
+                if win_idx.is_multiple_of(4) && win_idx + 4 <= end_win {
+                    let block_idx = win_idx / 4;
+                    let block_base = (block_idx as u32) * 4096;
+                    let block_valid = (max_doc - block_base).min(4096);
+                    block_term_done.copy_from_slice(&term_done);
+                    if need_terms && cursor.block_is_all(block_base, max_doc) {
+                        for (i, plan) in terms_plans.iter().enumerate() {
+                            if block_term_done[i] {
+                                continue;
+                            }
+                            if let Some(ref dv) = terms_dvs[i]
+                                && dv.is_all_live()
+                                && terms_accs[i].try_block_all(
+                                    dv,
+                                    block_idx,
+                                    block_valid,
+                                    plan.track_missing,
+                                    local_tracker,
+                                )?
+                            {
+                                block_term_done[i] = true;
+                            }
+                        }
+                    }
+                    let any_sub_term = block_term_done.iter().any(|&d| !d);
+                    if any_sub_term || need_histos {
+                        for sub in 0..4 {
+                            let cur_win = win_idx + sub;
+                            let base_doc = (cur_win as u32) * MICRO_BATCH_DOCS as u32;
+                            if base_doc >= max_doc {
+                                break;
+                            }
+                            let win_state = cursor.fill_or_all(base_doc, max_doc, &mut window_mask);
+                            let caller_words = match win_state {
+                                crate::match_source::WindowMatch::Empty => continue,
+                                crate::match_source::WindowMatch::All => &all_ones,
+                                crate::match_source::WindowMatch::Mask => window_mask.as_words(),
+                            };
+                            let mut eff_cache: Option<([u64; MICRO_BATCH_WORDS], u32)> = None;
+                            if any_sub_term {
+                                for (i, plan) in terms_plans.iter().enumerate() {
+                                    if block_term_done[i] {
+                                        continue;
+                                    }
+                                    let (eff_words, active) = if plan.track_missing {
+                                        *eff_cache.get_or_insert_with(|| {
+                                            let m = SelectionMask::from_words(*caller_words);
+                                            effective_mask_1024(segment.as_ref(), sec, base_doc, &m)
+                                        })
+                                    } else {
+                                        (*caller_words, 1)
+                                    };
+                                    if active == 0 {
+                                        continue;
+                                    }
+                                    match terms_dvs[i] {
+                                        Some(ref dv) => terms_accs[i].accumulate_window(
+                                            dv,
+                                            base_doc,
+                                            &eff_words,
+                                            active,
+                                            plan.track_missing,
+                                            &mut presence,
+                                            &mut vals,
+                                            local_tracker,
+                                        )?,
+                                        None => {
+                                            terms_accs[i].missing = terms_accs[i]
+                                                .missing
+                                                .saturating_add(u64::from(active));
+                                        }
+                                    }
+                                }
+                            }
+                            if need_histos {
+                                for slot in &mut shared_decoded {
+                                    slot.2 = false;
+                                }
+                                for (i, plan) in histo_plans.iter().enumerate() {
+                                    if histo_done[i] {
+                                        continue;
+                                    }
+                                    if let Some(ref dv) = histo_dvs[i] {
+                                        let shared =
+                                            histo_field_group[i].map(|s| &mut shared_decoded[s]);
+                                        histo_accs[i].accumulate_window_shared(
+                                            dv,
+                                            base_doc,
+                                            caller_words,
+                                            plan,
+                                            shared,
+                                            &mut presence,
+                                            &mut vals,
+                                            local_tracker,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    win_idx += 4;
+                } else {
+                    let base_doc = (win_idx as u32) * MICRO_BATCH_DOCS as u32;
+                    if base_doc >= max_doc {
+                        break;
+                    }
+                    let win_state = cursor.fill_or_all(base_doc, max_doc, &mut window_mask);
+                    win_idx += 1;
+                    let caller_words = match win_state {
+                        crate::match_source::WindowMatch::Empty => continue,
+                        crate::match_source::WindowMatch::All => &all_ones,
+                        crate::match_source::WindowMatch::Mask => window_mask.as_words(),
+                    };
+                    let mut eff_cache: Option<([u64; MICRO_BATCH_WORDS], u32)> = None;
+                    if need_terms {
+                        for (i, plan) in terms_plans.iter().enumerate() {
+                            if term_done[i] {
+                                continue;
+                            }
+                            let (eff_words, active) = if plan.track_missing {
+                                *eff_cache.get_or_insert_with(|| {
+                                    let m = SelectionMask::from_words(*caller_words);
+                                    effective_mask_1024(segment.as_ref(), sec, base_doc, &m)
+                                })
+                            } else {
+                                (*caller_words, 1)
+                            };
+                            if active == 0 {
+                                continue;
+                            }
+                            match terms_dvs[i] {
+                                Some(ref dv) => terms_accs[i].accumulate_window(
+                                    dv,
+                                    base_doc,
+                                    &eff_words,
+                                    active,
+                                    plan.track_missing,
+                                    &mut presence,
+                                    &mut vals,
+                                    local_tracker,
+                                )?,
+                                None => {
+                                    terms_accs[i].missing =
+                                        terms_accs[i].missing.saturating_add(u64::from(active));
+                                }
+                            }
+                        }
+                    }
+                    if need_histos {
+                        for slot in &mut shared_decoded {
+                            slot.2 = false;
+                        }
+                        for (i, plan) in histo_plans.iter().enumerate() {
+                            if histo_done[i] {
+                                continue;
+                            }
+                            if let Some(ref dv) = histo_dvs[i] {
+                                let shared = histo_field_group[i].map(|s| &mut shared_decoded[s]);
+                                histo_accs[i].accumulate_window_shared(
+                                    dv,
+                                    base_doc,
+                                    caller_words,
+                                    plan,
+                                    shared,
+                                    &mut presence,
+                                    &mut vals,
+                                    local_tracker,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut terms_out = Vec::with_capacity(terms_accs.len());
+        for acc in terms_accs {
+            terms_out.push(acc.finish());
+        }
+        let mut histos_out = Vec::with_capacity(histo_accs.len());
+        for acc in histo_accs {
+            histos_out.push(acc.finish(local_tracker)?);
+        }
+        Ok(FusedWorkerOutcome {
+            terms: terms_out,
+            histos: histos_out,
+        })
+    };
+
+    let outcomes: Vec<QuorixResult<FusedWorkerOutcome>> = if should_parallelize(segments, sec) {
+        parallel_map_indices(segments.len(), |seg_idx| {
+            let segment = &segments[seg_idx];
+            let max_doc = segment.effective_live_docs(sec).max_doc();
+            let windows = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+            let mut local_tracker = AggMemoryTracker::new(ctx.breaker());
+            scan_range(seg_idx, segment, 0..windows, &mut local_tracker)
+        })
+    } else if should_parallelize_intra_segment(segments, sec) {
+        let segment = &segments[0];
+        let max_doc = segment.effective_live_docs(sec).max_doc();
+        let windows = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+        let workers = intra_segment_worker_count(max_doc);
+        parallel_window_chunks(windows, workers, |_chunk_idx, range| {
+            let mut local_tracker = AggMemoryTracker::new(ctx.breaker());
+            scan_range(0, segment, range, &mut local_tracker)
+        })
+    } else {
+        segments
+            .iter()
+            .enumerate()
+            .map(|(seg_idx, segment)| {
+                let max_doc = segment.effective_live_docs(sec).max_doc();
+                let windows = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+                scan_range(seg_idx, segment, 0..windows, tracker)
+            })
+            .collect()
+    };
+
+    let mut terms_merged: Vec<hashbrown::HashMap<u64, u64>> = (0..terms_plans.len())
+        .map(|_| hashbrown::HashMap::new())
+        .collect();
+    let mut terms_missing = vec![0_u64; terms_plans.len()];
+    let mut histos_merged: Vec<hashbrown::HashMap<i64, u64>> = (0..histo_plans.len())
+        .map(|_| hashbrown::HashMap::new())
+        .collect();
+    let mut histos_min: Vec<Option<i64>> = vec![None; histo_plans.len()];
+    let mut histos_max: Vec<Option<i64>> = vec![None; histo_plans.len()];
+
+    for res in outcomes {
+        let outcome = res?;
+        for (i, (entries, miss)) in outcome.terms.into_iter().enumerate() {
+            terms_missing[i] = terms_missing[i].saturating_add(miss);
+            let dst = &mut terms_merged[i];
+            for (k, c) in entries {
+                *dst.entry(k).or_insert(0) += c;
+            }
+        }
+        for (i, scan) in outcome.histos.into_iter().enumerate() {
+            if let Some(m) = scan.min_bucket {
+                histos_min[i] = Some(histos_min[i].map_or(m, |cur| cur.min(m)));
+            }
+            if let Some(m) = scan.max_bucket {
+                histos_max[i] = Some(histos_max[i].map_or(m, |cur| cur.max(m)));
+            }
+            let dst = &mut histos_merged[i];
+            for (b, c) in scan.map {
+                let slot = dst.entry(b).or_insert(0);
+                *slot = slot.saturating_add(c);
+            }
+        }
+    }
+
+    for (i, plan) in terms_plans.iter().enumerate() {
+        let entries: Vec<(u64, u64)> = core::mem::take(&mut terms_merged[i]).into_iter().collect();
+        let result = plan.finalize(entries, terms_missing[i], segments, sec, ctx, tracker)?;
+        out.insert(plan.name.clone(), AggResult::Terms(result));
+    }
+    for (i, plan) in histo_plans.iter().enumerate() {
+        let map = core::mem::take(&mut histos_merged[i]);
+        let result = plan.finalize(map, histos_min[i], histos_max[i], ctx, tracker)?;
+        out.insert(plan.name.clone(), AggResult::DateHistogram(result));
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_aggs_inner<F>(
     tree: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
@@ -725,6 +1146,9 @@ where
                     return Ok(None);
                 }
                 let seg_matches = matches_or_none(source, seg_idx);
+                if seg_matches.is_empty() {
+                    return Ok(None);
+                }
                 let mut cursor = seg_matches.cursor();
                 let seg_max_doc = segment.effective_live_docs(sec).max_doc();
                 let mut window_mask = SelectionMask::new_empty();
@@ -1303,7 +1727,73 @@ where
         }
     }
 
+    let mut fused_skip: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
+    if !segments.is_empty() {
+        let mut fused_terms = Vec::new();
+        let mut fused_histos = Vec::new();
+        for (name, spec) in tree.iter() {
+            match &spec.kind {
+                AggKind::Terms(terms_spec) => {
+                    let vt = spec
+                        .value_sources
+                        .iter()
+                        .find(|source| source.slot == 0)
+                        .and_then(|source| source.value_type.as_deref());
+                    if let Some(plan) = crate::terms::FusedI64TermsPlan::try_new(
+                        name,
+                        terms_spec,
+                        vt,
+                        &spec.sub_aggs,
+                        segments,
+                        sec,
+                    )? {
+                        fused_terms.push(plan);
+                    }
+                }
+                AggKind::DateHistogram(dh_spec) => {
+                    if let Some(plan) = crate::histogram::FusedFixedUtcHistoPlan::try_new(
+                        name,
+                        dh_spec,
+                        &spec.sub_aggs,
+                        segments,
+                        sec,
+                        now_ms,
+                    )? {
+                        fused_histos.push(plan);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if fused_terms.len() + fused_histos.len() >= 2 {
+            execute_fused_siblings(
+                &fused_terms,
+                &fused_histos,
+                segments,
+                sec,
+                ctx,
+                &mut tracker,
+                matches,
+                &mut fill_mask,
+                &mut out,
+            )?;
+            for plan in &fused_terms {
+                if let Some((k, _)) = tree.iter().find(|(k, _)| k.as_str() == plan.name.as_str()) {
+                    fused_skip.insert(k.as_str());
+                }
+            }
+            for plan in &fused_histos {
+                if let Some((k, _)) = tree.iter().find(|(k, _)| k.as_str() == plan.name.as_str()) {
+                    fused_skip.insert(k.as_str());
+                }
+            }
+        }
+    }
+
     for (name, spec) in tree.iter() {
+        if fused_skip.contains(name.as_str()) {
+            continue;
+        }
         match spec.kind {
             AggKind::Terms(ref terms_spec) if terms_spec.script.is_some() => {
                 let script = terms_spec.script.as_ref().expect("checked is_some");

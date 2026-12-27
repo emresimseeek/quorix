@@ -131,6 +131,35 @@ jobs:
           MIRIFLAGS: -Zmiri-disable-isolation
         run: cargo +nightly-2026-12-07 miri nextest run -p quorix-common -p quorix-storage
 
+  asan:
+    name: ASAN SIMD Check (quorix-analysis)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: nightly-2026-12-07
+          components: rust-src
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run the ASCII kernel tests under ASAN
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          cargo +nightly-2026-12-07 test -p quorix-analysis --lib _ascii::tests --target "$(rustc +nightly-2026-12-07 -vV | sed -n 's/^host: //p')"
+
   benchmarks:
     name: Criterion Regression Gate
     # The baseline comes from one fixed machine; shared runners are too noisy to gate every push.

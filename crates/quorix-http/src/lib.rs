@@ -228,7 +228,7 @@ pub use compression::{
 };
 pub use core_handler::{CoreHttpHandler, NotImplementedHandler};
 pub use engine::{
-    BOOL_MAX_CLAUSE_COUNT_SETTING, ClusterSettings, DEFAULT_BOOL_MAX_CLAUSE_COUNT,
+    BOOL_MAX_CLAUSE_COUNT_SETTING, ClusterSettings, CommitOutcome, DEFAULT_BOOL_MAX_CLAUSE_COUNT,
     DEFAULT_INDEXING_BUFFER_BYTES, DEFAULT_MAX_BUCKETS, DataStreamStats, DocSnapshot,
     EngineCountResult, EngineMetadataStore, EngineSearchResult, IndexStats, IndexSummary,
     MAX_BUCKETS_SETTING, NO_SEQ_NO_COVERAGE, NodePersistence, NodeStats, RefreshPolicy,
@@ -283,6 +283,9 @@ pub use router::{
     OPENAPI_ROUTES, OPENAPI_SPEC_SHA256, OPERATION_COUNT, PathParam, PathParams, PriorityDfaRouter,
     RouteDef, RouteError, RouteMatch, UNIQUE_PATH_COUNT,
 };
+pub use routing_ops::{
+    SearchPreference, only_nodes_error, parse_preference_checked, preference_hash, resolve_node_ids,
+};
 pub use sax::{
     ArenaNumber, ArenaValue, BulkActionMeta, BulkOp, BulkStreamStats, DedupField, DedupObject,
     DocArenaPool, MAX_JSON_DEPTH, ParsedDocument, SMALL_OBJECT_LINEAR_LIMIT, SOURCE_CODEC_RAW_UTF8,
@@ -332,13 +335,3 @@ pub const UPSTREAM_CRATES: &[&str] = &[
     quorix_security::CRATE_NAME,
     quorix_plugins::CRATE_NAME,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-http");
-    }
-}

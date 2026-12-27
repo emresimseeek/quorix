@@ -961,8 +961,8 @@ impl<'a> ScopedBlockJoin<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this view.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Number of persisted nesting levels (`0` = root parents).

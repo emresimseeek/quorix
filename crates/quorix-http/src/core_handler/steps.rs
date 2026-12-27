@@ -590,6 +590,9 @@ fn scroll_page(
     let step = state.step.as_ref().ok_or_else(missing)?;
     let mut request = cursor.request;
     request.search_after = cursor.last_sort_values;
+    if cursor.total_hits.is_some() {
+        request.track_total_hits = quorix_query::TrackTotalHits::Count(0);
+    }
     let (scope, sec) = engine.scope_for_user(Arc::clone(&state.scope), sec)?;
     let PartialRun {
         value: found,

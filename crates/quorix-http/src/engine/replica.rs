@@ -53,7 +53,7 @@ pub(super) struct Applied {
     pub(super) id: String,
     pub(super) is_delete: bool,
     pub(super) stale: bool,
-    pub(super) auto_flushed_bytes: u64,
+    pub(super) flushed: bool,
     /// `_source` of an index operation, for the real-time get until the next refresh.
     pub(super) source: Option<Bytes>,
     pub(super) routing: Option<String>,
@@ -508,6 +508,26 @@ impl SingleNodeEngine {
         {
             return;
         }
+        if defer_wal && self.persistence.is_some() && self.replication_hook.get().is_none() {
+            batch.last_key = Some(shard.key);
+            batch.last_wal_key = Some(shard.key);
+            let term = outcome.primary_term.max(1);
+            let entry = batch
+                .wal
+                .entry(shard.key)
+                .or_insert_with(|| (shard.name.clone(), term, Vec::new()));
+            entry.1 = entry.1.max(term);
+            entry.2.push(WalBatchEntry {
+                seq_no: u64::try_from(outcome.seq_no).unwrap_or(0),
+                primary_term: outcome.primary_term,
+                version: outcome.version,
+                kind: WalOpKind::Index,
+                routing: routing.map(str::to_owned),
+                doc_id: outcome.id.clone(),
+                canonical_source: source.clone(),
+            });
+            return;
+        }
         let op = ReplicatedOp {
             seq_no: u64::try_from(outcome.seq_no).unwrap_or(0),
             primary_term: outcome.primary_term,
@@ -863,8 +883,14 @@ impl SingleNodeEngine {
         }
         if refresh {
             let needs_compaction = {
+                let refresh_guard = shard.lock_refresh();
                 let mut state = Self::lock(&shard);
-                Self::refresh_locked(&shard, &mut state, self.persistence.as_deref())?;
+                Self::refresh_locked(
+                    &shard,
+                    &refresh_guard,
+                    &mut state,
+                    self.persistence.as_deref(),
+                )?;
                 Self::background_merge_wanted(&state)
             };
             if needs_compaction {
@@ -1090,22 +1116,23 @@ impl SingleNodeEngine {
 
     /// Updates the real-time `_source` of documents that the applied operations changed.
     pub(super) fn settle_applied(&self, shard: &Arc<IndexShard>, applied: &[Applied]) {
+        let flushed = applied.iter().any(|a| a.flushed);
         let vmap = shard.pool.live_version_map();
         let mut sorted: Vec<&Applied> = applied.iter().filter(|a| !a.stale).collect();
         sorted.sort_by_key(|a| a.seq_no);
-        if sorted.is_empty() {
+        if !flushed && sorted.is_empty() {
             return;
         }
         let needs_compaction = {
             let mut state = Self::lock(shard);
-            let mut flushed = false;
+            if flushed {
+                // Recompute from live registered + unregistered segments so an intervening
+                // refresh cannot cause an auto-flushed segment to be counted twice.
+                Self::recompute_store_size_bytes(&mut state);
+            }
             let mut indexed = 0u64;
             let mut deleted = 0u64;
             for done in sorted {
-                state.store_size_bytes = state
-                    .store_size_bytes
-                    .saturating_add(done.auto_flushed_bytes);
-                flushed |= done.auto_flushed_bytes > 0;
                 if done.is_delete {
                     deleted += 1;
                     forget_pending(&mut state, &vmap, &done.id, done.seq_no);
@@ -1241,6 +1268,21 @@ impl SingleNodeEngine {
         if complete_holes {
             vmap.complete_holes();
         }
+        // Publish replayed deletes, updates, and new documents once at the end of recovery so
+        // the first search after startup sees every acknowledged operation, matching OpenSearch.
+        if shard.has_unrefreshed_writes.load(Ordering::Acquire)
+            || vmap.tombstone_count() > 0
+            || shard.pool.has_unflushed_documents()
+        {
+            let refresh_guard = shard.lock_refresh();
+            let mut guard = Self::lock(&shard);
+            Self::refresh_locked(
+                &shard,
+                &refresh_guard,
+                &mut guard,
+                self.persistence.as_deref(),
+            )?;
+        }
         Ok(())
     }
 
@@ -1316,8 +1358,8 @@ impl SingleNodeEngine {
                 }
             }
             OpKind::Index { source, routing } => {
-                // Flush queued older-copy tombstones before `write_locked_inner` can refresh and
-                // commit a sequence number past them.
+                // Flush queued older-copy tombstones before indexing the replacement so readers
+                // never expose both copies.
                 if !pending_dels.is_empty() {
                     Self::apply_recovered_segment_deletes(
                         shard,
@@ -1420,7 +1462,7 @@ fn apply_replica_chunk(
                     id: op.id.clone(),
                     is_delete: false,
                     stale: res.stale,
-                    auto_flushed_bytes: res.auto_flushed_bytes,
+                    flushed: res.auto_flushed_bytes > 0,
                     source: Some(source.clone()),
                     routing: routing.clone(),
                 });
@@ -1434,7 +1476,7 @@ fn apply_replica_chunk(
                     id: op.id,
                     is_delete: true,
                     stale: res.is_none(),
-                    auto_flushed_bytes: 0,
+                    flushed: false,
                     source: None,
                     routing: None,
                 });
@@ -1447,7 +1489,7 @@ fn apply_replica_chunk(
                     id: String::new(),
                     is_delete: false,
                     stale: true,
-                    auto_flushed_bytes: 0,
+                    flushed: false,
                     source: None,
                     routing: None,
                 });

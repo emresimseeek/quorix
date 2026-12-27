@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use quorix_common::{CancellationToken, QuorixResult, SecurityContext};
 use quorix_index::SegmentReader;
-use quorix_query::{AnalyzerRegistry, TotalHits, TotalHitsRelation};
+use quorix_query::{AnalyzerRegistry, TotalHits, TotalHitsRelation, TrackTotalHits};
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::LocalSearchCoordinator;
@@ -163,6 +163,9 @@ impl LocalSearchCoordinator {
         let mut next_req = checkout.cursor.request;
         next_req.from = 0;
         next_req.search_after = checkout.cursor.last_sort_values.clone();
+        if checkout.cursor.total_hits.is_some() {
+            next_req.track_total_hits = TrackTotalHits::Count(0);
+        }
 
         let mut batch = self.search_with_tiebreaker(
             checkout.segments.as_slice(),

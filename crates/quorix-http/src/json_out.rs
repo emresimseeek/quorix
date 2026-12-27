@@ -208,7 +208,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn floats_between_two_decimals_take_the_even_digit_like_java() {
+    fn floats_look_like_java_floats() {
         for (value, text) in [
             (5.0_f32 + 49.0 / 256.0, "5.1914062"),
             (-7.0 - 53.0 / 256.0, "-7.2070312"),
@@ -216,11 +216,21 @@ mod tests {
             (0.5, "0.5"),
             (1.1, "1.1"),
             (3.0, "3.0"),
+            (1.0_f32, "1.0"),
+            (0.0, "0.0"),
+            (-2.5, "-2.5"),
+            (0.287_682_1, "0.2876821"),
+            (0.001, "0.001"),
+            (0.000_25, "2.5E-4"),
+            (9_999_999.0, "9999999.0"),
+            (1e7, "1.0E7"),
+            (3.402_823_5e38, "3.4028235E38"),
         ] {
             let mut out = Vec::new();
             write_f32(&mut out, value);
-            assert_eq!(String::from_utf8_lossy(&out), text);
-            assert_eq!(text.parse::<f32>().expect("float"), value);
+            let rendered = String::from_utf8(out).unwrap();
+            assert_eq!(rendered, text);
+            assert_eq!(rendered.parse::<f32>().expect("float"), value);
         }
     }
 
@@ -242,24 +252,5 @@ mod tests {
         out.push(b',');
         write_bool(&mut out, true);
         assert_eq!(out, b"7,-2,null,true");
-    }
-
-    #[test]
-    fn floats_look_like_java_floats() {
-        for (value, text) in [
-            (1.0_f32, "1.0"),
-            (0.0, "0.0"),
-            (-2.5, "-2.5"),
-            (0.287_682_1, "0.2876821"),
-            (0.001, "0.001"),
-            (0.000_25, "2.5E-4"),
-            (9_999_999.0, "9999999.0"),
-            (1e7, "1.0E7"),
-            (3.402_823_5e38, "3.4028235E38"),
-        ] {
-            let mut out = Vec::new();
-            write_f32(&mut out, value);
-            assert_eq!(String::from_utf8(out).unwrap(), text);
-        }
     }
 }

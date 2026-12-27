@@ -41,4 +41,5 @@ pub use keys::{
 };
 pub use nd::{BkdNdFieldBuilder, BkdNdFieldReader, PointRelation};
 pub use reader::{BkdFieldReader, BkdQueryStats, BkdSectionReader};
+pub(crate) use writer::encode_sorted_points_file;
 pub use writer::{BkdFieldBuilder, BkdSectionWriter};

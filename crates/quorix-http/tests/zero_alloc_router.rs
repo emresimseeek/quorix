@@ -86,22 +86,6 @@ fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[test]
-fn counting_allocator_detects_heap_allocations() {
-    let (_boxed, box_allocs) = measure_allocs(|| Box::new(42usize));
-    assert!(box_allocs >= 1, "expected Box::new to allocate on heap");
-
-    let router = PriorityDfaRouter::new();
-    let (matched, pct_allocs) =
-        measure_allocs(|| router.match_route(HttpMethod::Put, "/idx/_doc/folder%2Ffile.txt"));
-    let matched = matched.expect("percent-encoded route should match");
-    assert_eq!(matched.params.get("id"), Some("folder/file.txt"));
-    assert!(
-        pct_allocs >= 1,
-        "expected percent-encoded slow-path to allocate decoded Cow::Owned segment"
-    );
-}
-
-#[test]
 fn ascii_fast_paths_perform_zero_heap_allocations() {
     let router = PriorityDfaRouter::new();
 

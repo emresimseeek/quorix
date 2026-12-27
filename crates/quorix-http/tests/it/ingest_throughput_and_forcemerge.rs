@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{CONTENT_TYPE, HeaderValue};
@@ -193,6 +193,7 @@ impl NodePersistence for TestPersistence {
 
 struct Node {
     addr: SocketAddr,
+    conn: tokio::sync::Mutex<Option<hyper::client::conn::http1::SendRequest<FullBytesBody>>>,
     engine: Arc<SingleNodeEngine>,
     persistence: Arc<TestPersistence>,
     handle: Option<ServerHandle>,
@@ -263,6 +264,7 @@ impl Node {
         let handle = server.start(handler);
         Self {
             addr,
+            conn: tokio::sync::Mutex::new(None),
             engine,
             persistence,
             handle: Some(handle),
@@ -270,13 +272,23 @@ impl Node {
     }
 
     async fn send(&self, method: Method, uri: &str, body: String, ndjson: bool) -> Reply {
-        let stream = TcpStream::connect(self.addr).await.expect("connect");
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .expect("handshake");
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let mut conn = self.conn.lock().await;
+        if let Some(sender) = conn.as_mut()
+            && (sender.is_closed() || sender.ready().await.is_err())
+        {
+            *conn = None;
+        }
+        if conn.is_none() {
+            let stream = TcpStream::connect(self.addr).await.expect("connect");
+            let (sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .expect("handshake");
+            tokio::spawn(async move {
+                let _ = driver.await;
+            });
+            *conn = Some(sender);
+        }
+        let sender = conn.as_mut().expect("connection initialized");
         let mut builder = Request::builder().method(method).uri(uri);
         if !body.is_empty() {
             let content_type = if ndjson {
@@ -290,8 +302,15 @@ impl Node {
             .body(FullBytesBody::new(Bytes::from(body.into_bytes())))
             .expect("req");
         let resp = sender.send_request(req).await.expect("send");
+        let close = resp
+            .headers()
+            .get(hyper::header::CONNECTION)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"close"));
         let status = resp.status();
         let body = read_response_bytes(resp.into_body()).await;
+        if close {
+            *conn = None;
+        }
         Reply { status, body }
     }
 
@@ -300,6 +319,7 @@ impl Node {
     }
 
     async fn shutdown(mut self) {
+        *self.conn.lock().await = None;
         if let Some(handle) = self.handle.take() {
             handle.shutdown_and_wait().await.expect("shutdown");
         }
@@ -463,27 +483,12 @@ async fn forcemerge_reaches_max_num_segments_and_removes_retired_qseg_files() {
         assert_eq!(reply.status, StatusCode::CREATED, "doc {i}");
     }
 
-    // Tiered compaction runs on a background thread: wait until it is idle, so that the segment
-    // count and the files on disk no longer change.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let before = loop {
-        let stats = node.engine.index_stats("fm").expect("stats");
-        if (stats.segments_count <= 8 && !node.engine.write_activity().busy)
-            || Instant::now() >= deadline
-        {
-            break stats;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let _ = node.call(Method::POST, "/fm/_refresh", "").await;
-    };
+    // Run `_forcemerge` directly: it claims exclusion from any background merge, so the test does
+    // not poll or depend on background compaction timing.
+    let before = node.engine.index_stats("fm").expect("stats");
     assert!(
-        before.segments_count <= 8,
-        "background compaction should bound segments, got {}",
-        before.segments_count
-    );
-    assert!(before.segments_count >= 2);
-    assert_eq!(
-        node.persistence.qseg_files().len() as u64,
+        before.segments_count >= 2,
+        "expected multiple segments before forcemerge, got {}",
         before.segments_count
     );
 

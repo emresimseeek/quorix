@@ -309,6 +309,10 @@ impl<'a> PresenceSlice<'a> {
                 0
             }
             Self::AllPresent => {
+                if valid_docs >= 1024 && live_mask.iter().all(|&w| w == u64::MAX) {
+                    *out_presence = *live_mask;
+                    return 1024;
+                }
                 let valid_mask = valid_doc_mask_1024(valid_docs);
                 arch.dispatch(And2Mask1024Kernel {
                     a: live_mask,

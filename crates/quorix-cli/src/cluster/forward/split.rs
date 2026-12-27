@@ -2,7 +2,7 @@
 //! the nodes answer at the same time and the answers are put together in the order of the
 //! request. A part that fails gives the error of its own items only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -18,7 +18,9 @@ use tokio::time::Instant;
 use super::http_parts::{node_request, percent_encode, to_response};
 use super::merge::{avg_as_stats, merge_count, merge_field_caps, merge_search};
 use super::placement::{
-    IndexCopies, copies_of, filters_for_indices, has_alias_filter, read_node, read_node_for_unit,
+    IndexCopies, ReadChoice, SearchPreference, UnitTarget, copies_of, filters_for_indices,
+    has_alias_filter, only_nodes_error, parse_preference_checked, pick_read_node,
+    selector_predicate, unit_copies_of, unit_targets_for,
 };
 use super::steps::Search;
 use super::{ForwardingHandler, READ_WAIT, call_node_http, error_of, is_present};
@@ -701,6 +703,7 @@ async fn run_across_parts(
 
 /// Runs a search, count or field caps request over the indices of `copies`, each on a node that
 /// holds it, and merges the answers.
+#[allow(clippy::too_many_arguments)]
 async fn run_across(
     core: &Arc<ClusterCore>,
     kind: Kind,
@@ -709,16 +712,90 @@ async fn run_across(
     body: &Value,
     copies: &[IndexCopies],
     index_filters: &BTreeMap<String, Vec<String>>,
+    params: &BTreeMap<String, String>,
+    rotate: usize,
 ) -> Merged {
+    let (_, preference) = parse_preference_checked(params.get("preference").map(String::as_str))
+        .map_err(|err| {
+            super::steps::error_body(err.status_code(), err.error_type(), &err.formatted_reason())
+        })?;
     let me = core.node_id.clone();
-    let (parts, missing) = {
-        let state = core.state();
-        assign_parts(copies, index_filters, &me, &state.data_order, |n| {
-            is_present(&state, n)
-        })
-    };
+    let local_fresh =
+        crate::cluster::write_gate::local_fresh_for(core, &preference, Instant::now() + READ_WAIT)
+            .await;
+    let manager = core.leader_id();
     let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
-    let missing_units = missing.into_iter().map(|name| (name, 0)).collect();
+    let (parts, missing_units) = if preference == SearchPreference::Default {
+        let state = core.state();
+        let (parts, missing) = assign_parts(copies, index_filters, &me, &state.data_order, |n| {
+            if n == &me {
+                local_fresh
+            } else {
+                is_present(&state, n)
+            }
+        });
+        let (parts, missing) = if !missing.is_empty() && is_present(&state, &me) {
+            assign_parts(copies, index_filters, &me, &state.data_order, |n| {
+                is_present(&state, n)
+            })
+        } else {
+            (parts, missing)
+        };
+        (parts, missing.into_iter().map(|name| (name, 0)).collect())
+    } else {
+        let state = core.state();
+        let (targets, _) = unit_targets_for(&state, &order, &BTreeMap::new());
+        let match_node = selector_predicate(&state, &me, manager.as_ref());
+        let (unit_parts, missing) = super::placement::assign_unit_parts(
+            &targets,
+            index_filters,
+            &me,
+            &state.data_order,
+            rotate,
+            &preference,
+            |n| {
+                if n == &me {
+                    local_fresh
+                } else {
+                    is_present(&state, n)
+                }
+            },
+            &match_node,
+        );
+        let (unit_parts, missing) = if !missing.is_empty()
+            && !matches!(
+                preference,
+                SearchPreference::OnlyLocal | SearchPreference::SearchReplica
+            )
+            && is_present(&state, &me)
+        {
+            super::placement::assign_unit_parts(
+                &targets,
+                index_filters,
+                &me,
+                &state.data_order,
+                rotate,
+                &preference,
+                |n| is_present(&state, n),
+                &match_node,
+            )
+        } else {
+            (unit_parts, missing)
+        };
+        if let SearchPreference::OnlyNodes(selectors) = &preference
+            && !missing.is_empty()
+        {
+            return Err(super::steps::error_body(
+                400,
+                "illegal_argument_exception",
+                &only_nodes_error(selectors, &missing[0].0, missing[0].1),
+            ));
+        }
+        (
+            unit_parts.into_iter().map(Part::from_unit_part).collect(),
+            missing,
+        )
+    };
     run_across_parts(
         core,
         kind,
@@ -733,12 +810,14 @@ async fn run_across(
     .await
 }
 
-/// What serves a read of some indices.
+/// What serves a read of some indices under a request's `preference`.
 enum Serving {
-    /// One node holds them all (or nothing is known about them).
+    /// One node holds an eligible copy of every target.
     One(NodeId),
-    /// No node holds them all.
+    /// No single node holds every target.
     Nobody(Vec<IndexCopies>),
+    /// Preference is invalid or no eligible copy satisfies it.
+    Failed(u16, String, String),
 }
 
 /// Merges per-node `_mtermvectors` replies for `"ids"` queries: first `found: true` wins,
@@ -780,35 +859,75 @@ fn index_names(value: &Value) -> Vec<String> {
 }
 
 impl ForwardingHandler {
-    fn serving(&self, state: &ClusterState, expr: Option<&str>) -> Serving {
+    fn local_fresh(&self) -> bool {
+        let lease = Duration::from_millis(self.core.settings.raft_timing.election_timeout_max_ms);
+        self.core.is_caught_up()
+            && crate::cluster::write_gate::check_lease(&self.core, lease).is_ok()
+    }
+
+    async fn resolve_local_fresh(&self, params: &BTreeMap<String, String>) -> bool {
+        match parse_preference_checked(params.get("preference").map(String::as_str)) {
+            Ok((_, preference)) => {
+                crate::cluster::write_gate::local_fresh_for(
+                    &self.core,
+                    &preference,
+                    Instant::now() + READ_WAIT,
+                )
+                .await
+            }
+            Err(_) => self.local_fresh(),
+        }
+    }
+
+    fn serving_with_fresh(
+        &self,
+        state: &ClusterState,
+        expr: Option<&str>,
+        params: &BTreeMap<String, String>,
+        local_fresh: bool,
+    ) -> Serving {
+        let (selected_shards, preference) =
+            match parse_preference_checked(params.get("preference").map(String::as_str)) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return Serving::Failed(
+                        err.status_code(),
+                        err.error_type().to_owned(),
+                        err.formatted_reason().into_owned(),
+                    );
+                }
+            };
         let copies = copies_of(state, expr);
         if copies.is_empty() {
             return Serving::One(self.me().clone());
         }
-        let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
-        let single = if super::placement::any_split(state, &copies) {
-            let unit_copies = super::placement::copies_for_all_units(state, &copies);
-            read_node(
-                self.me(),
-                &unit_copies,
-                &state.data_order,
-                rotate,
-                |n| is_present(state, n),
-                &[],
-            )
-        } else {
-            read_node(
-                self.me(),
-                &copies,
-                &state.data_order,
-                rotate,
-                |n| is_present(state, n),
-                &[],
-            )
+        let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+        let selected_map: BTreeMap<String, BTreeSet<u32>> = match selected_shards {
+            Some(ref shards) => order
+                .iter()
+                .map(|name| (name.clone(), shards.clone()))
+                .collect(),
+            None => BTreeMap::new(),
         };
-        match single {
-            Some(node) => Serving::One(node),
-            None => Serving::Nobody(copies),
+        let (targets, _) = unit_targets_for(state, &order, &selected_map);
+        let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+        let manager = self.core.leader_id();
+        match pick_read_node(
+            state,
+            self.me(),
+            manager.as_ref(),
+            &targets,
+            rotate,
+            &preference,
+            local_fresh,
+            |n| is_present(state, n),
+            &[],
+        ) {
+            ReadChoice::One(node) => Serving::One(node),
+            ReadChoice::Spread => Serving::Nobody(copies),
+            ReadChoice::Failed(status, kind, reason) => {
+                Serving::Failed(status, kind.to_owned(), reason)
+            }
         }
     }
 
@@ -864,12 +983,20 @@ impl ForwardingHandler {
             Err(err) => return quorix_http::error_response(&err),
         };
         let has_scroll = kind == Kind::Search && params.contains_key("scroll");
-        let local_stays_here = !split.has_local || {
+        let local_stays_here = if !split.has_local {
+            true
+        } else {
+            let local_fresh = self.resolve_local_fresh(&params).await;
             let state = self.core.state();
-            matches!(
-                self.serving(&state, split.local_expr.as_deref()),
-                Serving::One(ref n) if n == self.me()
-            )
+            match self.serving_with_fresh(&state, split.local_expr.as_deref(), &params, local_fresh)
+            {
+                Serving::One(ref n) => n == self.me(),
+                Serving::Nobody(_) => false,
+                Serving::Failed(status, kind, reason) => {
+                    let (_, value) = super::steps::error_body(status, &kind, &reason);
+                    return json_response(status, &value);
+                }
+            }
         };
         if split.remotes.is_empty() || (!has_scroll && local_stays_here) {
             return self.run_local(ctx, None).await;
@@ -1032,10 +1159,16 @@ impl ForwardingHandler {
             .map(str::to_owned)
             .or_else(|| ctx.query.extra.get("index").cloned());
         let copies = {
+            let local_fresh = self.resolve_local_fresh(&ctx.query.extra).await;
             let state = self.core.state();
-            match self.serving(&state, target.as_deref()) {
+            match self.serving_with_fresh(&state, target.as_deref(), &ctx.query.extra, local_fresh)
+            {
                 Serving::One(_) => return None,
                 Serving::Nobody(copies) => copies,
+                Serving::Failed(status, kind, reason) => {
+                    let (_, value) = super::steps::error_body(status, &kind, &reason);
+                    return Some(json_response(status, &value));
+                }
             }
         };
         let mut base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
@@ -1093,6 +1226,7 @@ impl ForwardingHandler {
                         .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
                         .collect::<Vec<_>>()
                         .join("&");
+                    let rotate = runner.rotate.fetch_add(1, Ordering::Relaxed);
                     run_across(
                         &runner.core,
                         Kind::Search,
@@ -1101,6 +1235,8 @@ impl ForwardingHandler {
                         &parsed,
                         &copies,
                         &index_filters,
+                        &search.params,
+                        rotate,
                     )
                     .await
                     .map(|(value, order)| order.to_json_bytes(&value))
@@ -1130,20 +1266,38 @@ impl ForwardingHandler {
         {
             return Some(response);
         }
+        let (_, preference) =
+            match parse_preference_checked(ctx.query.extra.get("preference").map(String::as_str)) {
+                Ok(parsed) => parsed,
+                Err(err) => return Some(error_response(&err)),
+            };
+        let local_fresh = crate::cluster::write_gate::local_fresh_for(
+            &self.core,
+            &preference,
+            Instant::now() + READ_WAIT,
+        )
+        .await;
         let (copies, filtered, has_split) = {
             let state = self.core.state();
-            match self.serving(&state, expr) {
+            match self.serving_with_fresh(&state, expr, &ctx.query.extra, local_fresh) {
                 Serving::One(_) => return None,
                 Serving::Nobody(copies) => (
                     copies.clone(),
                     has_alias_filter(&state, expr),
                     super::placement::any_split(&state, &copies),
                 ),
+                Serving::Failed(status, kind, reason) => {
+                    let (_, value) = super::steps::error_body(status, &kind, &reason);
+                    return Some(json_response(status, &value));
+                }
             }
         };
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
-        // A count needs the steps for a filtered alias or any split index.
-        if kind == Kind::Search || (kind == Kind::Count && (filtered || has_split)) {
+        // A count needs the steps for a filtered alias, a split index, or a non-default preference.
+        if kind == Kind::Search
+            || (kind == Kind::Count
+                && (filtered || has_split || preference != SearchPreference::Default))
+        {
             let search = Search {
                 expr: expr.map(str::to_owned),
                 params: ctx.query.extra.clone(),
@@ -1188,15 +1342,23 @@ impl ForwardingHandler {
                 let state = self.core.state();
                 let (targets, _) =
                     super::placement::unit_targets_for(&state, &order, &BTreeMap::new());
+                let manager = self.core.leader_id();
+                let match_node = selector_predicate(&state, self.me(), manager.as_ref());
                 super::placement::assign_unit_parts(
                     &targets,
                     &index_filters,
                     self.me(),
                     &state.data_order,
                     rotate,
-                    &super::placement::SearchPreference::Default,
-                    |n| is_present(&state, n),
-                    |_, _| false,
+                    &preference,
+                    |n| {
+                        if n == self.me() {
+                            local_fresh
+                        } else {
+                            is_present(&state, n)
+                        }
+                    },
+                    &match_node,
                 )
             };
             let parts = parts.into_iter().map(Part::from_unit_part).collect();
@@ -1223,10 +1385,30 @@ impl ForwardingHandler {
             let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
             let all_shards = query_flag(&query, "all_shards");
             let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+            let manager = self.core.leader_id();
             let (parts, missing) = {
                 let state = self.core.state();
-                validate_query_parts(&state, self.me(), rotate, &order, all_shards)
+                validate_query_parts(
+                    &state,
+                    self.me(),
+                    manager.as_ref(),
+                    rotate,
+                    &order,
+                    all_shards,
+                    &preference,
+                    local_fresh,
+                )
             };
+            if let SearchPreference::OnlyNodes(selectors) = &preference
+                && !missing.is_empty()
+            {
+                let (status, value) = super::steps::error_body(
+                    400,
+                    "illegal_argument_exception",
+                    &only_nodes_error(selectors, &missing[0].0, missing[0].1),
+                );
+                return Some(json_response(status, &value));
+            }
             return Some(
                 match run_across_parts(
                     &self.core, kind, &base, &query, &body, &order, parts, missing, false,
@@ -1244,6 +1426,7 @@ impl ForwardingHandler {
         } else {
             copies
         };
+        let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
         Some(
             match run_across(
                 &self.core,
@@ -1253,6 +1436,8 @@ impl ForwardingHandler {
                 &body,
                 &copies,
                 &index_filters,
+                &ctx.query.extra,
+                rotate,
             )
             .await
             {
@@ -1276,12 +1461,17 @@ impl ForwardingHandler {
         expr: Option<&str>,
     ) -> Option<Response<FullBytesBody>> {
         let (copies, has_split) = {
+            let local_fresh = self.resolve_local_fresh(&ctx.query.extra).await;
             let state = self.core.state();
-            match self.serving(&state, expr) {
+            match self.serving_with_fresh(&state, expr, &ctx.query.extra, local_fresh) {
                 Serving::One(_) => return None,
                 Serving::Nobody(copies) => {
                     let split = super::placement::any_split(&state, &copies);
                     (copies, split)
+                }
+                Serving::Failed(status, kind, reason) => {
+                    let (_, value) = super::steps::error_body(status, &kind, &reason);
+                    return Some(json_response(status, &value));
                 }
             }
         };
@@ -1328,6 +1518,7 @@ impl ForwardingHandler {
             .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
             .collect::<Vec<_>>()
             .join("&");
+        let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
         Some(
             match run_across(
                 &self.core,
@@ -1337,6 +1528,8 @@ impl ForwardingHandler {
                 &body,
                 &copies,
                 &index_filters,
+                &search.params,
+                rotate,
             )
             .await
             {
@@ -1354,21 +1547,31 @@ impl ForwardingHandler {
         expr: Option<&str>,
     ) -> Option<Response<FullBytesBody>> {
         let mut needs_split = false;
+        let local_fresh = self.resolve_local_fresh(&ctx.query.extra).await;
         {
             let state = self.core.state();
-            if let Some(path_expr) = expr
-                && !matches!(self.serving(&state, Some(path_expr)), Serving::One(ref n) if n == self.me())
-            {
-                needs_split = true;
-            } else if let Ok(items) =
-                quorix_http::search_dsl::parse_msearch_items(&ctx.effective_body)
+            if let Some(path_expr) = expr {
+                match self.serving_with_fresh(
+                    &state,
+                    Some(path_expr),
+                    &ctx.query.extra,
+                    local_fresh,
+                ) {
+                    Serving::One(ref n) if n == self.me() => {}
+                    _ => needs_split = true,
+                }
+            }
+            if !needs_split
+                && let Ok(items) = quorix_http::search_dsl::parse_msearch_items(&ctx.effective_body)
             {
                 for item in items {
                     let target = item.index.as_deref().or(expr);
-                    if !matches!(self.serving(&state, target), Serving::One(ref n) if n == self.me())
-                    {
-                        needs_split = true;
-                        break;
+                    match self.serving_with_fresh(&state, target, &ctx.query.extra, local_fresh) {
+                        Serving::One(ref n) if n == self.me() => {}
+                        _ => {
+                            needs_split = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1462,9 +1665,15 @@ impl ForwardingHandler {
         expr: Option<&str>,
     ) -> Option<Response<FullBytesBody>> {
         {
+            let local_fresh = self.resolve_local_fresh(&ctx.query.extra).await;
             let state = self.core.state();
-            if matches!(self.serving(&state, expr), Serving::One(_)) {
-                return None;
+            match self.serving_with_fresh(&state, expr, &ctx.query.extra, local_fresh) {
+                Serving::One(_) => return None,
+                Serving::Nobody(_) => {}
+                Serving::Failed(status, kind, reason) => {
+                    let (_, value) = super::steps::error_body(status, &kind, &reason);
+                    return Some(json_response(status, &value));
+                }
             }
         }
         let prepared = match quorix_http::rank_eval::prepare_rank_eval(
@@ -1538,6 +1747,18 @@ impl ForwardingHandler {
         let id_count = ids.len();
         let expr = expr?;
         let routing = ctx.query.extra.get("routing").map(String::as_str);
+        let (selected_shards, preference) =
+            match parse_preference_checked(ctx.query.extra.get("preference").map(String::as_str)) {
+                Ok(parsed) => parsed,
+                Err(err) => return Some(error_response(&err)),
+            };
+        let local_fresh = crate::cluster::write_gate::local_fresh_for(
+            &self.core,
+            &preference,
+            Instant::now() + READ_WAIT,
+        )
+        .await;
+        let manager = self.core.leader_id();
         let (has_split, split_groups, missing_units, whole_parts, whole_missing) = {
             let state = self.core.state();
             let copies = copies_of(&state, Some(expr));
@@ -1545,7 +1766,7 @@ impl ForwardingHandler {
                 return None;
             }
             let has_split = super::placement::any_split(&state, &copies);
-            if !has_split {
+            if !has_split && preference == SearchPreference::Default {
                 let empty = BTreeMap::new();
                 let (parts, missing) =
                     assign_parts(&copies, &empty, self.me(), &state.data_order, |n| {
@@ -1556,6 +1777,7 @@ impl ForwardingHandler {
                 let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
                 let mut groups: BTreeMap<(NodeId, String), Vec<(usize, Value)>> = BTreeMap::new();
                 let mut missing = Vec::new();
+                let mut failed_err = None;
                 for copy in &copies {
                     let Some(meta) = state.index_by_name(&copy.name) else {
                         continue;
@@ -1563,43 +1785,99 @@ impl ForwardingHandler {
                     if meta.is_split() {
                         for (slot, id_val) in ids.iter().enumerate() {
                             let id = id_val.as_str().unwrap_or("");
+                            if let Some(shards) = &selected_shards
+                                && !shards.contains(&meta.shard_math().doc_shard(id, routing))
+                            {
+                                missing.push(format!(
+                                    "{}[{}]",
+                                    meta.name,
+                                    meta.unit_of(id, routing)
+                                ));
+                                continue;
+                            }
                             let unit = meta.unit_of(id, routing);
-                            match read_node_for_unit(
-                                self.me(),
+                            let unit_alloc = unit_copies_of(meta, unit);
+                            let unplaced = meta.unit_allocation(unit).is_some_and(|a| {
+                                a.primary.is_none()
+                                    && a.in_sync.is_empty()
+                                    && a.recovering.is_empty()
+                            });
+                            let target = UnitTarget {
+                                index: meta.name.clone(),
+                                shard: unit,
+                                split: true,
+                                primary: unit_alloc.primary,
+                                in_sync: unit_alloc.in_sync,
+                                unplaced,
+                            };
+                            match pick_read_node(
                                 &state,
-                                meta,
-                                unit,
+                                self.me(),
+                                manager.as_ref(),
+                                std::slice::from_ref(&target),
                                 rotate,
+                                &preference,
+                                local_fresh,
                                 |n| is_present(&state, n),
                                 &[],
                             ) {
-                                Some(node) => {
+                                ReadChoice::One(node) => {
                                     groups
                                         .entry((node, meta.name.clone()))
                                         .or_default()
                                         .push((slot, id_val.clone()));
                                 }
-                                None => missing.push(format!("{}[{unit}]", meta.name)),
+                                ReadChoice::Failed(status, kind, reason) if status == 400 => {
+                                    failed_err = Some((status, kind, reason));
+                                    break;
+                                }
+                                ReadChoice::Failed(_, _, _) | ReadChoice::Spread => {
+                                    missing.push(format!("{}[{unit}]", meta.name));
+                                }
                             }
                         }
                     } else {
-                        match read_node(
+                        let target = UnitTarget {
+                            index: copy.name.clone(),
+                            shard: 0,
+                            split: false,
+                            primary: copy.primary.clone(),
+                            in_sync: copy.in_sync.clone(),
+                            unplaced: copy.is_unplaced(),
+                        };
+                        match pick_read_node(
+                            &state,
                             self.me(),
-                            std::slice::from_ref(copy),
-                            &state.data_order,
+                            manager.as_ref(),
+                            std::slice::from_ref(&target),
                             rotate,
+                            &preference,
+                            local_fresh,
                             |n| is_present(&state, n),
                             &[],
                         ) {
-                            Some(node) => {
+                            ReadChoice::One(node) => {
                                 let entries = groups.entry((node, meta.name.clone())).or_default();
                                 for (slot, id_val) in ids.iter().enumerate() {
                                     entries.push((slot, id_val.clone()));
                                 }
                             }
-                            None => missing.push(meta.name.clone()),
+                            ReadChoice::Failed(status, kind, reason) if status == 400 => {
+                                failed_err = Some((status, kind, reason));
+                                break;
+                            }
+                            ReadChoice::Failed(_, _, _) | ReadChoice::Spread => {
+                                missing.push(meta.name.clone());
+                            }
                         }
                     }
+                    if failed_err.is_some() {
+                        break;
+                    }
+                }
+                if let Some((status, kind, reason)) = failed_err {
+                    let (_, value) = super::steps::error_body(status, kind, &reason);
+                    return Some(json_response(status, &value));
                 }
                 (true, groups, missing, Vec::new(), Vec::new())
             }
@@ -1756,6 +2034,11 @@ impl ForwardingHandler {
         if let Err(denied) = ctx.security_context.check_cluster("indices:data/read/mget") {
             return Some(error_response(&denied));
         }
+        let (selected_shards, preference) =
+            match parse_preference_checked(ctx.query.extra.get("preference").map(String::as_str)) {
+                Ok(parsed) => parsed,
+                Err(err) => return Some(error_response(&err)),
+            };
         let body: Value = serde_json::from_slice(&ctx.body).ok()?;
         let path_index = ctx.matched.param("index").map(str::to_owned);
         let default_routing = ctx.query.extra.get("routing").map(String::as_str);
@@ -1765,7 +2048,10 @@ impl ForwardingHandler {
             && let Some(ref idx) = path_index
         {
             let state = self.core.state();
-            if !state.index_by_name(idx).is_some_and(|m| m.is_split()) {
+            if preference == SearchPreference::Default
+                && selected_shards.is_none()
+                && !state.index_by_name(idx).is_some_and(|m| m.is_split())
+            {
                 return None;
             }
             ids.iter()
@@ -1785,9 +2071,17 @@ impl ForwardingHandler {
         // The node of every document; whole indices share one node, split indices route per unit.
         let mut targets: Vec<(NodeId, String)> = Vec::with_capacity(docs.len());
         let mut errors: BTreeMap<usize, Value> = BTreeMap::new();
+        let local_fresh = crate::cluster::write_gate::local_fresh_for(
+            &self.core,
+            &preference,
+            Instant::now() + READ_WAIT,
+        )
+        .await;
+        let manager = self.core.leader_id();
         {
             let state = self.core.state();
-            let mut chosen: BTreeMap<String, NodeId> = BTreeMap::new();
+            let mut chosen: BTreeMap<String, Result<NodeId, (u16, String, String)>> =
+                BTreeMap::new();
             let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
             for (pos, doc) in docs.iter().enumerate() {
                 let index = doc
@@ -1796,6 +2090,32 @@ impl ForwardingHandler {
                     .map(str::to_owned)
                     .or_else(|| path_index.clone())
                     .unwrap_or_default();
+                let id = doc.get("_id").and_then(Value::as_str).unwrap_or("");
+                let routing = doc
+                    .get("routing")
+                    .or_else(|| doc.get("_routing"))
+                    .and_then(Value::as_str)
+                    .or(default_routing);
+                if let Some(shards) = &selected_shards
+                    && let Some(meta) = (!index.is_empty())
+                        .then(|| state.index_by_name(&index))
+                        .flatten()
+                    && !shards.contains(&meta.shard_math().doc_shard(id, routing))
+                {
+                    errors.insert(
+                        pos,
+                        json!({
+                            "_index": index,
+                            "_id": doc.get("_id").cloned().unwrap_or(Value::Null),
+                            "error": {
+                                "type": "no_shard_available_action_exception",
+                                "reason": "no node holds an in-sync copy",
+                            },
+                        }),
+                    );
+                    targets.push((self.me().clone(), index));
+                    continue;
+                }
                 let split_meta = (!index.is_empty())
                     .then(|| state.index_by_name(&index))
                     .flatten()
@@ -1817,12 +2137,6 @@ impl ForwardingHandler {
                         targets.push((self.me().clone(), index));
                         continue;
                     }
-                    let id = doc.get("_id").and_then(Value::as_str).unwrap_or("");
-                    let routing = doc
-                        .get("routing")
-                        .or_else(|| doc.get("_routing"))
-                        .and_then(Value::as_str)
-                        .or(default_routing);
                     if let Err(err) = super::repeat::check_split_read_routing(meta, id, routing) {
                         errors.insert(
                             pos,
@@ -1836,33 +2150,100 @@ impl ForwardingHandler {
                         continue;
                     }
                     let unit = meta.unit_of(id, routing);
-                    let node = read_node_for_unit(
-                        self.me(),
+                    let unit_alloc = unit_copies_of(meta, unit);
+                    let unplaced = meta.unit_allocation(unit).is_some_and(|a| {
+                        a.primary.is_none() && a.in_sync.is_empty() && a.recovering.is_empty()
+                    });
+                    let target = UnitTarget {
+                        index: meta.name.clone(),
+                        shard: unit,
+                        split: true,
+                        primary: unit_alloc.primary,
+                        in_sync: unit_alloc.in_sync,
+                        unplaced,
+                    };
+                    let picked = pick_read_node(
                         &state,
-                        meta,
-                        unit,
+                        self.me(),
+                        manager.as_ref(),
+                        std::slice::from_ref(&target),
                         rotate,
+                        &preference,
+                        local_fresh,
                         |n| is_present(&state, n),
                         &[],
-                    )
-                    .unwrap_or_else(|| self.me().clone());
-                    targets.push((node, index));
+                    );
+                    match picked {
+                        ReadChoice::One(node) => targets.push((node, index)),
+                        ReadChoice::Spread if preference == SearchPreference::Default => {
+                            targets.push((self.me().clone(), index));
+                        }
+                        ReadChoice::Spread => {
+                            errors.insert(
+                                pos,
+                                json!({
+                                    "_index": index,
+                                    "_id": doc.get("_id").cloned().unwrap_or(Value::Null),
+                                    "error": {
+                                        "type": "no_shard_available_action_exception",
+                                        "reason": "no node holds an in-sync copy",
+                                    },
+                                }),
+                            );
+                            targets.push((self.me().clone(), index));
+                        }
+                        ReadChoice::Failed(_, kind, reason) => {
+                            errors.insert(
+                                pos,
+                                json!({
+                                    "_index": index,
+                                    "_id": doc.get("_id").cloned().unwrap_or(Value::Null),
+                                    "error": {"type": kind, "reason": reason},
+                                }),
+                            );
+                            targets.push((self.me().clone(), index));
+                        }
+                    }
                     continue;
                 }
-                let node = match chosen.get(&index) {
-                    Some(node) => node.clone(),
+                let node_res = match chosen.get(&index) {
+                    Some(res) => res.clone(),
                     None => {
-                        let node = match self
-                            .serving(&state, Some(index.as_str()).filter(|i| !i.is_empty()))
-                        {
-                            Serving::One(node) => node,
-                            Serving::Nobody(_) => self.me().clone(),
+                        let res = match self.serving_with_fresh(
+                            &state,
+                            Some(index.as_str()).filter(|i| !i.is_empty()),
+                            &ctx.query.extra,
+                            local_fresh,
+                        ) {
+                            Serving::One(node) => Ok(node),
+                            Serving::Nobody(_) if preference == SearchPreference::Default => {
+                                Ok(self.me().clone())
+                            }
+                            Serving::Nobody(_) => Err((
+                                503,
+                                "no_shard_available_action_exception".to_owned(),
+                                "no node holds an in-sync copy".to_owned(),
+                            )),
+                            Serving::Failed(status, kind, reason) => Err((status, kind, reason)),
                         };
-                        chosen.insert(index.clone(), node.clone());
-                        node
+                        chosen.insert(index.clone(), res.clone());
+                        res
                     }
                 };
-                targets.push((node, index));
+                match node_res {
+                    Ok(node) => targets.push((node, index)),
+                    Err((_, kind, reason)) => {
+                        errors.insert(
+                            pos,
+                            json!({
+                                "_index": index,
+                                "_id": doc.get("_id").cloned().unwrap_or(Value::Null),
+                                "error": {"type": kind, "reason": reason},
+                            }),
+                        );
+                        targets.push((self.me().clone(), index));
+                    }
+                }
             }
         }
         if errors.is_empty() && targets.iter().all(|(n, _)| n == self.me()) {
@@ -1951,10 +2332,34 @@ impl ForwardingHandler {
                 BTreeMap<String, String>,
                 Vec<u8>,
             ),
+            Error(u16, String, String),
         }
         let mut routes: Vec<Route> = Vec::with_capacity(pairs.len());
+        let mut only_local_fresh: Option<bool> = None;
+        for (header, body) in &pairs {
+            let header: Value = serde_json::from_str(header).ok()?;
+            let params = msearch_item_params(&ctx.query.extra, &header);
+            if matches!(
+                parse_preference_checked(params.get("preference").map(String::as_str)),
+                Ok((_, SearchPreference::OnlyLocal))
+            ) && only_local_fresh.is_none()
+            {
+                let lease =
+                    Duration::from_millis(self.core.settings.raft_timing.election_timeout_max_ms);
+                only_local_fresh = Some(
+                    crate::cluster::write_gate::wait_local_fresh(
+                        &self.core,
+                        lease,
+                        Instant::now() + READ_WAIT,
+                    )
+                    .await,
+                );
+            }
+            let _ = body;
+        }
         {
             let state = self.core.state();
+            let item_local_fresh = only_local_fresh.unwrap_or_else(|| self.local_fresh());
             for (header, body) in &pairs {
                 let header: Value = serde_json::from_str(header).ok()?;
                 let body_val = if body.trim().is_empty() {
@@ -1968,6 +2373,15 @@ impl ForwardingHandler {
                     .and_then(|p| p.get("id"))
                     .and_then(Value::as_str)
                 {
+                    if params.contains_key("preference") {
+                        routes.push(Route::Error(
+                            400,
+                            "action_request_validation_exception".to_owned(),
+                            "Validation Failed: 1: [preference] cannot be used with point in time;"
+                                .to_owned(),
+                        ));
+                        continue;
+                    }
                     if super::cross_cursor::is_cross(pit_id) {
                         routes.push(Route::Pit(pit_id.to_owned(), body_val, params));
                         continue;
@@ -2009,34 +2423,52 @@ impl ForwardingHandler {
                         routes.push(Route::Node(self.me().clone()));
                         continue;
                     };
-                    let stays_here = !split.has_local
-                        || matches!(
-                            self.serving(&state, split.local_expr.as_deref()),
-                            Serving::One(ref n) if n == self.me()
-                        );
-                    if stays_here {
+                    if !split.has_local {
                         routes.push(Route::Node(self.me().clone()));
-                    } else {
-                        routes.push(Route::Remote(
-                            split,
-                            merged_params,
-                            body.as_bytes().to_vec(),
-                        ));
+                        continue;
+                    }
+                    match self.serving_with_fresh(
+                        &state,
+                        split.local_expr.as_deref(),
+                        &merged_params,
+                        item_local_fresh,
+                    ) {
+                        Serving::One(ref n) if n == self.me() => {
+                            routes.push(Route::Node(self.me().clone()));
+                        }
+                        Serving::Failed(status, kind, reason) => {
+                            routes.push(Route::Error(status, kind, reason));
+                        }
+                        _ => {
+                            routes.push(Route::Remote(
+                                split,
+                                merged_params,
+                                body.as_bytes().to_vec(),
+                            ));
+                        }
                     }
                     continue;
                 }
-                routes.push(match self.serving(&state, expr.as_deref()) {
-                    Serving::One(node) => Route::Node(node),
-                    Serving::Nobody(copies) => Route::Across(
-                        copies,
-                        body_val,
-                        Box::new(Search {
-                            expr,
-                            params,
-                            body: body.as_bytes().to_vec(),
-                        }),
-                    ),
-                });
+                routes.push(
+                    match self.serving_with_fresh(
+                        &state,
+                        expr.as_deref(),
+                        &params,
+                        item_local_fresh,
+                    ) {
+                        Serving::One(node) => Route::Node(node),
+                        Serving::Nobody(copies) => Route::Across(
+                            copies,
+                            body_val,
+                            Box::new(Search {
+                                expr,
+                                params,
+                                body: body.as_bytes().to_vec(),
+                            }),
+                        ),
+                        Serving::Failed(status, kind, reason) => Route::Error(status, kind, reason),
+                    },
+                );
             }
         }
         if routes
@@ -2160,6 +2592,8 @@ impl ForwardingHandler {
                     let (core, mut base) = (Arc::clone(&self.core), base.clone());
                     let (copies, body) = (copies.clone(), body.clone());
                     let (permits, query) = (Arc::clone(&permits), answer_query.clone());
+                    let search_params = search.params.clone();
+                    let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
                     cross.spawn(async move {
                         let _permit = permits.acquire_owned().await;
                         if remaining_budget(deadline, Instant::now()).is_none() {
@@ -2174,6 +2608,8 @@ impl ForwardingHandler {
                             &body,
                             &copies,
                             &index_filters,
+                            &search_params,
+                            rotate,
                         )
                         .await;
                         (position, merged)
@@ -2225,6 +2661,12 @@ impl ForwardingHandler {
                         .await;
                         (position, res)
                     });
+                }
+                Route::Error(status, kind, reason) => {
+                    stepped.push((
+                        position,
+                        Err(super::steps::error_body(*status, kind, reason)),
+                    ));
                 }
                 Route::Node(_) => {}
             }
@@ -2356,10 +2798,14 @@ async fn call_local_kind(
         .collect::<Vec<_>>()
         .join("&");
     let target = {
+        let local_fresh = runner.resolve_local_fresh(&fwd_params).await;
         let state = runner.core.state();
-        runner.serving(&state, local_expr.as_deref())
+        runner.serving_with_fresh(&state, local_expr.as_deref(), &fwd_params, local_fresh)
     };
     match target {
+        Serving::Failed(status, kind, reason) => Err(failed_to_error(super::steps::error_body(
+            status, &kind, &reason,
+        ))),
         Serving::One(node) => {
             let mut path = match &local_expr {
                 Some(expr) => format!("/{}/{}", percent_encode(expr), kind.suffix()),
@@ -2429,7 +2875,8 @@ async fn call_local_kind(
             };
             let parsed: Value = if kind == Kind::Count
                 && (has_alias_filter(&runner.core.state(), local_expr.as_deref())
-                    || super::placement::any_split(&runner.core.state(), &copies))
+                    || super::placement::any_split(&runner.core.state(), &copies)
+                    || fwd_params.contains_key("preference"))
             {
                 let parsed = parse_body(&fwd_body)?;
                 let search = Search {
@@ -2456,22 +2903,55 @@ async fn call_local_kind(
                 && super::placement::any_split(&runner.core.state(), &copies)
                 && parsed.get("index_filter").is_some()
             {
+                let (_, preference) =
+                    parse_preference_checked(fwd_params.get("preference").map(String::as_str))
+                        .map_err(|err| {
+                            failed_to_error(super::steps::error_body(
+                                err.status_code(),
+                                err.error_type(),
+                                &err.formatted_reason(),
+                            ))
+                        })?;
                 let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+                let rotate = runner.rotate.fetch_add(1, Ordering::Relaxed);
+                let local_fresh = crate::cluster::write_gate::local_fresh_for(
+                    &runner.core,
+                    &preference,
+                    Instant::now() + READ_WAIT,
+                )
+                .await;
                 let (parts, missing) = {
                     let state = runner.core.state();
                     let (targets, _) =
                         super::placement::unit_targets_for(&state, &order, &BTreeMap::new());
+                    let manager = runner.core.leader_id();
+                    let match_node = selector_predicate(&state, runner.me(), manager.as_ref());
                     super::placement::assign_unit_parts(
                         &targets,
                         &index_filters,
                         runner.me(),
                         &state.data_order,
-                        0,
-                        &super::placement::SearchPreference::Default,
-                        |n| is_present(&state, n),
-                        |_, _| false,
+                        rotate,
+                        &preference,
+                        |n| {
+                            if n == runner.me() {
+                                local_fresh
+                            } else {
+                                is_present(&state, n)
+                            }
+                        },
+                        &match_node,
                     )
                 };
+                if let SearchPreference::OnlyNodes(selectors) = &preference
+                    && !missing.is_empty()
+                {
+                    return Err(failed_to_error(super::steps::error_body(
+                        400,
+                        "illegal_argument_exception",
+                        &only_nodes_error(selectors, &missing[0].0, missing[0].1),
+                    )));
+                }
                 let parts = parts.into_iter().map(Part::from_unit_part).collect();
                 return run_across_parts(
                     &runner.core,
@@ -2491,12 +2971,47 @@ async fn call_local_kind(
             if kind == Kind::ValidateQuery
                 && super::placement::any_split(&runner.core.state(), &copies)
             {
+                let (_, preference) =
+                    parse_preference_checked(fwd_params.get("preference").map(String::as_str))
+                        .map_err(|err| {
+                            failed_to_error(super::steps::error_body(
+                                err.status_code(),
+                                err.error_type(),
+                                &err.formatted_reason(),
+                            ))
+                        })?;
                 let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
                 let all_shards = query_flag(&query, "all_shards");
+                let rotate = runner.rotate.fetch_add(1, Ordering::Relaxed);
+                let manager = runner.core.leader_id();
+                let local_fresh = crate::cluster::write_gate::local_fresh_for(
+                    &runner.core,
+                    &preference,
+                    Instant::now() + READ_WAIT,
+                )
+                .await;
                 let (parts, missing) = {
                     let state = runner.core.state();
-                    validate_query_parts(&state, runner.me(), 0, &order, all_shards)
+                    validate_query_parts(
+                        &state,
+                        runner.me(),
+                        manager.as_ref(),
+                        rotate,
+                        &order,
+                        all_shards,
+                        &preference,
+                        local_fresh,
+                    )
                 };
+                if let SearchPreference::OnlyNodes(selectors) = &preference
+                    && !missing.is_empty()
+                {
+                    return Err(failed_to_error(super::steps::error_body(
+                        400,
+                        "illegal_argument_exception",
+                        &only_nodes_error(selectors, &missing[0].0, missing[0].1),
+                    )));
+                }
                 return run_across_parts(
                     &runner.core,
                     kind,
@@ -2512,6 +3027,7 @@ async fn call_local_kind(
                 .map(|(value, order)| order.to_json_bytes(&value))
                 .map_err(failed_to_error);
             }
+            let rotate = runner.rotate.fetch_add(1, Ordering::Relaxed);
             run_across(
                 &runner.core,
                 kind,
@@ -2520,6 +3036,8 @@ async fn call_local_kind(
                 &parsed,
                 &copies,
                 &index_filters,
+                &fwd_params,
+                rotate,
             )
             .await
             .map(|(value, order)| order.to_json_bytes(&value))
@@ -2535,14 +3053,26 @@ fn query_flag(query: &str, name: &str) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_query_parts(
     state: &ClusterState,
     me: &NodeId,
+    manager: Option<&NodeId>,
     rotate: usize,
     order: &[String],
     all_shards: bool,
+    preference: &SearchPreference,
+    local_fresh: bool,
 ) -> (Vec<Part>, Vec<(String, u32)>) {
     let (all_targets, _) = super::placement::unit_targets_for(state, order, &BTreeMap::new());
+    let match_node = selector_predicate(state, me, manager);
+    let usable = |n: &NodeId| {
+        if n == me {
+            local_fresh
+        } else {
+            is_present(state, n)
+        }
+    };
     let targets = if all_shards {
         all_targets
     } else {
@@ -2553,16 +3083,37 @@ fn validate_query_parts(
                 .filter(|t| t.index == *name)
                 .cloned()
                 .collect();
-            let pick = group
-                .iter()
-                .find(|t| is_present(state, me) && t.serves_in_sync(me))
-                .or_else(|| {
-                    group
-                        .iter()
-                        .find(|t| t.in_sync.iter().any(|n| is_present(state, n)))
-                })
-                .or_else(|| group.first())
-                .cloned();
+            let pick = if *preference == SearchPreference::Default {
+                group
+                    .iter()
+                    .find(|t| is_present(state, me) && t.serves_in_sync(me))
+                    .or_else(|| {
+                        group
+                            .iter()
+                            .find(|t| t.in_sync.iter().any(|n| is_present(state, n)))
+                    })
+                    .or_else(|| group.first())
+                    .cloned()
+            } else {
+                let empty = BTreeMap::new();
+                group
+                    .iter()
+                    .find(|t| {
+                        let (parts, missing) = super::placement::assign_unit_parts(
+                            std::slice::from_ref(*t),
+                            &empty,
+                            me,
+                            &state.data_order,
+                            rotate,
+                            preference,
+                            usable,
+                            &match_node,
+                        );
+                        !parts.is_empty() && missing.is_empty()
+                    })
+                    .or_else(|| group.first())
+                    .cloned()
+            };
             if let Some(target) = pick {
                 chosen.push(target);
             }
@@ -2576,9 +3127,9 @@ fn validate_query_parts(
         me,
         &state.data_order,
         rotate,
-        &super::placement::SearchPreference::Default,
-        |n| is_present(state, n),
-        |_, _| false,
+        preference,
+        usable,
+        &match_node,
     );
     (
         parts.into_iter().map(Part::from_unit_part).collect(),

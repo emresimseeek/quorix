@@ -296,14 +296,22 @@ fn write_number(out: &mut Vec<u8>, value: f64) {
 pub(crate) fn write_local_sections(out: &mut Vec<u8>, data: &StatsData) {
     let fielddata: u64 = data.fielddata.values().sum();
     let completion: u64 = data.completion.values().sum();
+    let qc = data.query_cache;
     out.extend_from_slice(
         format!(
             ",\"fielddata\":{{\"memory_size_in_bytes\":{fielddata},\"evictions\":0}},\
-\"query_cache\":{{\"memory_size_in_bytes\":0,\"total_count\":0,\"hit_count\":0,\"miss_count\":0,\"cache_size\":0,\"cache_count\":0,\"evictions\":0}},\
+\"query_cache\":{{\"memory_size_in_bytes\":{},\"total_count\":{},\"hit_count\":{},\"miss_count\":{},\"cache_size\":{},\"cache_count\":{},\"evictions\":{}}},\
 \"completion\":{{\"size_in_bytes\":{completion}}},\
 \"segments\":{{\"count\":{},\"memory_in_bytes\":0,\"terms_memory_in_bytes\":0,\"stored_fields_memory_in_bytes\":0,\"term_vectors_memory_in_bytes\":0,\"norms_memory_in_bytes\":0,\"points_memory_in_bytes\":0,\"doc_values_memory_in_bytes\":0,\"index_writer_memory_in_bytes\":0,\"version_map_memory_in_bytes\":0,\"fixed_bit_set_memory_in_bytes\":0,\"max_unsafe_auto_id_timestamp\":-1,\
 \"remote_store\":{{\"upload\":{{\"total_upload_size\":{{\"started_bytes\":0,\"succeeded_bytes\":0,\"failed_bytes\":0}},\"refresh_size_lag\":{{\"total_bytes\":0,\"max_bytes\":0}},\"max_refresh_time_lag_in_millis\":0,\"total_time_spent_in_millis\":0,\"pressure\":{{\"total_rejections\":0}}}},\"download\":{{\"total_download_size\":{{\"started_bytes\":0,\"succeeded_bytes\":0,\"failed_bytes\":0}},\"total_time_spent_in_millis\":0}}}},\
 \"segment_replication\":{{\"max_bytes_behind\":0,\"total_bytes_behind\":0,\"max_replication_lag\":0}},\"file_sizes\":{{}}}}",
+            qc.memory_size_in_bytes,
+            qc.total_count(),
+            qc.hit_count,
+            qc.miss_count,
+            qc.cache_size,
+            qc.cache_count,
+            qc.evictions,
             data.segments_count
         )
         .as_bytes(),

@@ -1080,31 +1080,46 @@ impl<'a, 'p> Lowering<'a, 'p> {
                 let _ = self.compile_expr(expr)?;
                 Ok(())
             }
-            TypedStmt::If {
-                condition,
-                then_branch,
-                else_branch,
-                span,
-            } => {
-                let cond = self.compile_expr(condition)?;
-                let false_jump = self.emit_jump_placeholder(|target| Instruction::JumpIfFalse {
-                    condition: cond,
-                    target,
-                });
-                self.compile_stmt(then_branch)?;
-                if let Some(else_branch) = else_branch {
-                    let end_jump =
-                        self.emit_jump_placeholder(|target| Instruction::Jump { target });
-                    let else_pc = self.current_pc();
-                    self.patch_jump(false_jump, else_pc);
-                    self.compile_stmt(else_branch)?;
-                    let end_pc = self.current_pc();
-                    self.patch_jump(end_jump, end_pc);
-                } else {
-                    let end_pc = self.current_pc();
-                    self.patch_jump(false_jump, end_pc);
+            TypedStmt::If { .. } => {
+                // Compile `if / else if / ... / else` iteratively so long chains stay off the
+                // Rust call stack.
+                let mut end_jumps = Vec::new();
+                let mut cur = stmt;
+                while let TypedStmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } = cur
+                {
+                    let cond = self.compile_expr(condition)?;
+                    let false_jump =
+                        self.emit_jump_placeholder(|target| Instruction::JumpIfFalse {
+                            condition: cond,
+                            target,
+                        });
+                    self.compile_stmt(then_branch)?;
+                    if let Some(next) = else_branch.as_deref() {
+                        let end_jump =
+                            self.emit_jump_placeholder(|target| Instruction::Jump { target });
+                        end_jumps.push(end_jump);
+                        let else_pc = self.current_pc();
+                        self.patch_jump(false_jump, else_pc);
+                        if matches!(next, TypedStmt::If { .. }) {
+                            cur = next;
+                            continue;
+                        }
+                        self.compile_stmt(next)?;
+                    } else {
+                        let end_pc = self.current_pc();
+                        self.patch_jump(false_jump, end_pc);
+                    }
+                    break;
                 }
-                let _ = span;
+                let end_pc = self.current_pc();
+                for end_jump in end_jumps {
+                    self.patch_jump(end_jump, end_pc);
+                }
                 Ok(())
             }
             TypedStmt::For {
@@ -1601,31 +1616,76 @@ impl<'a, 'p> Lowering<'a, 'p> {
             TypedExprKind::Unary { op, operand } => self.compile_unary(*op, operand, expr),
             TypedExprKind::Postfix { op, operand } => self.compile_postfix(*op, operand, expr),
             TypedExprKind::Binary { op, left, right } => {
-                self.compile_binary(*op, left, right, &expr.ty, expr.span)
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    return self.compile_binary(*op, left, right, &expr.ty, expr.span);
+                }
+                // Walk left-leaning non-short-circuit binary chains iteratively.
+                let mut steps: Vec<(BinaryOp, &TypedExpr, &TypedExpr, &PainlessType, Span)> =
+                    Vec::new();
+                let mut cur = expr;
+                while let TypedExprKind::Binary { op, left, right } = &cur.kind {
+                    if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                        break;
+                    }
+                    steps.push((*op, left.as_ref(), right.as_ref(), &cur.ty, cur.span));
+                    cur = left.as_ref();
+                }
+                let mut lhs_reg = self.compile_expr(cur)?;
+                while let Some((op, left, right, result_ty, span)) = steps.pop() {
+                    let prev_pos = self.cur_pos;
+                    self.cur_pos = u32::try_from(span.position).unwrap_or(u32::MAX);
+                    let rhs_reg = self.compile_expr(right)?;
+                    let res = self.compile_binary_regs(
+                        op, &left.ty, lhs_reg, &right.ty, rhs_reg, result_ty, span,
+                    );
+                    self.cur_pos = prev_pos;
+                    lhs_reg = res?;
+                }
+                Ok(lhs_reg)
             }
             TypedExprKind::Assignment { op, target, value } => {
                 self.compile_assignment(*op, target, value, &expr.ty, expr.span)
             }
-            TypedExprKind::Ternary {
-                condition,
-                then_expr,
-                else_expr,
-            } => {
-                let cond = self.compile_expr(condition)?;
-                let else_jump = self.emit_jump_placeholder(|target| Instruction::JumpIfFalse {
-                    condition: cond,
-                    target,
-                });
-                let dst = self.alloc_reg(expr.span)?;
-                let then_reg = self.compile_expr(then_expr)?;
-                self.emit_coercion(dst, then_reg, &expr.ty, expr.span)?;
-                let end_jump = self.emit_jump_placeholder(|target| Instruction::Jump { target });
-                let else_pc = self.current_pc();
-                self.patch_jump(else_jump, else_pc);
-                let else_reg = self.compile_expr(else_expr)?;
-                self.emit_coercion(dst, else_reg, &expr.ty, expr.span)?;
+            TypedExprKind::Ternary { .. } => {
+                let mut end_jumps: Vec<(u32, u16, &PainlessType, Span)> = Vec::new();
+                let mut cur = expr;
+                let mut out_dst: Option<u16> = None;
+                while let TypedExprKind::Ternary {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } = &cur.kind
+                {
+                    let cond = self.compile_expr(condition)?;
+                    let else_jump = self.emit_jump_placeholder(|target| Instruction::JumpIfFalse {
+                        condition: cond,
+                        target,
+                    });
+                    let dst = match out_dst {
+                        Some(d) => d,
+                        None => {
+                            let d = self.alloc_reg(cur.span)?;
+                            out_dst = Some(d);
+                            d
+                        }
+                    };
+                    let then_reg = self.compile_expr(then_expr)?;
+                    self.emit_coercion(dst, then_reg, &cur.ty, cur.span)?;
+                    let end_jump =
+                        self.emit_jump_placeholder(|target| Instruction::Jump { target });
+                    end_jumps.push((end_jump, dst, &cur.ty, cur.span));
+                    let else_pc = self.current_pc();
+                    self.patch_jump(else_jump, else_pc);
+                    cur = else_expr.as_ref();
+                }
+                let tail_reg = self.compile_expr(cur)?;
+                let dst = out_dst.expect("non-empty ternary chain");
+                let (_, _, last_ty, last_span) = end_jumps.last().expect("non-empty");
+                self.emit_coercion(dst, tail_reg, last_ty, *last_span)?;
                 let end_pc = self.current_pc();
-                self.patch_jump(end_jump, end_pc);
+                for (end_jump, _, _, _) in end_jumps.into_iter().rev() {
+                    self.patch_jump(end_jump, end_pc);
+                }
                 Ok(dst)
             }
             TypedExprKind::Elvis { left, right } => {
@@ -1668,22 +1728,9 @@ impl<'a, 'p> Lowering<'a, 'p> {
                 });
                 Ok(dst)
             }
-            TypedExprKind::Call {
-                callee,
-                arguments,
-                resolved,
-                null_safe,
-            } => self.compile_call(callee, arguments, resolved.as_ref(), *null_safe, expr),
-            TypedExprKind::Member {
-                object,
-                property,
-                null_safe,
-            } => self.compile_member(object, property, *null_safe, expr),
-            TypedExprKind::Index {
-                object,
-                index,
-                null_safe,
-            } => self.compile_index(object, index, *null_safe, expr),
+            TypedExprKind::Call { .. }
+            | TypedExprKind::Member { .. }
+            | TypedExprKind::Index { .. } => self.compile_postfix_chain(expr),
             TypedExprKind::MethodRef { receiver, method } => {
                 self.compile_method_ref(receiver, method, expr.span)
             }
@@ -1818,6 +1865,199 @@ impl<'a, 'p> Lowering<'a, 'p> {
         ))
     }
 
+    fn compile_postfix_chain(&mut self, expr: &TypedExpr) -> CompileResult<u16> {
+        enum PostfixStep<'a> {
+            Call {
+                expr: &'a TypedExpr,
+                resolved: &'a crate::ir::ResolvedMethod,
+                arguments: &'a [TypedExpr],
+                member_null_safe: bool,
+                null_safe: bool,
+            },
+            Member {
+                expr: &'a TypedExpr,
+                object_ty: &'a PainlessType,
+                property: &'a str,
+                null_safe: bool,
+            },
+            Index {
+                expr: &'a TypedExpr,
+                index: &'a TypedExpr,
+                null_safe: bool,
+            },
+        }
+        let mut steps: Vec<PostfixStep<'_>> = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                TypedExprKind::Call {
+                    callee,
+                    arguments,
+                    resolved: Some(resolved),
+                    null_safe,
+                } if !resolved.is_static => {
+                    if let TypedExprKind::Member {
+                        object,
+                        null_safe: member_null_safe,
+                        ..
+                    } = &callee.kind
+                    {
+                        steps.push(PostfixStep::Call {
+                            expr: cur,
+                            resolved,
+                            arguments: arguments.as_slice(),
+                            member_null_safe: *member_null_safe,
+                            null_safe: *null_safe,
+                        });
+                        cur = object.as_ref();
+                    } else {
+                        break;
+                    }
+                }
+                TypedExprKind::Member {
+                    object,
+                    property,
+                    null_safe,
+                } if !(matches!(&object.kind, TypedExprKind::Ident { name } if self.lookup_local(name).is_none() && allowlist::static_field_owner(name, property).is_some())) =>
+                {
+                    steps.push(PostfixStep::Member {
+                        expr: cur,
+                        object_ty: &object.ty,
+                        property: property.as_str(),
+                        null_safe: *null_safe,
+                    });
+                    cur = object.as_ref();
+                }
+                TypedExprKind::Index {
+                    object,
+                    index,
+                    null_safe,
+                } => {
+                    steps.push(PostfixStep::Index {
+                        expr: cur,
+                        index: index.as_ref(),
+                        null_safe: *null_safe,
+                    });
+                    cur = object.as_ref();
+                }
+                _ => break,
+            }
+        }
+        if steps.is_empty() {
+            return match &cur.kind {
+                TypedExprKind::Call {
+                    callee,
+                    arguments,
+                    resolved,
+                    null_safe,
+                } => self.compile_call(callee, arguments, resolved.as_ref(), *null_safe, cur),
+                TypedExprKind::Member {
+                    object,
+                    property,
+                    null_safe,
+                } => self.compile_member(object, property, *null_safe, cur),
+                TypedExprKind::Index {
+                    object,
+                    index,
+                    null_safe,
+                } => self.compile_index(object, index, *null_safe, cur),
+                _ => unreachable!(),
+            };
+        }
+        let mut receiver = self.compile_expr(cur)?;
+        while let Some(step) = steps.pop() {
+            let prev_pos = self.cur_pos;
+            let res = match step {
+                PostfixStep::Call {
+                    expr: step_expr,
+                    resolved,
+                    arguments,
+                    member_null_safe,
+                    null_safe,
+                } => {
+                    self.cur_pos = expr_error_offset(step_expr);
+                    self.compile_instance_call_on(
+                        receiver,
+                        resolved,
+                        arguments,
+                        null_safe || member_null_safe,
+                        step_expr,
+                    )
+                }
+                PostfixStep::Member {
+                    expr: step_expr,
+                    object_ty,
+                    property,
+                    null_safe,
+                } => {
+                    self.cur_pos = expr_error_offset(step_expr);
+                    self.compile_member_on(receiver, object_ty, property, null_safe, step_expr)
+                }
+                PostfixStep::Index {
+                    expr: step_expr,
+                    index,
+                    null_safe,
+                } => {
+                    self.cur_pos = expr_error_offset(step_expr);
+                    self.compile_index_on(receiver, index, null_safe, step_expr)
+                }
+            };
+            self.cur_pos = prev_pos;
+            receiver = res?;
+        }
+        Ok(receiver)
+    }
+
+    fn compile_instance_call_on(
+        &mut self,
+        receiver: u16,
+        resolved: &crate::ir::ResolvedMethod,
+        arguments: &[TypedExpr],
+        null_safe: bool,
+        expr: &TypedExpr,
+    ) -> CompileResult<u16> {
+        let site = CallSite {
+            owner: resolved.owner.clone(),
+            method: resolved.name.clone(),
+            arity: resolved.arity,
+            return_type: resolved.return_type.clone(),
+            is_static: false,
+        };
+        let call = self.pool.add_call(site);
+        let dst = self.alloc_reg(expr.span)?;
+        if null_safe {
+            self.emit(Instruction::LoadNull { dst });
+            let skip = self.emit_jump_placeholder(|target| Instruction::JumpIfNull {
+                src: receiver,
+                target,
+            });
+            let mut args = Vec::with_capacity(arguments.len());
+            for argument in arguments {
+                args.push(self.compile_expr(argument)?);
+            }
+            self.emit(Instruction::CallMethod {
+                dst,
+                call,
+                receiver,
+                args,
+            });
+            let end = self.current_pc();
+            self.patch_jump(skip, end);
+            return Ok(dst);
+        }
+        let mut args = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            args.push(self.compile_expr(argument)?);
+        }
+        self.emit(Instruction::CallMethod {
+            dst,
+            call,
+            receiver,
+            args,
+        });
+        Ok(dst)
+    }
+
     fn compile_member(
         &mut self,
         object: &TypedExpr,
@@ -1837,7 +2077,18 @@ impl<'a, 'p> Lowering<'a, 'p> {
             return Ok(dst);
         }
         let object_reg = self.compile_expr(object)?;
-        if matches!(object.ty, PainlessType::Array) && property == "length" {
+        self.compile_member_on(object_reg, &object.ty, property, null_safe, expr)
+    }
+
+    fn compile_member_on(
+        &mut self,
+        object_reg: u16,
+        object_ty: &PainlessType,
+        property: &str,
+        null_safe: bool,
+        expr: &TypedExpr,
+    ) -> CompileResult<u16> {
+        if matches!(object_ty, PainlessType::Array) && property == "length" {
             if null_safe {
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(Instruction::LoadNull { dst });
@@ -1895,6 +2146,16 @@ impl<'a, 'p> Lowering<'a, 'p> {
         expr: &TypedExpr,
     ) -> CompileResult<u16> {
         let object_reg = self.compile_expr(object)?;
+        self.compile_index_on(object_reg, index, null_safe, expr)
+    }
+
+    fn compile_index_on(
+        &mut self,
+        object_reg: u16,
+        index: &TypedExpr,
+        null_safe: bool,
+        expr: &TypedExpr,
+    ) -> CompileResult<u16> {
         if null_safe {
             let dst = self.alloc_reg(expr.span)?;
             self.emit(Instruction::LoadNull { dst });
@@ -2142,6 +2403,26 @@ impl<'a, 'p> Lowering<'a, 'p> {
                 }
                 Ok(dst)
             }
+            _ => {
+                let lhs = self.compile_expr(left)?;
+                let rhs = self.compile_expr(right)?;
+                self.compile_binary_regs(op, &left.ty, lhs, &right.ty, rhs, result_ty, span)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_binary_regs(
+        &mut self,
+        op: BinaryOp,
+        left_ty: &PainlessType,
+        lhs: u16,
+        right_ty: &PainlessType,
+        rhs: u16,
+        result_ty: &PainlessType,
+        span: Span,
+    ) -> CompileResult<u16> {
+        match op {
             BinaryOp::Eq
             | BinaryOp::NotEq
             | BinaryOp::RefEq
@@ -2152,8 +2433,6 @@ impl<'a, 'p> Lowering<'a, 'p> {
             | BinaryOp::Le
             | BinaryOp::Gt
             | BinaryOp::Ge => {
-                let lhs = self.compile_expr(left)?;
-                let rhs = self.compile_expr(right)?;
                 let dst = self.alloc_reg(span)?;
                 let compare_op = match op {
                     BinaryOp::Eq => CompareOp::Eq,
@@ -2177,20 +2456,16 @@ impl<'a, 'p> Lowering<'a, 'p> {
                 Ok(dst)
             }
             BinaryOp::Add
-                if matches!(left.ty, PainlessType::String)
-                    || matches!(right.ty, PainlessType::String) =>
+                if matches!(left_ty, PainlessType::String)
+                    || matches!(right_ty, PainlessType::String) =>
             {
-                let lhs = self.compile_expr(left)?;
-                let rhs = self.compile_expr(right)?;
                 let dst = self.alloc_reg(span)?;
                 self.emit(Instruction::Concat { dst, lhs, rhs });
                 Ok(dst)
             }
             _ => {
-                let lhs = self.compile_expr(left)?;
-                let rhs = self.compile_expr(right)?;
                 let dst = self.alloc_reg(span)?;
-                self.emit_binary_op(op, &left.ty, lhs, &right.ty, rhs, result_ty, dst, span)?;
+                self.emit_binary_op(op, left_ty, lhs, right_ty, rhs, result_ty, dst, span)?;
                 Ok(dst)
             }
         }

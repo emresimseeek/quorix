@@ -598,13 +598,8 @@ mod tests {
                 "_nested": {"field": "replies", "offset": 5}
             })
         );
-    }
-
-    #[test]
-    fn nested_identity_of_one_level_has_no_inner_member() {
-        let identity = nested_identity(&["comments".to_owned()], &[1]);
         assert_eq!(
-            identity,
+            nested_identity(&["comments".to_owned()], &[1]),
             serde_json::json!({"field": "comments", "offset": 1})
         );
     }

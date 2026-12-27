@@ -131,15 +131,12 @@ mod tests {
         assert_eq!(field["ignore_above"], 20);
         assert_eq!(field["index"], true);
         assert_eq!(field["normalizer"], "default");
-    }
 
-    #[test]
-    fn text_reports_the_default_analyzer() {
-        let mut field = json!({"type": "text"})
+        let mut text = json!({"type": "text"})
             .as_object()
             .cloned()
             .unwrap_or_default();
-        with_defaults(&mut field);
-        assert_eq!(field["analyzer"], "default");
+        with_defaults(&mut text);
+        assert_eq!(text["analyzer"], "default");
     }
 }

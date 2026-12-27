@@ -52,7 +52,7 @@ use crate::vectors::{
 /// Computes `caller_mask & live_docs` for the 1024-doc window starting at `base_doc`.
 #[inline]
 fn intersect_effective_mask_1024(
-    live_docs: EffectiveLiveDocs<'_>,
+    live_docs: &EffectiveLiveDocs<'_>,
     base_doc: u32,
     caller_mask: &[u64; SELECTION_MASK_WORDS],
 ) -> ([u64; SELECTION_MASK_WORDS], u32) {
@@ -94,7 +94,7 @@ fn or_doc_ids_into_words(words: &mut [u64], doc_ids: &[u32]) {
 fn has_any_live_posting(
     postings: Option<PostingsSectionReader<'_>>,
     meta: &TermMeta,
-    live_docs: EffectiveLiveDocs<'_>,
+    live_docs: &EffectiveLiveDocs<'_>,
 ) -> QuorixResult<bool> {
     if matches!(live_docs, EffectiveLiveDocs::AllLive { .. }) {
         return Ok(true);
@@ -131,7 +131,7 @@ fn has_any_live_posting(
 fn ord_is_live(
     kw: &SortedKeywordColumnReader<'_>,
     ord: u32,
-    live_docs: EffectiveLiveDocs<'_>,
+    live_docs: &EffectiveLiveDocs<'_>,
 ) -> Result<bool, DocValuesError> {
     if matches!(live_docs, EffectiveLiveDocs::AllLive { .. }) {
         return Ok(true);
@@ -163,7 +163,7 @@ fn ord_is_live(
 ///
 /// Automatically filters out tombstoned (`.del`) and DLS-excluded documents and never exposes
 /// raw Bloom filters, raw entry counts, or the underlying `IdPrimaryIndexReader`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScopedIdIndex<'a> {
     inner: Option<IdPrimaryIndexReader<'a>>,
     live_docs: EffectiveLiveDocs<'a>,
@@ -181,8 +181,8 @@ impl<'a> ScopedIdIndex<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this view.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Returns `true` when Section 10 (`ID_PRIMARY_INDEX`) is present on this segment.
@@ -235,7 +235,7 @@ impl<'a> ScopedIdIndex<'a> {
     pub fn iter(&self) -> ScopedIdIndexIter<'a> {
         ScopedIdIndexIter {
             inner: self.inner.map(|r| r.iter()),
-            live_docs: self.live_docs,
+            live_docs: self.live_docs.clone(),
         }
     }
 }
@@ -307,8 +307,8 @@ impl<'a> ScopedTermDict<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this view.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Returns `true` when `terms(min_doc_count: 0)` dictionary scans do not leak restricted terms.
@@ -335,7 +335,7 @@ impl<'a> ScopedTermDict<'a> {
         let Some(meta) = self.reader.seek_exact(term)? else {
             return Ok(None);
         };
-        if has_any_live_posting(self.postings, &meta, self.live_docs)? {
+        if has_any_live_posting(self.postings, &meta, &self.live_docs)? {
             Ok(Some(meta))
         } else {
             Ok(None)
@@ -355,7 +355,7 @@ impl<'a> ScopedTermDict<'a> {
             let Some((found, meta)) = self.reader.seek_ceil(&probe)? else {
                 return Ok(None);
             };
-            if has_any_live_posting(self.postings, &meta, self.live_docs)? {
+            if has_any_live_posting(self.postings, &meta, &self.live_docs)? {
                 return Ok(Some((found, meta)));
             }
             // Exact immediate lexicographical successor in `[u8]`.
@@ -370,7 +370,7 @@ impl<'a> ScopedTermDict<'a> {
         ScopedTermDictIter {
             inner: self.reader.iter_all(),
             postings: self.postings,
-            live_docs: self.live_docs,
+            live_docs: self.live_docs.clone(),
             cur_term: Vec::new(),
         }
     }
@@ -381,7 +381,7 @@ impl<'a> ScopedTermDict<'a> {
         ScopedTermDictIter {
             inner: self.reader.prefix_iter(prefix),
             postings: self.postings,
-            live_docs: self.live_docs,
+            live_docs: self.live_docs.clone(),
             cur_term: Vec::new(),
         }
     }
@@ -409,7 +409,7 @@ impl<'a> ScopedTermDict<'a> {
         let Some(postings) = self.postings else {
             return Ok((0, 0));
         };
-        let scoped = ScopedPostings::new(self.field_id, postings, self.live_docs);
+        let scoped = ScopedPostings::new(self.field_id, postings, self.live_docs.clone());
         let mut cursor = scoped.open_cursor_from_term_meta(meta)?;
         let (mut docs, mut freqs) = (0_u32, 0_u64);
         while cursor.next_doc() != NO_MORE_DOCS {
@@ -435,7 +435,7 @@ impl ScopedTermDictIter<'_> {
     /// Advances to the next visible `(term, meta)` pair without allocating per term.
     pub fn next_ref(&mut self) -> QuorixResult<Option<(&[u8], TermMeta)>> {
         while let Some((term, meta)) = self.inner.next_ref()? {
-            if has_any_live_posting(self.postings, &meta, self.live_docs)? {
+            if has_any_live_posting(self.postings, &meta, &self.live_docs)? {
                 self.cur_term.clear();
                 self.cur_term.extend_from_slice(term);
                 return Ok(Some((self.cur_term.as_slice(), meta)));
@@ -459,7 +459,7 @@ impl Iterator for ScopedTermDictIter<'_> {
 
 /// Strictly scoped view over Section 2 (`POSTINGS`) covering `SIMD-BP128`, `VINT_TAIL`, and
 /// `DENSE_BITSET` containers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScopedPostings<'a> {
     field_id: FieldId,
     reader: PostingsSectionReader<'a>,
@@ -490,8 +490,8 @@ impl<'a> ScopedPostings<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this view.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Opens a filtered [`ScopedPostingCursor`] dispatching across both `CONTAINER_MODE_POSTINGS`
@@ -503,7 +503,7 @@ impl<'a> ScopedPostings<'a> {
         let inner = self.reader.open_term_cursor(meta)?;
         Ok(ScopedPostingCursor {
             inner,
-            live_docs: self.live_docs,
+            live_docs: self.live_docs.clone(),
             meta,
             started: false,
             exhausted: false,
@@ -581,7 +581,7 @@ impl<'a> ScopedPostings<'a> {
         let inner = self.reader.open_sparse_cursor(meta)?;
         Ok(ScopedSparsePostingCursor {
             inner,
-            live_docs: self.live_docs,
+            live_docs: self.live_docs.clone(),
             meta,
             started: false,
             exhausted: false,
@@ -598,7 +598,7 @@ impl<'a> ScopedPostings<'a> {
         in_out_mask: &mut [u64; SELECTION_MASK_WORDS],
     ) -> Result<u32, PostingsError> {
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, in_out_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, in_out_mask);
         if active == 0 {
             *in_out_mask = [0u64; SELECTION_MASK_WORDS];
             return Ok(0);
@@ -618,7 +618,7 @@ impl<'a> ScopedPostings<'a> {
         out_tfs: &mut [u32; SELECTION_MASK_DOCS as usize],
     ) -> Result<u32, PostingsError> {
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             *out_mask = [0u64; SELECTION_MASK_WORDS];
             return Ok(0);
@@ -637,7 +637,7 @@ impl<'a> ScopedPostings<'a> {
         let dense = self.reader.open_dense_bitset(meta)?;
         Ok(ScopedDenseBitset {
             dense,
-            live_docs: self.live_docs,
+            live_docs: self.live_docs.clone(),
         })
     }
 }
@@ -646,7 +646,7 @@ impl<'a> ScopedPostings<'a> {
 ///
 /// Reused read-only across 1024-doc micro-batches and worker threads to avoid repeating header
 /// validation and cache lookups while strictly preserving fail-closed DLS/tombstone filtering.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScopedDenseBitset<'a> {
     dense: DenseBitsetReader<'a>,
     live_docs: EffectiveLiveDocs<'a>,
@@ -678,7 +678,7 @@ impl<'a> ScopedDenseBitset<'a> {
         in_out_mask: &mut [u64; SELECTION_MASK_WORDS],
     ) -> u32 {
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, in_out_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, in_out_mask);
         if active == 0 {
             *in_out_mask = [0u64; SELECTION_MASK_WORDS];
             return 0;
@@ -698,13 +698,30 @@ impl<'a> ScopedDenseBitset<'a> {
         out_tfs: &mut [u32; SELECTION_MASK_DOCS as usize],
     ) -> Result<u32, PostingsError> {
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             *out_mask = [0u64; SELECTION_MASK_WORDS];
             return Ok(0);
         }
         self.dense
             .extract_window_tfs_1024(base_doc, &eff_mask, out_mask, out_tfs)
+    }
+
+    /// Writes the raw term-document mask and compact term frequencies of the 1024-aligned window
+    /// `[base_doc, base_doc + 1024)` into `out_words` and `out_tfs[..count]`.
+    ///
+    /// Returns every term document (live or deleted) so callers can pass the decoded window
+    /// straight to [`ScopedPositionsReader::read_window_positions_with_tfs`] without decoding the
+    /// `tf` stream a second time.
+    #[inline]
+    pub fn window_term_tfs_1024(
+        &self,
+        base_doc: u32,
+        out_words: &mut [u64; SELECTION_MASK_WORDS],
+        out_tfs: &mut [u32; SELECTION_MASK_DOCS as usize],
+    ) -> Result<u32, PostingsError> {
+        self.dense
+            .window_term_tfs_1024(base_doc, out_words, out_tfs)
     }
 }
 
@@ -747,8 +764,8 @@ impl<'a> ScopedPostingCursor<'a> {
     /// Returns the effective live-doc mask bound to this cursor.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Returns the first deferred decoding error encountered during iteration, if any.
@@ -937,7 +954,7 @@ impl<'a> ScopedPostingCursor<'a> {
             return None;
         };
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             *out_mask = [0u64; SELECTION_MASK_WORDS];
             return Some(Ok(0));
@@ -963,7 +980,7 @@ impl<'a> ScopedPostingCursor<'a> {
             return None;
         };
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, in_out_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, in_out_mask);
         if active == 0 {
             *in_out_mask = [0u64; SELECTION_MASK_WORDS];
             return Some(0);
@@ -1274,7 +1291,7 @@ impl ScopedSparsePostingCursor<'_> {
 
 /// Strictly scoped view over Section 3 (`POSITIONS_OFFSETS`) paired with Section 2 (`POSTINGS`)
 /// for lockstep tombstone/DLS skipping without desyncing the flat occurrence stream.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScopedPositions<'a> {
     field_id: FieldId,
     reader: PositionsSectionReader<'a>,
@@ -1308,8 +1325,8 @@ impl<'a> ScopedPositions<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this view.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Opens a lockstep [`ScopedPositionsReader`] from a [`TermMeta`].
@@ -1338,7 +1355,7 @@ impl<'a> ScopedPositions<'a> {
         Ok(ScopedPositionsReader {
             postings: posting_cursor,
             pos_reader,
-            live_docs: self.live_docs,
+            live_docs: self.live_docs.clone(),
             started: false,
             exhausted: false,
             current_doc: NO_MORE_DOCS,
@@ -1363,7 +1380,7 @@ impl<'a> ScopedPositions<'a> {
         Ok(ScopedPositionsReader {
             postings: posting_cursor,
             pos_reader,
-            live_docs: self.live_docs,
+            live_docs: self.live_docs.clone(),
             started: false,
             exhausted: false,
             current_doc: NO_MORE_DOCS,
@@ -1417,8 +1434,8 @@ impl<'a> ScopedPositionsReader<'a> {
     /// Returns the effective live-doc mask bound to this reader.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Advances to the next live and DLS-permitted document containing the term.
@@ -1527,7 +1544,55 @@ impl<'a> ScopedPositionsReader<'a> {
             && !(self.started && self.current_doc >= base_doc)
             && matches!(self.postings, TermPostingCursor::DenseBitset(_));
         if dense {
-            self.read_window_positions_dense(base_doc, candidates, out, ranges)
+            let mut words = [0_u64; 16];
+            let mut tfs = [0_u32; 1024];
+            let count = match &self.postings {
+                TermPostingCursor::DenseBitset(cursor) => {
+                    cursor.window_term_tfs_1024(base_doc, &mut words, &mut tfs)? as usize
+                }
+                TermPostingCursor::Postings(_) => {
+                    return self.read_window_positions_per_doc(base_doc, candidates, out, ranges);
+                }
+            };
+            self.read_window_positions_dense_with_tfs(
+                base_doc, candidates, &words, &tfs, count, out, ranges,
+            )
+        } else {
+            self.read_window_positions_per_doc(base_doc, candidates, out, ranges)
+        }
+    }
+
+    /// Like [`Self::read_window_positions_into`], reusing `predecoded_words`, `predecoded_tfs`,
+    /// and `predecoded_count` obtained from [`ScopedDenseBitset::window_term_tfs_1024`] so the
+    /// window's `tf` stream is decoded only once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_window_positions_with_tfs(
+        &mut self,
+        base_doc: u32,
+        candidates: &[u64; 16],
+        predecoded_words: &[u64; 16],
+        predecoded_tfs: &[u32; 1024],
+        predecoded_count: usize,
+        out: &mut Vec<u32>,
+        ranges: &mut [(u32, u32); 1024],
+    ) -> QuorixResult<()> {
+        if candidates.iter().all(|&word| word == 0) {
+            return Ok(());
+        }
+        let dense = (base_doc & 1023) == 0
+            && !self.exhausted
+            && !(self.started && self.current_doc >= base_doc)
+            && matches!(self.postings, TermPostingCursor::DenseBitset(_));
+        if dense {
+            self.read_window_positions_dense_with_tfs(
+                base_doc,
+                candidates,
+                predecoded_words,
+                predecoded_tfs,
+                predecoded_count,
+                out,
+                ranges,
+            )
         } else {
             self.read_window_positions_per_doc(base_doc, candidates, out, ranges)
         }
@@ -1553,33 +1618,30 @@ impl<'a> ScopedPositionsReader<'a> {
         Ok(())
     }
 
-    fn read_window_positions_dense(
+    #[allow(clippy::too_many_arguments)]
+    fn read_window_positions_dense_with_tfs(
         &mut self,
         base_doc: u32,
         candidates: &[u64; 16],
+        words: &[u64; 16],
+        tfs: &[u32; 1024],
+        count: usize,
         out: &mut Vec<u32>,
         ranges: &mut [(u32, u32); 1024],
     ) -> QuorixResult<()> {
-        let mut words = [0_u64; 16];
-        let mut tfs = [0_u32; 1024];
-        let count = match &self.postings {
-            TermPostingCursor::DenseBitset(cursor) => {
-                cursor.window_term_tfs_1024(base_doc, &mut words, &mut tfs)? as usize
-            }
-            TermPostingCursor::Postings(_) => {
-                return self.read_window_positions_per_doc(base_doc, candidates, out, ranges);
-            }
-        };
         let start = position_index(out.len())?;
         let mut targets = [0_u64; 16];
-        for (target, (&cand, &term)) in targets.iter_mut().zip(candidates.iter().zip(&words)) {
+        for (word_idx, ((target, &cand), &term)) in targets
+            .iter_mut()
+            .zip(candidates.iter())
+            .zip(words.iter())
+            .enumerate()
+        {
             *target = cand & term;
-        }
-        for (word_idx, &word) in candidates.iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                ranges[(word_idx << 6) + bits.trailing_zeros() as usize] = (start, 0);
-                bits &= bits - 1;
+            let mut missing = cand & !term;
+            while missing != 0 {
+                ranges[(word_idx << 6) + missing.trailing_zeros() as usize] = (start, 0);
+                missing &= missing - 1;
             }
         }
         if count == 0 || targets.iter().all(|&word| word == 0) {
@@ -1621,66 +1683,76 @@ impl<'a> ScopedPositionsReader<'a> {
             self.pos_reader.skip_occurrences(pending_skip)?;
         }
 
-        // Occurrences preceding term document `r` in the flat occurrence stream: the rank itself
-        // when every tf is 1, otherwise an exclusive prefix sum of the window's tfs.
+        // Compute candidate occurrence offsets lazily so we avoid materializing an 8 KiB prefix
+        // array or decoding non-candidate positions.
         let all_one = tfs[..count].iter().all(|&tf| tf == 1);
-        let mut prefix = [0_u64; 1025];
-        if !all_one {
-            let mut running = 0_u64;
-            for (slot, &tf) in prefix[1..=count].iter_mut().zip(&tfs[..count]) {
-                running += u64::from(tf);
-                *slot = running;
-            }
-        }
-        let before = |rank: usize| if all_one { rank as u64 } else { prefix[rank] };
         let candidate_docs: u32 = targets.iter().map(|word| word.count_ones()).sum();
-        if u64::from(candidate_docs) * 4 >= count as u64 {
-            // Many candidates: unpack the whole window's deltas once and resolve every document's
-            // positions in one pass; candidates are ranges into the decoded block.
-            let base = out.len();
+        if candidate_docs as usize == count {
+            // Every term document in this window is a candidate: decode all positions directly.
+            let base = position_index(out.len())?;
             self.pos_reader
                 .append_window_positions(&tfs[..count], out)?;
             position_index(out.len())?;
-            let mut rank_base = 0_usize;
+            let mut at = base;
+            let mut rank = 0_usize;
             for (word_idx, &term_word) in words.iter().enumerate() {
-                let mut bits = targets[word_idx];
+                let mut bits = term_word;
                 while bits != 0 {
-                    let bit = bits.trailing_zeros();
+                    let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    let rank = rank_base + (term_word & ((1_u64 << bit) - 1)).count_ones() as usize;
-                    ranges[(word_idx << 6) + bit as usize] =
-                        (position_index(base + before(rank) as usize)?, tfs[rank]);
+                    let tf = tfs[rank];
+                    ranges[(word_idx << 6) + bit] = (at, tf);
+                    at += tf;
+                    rank += 1;
                 }
-                rank_base += term_word.count_ones() as usize;
             }
         } else {
-            // Few candidates: the runs of all candidates are gathered from one scratch of raw
-            // deltas that holds only the packed blocks with a candidate occurrence, and the
-            // stream is left at the window end by that single call.
+            // Gather only candidate runs using a stack-buffered single-pass decoder; non-candidate
+            // docs never incur prefix sums or writes into `out`.
             let mut runs = self.pos_reader.take_run_buffer();
-            let mut at = position_index(out.len())?;
+            let mut at = out.len() as u64;
             let mut rank_base = 0_usize;
+            let mut cur_rank = 0_usize;
+            let mut cur_occ = 0_u64;
             for (word_idx, &term_word) in words.iter().enumerate() {
                 let mut bits = targets[word_idx];
                 while bits != 0 {
                     let bit = bits.trailing_zeros();
                     bits &= bits - 1;
                     let rank = rank_base + (term_word & ((1_u64 << bit) - 1)).count_ones() as usize;
+                    let start_occ = if all_one {
+                        rank as u64
+                    } else {
+                        while cur_rank < rank {
+                            cur_occ += u64::from(tfs[cur_rank]);
+                            cur_rank += 1;
+                        }
+                        cur_occ
+                    };
                     let tf = tfs[rank];
-                    runs.push((before(rank), tf));
-                    ranges[(word_idx << 6) + bit as usize] = (at, tf);
-                    at = at
-                        .checked_add(tf)
-                        .ok_or_else(|| QuorixError::StorageCorruption {
-                            reason: "window position buffer exceeds u32 range".to_owned(),
-                            caused_by: None,
-                        })?;
+                    runs.push((start_occ, tf));
+                    ranges[(word_idx << 6) + bit as usize] = (at as u32, tf);
+                    at += u64::from(tf);
                 }
                 rank_base += term_word.count_ones() as usize;
             }
-            let result = self
-                .pos_reader
-                .append_window_runs(&runs, before(count), out);
+            if at > u64::from(u32::MAX) {
+                self.pos_reader.return_run_buffer(runs);
+                return Err(QuorixError::StorageCorruption {
+                    reason: "window position buffer exceeds u32 range".to_owned(),
+                    caused_by: None,
+                });
+            }
+            let window_total = if all_one {
+                count as u64
+            } else {
+                while cur_rank < count {
+                    cur_occ += u64::from(tfs[cur_rank]);
+                    cur_rank += 1;
+                }
+                cur_occ
+            };
+            let result = self.pos_reader.append_window_runs(&runs, window_total, out);
             self.pos_reader.return_run_buffer(runs);
             result?;
             position_index(out.len())?;
@@ -1988,8 +2060,8 @@ impl<'a> ScopedDocValues<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this view.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     fn as_numeric(
@@ -2070,6 +2142,69 @@ impl<'a> ScopedDocValues<'a> {
         reader.iter_doc_values_bool(doc_id)
     }
 
+    /// Returns `true` when neither deletions nor DLS exclude any document in this view.
+    #[must_use]
+    #[inline]
+    pub const fn is_all_live(&self) -> bool {
+        matches!(self.live_docs, EffectiveLiveDocs::AllLive { .. })
+    }
+
+    /// Classifies the 1024-aligned window at `base_doc` against the inclusive sortable range
+    /// `[lo_sortable, hi_sortable]` without exposing raw window bounds.
+    #[must_use]
+    #[inline]
+    pub fn window_range_relation(
+        &self,
+        base_doc: u32,
+        lo_sortable: u64,
+        hi_sortable: u64,
+    ) -> crate::doc_values::WindowRangeRelation {
+        if self.scale.is_some() || self.nanos_as_millis {
+            return crate::doc_values::WindowRangeRelation::Unknown;
+        }
+        let ScopedDocValuesInner::Numeric(reader) = &self.inner else {
+            return crate::doc_values::WindowRangeRelation::Unknown;
+        };
+        let Some(bounds) = reader.window_bounds(base_doc) else {
+            return crate::doc_values::WindowRangeRelation::Unknown;
+        };
+        bounds.range_relation(lo_sortable, hi_sortable)
+    }
+
+    /// Writes the effective live+present mask for the 1024-aligned window at `base_doc` without
+    /// decoding values. Returns `Ok(None)` when unaligned or non-numeric/multi-valued.
+    pub fn fill_present_words_1024(
+        &self,
+        base_doc: u32,
+        out_mask: &mut [u64; SELECTION_MASK_WORDS],
+    ) -> Result<Option<u32>, DocValuesError> {
+        let ScopedDocValuesInner::Numeric(reader) = &self.inner else {
+            *out_mask = [0; SELECTION_MASK_WORDS];
+            return Ok(None);
+        };
+        if reader.is_multi_valued() {
+            *out_mask = [0; SELECTION_MASK_WORDS];
+            return Ok(None);
+        }
+        let Some(raw_count) = reader.fill_present_words_1024(base_doc, out_mask)? else {
+            return Ok(None);
+        };
+        if matches!(self.live_docs, EffectiveLiveDocs::AllLive { .. }) {
+            return Ok(Some(raw_count));
+        }
+        let mut live = [0_u64; SELECTION_MASK_WORDS];
+        if self.live_docs.fill_selection_mask_1024(base_doc, &mut live) == 0 {
+            *out_mask = [0; SELECTION_MASK_WORDS];
+            return Ok(Some(0));
+        }
+        let mut active = 0_u32;
+        for (dst, &l) in out_mask.iter_mut().zip(live.iter()) {
+            *dst &= l;
+            active += dst.count_ones();
+        }
+        Ok(Some(active))
+    }
+
     /// Returns whether the 1024-doc window starting at `base_doc` can contain any document that
     /// beats a full Top-K bottom `(bottom_sortable, bottom_seg, bottom_doc)` for a single-field
     /// numeric/date sort.
@@ -2107,6 +2242,26 @@ impl<'a> ScopedDocValues<'a> {
         )
     }
 
+    /// Returns `true` conservatively when any document in `[base_doc, base_doc + 1024)` may
+    /// compare at or after `cursor_sortable` (`None` means `Missing`).
+    #[must_use]
+    #[inline]
+    pub fn window_can_follow_cursor(
+        &self,
+        base_doc: u32,
+        desc: bool,
+        missing_first: bool,
+        cursor_sortable: Option<u64>,
+    ) -> bool {
+        let ScopedDocValuesInner::Numeric(reader) = &self.inner else {
+            return true;
+        };
+        let Some(bounds) = reader.window_bounds(base_doc) else {
+            return true;
+        };
+        bounds.can_follow_cursor(desc, missing_first, cursor_sortable)
+    }
+
     /// Extracts up to 1024 single-valued `i64`/`DateMillis` entries masked by `live_docs`.
     pub fn extract_batch_1024_i64(
         &self,
@@ -2116,7 +2271,7 @@ impl<'a> ScopedDocValues<'a> {
         out_values: &mut [i64; SELECTION_MASK_DOCS as usize],
     ) -> Result<u32, DocValuesError> {
         let reader = self.as_numeric("numeric_i64 or date_millis")?;
-        let (eff_mask, _) = intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+        let (eff_mask, _) = intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         let n = reader.extract_batch_1024_i64(base_doc, &eff_mask, out_presence, out_values)?;
         if self.nanos_as_millis {
             for v in out_values.iter_mut() {
@@ -2124,6 +2279,122 @@ impl<'a> ScopedDocValues<'a> {
             }
         }
         Ok(n)
+    }
+
+    /// Counts values of a single-valued `i64`/`DateMillis` 1024-aligned window masked by
+    /// `live_docs` directly from `Const` or `TableDict` encodings without expanding per-document
+    /// values. Returns `Ok(None)` when the window is unaligned or uses another encoding.
+    pub fn accumulate_terms_batch_1024_i64(
+        &self,
+        base_doc: u32,
+        caller_mask: &[u64; SELECTION_MASK_WORDS],
+        mut on_value: impl FnMut(i64, u64),
+    ) -> Result<Option<u32>, DocValuesError> {
+        let reader = self.as_numeric("numeric_i64 or date_millis")?;
+        let (eff_mask, _) = intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
+        let nanos = self.nanos_as_millis;
+        reader.accumulate_terms_batch_1024_i64(base_doc, &eff_mask, |v, count| {
+            let mapped = if nanos { v.div_euclid(1_000_000) } else { v };
+            on_value(mapped, count);
+        })
+    }
+
+    /// Emits precomputed segment-level `(value, count)` pairs for a single-valued
+    /// `i64`/`DateMillis` column when no deletions or DLS are active and every block is `CONST`,
+    /// `ALL_MISSING`, or `TABLE_DICT`.
+    pub fn accumulate_segment_terms_i64(
+        &self,
+        mut on_value: impl FnMut(i64, u64),
+    ) -> Result<Option<u64>, DocValuesError> {
+        if !self.is_all_live() {
+            return Ok(None);
+        }
+        let reader = self.as_numeric("numeric_i64 or date_millis")?;
+        let nanos = self.nanos_as_millis;
+        reader.accumulate_segment_terms_i64(|v, count| {
+            let mapped = if nanos { v.div_euclid(1_000_000) } else { v };
+            on_value(mapped, count);
+        })
+    }
+
+    /// Emits precomputed `(value, count)` pairs for the full 4096-doc block `block_idx` when no
+    /// deletions or DLS are active and the block is `CONST`, `ALL_MISSING`, or `TABLE_DICT`.
+    pub fn accumulate_block_terms_i64(
+        &self,
+        block_idx: usize,
+        mut on_value: impl FnMut(i64, u64),
+    ) -> Result<Option<u64>, DocValuesError> {
+        if !self.is_all_live() {
+            return Ok(None);
+        }
+        let reader = self.as_numeric("numeric_i64 or date_millis")?;
+        let nanos = self.nanos_as_millis;
+        reader.accumulate_block_terms_i64(block_idx, |v, count| {
+            let mapped = if nanos { v.div_euclid(1_000_000) } else { v };
+            on_value(mapped, count);
+        })
+    }
+
+    /// Walks a sorted single-valued `i64`/`DateMillis` column in O(buckets * log(windows)) when no
+    /// deletions or DLS are active, emitting full uniform bucket counts and reporting only
+    /// crossing windows. Returns `Ok(false)` when inapplicable.
+    pub fn for_each_sorted_fixed_bucket_runs_i64(
+        &self,
+        interval_ms: i64,
+        offset_ms: i64,
+        hard_bounds: Option<(i64, i64)>,
+        on_bucket: impl FnMut(i64, u64),
+        on_crossing_window: impl FnMut(u32),
+    ) -> Result<bool, DocValuesError> {
+        if !self.is_all_live() || self.scale.is_some() || self.nanos_as_millis {
+            return Ok(false);
+        }
+        let reader = self.as_numeric("numeric_i64 or date_millis")?;
+        reader.for_each_sorted_fixed_bucket_runs_i64(
+            interval_ms,
+            offset_ms,
+            hard_bounds,
+            on_bucket,
+            on_crossing_window,
+        )
+    }
+
+    /// Counts live, present documents in the 1024-aligned window at `base_doc` when every value
+    /// falls into one or two adjacent fixed-interval UTC buckets, splitting two-bucket windows via
+    /// SIMD comparison directly on packed quotients.
+    pub fn count_one_or_two_buckets_window_i64(
+        &self,
+        base_doc: u32,
+        caller_mask: &[u64; SELECTION_MASK_WORDS],
+        interval_ms: i64,
+        offset_ms: i64,
+        hard_bounds: Option<(i64, i64)>,
+    ) -> Result<Option<crate::doc_values::TwoBucketCounts>, DocValuesError> {
+        if self.scale.is_some() || self.nanos_as_millis {
+            return Ok(None);
+        }
+        let reader = self.as_numeric("numeric_i64 or date_millis")?;
+        if self.is_all_live() {
+            return reader.count_one_or_two_buckets_window_i64(
+                base_doc,
+                caller_mask,
+                interval_ms,
+                offset_ms,
+                hard_bounds,
+            );
+        }
+        let (eff_mask, active) =
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
+        if active == 0 {
+            return Ok(Some(((0, 0), (0, 0))));
+        }
+        reader.count_one_or_two_buckets_window_i64(
+            base_doc,
+            &eff_mask,
+            interval_ms,
+            offset_ms,
+            hard_bounds,
+        )
     }
 
     /// Counts live, present documents of the 1024-aligned window at `base_doc` selected by
@@ -2146,7 +2417,7 @@ impl<'a> ScopedDocValues<'a> {
             return Ok(None);
         };
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             return Ok(Some((bucket, 0)));
         }
@@ -2165,7 +2436,7 @@ impl<'a> ScopedDocValues<'a> {
         out_values: &mut [u64; SELECTION_MASK_DOCS as usize],
     ) -> Result<u32, DocValuesError> {
         let reader = self.as_numeric("numeric_u64")?;
-        let (eff_mask, _) = intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+        let (eff_mask, _) = intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         reader.extract_batch_1024_u64(base_doc, &eff_mask, out_presence, out_values)
     }
 
@@ -2178,7 +2449,7 @@ impl<'a> ScopedDocValues<'a> {
         out_values: &mut [f64; SELECTION_MASK_DOCS as usize],
     ) -> Result<u32, DocValuesError> {
         let reader = self.as_numeric("numeric_f64")?;
-        let (eff_mask, _) = intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+        let (eff_mask, _) = intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if let Some(sf) = self.scale {
             let mut raw = [0_i64; SELECTION_MASK_DOCS as usize];
             let present =
@@ -2201,7 +2472,7 @@ impl<'a> ScopedDocValues<'a> {
         out_values: &mut [bool; SELECTION_MASK_DOCS as usize],
     ) -> Result<u32, DocValuesError> {
         let reader = self.as_numeric("boolean")?;
-        let (eff_mask, _) = intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+        let (eff_mask, _) = intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         reader.extract_batch_1024_bool(base_doc, &eff_mask, out_presence, out_values)
     }
 
@@ -2214,7 +2485,7 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<(), DocValuesError> {
         let reader = self.as_numeric("numeric_i64 or date_millis")?;
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             return Ok(());
         }
@@ -2239,7 +2510,7 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<(), DocValuesError> {
         let reader = self.as_numeric("numeric_u64")?;
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             return Ok(());
         }
@@ -2255,7 +2526,7 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<(), DocValuesError> {
         let reader = self.as_numeric("numeric_f64")?;
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             return Ok(());
         }
@@ -2281,7 +2552,7 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<(), DocValuesError> {
         let reader = self.as_numeric("boolean")?;
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             return Ok(());
         }
@@ -2303,7 +2574,7 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<u32, DocValuesError> {
         let reader = self.as_numeric("numeric_i64 or date_millis")?;
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             *out_mask = [0u64; SELECTION_MASK_WORDS];
             return Ok(0);
@@ -2334,7 +2605,7 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<u32, DocValuesError> {
         let reader = self.as_numeric("numeric_u64")?;
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             *out_mask = [0u64; SELECTION_MASK_WORDS];
             return Ok(0);
@@ -2365,7 +2636,7 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<u32, DocValuesError> {
         let reader = self.as_numeric("numeric_f64")?;
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             *out_mask = [0u64; SELECTION_MASK_WORDS];
             return Ok(0);
@@ -2446,7 +2717,7 @@ impl<'a> ScopedDocValues<'a> {
         out_ords: &mut [u32; SELECTION_MASK_DOCS as usize],
     ) -> Result<u32, DocValuesError> {
         let kw = self.as_sorted_keyword()?;
-        let (eff_mask, _) = intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+        let (eff_mask, _) = intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         kw.extract_ordinals_batch_1024(base_doc, &eff_mask, out_presence, out_ords)
     }
 
@@ -2459,7 +2730,7 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<(), DocValuesError> {
         let kw = self.as_sorted_keyword()?;
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             return Ok(());
         }
@@ -2476,7 +2747,7 @@ impl<'a> ScopedDocValues<'a> {
         let Ok(ord) = kw.lookup_term(term) else {
             return Ok(None);
         };
-        if ord_is_live(kw, ord, self.live_docs)? {
+        if ord_is_live(kw, ord, &self.live_docs)? {
             Ok(Some(ord))
         } else {
             Ok(None)
@@ -2491,7 +2762,7 @@ impl<'a> ScopedDocValues<'a> {
             out.clear();
             return Ok(false);
         }
-        if !ord_is_live(kw, ord, self.live_docs)? {
+        if !ord_is_live(kw, ord, &self.live_docs)? {
             out.clear();
             return Ok(false);
         }
@@ -2535,7 +2806,7 @@ impl<'a> ScopedDocValues<'a> {
         if ord >= kw.term_count() {
             return Ok(None);
         }
-        if !ord_is_live(kw, ord, self.live_docs)? {
+        if !ord_is_live(kw, ord, &self.live_docs)? {
             return Ok(None);
         }
         kw.dict()
@@ -2568,7 +2839,7 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<(), DocValuesError> {
         let reader = self.as_numeric("numeric_u64 (packed geo_point)")?;
         let (eff_mask, active) =
-            intersect_effective_mask_1024(self.live_docs, base_doc, caller_mask);
+            intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
             return Ok(());
         }
@@ -2588,7 +2859,7 @@ impl<'a> ScopedDocValues<'a> {
 ///
 /// Disables min/max and O(1) subtree count shortcuts whenever DLS or deletions would leak
 /// restricted documents.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScopedBkdReader<'a> {
     reader: BkdFieldReader<'a>,
     live_docs: EffectiveLiveDocs<'a>,
@@ -2626,8 +2897,8 @@ impl<'a> ScopedBkdReader<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this view.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Returns the number of leaf blocks of this tree.
@@ -2642,6 +2913,46 @@ impl<'a> ScopedBkdReader<'a> {
     #[must_use]
     pub const fn is_single_valued(&self) -> bool {
         self.reader.is_single_valued()
+    }
+
+    /// Returns the leftmost leaf index that may contain a sortable key `>= target`.
+    #[inline]
+    #[must_use]
+    pub fn find_first_leaf_ge(&self, target: u64) -> usize {
+        self.reader.find_first_leaf_ge(target)
+    }
+
+    /// Returns the rightmost leaf index that may contain a sortable key `<= target`.
+    #[inline]
+    #[must_use]
+    pub fn find_last_leaf_le(&self, target: u64) -> usize {
+        self.reader.find_last_leaf_le(target)
+    }
+
+    /// Returns the inner-node split value `S` separating `left_leaf` (all keys `<= S`) from
+    /// `left_leaf + 1` (all keys `>= S`), or `None` when `left_leaf + 1 >= self.leaf_count()`.
+    #[inline]
+    #[must_use]
+    pub fn find_split_between(&self, left_leaf: usize) -> Option<u64> {
+        self.reader.find_split_between(left_leaf)
+    }
+
+    /// Streams every live and DLS-permitted `doc_id` whose indexed point satisfies `query`
+    /// without allocating a bitset or decoding keys on `CELL_INSIDE_QUERY` leaves.
+    pub fn for_each_live_doc_in_range(
+        &self,
+        query: &BkdRangeQuery,
+        mut on_doc: impl FnMut(u32),
+    ) -> Result<(), BkdError> {
+        if matches!(self.live_docs, EffectiveLiveDocs::AllLive { .. }) {
+            return self.reader.for_each_doc_in_range(query, on_doc);
+        }
+        let live_docs = &self.live_docs;
+        self.reader.for_each_doc_in_range(query, |doc_id| {
+            if live_docs.is_live(doc_id) {
+                on_doc(doc_id);
+            }
+        })
     }
 
     /// Decodes the points of leaf `leaf_idx` (leaves ascend by key) into `docs` / `keys`, keeping
@@ -2710,6 +3021,18 @@ impl<'a> ScopedBkdReader<'a> {
             Some(self.reader.doc_count())
         } else {
             None
+        }
+    }
+
+    /// Returns raw `(doc_count, point_count)` only when DLS is inactive so callers can prove
+    /// every live document carries exactly one indexed point without exposing DLS-scoped counts.
+    #[inline]
+    #[must_use]
+    pub const fn raw_doc_and_point_count_if_no_dls(&self) -> Option<(u32, u64)> {
+        if self.dls_active {
+            None
+        } else {
+            Some((self.reader.doc_count(), self.reader.point_count()))
         }
     }
 
@@ -2818,7 +3141,7 @@ impl<'a> ScopedBkdReader<'a> {
 ///
 /// Enforces `EffectiveLiveDocs = live_docs & dls_bitset` on every query and disables min/max and
 /// raw count shortcuts whenever deletions or DLS would leak restricted documents.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScopedBkdNdReader<'a> {
     reader: BkdNdFieldReader<'a>,
     live_docs: EffectiveLiveDocs<'a>,
@@ -2870,8 +3193,8 @@ impl<'a> ScopedBkdNdReader<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this view.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Returns the root minimum packed key only when DLS is inactive.
@@ -3167,7 +3490,7 @@ enum ScopedVectorSource<'a> {
 
 /// Fail-closed scoped handle for vector/k-NN indexes (Section 6 / `.qvec`) enforcing mandatory
 /// `effective_live_docs = live_docs & dls_bitset & user_filter_bitset`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScopedVectorReader<'a> {
     field_id: FieldId,
     live_docs: EffectiveLiveDocs<'a>,
@@ -3257,8 +3580,8 @@ impl<'a> ScopedVectorReader<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this handle.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Returns the number of indexed vector entries (before DLS/tombstone masking).
@@ -3844,8 +4167,8 @@ impl<'a> ScopedStarTree<'a> {
     /// Returns the effective live-doc mask (`live_docs & dls_bitset`) bound to this handle.
     #[inline]
     #[must_use]
-    pub const fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
-        self.live_docs
+    pub fn effective_live_docs(&self) -> EffectiveLiveDocs<'a> {
+        self.live_docs.clone()
     }
 
     /// Returns the underlying validated [`StarTreeReader`].

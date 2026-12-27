@@ -51,8 +51,8 @@ pub use memory::{
     parse_proc_meminfo_total_bytes, resolve_memory_limit_bytes,
 };
 pub use metadata::{
-    AliasAction, AliasDefinition, ApplyOutcome, BoxFuture, COMPAT_108_ATTR, ClusterNode,
-    ClusterState, ClusterStateDelta, ComponentTemplate, CopyMove,
+    AliasAction, AliasDefinition, ApplyOutcome, BoxFuture, COMPAT_108_ATTR, COMPAT_110_ATTR,
+    ClusterNode, ClusterState, ClusterStateDelta, ComponentTemplate, CopyMove,
     DEFAULT_DATA_STREAM_TIMESTAMP_FIELD, DEFAULT_NUMBER_OF_REPLICAS, DEFAULT_NUMBER_OF_SHARDS,
     DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_TOTAL_FIELDS_LIMIT, DataStreamMetadata, DataStreamSpec,
     DocMappingGroup, DynamicMappingMode, FieldMapping, FieldType, HISTORY_PLACEMENT_VERSION,
@@ -64,9 +64,9 @@ pub use metadata::{
     MappingRootUpdate, MetadataStore, PLACEMENT_VERSION, PRIMARY_TERM_PLACEMENT_VERSION,
     PutMappingDelta, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, ShardRouting, ShardState,
     StateTransition, TemplateBody, WalRecoveryStats, node_supports_108_features,
-    node_supports_encrypted_ml_credentials, patterns_actually_overlap, patterns_overlap,
-    reported_placement_version, should_split_new_index, should_split_new_index_with,
-    stage_mapping_group, validate_alias_name, wildcard_match,
+    node_supports_110_features, node_supports_encrypted_ml_credentials, patterns_actually_overlap,
+    patterns_overlap, reported_placement_version, should_split_new_index,
+    should_split_new_index_with, stage_mapping_group, validate_alias_name, wildcard_match,
 };
 pub use routing::{
     ShardMath, bit_mixer_mix64, calculate_partitioned_shard_id, calculate_shard_id,
@@ -80,7 +80,7 @@ pub use security::{
 pub use simd::{SimdCaps, SimdLevel};
 pub use thread_pool::{
     BoundedCpuPool, PoolConfig, PoolKind, PoolStats, TaskHandle, ThreadPoolRegistry,
-    ThreadPoolRegistryConfig,
+    ThreadPoolRegistryConfig, WORKER_THREAD_STACK_SIZE,
 };
 
 /// Canonical crate identifier for diagnostics and workspace checks.
@@ -88,16 +88,3 @@ pub const CRATE_NAME: &str = "quorix-common";
 
 /// Re-export SwissTable `HashMap` used for coarse Copy-on-Write metadata maps (zero `imbl` / MPL-2.0).
 pub type CoarseMap<K, V> = hashbrown::HashMap<K, V>;
-
-#[cfg(test)]
-mod tests {
-    use super::{CRATE_NAME, CoarseMap};
-
-    #[test]
-    fn crate_name_and_coarse_map_smoke() {
-        assert_eq!(CRATE_NAME, "quorix-common");
-        let mut map: CoarseMap<&str, u64> = CoarseMap::new();
-        map.insert("quorix", 1);
-        assert_eq!(map.get("quorix").copied(), Some(1));
-    }
-}

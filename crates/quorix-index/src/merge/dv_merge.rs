@@ -10,8 +10,12 @@
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`).
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
 use quorix_common::{
-    FieldId, QuorixError, QuorixResult, SELECTION_MASK_DOCS, SELECTION_MASK_WORDS,
+    FieldId, QuorixError, QuorixResult, SELECTION_MASK_DOCS, SELECTION_MASK_WORDS, SegmentUlid,
 };
 
 use crate::doc_values::{
@@ -21,6 +25,7 @@ use crate::doc_values::{
 };
 use crate::merge::delete_queue::DELETED_DOC_ID;
 use crate::merge::kway::KWayHeap;
+use crate::qseg::{SECTION_COPY_BUF_BYTES, TempFileGuard, temp_section_path};
 
 const WINDOW_DOCS: usize = SELECTION_MASK_DOCS as usize;
 const ALL_LIVE: [u64; SELECTION_MASK_WORDS] = [u64::MAX; SELECTION_MASK_WORDS];
@@ -275,9 +280,10 @@ impl DvValue for bool {
 
 /// Accumulates merged documents and encodes them block by block.
 struct NumericSink<'w, T: DvValue> {
-    writer: &'w DocValuesSectionWriter,
+    writer: &'w mut DocValuesSectionWriter,
     stream: ColumnBlockStream,
     multi: bool,
+    spilled: bool,
     single: Vec<Option<T>>,
     flat: Vec<T>,
     ends: Vec<usize>,
@@ -286,11 +292,13 @@ struct NumericSink<'w, T: DvValue> {
 }
 
 impl<'w, T: DvValue> NumericSink<'w, T> {
-    fn new(writer: &'w DocValuesSectionWriter, multi: bool, blocks: usize) -> Self {
+    fn new(writer: &'w mut DocValuesSectionWriter, multi: bool, blocks: usize) -> Self {
+        let spilled = writer.is_spilled();
         Self {
             writer,
-            stream: ColumnBlockStream::with_capacity(blocks),
+            stream: ColumnBlockStream::with_capacity(if spilled { 1 } else { blocks }),
             multi,
+            spilled,
             single: Vec::new(),
             flat: Vec::new(),
             ends: Vec::new(),
@@ -339,14 +347,20 @@ impl<'w, T: DvValue> NumericSink<'w, T> {
                 rows.push(&self.flat[start..end]);
                 start = end;
             }
-            T::push_multi(self.writer, &mut self.stream, &rows)?;
+            T::push_multi(&*self.writer, &mut self.stream, &rows)?;
+            if self.spilled {
+                self.writer.spill_stream_blocks(&mut self.stream)?;
+            }
             self.flat.clear();
             self.ends.clear();
         } else {
             if self.single.is_empty() {
                 return Ok(());
             }
-            T::push_single(self.writer, &mut self.stream, &self.single)?;
+            T::push_single(&*self.writer, &mut self.stream, &self.single)?;
+            if self.spilled {
+                self.writer.spill_stream_blocks(&mut self.stream)?;
+            }
             self.single.clear();
         }
         Ok(())
@@ -386,14 +400,20 @@ fn open_numeric_columns<'r, 'a>(
 }
 
 /// Merges one numeric, date or boolean column of every input into encoded blocks.
+///
+/// When `writer.is_spilled()` is true, each 4096-doc block is streamed directly to the spill
+/// file and `NumericOutcome.stream` carries only the doc count and stats (empty `blocks`).
 pub(super) fn merge_numeric_column<T: DvValue>(
-    writer: &DocValuesSectionWriter,
+    writer: &mut DocValuesSectionWriter,
     inputs: &ColumnInputs<'_, '_>,
     field_id: FieldId,
     multi: bool,
 ) -> QuorixResult<NumericOutcome<T>> {
     let cols = open_numeric_columns(inputs, field_id)?;
     let blocks = (writer.doc_count() as usize).div_ceil(DOC_VALUES_BLOCK_DOCS);
+    if writer.is_spilled() {
+        writer.begin_spilled_numeric_column()?;
+    }
     let mut sink = NumericSink::<T>::new(writer, multi, blocks);
 
     match inputs.order {
@@ -488,11 +508,16 @@ fn keyword_overflow() -> QuorixError {
 }
 
 /// Merges one sorted keyword column of every input and adds it to `writer`.
+///
+/// When `spill_dir` is provided and `writer.is_spilled()` is true, Pass 1 spills the global
+/// ordinals (and per-doc counts for multi-valued columns) to temporary `*.tmp` files and Pass 2
+/// streams remapped 4096-doc ordinal blocks straight into the section file.
 pub(super) fn merge_keyword_column(
     writer: &mut DocValuesSectionWriter,
     inputs: &ColumnInputs<'_, '_>,
     field_id: FieldId,
     multi: bool,
+    spill_dir: Option<(&Path, SegmentUlid)>,
 ) -> QuorixResult<KeywordOutcome> {
     let mut cols: Vec<Option<SortedKeywordColumnReader<'_>>> =
         Vec::with_capacity(inputs.readers.len());
@@ -514,12 +539,144 @@ pub(super) fn merge_keyword_column(
         }
     }
 
-    // Pass 1: global ordinals of every live value in new-doc order.
+    // Mark the terms that live documents use; terms only deleted documents held are dropped.
+    let mut used = vec![false; total_terms as usize];
     let live = writer.doc_count() as usize;
     let mut counts: Vec<u32> = Vec::new();
-    let mut ords: Vec<u32> = Vec::with_capacity(if multi { 0 } else { live });
+    let mut ords: Vec<u32> = Vec::new();
     let mut doc_count = 0u64;
+
+    let spilled_paths = if writer.is_spilled()
+        && let Some((dir, ulid)) = spill_dir
     {
+        let ords_path = temp_section_path(dir, ulid, &format!("dv_ords_{}", field_id.as_u32()));
+        let ords_file = File::create(&ords_path).map_err(|err| QuorixError::Io {
+            reason: err.to_string(),
+            caused_by: None,
+        })?;
+        let ords_guard = TempFileGuard::new(ords_path);
+        let mut ords_out = BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, ords_file);
+        let mut cnt_pair = if multi {
+            let cnt_path = temp_section_path(dir, ulid, &format!("dv_cnt_{}", field_id.as_u32()));
+            let cnt_file = File::create(&cnt_path).map_err(|err| QuorixError::Io {
+                reason: err.to_string(),
+                caused_by: None,
+            })?;
+            Some((
+                BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, cnt_file),
+                TempFileGuard::new(cnt_path),
+            ))
+        } else {
+            None
+        };
+        let mut write_doc = |row: &[u32]| -> QuorixResult<()> {
+            if multi {
+                let cnt = row.len() as u32;
+                let (cnt_out, _) = cnt_pair.as_mut().expect("counts file open");
+                cnt_out
+                    .write_all(&cnt.to_le_bytes())
+                    .map_err(|err| QuorixError::Io {
+                        reason: err.to_string(),
+                        caused_by: None,
+                    })?;
+                for &g in row {
+                    used[g as usize] = true;
+                    ords_out
+                        .write_all(&g.to_le_bytes())
+                        .map_err(|err| QuorixError::Io {
+                            reason: err.to_string(),
+                            caused_by: None,
+                        })?;
+                }
+                if !row.is_empty() {
+                    doc_count += 1;
+                }
+            } else if let Some(&first) = row.first() {
+                used[first as usize] = true;
+                ords_out
+                    .write_all(&first.to_le_bytes())
+                    .map_err(|err| QuorixError::Io {
+                        reason: err.to_string(),
+                        caused_by: None,
+                    })?;
+                doc_count += 1;
+            } else {
+                ords_out
+                    .write_all(&MISSING_KEYWORD_ORDINAL.to_le_bytes())
+                    .map_err(|err| QuorixError::Io {
+                        reason: err.to_string(),
+                        caused_by: None,
+                    })?;
+            }
+            Ok(())
+        };
+        match inputs.order {
+            DocOrder::Concat => {
+                let mut win_pairs: Vec<(u32, u32)> = Vec::new();
+                for (seg, (remap, col)) in inputs.remaps.iter().zip(&cols).enumerate() {
+                    let Some(col) = col else {
+                        for _ in remap.iter().filter(|&&d| d != DELETED_DOC_ID) {
+                            write_doc(&[])?;
+                        }
+                        continue;
+                    };
+                    let mut row: Vec<u32> = Vec::new();
+                    let mut base = 0usize;
+                    while base < remap.len() {
+                        win_pairs.clear();
+                        col.for_each_batch_1024_ordinals(base as u32, &ALL_LIVE, |doc, ord| {
+                            win_pairs.push((doc - base as u32, ord));
+                        })?;
+                        let end = (base + WINDOW_DOCS).min(remap.len());
+                        let mut next_pair = 0usize;
+                        for (local, &new_doc) in (0u32..).zip(&remap[base..end]) {
+                            row.clear();
+                            while let Some(&(pair_local, ord)) = win_pairs.get(next_pair) {
+                                if pair_local != local {
+                                    break;
+                                }
+                                row.push(bases[seg] + ord);
+                                next_pair += 1;
+                            }
+                            if new_doc != DELETED_DOC_ID {
+                                write_doc(&row)?;
+                            }
+                        }
+                        base = end;
+                    }
+                }
+            }
+            DocOrder::Explicit(order) => {
+                let mut local_ords: Vec<u32> = Vec::new();
+                let mut row: Vec<u32> = Vec::new();
+                for &(seg, old_doc) in order {
+                    row.clear();
+                    if let Some(col) = &cols[seg as usize] {
+                        col.doc_ordinals(old_doc, &mut local_ords)?;
+                        row.extend(local_ords.iter().map(|&ord| bases[seg as usize] + ord));
+                    }
+                    write_doc(&row)?;
+                }
+            }
+        }
+        ords_out.flush().map_err(|err| QuorixError::Io {
+            reason: err.to_string(),
+            caused_by: None,
+        })?;
+        drop(ords_out);
+        let cnt_guard = if let Some((mut cnt_out, guard)) = cnt_pair {
+            cnt_out.flush().map_err(|err| QuorixError::Io {
+                reason: err.to_string(),
+                caused_by: None,
+            })?;
+            drop(cnt_out);
+            Some(guard)
+        } else {
+            None
+        };
+        Some((ords_guard, cnt_guard))
+    } else {
+        ords.reserve(if multi { 0 } else { live });
         let mut sink = KeywordPass::new(multi, &mut counts, &mut ords, &mut doc_count);
         match inputs.order {
             DocOrder::Concat => {
@@ -570,15 +727,13 @@ pub(super) fn merge_keyword_column(
                 }
             }
         }
-    }
-
-    // Mark the terms that live documents use; terms only deleted documents held are dropped.
-    let mut used = vec![false; total_terms as usize];
-    for &ord in &ords {
-        if ord != MISSING_KEYWORD_ORDINAL {
-            used[ord as usize] = true;
+        for &ord in &ords {
+            if ord != MISSING_KEYWORD_ORDINAL {
+                used[ord as usize] = true;
+            }
         }
-    }
+        None
+    };
 
     // K-way merge of the used terms into one dictionary and a global -> merged ordinal table.
     let mut heads: Vec<DictHead<'_>> = cols
@@ -624,7 +779,36 @@ pub(super) fn merge_keyword_column(
     drop(heads);
     let dictionary = dict.finish()?;
 
-    // Pass 2: rewrite the ordinals through the remap table.
+    if let Some((ords_guard, cnt_guard)) = spilled_paths {
+        if multi {
+            let cnt_guard = cnt_guard.expect("counts guard present");
+            writer.write_spilled_keyword_multi(
+                field_id,
+                &dictionary,
+                cnt_guard.path(),
+                ords_guard.path(),
+                &remap,
+                &merged_lens,
+            )?;
+        } else {
+            writer.write_spilled_keyword_single(
+                field_id,
+                &dictionary,
+                ords_guard.path(),
+                &remap,
+                &merged_lens,
+            )?;
+        }
+        drop(merged_lens);
+        drop(remap);
+        drop(ords_guard);
+        return Ok(KeywordOutcome {
+            range: first.map(|smallest| (smallest, last)),
+            doc_count,
+        });
+    }
+
+    // Pass 2 (in-memory path): rewrite the ordinals through the remap table.
     let mut raw_bytes = 0u64;
     for ord in &mut ords {
         if *ord != MISSING_KEYWORD_ORDINAL {
@@ -808,7 +992,7 @@ mod tests {
             order: &order,
         };
         let mut merged = DocValuesSectionWriter::new(live).unwrap();
-        let out = merge_numeric_column::<i64>(&merged, &inputs, field(), false).unwrap();
+        let out = merge_numeric_column::<i64>(&mut merged, &inputs, field(), false).unwrap();
         let expected = expected_for(remaps, live, sample);
         let present: Vec<i64> = expected.iter().flatten().copied().collect();
         assert_eq!(out.doc_count, present.len() as u64);
@@ -830,21 +1014,15 @@ mod tests {
     }
 
     #[test]
-    fn numeric_merge_in_input_order_matches_the_one_shot_column() {
+    fn numeric_merge_matches_the_one_shot_column() {
         let sizes = [5_000usize, 3_000, 100];
         let (remaps, live) = concat_remaps(&sizes, |seg, doc| (seg + doc) % 11 == 3);
         check_i64(&remaps, live, &sizes, "concat");
-    }
 
-    #[test]
-    fn numeric_merge_without_deletes_matches_the_one_shot_column() {
         let sizes = [1_024usize, 4_096, 1];
         let (remaps, live) = concat_remaps(&sizes, |_, _| false);
         check_i64(&remaps, live, &sizes, "concat");
-    }
 
-    #[test]
-    fn numeric_merge_with_interleaved_documents_matches_the_one_shot_column() {
         let (remaps, live) = interleaved_remaps([2_500, 2_500], |seg, doc| doc % 13 == seg);
         check_i64(&remaps, live, &[2_500, 2_500], "explicit");
     }
@@ -873,7 +1051,7 @@ mod tests {
             order: &order,
         };
         let mut merged = DocValuesSectionWriter::new(live).unwrap();
-        let out = merge_numeric_column::<i64>(&merged, &inputs, field(), true).unwrap();
+        let out = merge_numeric_column::<i64>(&mut merged, &inputs, field(), true).unwrap();
         merged
             .add_streamed_column(field(), ColumnKind::NumericI64, true, out.stream)
             .unwrap();
@@ -914,8 +1092,8 @@ mod tests {
             remaps: &remaps,
             order: &order,
         };
-        let merged = DocValuesSectionWriter::new(4).unwrap();
-        let out = merge_numeric_column::<f64>(&merged, &inputs, field(), false).unwrap();
+        let mut merged = DocValuesSectionWriter::new(4).unwrap();
+        let out = merge_numeric_column::<f64>(&mut merged, &inputs, field(), false).unwrap();
         assert_eq!(out.doc_count, 3);
         assert_eq!(out.range, Some((1.5, 9.25)));
     }
@@ -966,7 +1144,7 @@ mod tests {
                 order: &order,
             };
             let mut merged = DocValuesSectionWriter::new(live).unwrap();
-            let out = merge_keyword_column(&mut merged, &inputs, field(), false).unwrap();
+            let out = merge_keyword_column(&mut merged, &inputs, field(), false, None).unwrap();
 
             let mut expected: Vec<Option<&str>> = vec![None; live as usize];
             for (seg, remap) in remaps.iter().enumerate() {
@@ -1024,7 +1202,7 @@ mod tests {
             order: &order,
         };
         let mut merged = DocValuesSectionWriter::new(live).unwrap();
-        let out = merge_keyword_column(&mut merged, &inputs, field(), true).unwrap();
+        let out = merge_keyword_column(&mut merged, &inputs, field(), true, None).unwrap();
 
         let mut expected: Vec<Vec<&str>> = vec![Vec::new(); live as usize];
         for (seg, remap) in remaps.iter().enumerate() {

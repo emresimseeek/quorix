@@ -61,6 +61,7 @@ use crate::tokenizers::{
     validate_buffer_size, validate_max_token_length,
 };
 use crate::utf16::{OffsetCorrector, utf8_to_utf16_len};
+use crate::wordpiece::{WordPieceModel, WordPieceTokenizer};
 
 type FilterMaker = fn() -> BoxedFilter;
 type BufferStemFn = fn(&mut [char], usize) -> usize;
@@ -685,6 +686,24 @@ impl AnalyzerRegistry {
                 })
             }),
         );
+        self.tokenizer_factories.insert(
+            "bert-uncased".to_owned(),
+            Arc::new(|_params| {
+                Ok(BuiltTokenizer {
+                    tokenizer: Box::new(WordPieceTokenizer::new(WordPieceModel::BertUncased)),
+                    implicit_filter: None,
+                })
+            }),
+        );
+        self.tokenizer_factories.insert(
+            "mbert-uncased".to_owned(),
+            Arc::new(|_params| {
+                Ok(BuiltTokenizer {
+                    tokenizer: Box::new(WordPieceTokenizer::new(WordPieceModel::MbertUncased)),
+                    implicit_filter: None,
+                })
+            }),
+        );
 
         self.register_token_filter_factory("lowercase", Arc::new(build_lowercase_token_filter));
         self.register_token_filter_factory(
@@ -971,6 +990,22 @@ impl AnalyzerRegistry {
                 },
             },
         );
+        for (name, model) in [
+            ("bert-uncased", WordPieceModel::BertUncased),
+            ("mbert-uncased", WordPieceModel::MbertUncased),
+        ] {
+            self.analyzers.insert(
+                name.to_owned(),
+                AnalyzerEntry {
+                    analyzer: Arc::new(Analyzer::from_tokenizer(WordPieceTokenizer::new(model))),
+                    position_increment_gap: 0,
+                    position_offset_gap: DEFAULT_POSITION_OFFSET_GAP,
+                    explain_meta: AnalyzerExplainMeta::BuiltIn {
+                        name: name.to_owned(),
+                    },
+                },
+            );
+        }
         self.analyzers.insert(
             "simple".to_owned(),
             AnalyzerEntry {
@@ -1680,6 +1715,33 @@ impl AnalyzerRegistry {
         self.analyze(request)
     }
 
+    /// Analyzes `text` with `analyzer_name` and returns deduplicated `(token, weight)` pairs
+    /// matching OpenSearch `NeuralSparseQueryBuilder.getQueryTokens` (last weight wins, strictly
+    /// positive finite weights, default `1.0` when the tokenizer carries no IDF table).
+    ///
+    /// Returns `None` when `analyzer_name` is not registered in this registry.
+    #[must_use]
+    pub fn analyze_sparse_tokens(
+        &self,
+        analyzer_name: &str,
+        text: &str,
+    ) -> Option<Vec<(String, f32)>> {
+        let entry = self.analyzers.get(analyzer_name)?;
+        let tokenizer = entry.analyzer.tokenizer();
+        let mut scratch = AnalysisScratch::new();
+        let mut pipeline = entry.analyzer.pipeline(text, &mut scratch);
+        let mut weights: hashbrown::HashMap<String, f32> = hashbrown::HashMap::new();
+        while let Some(tok) = pipeline.next_token() {
+            let w = tokenizer.sparse_token_weight(tok.text).unwrap_or(1.0);
+            if w.is_finite() && w > 0.0 {
+                weights.insert(tok.text.to_owned(), w);
+            }
+        }
+        let mut out: Vec<(String, f32)> = weights.into_iter().collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(out)
+    }
+
     /// Executes an OpenSearch 3.10.1 `POST /_analyze` request against this registry.
     pub fn analyze(&self, request: &AnalyzeRequest) -> QuorixResult<AnalyzeResponse> {
         let has_tokenizer = request.tokenizer.is_some();
@@ -2321,6 +2383,18 @@ impl Tokenizer for BoxedTokenizer {
 
     fn trailing_pos_inc(&self, input: &str, cursor: &TokenizerCursor) -> u32 {
         self.0.trailing_pos_inc(input, cursor)
+    }
+
+    fn is_buffered(&self) -> bool {
+        self.0.is_buffered()
+    }
+
+    fn tokenize_into(&self, input: &str, out: &mut TokenBuffer) -> bool {
+        self.0.tokenize_into(input, out)
+    }
+
+    fn sparse_token_weight(&self, token: &str) -> Option<f32> {
+        self.0.sparse_token_weight(token)
     }
 }
 
@@ -3717,9 +3791,17 @@ fn execute_explain(
                 let mut cursor = TokenizerCursor::new();
                 tokenizer.reset_cursor(text, &mut cursor);
                 let mut raw_buf = TokenBuffer::new();
-                while let Some(mut tok) = tokenizer.next_token(text, &mut cursor) {
-                    correct_token_offsets(char_filters, &per_elem_correctors[elem_idx], &mut tok);
-                    raw_buf.push_token_ref(tok);
+                if tokenizer.tokenize_into(text, &mut raw_buf) {
+                    raw_buf.correct_offsets(char_filters, &per_elem_correctors[elem_idx]);
+                } else {
+                    while let Some(mut tok) = tokenizer.next_token(text, &mut cursor) {
+                        correct_token_offsets(
+                            char_filters,
+                            &per_elem_correctors[elem_idx],
+                            &mut tok,
+                        );
+                        raw_buf.push_token_ref(tok);
+                    }
                 }
                 let mut trailing = tokenizer.trailing_pos_inc(text, &cursor);
                 if let Some(lc_filter) = implicit_filter {

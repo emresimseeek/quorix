@@ -94,6 +94,50 @@ pub fn check_lease(core: &ClusterCore, lease: Duration) -> QuorixResult<()> {
     }
 }
 
+/// Returns whether this node may answer a `preference=_only_local` read.
+///
+/// Both conditions can be missing for a moment in a healthy cluster: a node that has just started
+/// has not applied the last entries yet, and after a short break of the network the next message
+/// of the leader is still on its way. So the node waits for them until `min(deadline, now +
+/// lease)`. A node that stays cut off refuses then and never serves stale data.
+pub async fn wait_local_fresh(
+    core: &ClusterCore,
+    lease: Duration,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let stop = deadline.min(tokio::time::Instant::now() + lease);
+    loop {
+        let mut changes = core.raft.subscribe();
+        if core.is_caught_up() && check_lease(core, lease).is_ok() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= stop {
+            return false;
+        }
+        let slice = (stop - now).min(Duration::from_millis(10));
+        tokio::select! {
+            _ = changes.changed() => {}
+            () = tokio::time::sleep(slice) => {}
+        }
+    }
+}
+
+/// Waits via [`wait_local_fresh`] only for `preference=_only_local`; otherwise evaluates
+/// freshness synchronously so other preferences never stall on local catch-up.
+pub async fn local_fresh_for(
+    core: &ClusterCore,
+    preference: &quorix_http::SearchPreference,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let lease = Duration::from_millis(core.settings.raft_timing.election_timeout_max_ms);
+    if matches!(preference, quorix_http::SearchPreference::OnlyLocal) {
+        wait_local_fresh(core, lease, deadline).await
+    } else {
+        core.is_caught_up() && check_lease(core, lease).is_ok()
+    }
+}
+
 /// `true` when `active` copies meet `wanted` for an index with `total` copies.
 #[must_use]
 pub fn active_enough(wanted: ActiveShards, active: u64, total: u64) -> bool {

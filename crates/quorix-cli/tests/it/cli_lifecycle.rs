@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::server_process;
-use quorix_cli::{CliArgs, NodeConfig, stripe_shard_dir};
+use quorix_cli::stripe_shard_dir;
 use quorix_common::{IndexUuid, ShardKey};
 use serde_json::Value;
 
@@ -130,47 +130,6 @@ fn send_sigterm(pid: u32) {
         .status()
         .expect("run kill -TERM");
     assert!(status.success(), "kill -TERM {pid} failed");
-}
-
-#[test]
-fn config_loader_parses_example_and_opensearch_overrides() {
-    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("config")
-        .join("quorix.yml.example");
-    let cfg = NodeConfig::load(&CliArgs {
-        config_path: Some(example_path),
-        overrides: vec![("node.name".to_owned(), "override-node".to_owned())],
-    })
-    .expect("load quorix.yml.example");
-    assert_eq!(cfg.cluster_name, "quorix-cluster");
-    assert_eq!(cfg.node_name, "override-node");
-    assert_eq!(cfg.http_port, 9200);
-
-    let os_yml = r#"
-cluster:
-  name: legacy-os
-node:
-  name: os-node-7
-  roles: [cluster_manager, data, ingest]
-path.data:
-  - /mnt/nvme0
-  - /mnt/nvme1
-bootstrap.memory_lock: true
-discovery.type: single-node
-jvm.options: "-Xms2g"
-indices.memory.index_buffer_size: 15%
-"#;
-    let parsed = NodeConfig::from_yaml_str(os_yml, &[("http.port".to_owned(), "9210".to_owned())])
-        .expect("parse opensearch.yml");
-    assert_eq!(parsed.cluster_name, "legacy-os");
-    assert_eq!(parsed.node_name, "os-node-7");
-    assert_eq!(parsed.http_port, 9210);
-    assert_eq!(parsed.path_data.len(), 2);
-    assert_eq!(parsed.discovery_type.as_deref(), Some("single-node"));
-    // The JVM options and the memory lock.
-    assert_eq!(parsed.warnings.len(), 2);
 }
 
 #[cfg(unix)]

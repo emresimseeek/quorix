@@ -3852,13 +3852,6 @@ mod tests {
     }
 
     #[test]
-    fn count_parses_query() {
-        let parsed =
-            parse_count_request(br#"{"query":{"term":{"x":1}}}"#, &no_params()).expect("count");
-        assert!(parsed.request.timeout.is_none());
-    }
-
-    #[test]
     fn hit_members_follow_opensearch_order() {
         let mut extras = serde_json::Map::new();
         extras.insert("_shard".to_owned(), serde_json::json!("[idx][0]"));

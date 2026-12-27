@@ -62,9 +62,16 @@ impl SingleNodeEngine {
         // takes a sequence number too, and the commit has to say that it is covered.
         // A closed index refuses a flush from outside, but its copies must be recoverable.
         {
+            let refresh_guard = shard.lock_refresh();
             let mut state = Self::lock(&shard);
             state.commit_pending = true;
-            Self::refresh_locked_with(&shard, &mut state, self.persistence.as_deref(), true)?;
+            Self::refresh_locked_with(
+                &shard,
+                &refresh_guard,
+                &mut state,
+                self.persistence.as_deref(),
+                true,
+            )?;
         }
         shard.flush_total.fetch_add(1, Ordering::Relaxed);
         let pin = persistence.pin_commit(&shard.name, shard.key)?;
@@ -320,8 +327,14 @@ impl SingleNodeEngine {
         }
         // Not `refresh_index`: that refuses a closed index, whose copies are recovered too.
         let shard = self.shard_by_key(key)?;
+        let refresh_guard = shard.lock_refresh();
         let mut state = Self::lock(&shard);
-        Self::refresh_locked(&shard, &mut state, self.persistence.as_deref())
+        Self::refresh_locked(
+            &shard,
+            &refresh_guard,
+            &mut state,
+            self.persistence.as_deref(),
+        )
     }
 
     /// Ends a recovery that did not finish. With `restore_stale` the copy that was replaced

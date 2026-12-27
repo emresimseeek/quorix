@@ -21,8 +21,8 @@ use tokio::time::Instant;
 
 use super::http_parts::percent_encode;
 use super::placement::{
-    IndexCopies, SearchPreference, UnitTarget, any_split, assign_unit_parts,
-    node_matches_selectors, parse_preference, unit_targets_for,
+    IndexCopies, SearchPreference, UnitTarget, any_split, assign_unit_parts, only_nodes_error,
+    parse_preference_checked, selector_predicate, unit_targets_for,
 };
 use super::split::{Part, assign_parts, call_all, without_params};
 use super::{ForwardingHandler, READ_WAIT, is_present};
@@ -556,10 +556,20 @@ impl ForwardingHandler {
                 limit.saturating_add(Duration::from_secs(1)).min(READ_WAIT)
             });
         let me = self.me().clone();
-        let lease = Duration::from_millis(self.core.settings.raft_timing.election_timeout_max_ms);
-        let local_fresh = self.core.is_caught_up()
-            && crate::cluster::write_gate::check_lease(&self.core, lease).is_ok();
-        let (_, preference) = parse_preference(search.params.get("preference").map(String::as_str));
+        let manager = self.core.leader_id();
+        let (_, preference) =
+            match parse_preference_checked(search.params.get("preference").map(String::as_str)) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return Some(Err(error_body(
+                        err.status_code(),
+                        err.error_type(),
+                        &err.formatted_reason(),
+                    )));
+                }
+            };
+        let local_fresh =
+            crate::cluster::write_gate::local_fresh_for(&self.core, &preference, deadline).await;
         let rotate = self
             .rotate
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -569,6 +579,7 @@ impl ForwardingHandler {
             let use_units = has_split || preference != SearchPreference::Default;
             let (parts, missing) = if use_units {
                 let (unit_targets, _) = unit_targets_for(&state, names, selected_shards);
+                let match_node = selector_predicate(&state, &me, manager.as_ref());
                 let (parts, missing) = assign_unit_parts(
                     &unit_targets,
                     index_filters,
@@ -583,13 +594,15 @@ impl ForwardingHandler {
                             is_present(&state, n)
                         }
                     },
-                    |n, sel| {
-                        state
-                            .node(n)
-                            .is_some_and(|node| node_matches_selectors(node, sel))
-                    },
+                    &match_node,
                 );
-                let (parts, missing) = if !missing.is_empty() && is_present(&state, &me) {
+                let (parts, missing) = if !missing.is_empty()
+                    && !matches!(
+                        preference,
+                        SearchPreference::OnlyLocal | SearchPreference::SearchReplica
+                    )
+                    && is_present(&state, &me)
+                {
                     assign_unit_parts(
                         &unit_targets,
                         index_filters,
@@ -598,15 +611,20 @@ impl ForwardingHandler {
                         rotate,
                         &preference,
                         |n| is_present(&state, n),
-                        |n, sel| {
-                            state
-                                .node(n)
-                                .is_some_and(|node| node_matches_selectors(node, sel))
-                        },
+                        &match_node,
                     )
                 } else {
                     (parts, missing)
                 };
+                if let SearchPreference::OnlyNodes(selectors) = &preference
+                    && !missing.is_empty()
+                {
+                    return Some(Err(error_body(
+                        400,
+                        "illegal_argument_exception",
+                        &only_nodes_error(selectors, &missing[0].0, missing[0].1),
+                    )));
+                }
                 (
                     parts.into_iter().map(Part::from_unit_part).collect(),
                     missing,
@@ -749,11 +767,13 @@ impl ForwardingHandler {
         // that node so sibling units stay there and no unit is ever answered twice.
         if !lost.is_empty() {
             let is_scroll = search.params.contains_key("scroll");
+            let manager = self.core.leader_id();
             let again = {
                 let state = self.core.state();
                 plan_retry_parts(
                     &state,
                     &me,
+                    manager.as_ref(),
                     names,
                     copies,
                     selected_shards,
@@ -1097,7 +1117,11 @@ impl ForwardingHandler {
         Failed,
     > {
         let me = self.me().clone();
-        let (_, preference) = parse_preference(search.params.get("preference").map(String::as_str));
+        let manager = self.core.leader_id();
+        let (_, preference) = parse_preference_checked(
+            search.params.get("preference").map(String::as_str),
+        )
+        .map_err(|err| error_body(err.status_code(), err.error_type(), &err.formatted_reason()))?;
         let rotate = self
             .rotate
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1121,6 +1145,7 @@ impl ForwardingHandler {
                 plan_dfs_retry_parts(
                     &state,
                     &me,
+                    manager.as_ref(),
                     names,
                     copies,
                     selected_shards,
@@ -1792,6 +1817,7 @@ pub(super) fn parse_no_local_copy_units(answer: &NodeHttpResponse) -> Option<Vec
 fn plan_retry_parts_inner(
     state: &ClusterState,
     me: &NodeId,
+    manager: Option<&NodeId>,
     names: &[String],
     copies: &[IndexCopies],
     selected_shards: &BTreeMap<String, BTreeSet<u32>>,
@@ -1804,7 +1830,7 @@ fn plan_retry_parts_inner(
     split_mode: bool,
     usable: impl Fn(&NodeId) -> bool,
 ) -> Vec<Part> {
-    if !split_mode {
+    if !split_mode && *preference == SearchPreference::Default {
         let failed: Vec<NodeId> = lost.iter().map(|l| l.part.node.clone()).collect();
         let wanted: Vec<IndexCopies> = copies
             .iter()
@@ -1895,6 +1921,7 @@ fn plan_retry_parts_inner(
     // Run per-unit retry so each unit excludes only the nodes that failed that unit.
     let mut chosen_parts: Vec<Part> = Vec::new();
     let mut assigned_units: Vec<(String, u32)> = Vec::new();
+    let match_node = selector_predicate(state, me, manager);
     for target in &retry_targets {
         let (parts, _) = assign_unit_parts(
             std::slice::from_ref(target),
@@ -1904,11 +1931,7 @@ fn plan_retry_parts_inner(
             rotate,
             preference,
             &usable,
-            |n, sel| {
-                state
-                    .node(n)
-                    .is_some_and(|node| node_matches_selectors(node, sel))
-            },
+            &match_node,
         );
         if let Some(part) = parts.into_iter().next() {
             assigned_units.push((target.index.clone(), target.shard));
@@ -1966,6 +1989,7 @@ fn answered_unit_set(answered: &[Answered]) -> BTreeSet<(String, u32)> {
 pub(super) fn plan_retry_parts(
     state: &ClusterState,
     me: &NodeId,
+    manager: Option<&NodeId>,
     names: &[String],
     copies: &[IndexCopies],
     selected_shards: &BTreeMap<String, BTreeSet<u32>>,
@@ -1987,6 +2011,7 @@ pub(super) fn plan_retry_parts(
     plan_retry_parts_inner(
         state,
         me,
+        manager,
         names,
         copies,
         selected_shards,
@@ -2005,6 +2030,7 @@ pub(super) fn plan_retry_parts(
 fn plan_dfs_retry_parts(
     state: &ClusterState,
     me: &NodeId,
+    manager: Option<&NodeId>,
     names: &[String],
     copies: &[IndexCopies],
     selected_shards: &BTreeMap<String, BTreeSet<u32>>,
@@ -2034,6 +2060,7 @@ fn plan_dfs_retry_parts(
     plan_retry_parts_inner(
         state,
         me,
+        manager,
         names,
         copies,
         selected_shards,
@@ -2347,6 +2374,7 @@ mod tests {
         let again = plan_retry_parts(
             &state,
             &n1,
+            None,
             &names,
             &copies,
             &selected,
@@ -2442,6 +2470,7 @@ mod tests {
         let again = plan_retry_parts(
             &state,
             &n1,
+            None,
             &names,
             &copies,
             &BTreeMap::new(),
@@ -2552,37 +2581,36 @@ mod tests {
     }
 
     #[test]
-    fn kept_agg_indices_drops_failed_whole_index_in_answering_node() {
+    fn kept_agg_indices_handles_whole_and_split_failures() {
         let names = vec!["a".to_owned(), "b".to_owned()];
         let answered = vec![agg_answer("n1", &["a", "b"], BTreeMap::new())];
         let failures = vec![json!({"index": "b", "shard": 0})];
         assert_eq!(kept_agg_indices(&names, &answered, &failures), vec!["a"]);
-    }
 
-    #[test]
-    fn kept_agg_indices_keeps_split_index_when_one_unit_failed() {
-        let names = vec!["s".to_owned()];
-        let answered = vec![agg_answer(
+        let split_names = vec!["s".to_owned()];
+        let split_answered = vec![agg_answer(
             "n1",
             &["s"],
             BTreeMap::from([("s".to_owned(), vec![0, 1])]),
         )];
-        let failures = vec![json!({"index": "s", "shard": 1})];
-        assert_eq!(kept_agg_indices(&names, &answered, &failures), vec!["s"]);
-    }
-
-    #[test]
-    fn kept_agg_indices_drops_split_index_when_all_units_failed() {
-        let names = vec!["s".to_owned()];
-        let answered = vec![agg_answer(
-            "n1",
-            &["s"],
-            BTreeMap::from([("s".to_owned(), vec![0, 1])]),
-        )];
-        let failures = vec![
-            json!({"index": "s", "shard": 0}),
-            json!({"index": "s", "shard": 1}),
-        ];
-        assert!(kept_agg_indices(&names, &answered, &failures).is_empty());
+        assert_eq!(
+            kept_agg_indices(
+                &split_names,
+                &split_answered,
+                &[json!({"index": "s", "shard": 1})]
+            ),
+            vec!["s"]
+        );
+        assert!(
+            kept_agg_indices(
+                &split_names,
+                &split_answered,
+                &[
+                    json!({"index": "s", "shard": 0}),
+                    json!({"index": "s", "shard": 1}),
+                ],
+            )
+            .is_empty()
+        );
     }
 }

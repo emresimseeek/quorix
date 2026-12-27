@@ -75,7 +75,7 @@ pub fn resolve_query_tokens(
     query: &NeuralSparseQuery,
     encoder: Option<&dyn NeuralSparseEncoder>,
 ) -> QuorixResult<(Vec<(String, f32)>, usize)> {
-    let mut tokens = if !query.query_tokens.is_empty() {
+    let mut tokens = if query.query_tokens_present || !query.query_tokens.is_empty() {
         query.query_tokens.clone()
     } else if let (Some(model_id), Some(query_text)) = (&query.model_id, &query.query_text) {
         let Some(enc) = encoder else {
@@ -543,8 +543,7 @@ pub fn eval_neural_sparse_window(
                     out_mask.set(rel);
                     if needs_score {
                         let weight = quorix_index::decode_feature_code(cursor.freq());
-                        let contrib = cap_token_score(weight * *qw, q.max_token_score);
-                        out_scores.0[rel] += contrib * q.boost;
+                        out_scores.0[rel] += (weight * *qw) * q.boost;
                     }
                 }
                 doc = cursor.next_doc();

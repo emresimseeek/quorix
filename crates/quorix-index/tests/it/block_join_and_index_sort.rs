@@ -665,3 +665,204 @@ fn sort_keys_are_read_from_doc_values_and_a_sorted_merge_orders_an_unsorted_segm
         .collect();
     assert_eq!(merged_stamps, vec![100, 200, 300]);
 }
+
+#[test]
+fn sorted_merge_with_spill_dir_matches_unsorted_positions_and_offsets() {
+    use quorix_index::{
+        IndexOptions, PositionOccurrence, PositionsSectionReader, PositionsSectionWriter,
+        PostingInput, PostingsSectionReader, PostingsSectionWriter, TermDictSectionReader,
+        TermDictSectionWriter, TermMeta,
+    };
+
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_text_seg(
+        seg_ulid: SegmentUlid,
+        stamps: &[i64],
+        occs_per_doc: &[Vec<PositionOccurrence>],
+    ) -> Arc<QsegReader> {
+        let doc_count = stamps.len() as u32;
+        let mut pw = PostingsSectionWriter::new();
+        let postings: Vec<PostingInput> = (0..doc_count)
+            .map(|d| PostingInput::new(d, occs_per_doc[d as usize].len() as u32, 0))
+            .collect();
+        let pm = pw
+            .write_term_auto(&postings, true, doc_count, Default::default())
+            .expect("postings");
+        let mut posw = PositionsSectionWriter::new();
+        let posm = posw
+            .write_term(
+                IndexOptions::Offsets,
+                (0..doc_count).map(|d| (d, occs_per_doc[d as usize].as_slice())),
+            )
+            .expect("positions");
+        let mut tw = TermDictSectionWriter::new();
+        let mut fw = tw.begin_field(2, doc_count as u64).expect("field");
+        let meta = TermMeta::from(&pm)
+            .with_positions_meta(&posm)
+            .expect("merge meta");
+        fw.add_term(b"common", meta).expect("add term");
+        fw.finish().expect("finish field");
+        let (td_bytes, _) = tw.finish().expect("td bytes");
+        let post_bytes = pw.finish();
+        let pos_bytes = posw.finish().expect("pos bytes");
+
+        let mut dv = DocValuesSectionWriter::new(doc_count).expect("dv");
+        dv.add_dense_i64_column(FieldId::new(1), stamps)
+            .expect("ts col");
+        let (dv_bytes, _) = dv.finish().expect("dv bytes");
+
+        let mut qseg = QsegWriter::new(seg_ulid, doc_count).expect("qseg");
+        qseg.add_field_infos(&FieldInfosProto {
+            schema_version: 1,
+            fields: vec![
+                FieldInfoEntry {
+                    field_id: 1,
+                    name: "ts".to_owned(),
+                    field_type: "long".to_owned(),
+                    multi_valued: false,
+                    indexed: false,
+                    doc_values: true,
+                    stored: false,
+                    norms: false,
+                    has_positions: false,
+                    has_offsets: false,
+                    analyzer: None,
+                    similarity: None,
+                },
+                FieldInfoEntry {
+                    field_id: 2,
+                    name: "body".to_owned(),
+                    field_type: "text".to_owned(),
+                    multi_valued: false,
+                    indexed: true,
+                    doc_values: false,
+                    stored: false,
+                    norms: false,
+                    has_positions: true,
+                    has_offsets: true,
+                    analyzer: None,
+                    similarity: None,
+                },
+            ],
+        })
+        .expect("fi");
+        qseg.add_section(SectionKind::TermDictFst, td_bytes)
+            .expect("add td");
+        qseg.add_section(SectionKind::Postings, post_bytes)
+            .expect("add post");
+        qseg.add_section(SectionKind::PositionsOffsets, pos_bytes)
+            .expect("add pos");
+        qseg.add_section(SectionKind::DocValues, dv_bytes)
+            .expect("add dv");
+        open_qseg_from_writer(&qseg)
+    }
+
+    fn extract_by_ts(qseg: &QsegReader) -> Vec<(i64, Vec<PositionOccurrence>)> {
+        let dv = DocValuesSectionReader::open(qseg.section_bytes(SectionKind::DocValues).unwrap())
+            .unwrap();
+        let col = dv.open_numeric_column(FieldId::new(1)).unwrap();
+        let td = TermDictSectionReader::open(qseg.section_bytes(SectionKind::TermDictFst).unwrap())
+            .unwrap();
+        let meta = td
+            .field(2)
+            .unwrap()
+            .unwrap()
+            .seek_exact(b"common")
+            .unwrap()
+            .unwrap();
+        let pr = PostingsSectionReader::new(qseg.section_bytes(SectionKind::Postings).unwrap());
+        let posr = PositionsSectionReader::open(
+            qseg.section_bytes(SectionKind::PositionsOffsets).unwrap(),
+        )
+        .unwrap();
+        let mut cursor = pr.open_term_cursor(meta.to_term_posting_meta()).unwrap();
+        let mut pos_stream = posr.open_term(&meta.to_term_positions_meta()).unwrap();
+        let mut out = Vec::new();
+        let mut scratch = Vec::new();
+        loop {
+            let doc = cursor.next_doc();
+            if doc == quorix_index::NO_MORE_DOCS {
+                break;
+            }
+            pos_stream
+                .collect_doc_occurrences(cursor.freq(), &mut scratch)
+                .unwrap();
+            let ts = col.iter_doc_values_i64(doc).unwrap().next().unwrap();
+            out.push((ts, scratch.clone()));
+        }
+        out.sort_by_key(|(ts, _)| *ts);
+        out
+    }
+
+    let s1 = build_text_seg(
+        ulid(0x71),
+        &[40, 10, 30],
+        &[
+            vec![PositionOccurrence::with_offsets(0, 0, 6)],
+            vec![
+                PositionOccurrence::with_offsets(1, 2, 8),
+                PositionOccurrence::with_offsets(4, 15, 21),
+            ],
+            vec![PositionOccurrence::with_offsets(0, 1, 7)],
+        ],
+    );
+    let s2 = build_text_seg(
+        ulid(0x72),
+        &[20, 50],
+        &[
+            vec![
+                PositionOccurrence::with_offsets(2, 5, 11),
+                PositionOccurrence::with_offsets(5, 20, 26),
+            ],
+            vec![PositionOccurrence::with_offsets(3, 9, 15)],
+        ],
+    );
+    let keys1: Vec<Vec<SortKeyValue>> = [40i64, 10, 30]
+        .into_iter()
+        .map(|t| vec![SortKeyValue::I64(t)])
+        .collect();
+    let keys2: Vec<Vec<SortKeyValue>> = [20i64, 50]
+        .into_iter()
+        .map(|t| vec![SortKeyValue::I64(t)])
+        .collect();
+    let inputs = [
+        MergeSegmentInput::new(s1, LiveDocs::new_all_live(ulid(0x71), 3).unwrap()).unwrap(),
+        MergeSegmentInput::new(s2, LiveDocs::new_all_live(ulid(0x72), 2).unwrap()).unwrap(),
+    ];
+
+    let unsorted = compact_segments(&inputs, ulid(0x7A), &CompactionOptions::default()).unwrap();
+    let CompactionResult::Merged {
+        writer: unsorted_w, ..
+    } = unsorted
+    else {
+        panic!("expected merged");
+    };
+    let unsorted_qseg = open_qseg_from_writer(&unsorted_w);
+
+    let dir = std::env::temp_dir().join(format!("quorix-sorted-merge-it-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _tmp = DirGuard(dir.clone());
+    let spec = IndexSortSpec::new(vec![IndexSortField::asc("ts")]).unwrap();
+    let opts = CompactionOptions {
+        spill_dir: Some(dir),
+        ..CompactionOptions::default()
+    };
+    let sorted =
+        compact_segments_sorted(&inputs, ulid(0x7B), &spec, &[keys1, keys2], &opts).unwrap();
+    let CompactionResult::Merged {
+        writer: sorted_w, ..
+    } = sorted
+    else {
+        panic!("expected merged");
+    };
+    let sorted_qseg = open_qseg_from_writer(&sorted_w);
+
+    assert_eq!(extract_by_ts(&sorted_qseg), extract_by_ts(&unsorted_qseg));
+}

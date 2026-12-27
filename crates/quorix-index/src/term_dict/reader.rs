@@ -12,9 +12,10 @@ use std::hash::{Hash, Hasher};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use fst::Map;
+use quorix_common::{BreakerKind, CircuitBreakerRegistry, MemoryReservation};
 
 use crate::postings::decode_varint_u32;
 use crate::qseg::{FieldBm25Stats, QsegReader, SectionKind};
@@ -35,9 +36,14 @@ const FST_NON_EMPTY_ROOT_DELTA: usize = 21;
 const FST_TRAILER_BYTES: usize = 20;
 /// Default byte budget for a `QTD2` decoded chunk cache (8 MiB).
 pub const DEFAULT_QTD2_CHUNK_CACHE_BYTES: usize = 8 * 1024 * 1024;
-/// Byte budget for the process-wide shared `QTD2` decoded chunk cache used when
-/// [`FieldTermDictReader::from_entry`] is invoked repeatedly for the same segment bytes.
-const GLOBAL_QTD2_CHUNK_CACHE_BYTES: usize = 8 * DEFAULT_QTD2_CHUNK_CACHE_BYTES;
+/// Upper bound for the per-engine `QTD2` decoded chunk cache (`32 MiB`).
+const ENGINE_QTD2_CHUNK_CACHE_MAX_BYTES: usize = 4 * DEFAULT_QTD2_CHUNK_CACHE_BYTES;
+/// Lower bound for the per-engine `QTD2` decoded chunk cache (`4 MiB`).
+const ENGINE_QTD2_CHUNK_CACHE_MIN_BYTES: usize = DEFAULT_QTD2_CHUNK_CACHE_BYTES / 2;
+/// Upper bound for the per-engine `QTD2` resolved `TermMeta` cache (`8 MiB`).
+const ENGINE_QTD2_TERM_META_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Conservative byte weight charged per cached `TermMeta` entry (struct + hash slot + key).
+const TERM_META_CACHE_ENTRY_OVERHEAD: usize = 160;
 /// Number of shards in the default `QTD2` decoded chunk cache.
 const QTD2_CACHE_SHARDS: usize = 16;
 /// Minimum per-shard byte budget before falling back to a single shard.
@@ -82,6 +88,7 @@ fn decompress_qtd2_zstd(comp: &[u8], raw_len: usize) -> Result<Vec<u8>, TermDict
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct ChunkCacheKey {
+    segment_cache_id: u64,
     section_ptr: usize,
     section_len: usize,
     blocks_offset: u64,
@@ -106,6 +113,7 @@ struct ClockEntry {
     value: Arc<DecodedQtd2Chunk>,
     weight: usize,
     referenced: AtomicBool,
+    _reservation: Option<MemoryReservation>,
 }
 
 struct ClockShard {
@@ -134,22 +142,11 @@ impl ClockShard {
         Some(Arc::clone(&entry.value))
     }
 
-    fn insert(
-        &mut self,
-        key: ChunkCacheKey,
-        value: Arc<DecodedQtd2Chunk>,
-    ) -> Arc<DecodedQtd2Chunk> {
-        let weight = value.raw.len();
-        if self.max_bytes == 0 || weight > self.max_bytes {
-            return value;
+    fn evict_one_clock(&mut self) -> usize {
+        if self.entries.is_empty() {
+            return 0;
         }
-        if let Some(&idx) = self.index.get(&key) {
-            let entry = &self.entries[idx];
-            entry.referenced.store(true, AtomicOrdering::Relaxed);
-            return Arc::clone(&entry.value);
-        }
-
-        while self.used_bytes.saturating_add(weight) > self.max_bytes && !self.entries.is_empty() {
+        loop {
             if self.hand >= self.entries.len() {
                 self.hand = 0;
             }
@@ -171,8 +168,93 @@ impl ClockShard {
                 } else {
                     self.hand = 0;
                 }
+                return evicted.weight;
             }
         }
+    }
+
+    fn evict_bytes(&mut self, target: u64) -> u64 {
+        let mut freed = 0u64;
+        while freed < target && !self.entries.is_empty() {
+            freed = freed.saturating_add(self.evict_one_clock() as u64);
+        }
+        freed
+    }
+
+    fn evict_segment(&mut self, segment_cache_id: u64) {
+        if segment_cache_id == 0 {
+            return;
+        }
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].key.segment_cache_id == segment_cache_id {
+                let evicted = self.entries.swap_remove(i);
+                self.index.remove(&evicted.key);
+                self.used_bytes = self.used_bytes.saturating_sub(evicted.weight);
+                if i < self.entries.len() {
+                    let moved_key = self.entries[i].key;
+                    self.index.insert(moved_key, i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if self.entries.is_empty() || self.hand >= self.entries.len() {
+            self.hand = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.hand = 0;
+        self.used_bytes = 0;
+    }
+
+    fn insert(
+        &mut self,
+        key: ChunkCacheKey,
+        value: Arc<DecodedQtd2Chunk>,
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> Arc<DecodedQtd2Chunk> {
+        let weight = value.raw.len();
+        if self.max_bytes == 0 || weight > self.max_bytes {
+            return value;
+        }
+        if let Some(&idx) = self.index.get(&key) {
+            let entry = &self.entries[idx];
+            entry.referenced.store(true, AtomicOrdering::Relaxed);
+            return Arc::clone(&entry.value);
+        }
+
+        while self.used_bytes.saturating_add(weight) > self.max_bytes && !self.entries.is_empty() {
+            let _ = self.evict_one_clock();
+        }
+
+        // Reserve without invoking reclaimers so cache inserts never recurse under the shard lock.
+        let reservation = match breakers {
+            Some(reg) => {
+                let mut res = None;
+                let max_evictions = self.entries.len() + 1;
+                for _ in 0..max_evictions {
+                    match reg.try_reserve_no_reclaim(BreakerKind::Fielddata, weight as u64) {
+                        Ok(r) => {
+                            res = Some(r);
+                            break;
+                        }
+                        Err(_) if !self.entries.is_empty() => {
+                            let _ = self.evict_one_clock();
+                        }
+                        Err(_) => return value,
+                    }
+                }
+                match res {
+                    Some(r) => Some(r),
+                    None => return value,
+                }
+            }
+            None => None,
+        };
 
         let idx = self.entries.len();
         self.entries.push(ClockEntry {
@@ -180,6 +262,7 @@ impl ClockShard {
             value: Arc::clone(&value),
             weight,
             referenced: AtomicBool::new(true),
+            _reservation: reservation,
         });
         self.index.insert(key, idx);
         self.used_bytes = self.used_bytes.saturating_add(weight);
@@ -189,6 +272,7 @@ impl ClockShard {
 
 struct Qtd2ChunkCache {
     shards: Vec<RwLock<ClockShard>>,
+    breakers: OnceLock<CircuitBreakerRegistry>,
     #[cfg(test)]
     max_bytes: usize,
     #[cfg(test)]
@@ -214,12 +298,58 @@ impl Qtd2ChunkCache {
             .collect();
         Self {
             shards,
+            breakers: OnceLock::new(),
             #[cfg(test)]
             max_bytes,
             #[cfg(test)]
             hits: AtomicUsize::new(0),
             #[cfg(test)]
             misses: AtomicUsize::new(0),
+        }
+    }
+
+    fn bind_breakers(self: &Arc<Self>, breakers: &CircuitBreakerRegistry) {
+        if self.breakers.set(breakers.clone()).is_ok() {
+            let weak = Arc::downgrade(self);
+            breakers.register_reclaimer(
+                BreakerKind::Fielddata,
+                Arc::new(move |needed| weak.upgrade().map_or(0, |c| c.evict_bytes(needed))),
+            );
+        }
+    }
+
+    fn evict_bytes(&self, target: u64) -> u64 {
+        let mut freed = 0u64;
+        for shard in &self.shards {
+            if freed >= target {
+                break;
+            }
+            let remaining = target.saturating_sub(freed);
+            freed = freed.saturating_add(
+                shard
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .evict_bytes(remaining),
+            );
+        }
+        freed
+    }
+
+    fn evict_segment(&self, segment_cache_id: u64) {
+        if segment_cache_id == 0 {
+            return;
+        }
+        for shard in &self.shards {
+            shard
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .evict_segment(segment_cache_id);
+        }
+    }
+
+    fn clear(&self) {
+        for shard in &self.shards {
+            shard.write().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 
@@ -243,7 +373,7 @@ impl Qtd2ChunkCache {
         self.shards[shard_idx]
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, value)
+            .insert(key, value, self.breakers.get())
     }
 
     #[cfg(test)]
@@ -278,9 +408,280 @@ impl Qtd2ChunkCache {
     }
 }
 
-fn global_qtd2_chunk_cache() -> Arc<Qtd2ChunkCache> {
-    static CACHE: OnceLock<Arc<Qtd2ChunkCache>> = OnceLock::new();
-    Arc::clone(CACHE.get_or_init(|| Arc::new(Qtd2ChunkCache::new(GLOBAL_QTD2_CHUNK_CACHE_BYTES))))
+/// Index and contents of the chunk that a reader without a cache read last.
+type LastChunk = Option<(usize, Arc<DecodedQtd2Chunk>)>;
+
+/// Per-engine container for bounded `QTD2` decoded chunk and term-metadata caches.
+///
+/// Keeping one instance per engine isolates circuit-breaker accounting when multiple engines live
+/// in the same process, and entries are evicted by `segment_cache_id` when the owning segment
+/// reader drops.
+pub struct TermDictCaches {
+    chunks: Arc<Qtd2ChunkCache>,
+    term_meta: Arc<Qtd2TermMetaCache>,
+}
+
+impl std::fmt::Debug for TermDictCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TermDictCaches").finish()
+    }
+}
+
+impl TermDictCaches {
+    /// Creates caches sized from the detected memory limit.
+    #[must_use]
+    pub fn with_default_budget() -> Self {
+        let budget = (quorix_common::detect_memory_limit_bytes() / 64).clamp(
+            ENGINE_QTD2_CHUNK_CACHE_MIN_BYTES as u64,
+            ENGINE_QTD2_CHUNK_CACHE_MAX_BYTES as u64,
+        ) as usize;
+        Self::new(budget, ENGINE_QTD2_TERM_META_CACHE_BYTES)
+    }
+
+    /// Creates caches with explicit byte caps.
+    #[must_use]
+    pub fn new(chunk_budget: usize, term_meta_budget: usize) -> Self {
+        Self {
+            chunks: Arc::new(Qtd2ChunkCache::new(chunk_budget)),
+            term_meta: Arc::new(Qtd2TermMetaCache::new(term_meta_budget)),
+        }
+    }
+
+    /// Accounts decoded `QTD2` chunks against `breakers` (`fielddata`) with a weak reclaimer.
+    pub fn bind_breakers(&self, breakers: &CircuitBreakerRegistry) {
+        self.chunks.bind_breakers(breakers);
+    }
+
+    /// Removes all entries owned by `segment_cache_id`, releasing memory and breaker bytes.
+    pub fn evict_segment(&self, segment_cache_id: u64) {
+        if segment_cache_id == 0 {
+            return;
+        }
+        self.chunks.evict_segment(segment_cache_id);
+        self.term_meta.evict_segment(segment_cache_id);
+    }
+
+    /// Clears all entries and releases memory and breaker bytes.
+    pub fn clear(&self) {
+        self.chunks.clear();
+        self.term_meta.clear();
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct TermMetaCacheKey {
+    segment_cache_id: u64,
+    section_ptr: usize,
+    section_len: usize,
+    blocks_offset: u64,
+    field_id: u32,
+    field_xxh3_64: u64,
+    term: Box<[u8]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct TermMetaCacheKeyRef<'a> {
+    segment_cache_id: u64,
+    section_ptr: usize,
+    section_len: usize,
+    blocks_offset: u64,
+    field_id: u32,
+    field_xxh3_64: u64,
+    term: &'a [u8],
+}
+
+impl hashbrown::Equivalent<TermMetaCacheKey> for TermMetaCacheKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &TermMetaCacheKey) -> bool {
+        self.segment_cache_id == key.segment_cache_id
+            && self.section_ptr == key.section_ptr
+            && self.section_len == key.section_len
+            && self.blocks_offset == key.blocks_offset
+            && self.field_id == key.field_id
+            && self.field_xxh3_64 == key.field_xxh3_64
+            && self.term == key.term.as_ref()
+    }
+}
+
+struct TermMetaClockEntry {
+    key: TermMetaCacheKey,
+    value: Option<TermMeta>,
+    weight: usize,
+    referenced: AtomicBool,
+}
+
+struct TermMetaClockShard {
+    entries: Vec<TermMetaClockEntry>,
+    index: hashbrown::HashMap<TermMetaCacheKey, usize>,
+    hand: usize,
+    used_bytes: usize,
+    max_bytes: usize,
+}
+
+impl TermMetaClockShard {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            index: hashbrown::HashMap::new(),
+            hand: 0,
+            used_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: &TermMetaCacheKeyRef<'_>) -> Option<Option<TermMeta>> {
+        let &idx = self.index.get(key)?;
+        let entry = &self.entries[idx];
+        entry.referenced.store(true, AtomicOrdering::Relaxed);
+        Some(entry.value)
+    }
+
+    fn insert(&mut self, key: TermMetaCacheKey, value: Option<TermMeta>) {
+        let weight = TERM_META_CACHE_ENTRY_OVERHEAD.saturating_add(key.term.len());
+        if self.max_bytes == 0 || weight > self.max_bytes {
+            return;
+        }
+        if let Some(&idx) = self.index.get(&key) {
+            self.entries[idx]
+                .referenced
+                .store(true, AtomicOrdering::Relaxed);
+            return;
+        }
+        while self.used_bytes.saturating_add(weight) > self.max_bytes && !self.entries.is_empty() {
+            if self.hand >= self.entries.len() {
+                self.hand = 0;
+            }
+            if self.entries[self.hand]
+                .referenced
+                .swap(false, AtomicOrdering::Relaxed)
+            {
+                self.hand += 1;
+                if self.hand >= self.entries.len() {
+                    self.hand = 0;
+                }
+            } else {
+                let evicted = self.entries.swap_remove(self.hand);
+                self.index.remove(&evicted.key);
+                self.used_bytes = self.used_bytes.saturating_sub(evicted.weight);
+                if self.hand < self.entries.len() {
+                    let moved_key = self.entries[self.hand].key.clone();
+                    self.index.insert(moved_key, self.hand);
+                } else {
+                    self.hand = 0;
+                }
+            }
+        }
+        let idx = self.entries.len();
+        self.index.insert(key.clone(), idx);
+        self.entries.push(TermMetaClockEntry {
+            key,
+            value,
+            weight,
+            referenced: AtomicBool::new(true),
+        });
+        self.used_bytes = self.used_bytes.saturating_add(weight);
+    }
+
+    fn evict_segment(&mut self, segment_cache_id: u64) {
+        if segment_cache_id == 0 {
+            return;
+        }
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].key.segment_cache_id == segment_cache_id {
+                let evicted = self.entries.swap_remove(i);
+                self.index.remove(&evicted.key);
+                self.used_bytes = self.used_bytes.saturating_sub(evicted.weight);
+                if i < self.entries.len() {
+                    let moved_key = self.entries[i].key.clone();
+                    self.index.insert(moved_key, i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if self.entries.is_empty() || self.hand >= self.entries.len() {
+            self.hand = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.hand = 0;
+        self.used_bytes = 0;
+    }
+}
+
+struct Qtd2TermMetaCache {
+    shards: Vec<RwLock<TermMetaClockShard>>,
+}
+
+impl Qtd2TermMetaCache {
+    fn new(max_bytes: usize) -> Self {
+        let base = max_bytes / QTD2_CACHE_SHARDS;
+        let rem = max_bytes % QTD2_CACHE_SHARDS;
+        let shards = (0..QTD2_CACHE_SHARDS)
+            .map(|i| RwLock::new(TermMetaClockShard::new(base + usize::from(i < rem))))
+            .collect();
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard_index(&self, key: &TermMetaCacheKeyRef<'_>) -> usize {
+        let mut h = key.field_xxh3_64
+            ^ key.segment_cache_id.rotate_left(23)
+            ^ (key.section_ptr as u64).rotate_left(17);
+        h ^= (key.field_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for &b in key.term {
+            h = h.rotate_left(5) ^ u64::from(b);
+            h = h.wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
+        (h as usize) % self.shards.len()
+    }
+
+    fn get(&self, key: &TermMetaCacheKeyRef<'_>) -> Option<Option<TermMeta>> {
+        let shard = self.shard_index(key);
+        self.shards[shard]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+    }
+
+    fn insert(&self, key_ref: &TermMetaCacheKeyRef<'_>, value: Option<TermMeta>) {
+        let shard = self.shard_index(key_ref);
+        let key = TermMetaCacheKey {
+            segment_cache_id: key_ref.segment_cache_id,
+            section_ptr: key_ref.section_ptr,
+            section_len: key_ref.section_len,
+            blocks_offset: key_ref.blocks_offset,
+            field_id: key_ref.field_id,
+            field_xxh3_64: key_ref.field_xxh3_64,
+            term: key_ref.term.into(),
+        };
+        self.shards[shard]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value);
+    }
+
+    fn evict_segment(&self, segment_cache_id: u64) {
+        if segment_cache_id == 0 {
+            return;
+        }
+        for shard in &self.shards {
+            shard
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .evict_segment(segment_cache_id);
+        }
+    }
+
+    fn clear(&self) {
+        for shard in &self.shards {
+            shard.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
 }
 
 /// Zero-copy reader for the `QTD1` Section 1 (`TERM_DICT_FST`) container.
@@ -405,7 +806,13 @@ pub struct FieldTermDictReader<'a> {
     entry: TermDictFieldDirEntry,
     fst: Option<Map<&'a [u8]>>,
     is_v2: bool,
-    chunk_cache: Arc<Qtd2ChunkCache>,
+    segment_cache_id: u64,
+    /// Cache of the engine; `None` for a reader without an owner, such as the inputs of a merge.
+    chunk_cache: Option<Arc<Qtd2ChunkCache>>,
+    /// Chunk read last by a reader without a cache. A walk over all terms reads the blocks of a
+    /// chunk one after the other, so one chunk is enough, and it is freed with the reader.
+    last_chunk: Arc<Mutex<LastChunk>>,
+    term_meta_cache: Option<Arc<Qtd2TermMetaCache>>,
 }
 
 impl<'a> FieldTermDictReader<'a> {
@@ -413,17 +820,31 @@ impl<'a> FieldTermDictReader<'a> {
         section_bytes: &'a [u8],
         entry: TermDictFieldDirEntry,
     ) -> Result<Self, TermDictError> {
+        Self::from_entry_with_caches(section_bytes, entry, 0, None)
+    }
+
+    pub(crate) fn from_entry_with_caches(
+        section_bytes: &'a [u8],
+        entry: TermDictFieldDirEntry,
+        segment_cache_id: u64,
+        caches: Option<&Arc<TermDictCaches>>,
+    ) -> Result<Self, TermDictError> {
         let is_v2 = section_bytes
             .get(..4)
             .is_some_and(|m| m == TERM_DICT_V2_MAGIC);
-        let chunk_cache = global_qtd2_chunk_cache();
+        let chunk_cache = caches.map(|c| Arc::clone(&c.chunks));
+        let term_meta_cache = caches.map(|c| Arc::clone(&c.term_meta));
+        let last_chunk = Arc::default();
         if entry.block_count == 0 {
             return Ok(Self {
                 section_bytes,
                 entry,
                 fst: None,
                 is_v2,
+                segment_cache_id,
                 chunk_cache,
+                last_chunk,
+                term_meta_cache,
             });
         }
 
@@ -436,24 +857,28 @@ impl<'a> FieldTermDictReader<'a> {
             entry,
             fst: Some(fst),
             is_v2,
+            segment_cache_id,
             chunk_cache,
+            last_chunk,
+            term_meta_cache,
         })
     }
 
     #[cfg(test)]
     fn with_chunk_cache(mut self, chunk_cache: Arc<Qtd2ChunkCache>) -> Self {
-        self.chunk_cache = chunk_cache;
+        self.chunk_cache = Some(chunk_cache);
+        self.term_meta_cache = None;
         self
     }
 
     #[cfg(test)]
     fn chunk_cache_hits(&self) -> usize {
-        self.chunk_cache.hits()
+        self.chunk_cache.as_ref().map_or(0, |c| c.hits())
     }
 
     #[cfg(test)]
     fn chunk_cache_misses(&self) -> usize {
-        self.chunk_cache.misses()
+        self.chunk_cache.as_ref().map_or(0, |c| c.misses())
     }
 
     /// Returns the raw directory entry for this field.
@@ -490,8 +915,48 @@ impl<'a> FieldTermDictReader<'a> {
         self.entry.blocks_offset.checked_add(rel)
     }
 
-    /// Performs an exact zero-allocation lookup for `term` (in `QTD1`; cached chunk lookup in `QTD2`).
+    /// Performs an exact zero-allocation lookup for `term` (in `QTD1`; cached chunk & term-meta
+    /// lookup in `QTD2`).
     pub fn seek_exact(&self, term: &[u8]) -> Result<Option<TermMeta>, TermDictError> {
+        // Bound cached key length so pathological giant terms cannot evict hot entries.
+        let (section_ptr, section_len) = if self.segment_cache_id != 0 {
+            (0, 0)
+        } else {
+            (
+                self.section_bytes.as_ptr() as usize,
+                self.section_bytes.len(),
+            )
+        };
+        let cache_key = (self.is_v2 && term.len() <= 256)
+            .then_some(self.term_meta_cache.as_ref())
+            .flatten()
+            .map(|cache| {
+                (
+                    cache,
+                    TermMetaCacheKeyRef {
+                        segment_cache_id: self.segment_cache_id,
+                        section_ptr,
+                        section_len,
+                        blocks_offset: self.entry.blocks_offset,
+                        field_id: self.entry.field_id,
+                        field_xxh3_64: self.entry.field_xxh3_64,
+                        term,
+                    },
+                )
+            });
+        if let Some((cache, ref key)) = cache_key
+            && let Some(hit) = cache.get(key)
+        {
+            return Ok(hit);
+        }
+        let result = self.seek_exact_uncached(term)?;
+        if let Some((cache, ref key)) = cache_key {
+            cache.insert(key, result);
+        }
+        Ok(result)
+    }
+
+    fn seek_exact_uncached(&self, term: &[u8]) -> Result<Option<TermMeta>, TermDictError> {
         let Some(block_idx) = self.fst_predecessor_block(term)? else {
             return Ok(None);
         };
@@ -1026,9 +1491,18 @@ impl<'a> FieldTermDictReader<'a> {
     }
 
     fn qtd2_chunk_key(&self, chunk_idx: usize) -> ChunkCacheKey {
+        let (section_ptr, section_len) = if self.segment_cache_id != 0 {
+            (0, 0)
+        } else {
+            (
+                self.section_bytes.as_ptr() as usize,
+                self.section_bytes.len(),
+            )
+        };
         ChunkCacheKey {
-            section_ptr: self.section_bytes.as_ptr() as usize,
-            section_len: self.section_bytes.len(),
+            segment_cache_id: self.segment_cache_id,
+            section_ptr,
+            section_len,
             blocks_offset: self.entry.blocks_offset,
             field_id: self.entry.field_id,
             field_xxh3_64: self.entry.field_xxh3_64,
@@ -1038,8 +1512,14 @@ impl<'a> FieldTermDictReader<'a> {
 
     fn decode_qtd2_chunk(&self, chunk_idx: usize) -> Result<Arc<DecodedQtd2Chunk>, TermDictError> {
         let key = self.qtd2_chunk_key(chunk_idx);
-        if let Some(cached) = self.chunk_cache.get(&key) {
-            return Ok(cached);
+        if let Some(cache) = &self.chunk_cache {
+            if let Some(cached) = cache.get(&key) {
+                return Ok(cached);
+            }
+        } else if let Some((idx, chunk)) = &*self.last_chunk()
+            && *idx == chunk_idx
+        {
+            return Ok(Arc::clone(chunk));
         }
 
         let (chunk_count, bpc, dir, data) = self.qtd2_chunk_header()?;
@@ -1081,7 +1561,19 @@ impl<'a> FieldTermDictReader<'a> {
             chunk_raw_start,
             raw: raw.into_boxed_slice(),
         });
-        Ok(self.chunk_cache.insert(key, decoded))
+        Ok(match &self.chunk_cache {
+            Some(cache) => cache.insert(key, decoded),
+            None => {
+                *self.last_chunk() = Some((chunk_idx, Arc::clone(&decoded)));
+                decoded
+            }
+        })
+    }
+
+    fn last_chunk(&self) -> MutexGuard<'_, LastChunk> {
+        self.last_chunk
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn with_block<R>(
@@ -1702,18 +2194,6 @@ mod tests {
         );
         assert_eq!(field.chunk_cache_misses(), 1);
         assert_eq!(field.chunk_cache_hits(), 2);
-
-        // Fresh FieldTermDictReader from the same section bytes shares the global cache.
-        let r1 = FieldTermDictReader::from_entry(&bytes, entry).expect("open r1");
-        let r2 = FieldTermDictReader::from_entry(&bytes, entry).expect("open r2");
-        assert_eq!(
-            r1.seek_exact(&terms[0]).expect("r1 seek"),
-            Some(sample_meta(0))
-        );
-        assert_eq!(
-            r2.seek_exact(&terms[0]).expect("r2 seek"),
-            Some(sample_meta(0))
-        );
     }
 
     #[test]
@@ -1826,5 +2306,87 @@ mod tests {
         assert_eq!(cache.entry_count(), 0);
         assert!(field.seek_exact(&terms[0]).is_err());
         assert_eq!(cache.entry_count(), 0);
+    }
+
+    #[test]
+    fn qtd2_chunk_cache_counts_and_reclaims_under_breaker_pressure() {
+        use quorix_common::BreakerLimits;
+
+        let cap = 2048u64;
+        let limits = BreakerLimits {
+            parent: cap,
+            request: cap,
+            in_flight_requests: cap,
+            fielddata: cap,
+            knn: cap,
+            script: cap,
+        };
+        let reg = CircuitBreakerRegistry::with_batch_size(limits, 0);
+        let cache = Arc::new(Qtd2ChunkCache::new(cap as usize));
+        cache.bind_breakers(&reg);
+
+        let chunk = |id: usize| {
+            (
+                ChunkCacheKey {
+                    segment_cache_id: 0,
+                    section_ptr: id,
+                    section_len: 1024,
+                    blocks_offset: 0,
+                    field_id: 1,
+                    field_xxh3_64: id as u64,
+                    chunk_idx: id,
+                },
+                Arc::new(DecodedQtd2Chunk {
+                    bpc: 1,
+                    chunk_raw_start: 0,
+                    raw: vec![0u8; 1024].into_boxed_slice(),
+                }),
+            )
+        };
+        let (k1, v1) = chunk(1);
+        let (k2, v2) = chunk(2);
+        cache.insert(k1, v1);
+        cache.insert(k2, v2);
+        assert_eq!(reg.estimated_bytes(BreakerKind::Fielddata), 2048);
+
+        let req = reg
+            .reserve(BreakerKind::Request, 1500)
+            .expect("parent pressure must evict cached qtd2 chunks");
+        assert!(cache.used_bytes() < 2048);
+        assert!(reg.estimated_bytes(BreakerKind::Parent) <= cap);
+        drop(req);
+    }
+
+    #[test]
+    fn qtd2_term_meta_cache_returns_exact_hit_and_miss() {
+        let (bytes, terms) = build_qtd2_section(200);
+        let section = TermDictSectionReader::open(&bytes).expect("open section");
+        let entry = *section.field_entry(7).expect("field entry");
+        let caches = Arc::new(TermDictCaches::with_default_budget());
+        let field = FieldTermDictReader::from_entry_with_caches(&bytes, entry, 1, Some(&caches))
+            .expect("open field");
+        assert!(field.is_v2 && field.term_meta_cache.is_some());
+
+        // First lookup populates the cache; repeated lookup must match for both hits and misses.
+        assert_eq!(
+            field.seek_exact(&terms[0]).expect("hit 1"),
+            Some(sample_meta(0))
+        );
+        assert_eq!(
+            field.seek_exact(&terms[0]).expect("hit 2"),
+            Some(sample_meta(0))
+        );
+        assert_eq!(
+            field.seek_exact(&terms[199]).expect("last hit 1"),
+            Some(sample_meta(199))
+        );
+        assert_eq!(
+            field.seek_exact(&terms[199]).expect("last hit 2"),
+            Some(sample_meta(199))
+        );
+        assert_eq!(field.seek_exact(b"__missing_term__").expect("miss 1"), None);
+        assert_eq!(field.seek_exact(b"__missing_term__").expect("miss 2"), None);
+        let long_term = vec![b'z'; 300];
+        assert_eq!(field.seek_exact(&long_term).expect("oversized miss"), None);
     }
 }

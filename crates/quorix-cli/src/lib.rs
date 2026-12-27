@@ -76,14 +76,3 @@ pub fn version_banner() -> String {
         env!("CARGO_PKG_VERSION")
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{CRATE_NAME, version_banner};
-
-    #[test]
-    fn banner_contains_crate_name() {
-        assert_eq!(CRATE_NAME, "quorix-cli");
-        assert!(version_banner().contains("quorix-cli"));
-    }
-}

@@ -177,23 +177,6 @@ impl<'a> BkdSectionReader<'a> {
         self.open_field_internal(field_id, Verify::Structure)
     }
 
-    /// Looks up a field that [`Self::field`] has verified when the segment was opened. Queries
-    /// call this for every segment, so it does not walk the inner tree again.
-    pub(crate) fn field_verified_before(
-        &self,
-        field_id: FieldId,
-    ) -> Result<Option<BkdFieldReader<'a>>, BkdError> {
-        self.open_field_internal(field_id, Verify::Lengths)
-    }
-
-    /// Like [`Self::field_verified_before`], for a field that [`Self::nd_field`] has verified.
-    pub(crate) fn nd_field_verified_before(
-        &self,
-        field_id: FieldId,
-    ) -> Result<Option<BkdNdFieldReader<'a>>, BkdError> {
-        self.open_nd_field_internal(field_id, Verify::Lengths)
-    }
-
     /// Looks up a multi-dimensional (`2D`/`4D`) or 16-byte (`ip`) field by binary search,
     /// verifies `field_xxh3_64`, and validates its inner tree structure.
     pub fn nd_field(&self, field_id: FieldId) -> Result<Option<BkdNdFieldReader<'a>>, BkdError> {
@@ -209,6 +192,62 @@ impl<'a> BkdSectionReader<'a> {
         self.open_nd_field_internal(field_id, Verify::Structure)
     }
 
+    /// Opens a field from a validated directory entry cached by the segment reader, skipping
+    /// header/directory re-parsing and per-open directory allocation.
+    pub(crate) fn open_entry_verified_before(
+        bytes: &'a [u8],
+        entry: BkdFieldDirEntry,
+    ) -> Result<BkdFieldReader<'a>, BkdError> {
+        let (inner_bytes, leaves_bytes) = Self::entry_regions(bytes, entry)?;
+        BkdFieldReader::open_parts(entry, inner_bytes, leaves_bytes, Verify::Lengths)
+    }
+
+    /// Like [`Self::open_entry_verified_before`], for a multi-dimensional or `ip` field.
+    pub(crate) fn open_nd_entry_verified_before(
+        bytes: &'a [u8],
+        entry: BkdFieldDirEntry,
+    ) -> Result<BkdNdFieldReader<'a>, BkdError> {
+        let (inner_bytes, leaves_bytes) = Self::entry_regions(bytes, entry)?;
+        BkdNdFieldReader::open_parts(entry, inner_bytes, leaves_bytes, Verify::Lengths)
+    }
+
+    fn entry_regions(
+        bytes: &'a [u8],
+        entry: BkdFieldDirEntry,
+    ) -> Result<(&'a [u8], &'a [u8]), BkdError> {
+        if entry.point_count == 0 {
+            return Ok((&bytes[0..0], &bytes[0..0]));
+        }
+        let inner_start = entry.inner_offset as usize;
+        let inner_end =
+            inner_start
+                .checked_add(entry.inner_len as usize)
+                .ok_or(BkdError::LayoutOverflow {
+                    reason: "BKD inner slice overflow",
+                })?;
+        let leaves_start = entry.leaves_offset as usize;
+        let leaves_end = leaves_start.checked_add(entry.leaves_len as usize).ok_or(
+            BkdError::LayoutOverflow {
+                reason: "BKD leaves slice overflow",
+            },
+        )?;
+        let inner_bytes = bytes
+            .get(inner_start..inner_end)
+            .ok_or(BkdError::TruncatedData {
+                context: "BKD inner region",
+                expected: inner_end,
+                actual: bytes.len(),
+            })?;
+        let leaves_bytes = bytes
+            .get(leaves_start..leaves_end)
+            .ok_or(BkdError::TruncatedData {
+                context: "BKD leaves region",
+                expected: leaves_end,
+                actual: bytes.len(),
+            })?;
+        Ok((inner_bytes, leaves_bytes))
+    }
+
     fn open_nd_field_internal(
         &self,
         field_id: FieldId,
@@ -221,18 +260,7 @@ impl<'a> BkdSectionReader<'a> {
             return Ok(None);
         };
         let entry = self.entries[idx];
-        let (inner_bytes, leaves_bytes) = if entry.point_count == 0 {
-            (&self.bytes[0..0], &self.bytes[0..0])
-        } else {
-            let inner_start = entry.inner_offset as usize;
-            let inner_end = inner_start + entry.inner_len as usize;
-            let leaves_start = entry.leaves_offset as usize;
-            let leaves_end = leaves_start + entry.leaves_len as usize;
-            (
-                &self.bytes[inner_start..inner_end],
-                &self.bytes[leaves_start..leaves_end],
-            )
-        };
+        let (inner_bytes, leaves_bytes) = Self::entry_regions(self.bytes, entry)?;
         let reader = BkdNdFieldReader::open_parts(entry, inner_bytes, leaves_bytes, verify)?;
         Ok(Some(reader))
     }
@@ -249,18 +277,7 @@ impl<'a> BkdSectionReader<'a> {
             return Ok(None);
         };
         let entry = self.entries[idx];
-        let (inner_bytes, leaves_bytes) = if entry.point_count == 0 {
-            (&self.bytes[0..0], &self.bytes[0..0])
-        } else {
-            let inner_start = entry.inner_offset as usize;
-            let inner_end = inner_start + entry.inner_len as usize;
-            let leaves_start = entry.leaves_offset as usize;
-            let leaves_end = leaves_start + entry.leaves_len as usize;
-            (
-                &self.bytes[inner_start..inner_end],
-                &self.bytes[leaves_start..leaves_end],
-            )
-        };
+        let (inner_bytes, leaves_bytes) = Self::entry_regions(self.bytes, entry)?;
         let reader = BkdFieldReader::open_parts(entry, inner_bytes, leaves_bytes, verify)?;
         Ok(Some(reader))
     }
@@ -393,6 +410,113 @@ impl<'a> BkdFieldReader<'a> {
     #[must_use]
     pub const fn is_single_valued(&self) -> bool {
         self.entry.point_count == self.entry.doc_count as u64
+    }
+
+    /// Returns the leftmost leaf index that may contain a sortable key `>= target`.
+    /// Returns `0` when the tree is empty.
+    #[must_use]
+    pub fn find_first_leaf_ge(&self, target: u64) -> usize {
+        if self.leaf_count <= 1 {
+            return 0;
+        }
+        let mut node_id = 1_usize;
+        let mut leaf_start = 0_usize;
+        let mut subtree_leaves = self.leaf_count;
+        while subtree_leaves > 1 {
+            let split_val = self.node_split_value(node_id);
+            let (left_leaves, right_leaves) = split_leaf_counts(subtree_leaves);
+            if split_val >= target {
+                node_id *= 2;
+                subtree_leaves = left_leaves;
+            } else {
+                node_id = node_id * 2 + 1;
+                leaf_start += left_leaves;
+                subtree_leaves = right_leaves;
+            }
+        }
+        leaf_start
+    }
+
+    /// Returns the rightmost leaf index that may contain a sortable key `<= target`.
+    /// Returns `0` when the tree is empty.
+    #[must_use]
+    pub fn find_last_leaf_le(&self, target: u64) -> usize {
+        if self.leaf_count <= 1 {
+            return 0;
+        }
+        let mut node_id = 1_usize;
+        let mut leaf_start = 0_usize;
+        let mut subtree_leaves = self.leaf_count;
+        while subtree_leaves > 1 {
+            let split_val = self.node_split_value(node_id);
+            let (left_leaves, right_leaves) = split_leaf_counts(subtree_leaves);
+            if split_val <= target {
+                node_id = node_id * 2 + 1;
+                leaf_start += left_leaves;
+                subtree_leaves = right_leaves;
+            } else {
+                node_id *= 2;
+                subtree_leaves = left_leaves;
+            }
+        }
+        leaf_start
+    }
+
+    /// Returns the inner-node split value `S` separating `left_leaf` (all keys `<= S`) from
+    /// `left_leaf + 1` (all keys `>= S`), or `None` when `left_leaf + 1 >= self.leaf_count`.
+    #[must_use]
+    pub fn find_split_between(&self, left_leaf: usize) -> Option<u64> {
+        if left_leaf + 1 >= self.leaf_count {
+            return None;
+        }
+        let mut node_id = 1_usize;
+        let mut leaf_start = 0_usize;
+        let mut subtree_leaves = self.leaf_count;
+        while subtree_leaves > 1 {
+            let (left_leaves, right_leaves) = split_leaf_counts(subtree_leaves);
+            let mid = leaf_start + left_leaves;
+            if left_leaf + 1 == mid {
+                return Some(self.node_split_value(node_id));
+            }
+            if left_leaf < mid {
+                node_id *= 2;
+                subtree_leaves = left_leaves;
+            } else {
+                node_id = node_id * 2 + 1;
+                leaf_start = mid;
+                subtree_leaves = right_leaves;
+            }
+        }
+        None
+    }
+
+    /// Streams every `doc_id` whose indexed point satisfies `query` without allocating a bitset
+    /// or decoding keys on `CELL_INSIDE_QUERY` leaves.
+    pub fn for_each_doc_in_range(
+        &self,
+        query: &BkdRangeQuery,
+        mut on_doc: impl FnMut(u32),
+    ) -> Result<(), BkdError> {
+        let Some((lo, hi)) = query.to_inclusive_u64() else {
+            return Ok(());
+        };
+        if self.leaf_count == 0 {
+            return Ok(());
+        }
+        let bounds = QueryBounds::new(lo, hi);
+        let root_span = NodeSpan {
+            node_id: 1,
+            leaf_start: 0,
+            subtree_leaves: self.leaf_count,
+            subtree_points: self.entry.point_count,
+            sub_min: u64::from_be_bytes(self.entry.min_packed),
+            sub_max: u64::from_be_bytes(self.entry.max_packed),
+        };
+        let mut visitor = DocCallbackVisitor {
+            docs: Vec::new(),
+            on_doc: &mut on_doc,
+        };
+        self.visit_node(root_span, bounds, &mut visitor)
     }
 
     /// Decodes every point of leaf `leaf_idx` into `docs` and `keys` (index-aligned, replacing
@@ -1272,6 +1396,59 @@ impl LeafVisitor for WindowVisitor<'_> {
             }
         });
         self.stats.docs_matched += matched;
+        Ok(())
+    }
+}
+
+struct DocCallbackVisitor<'b, F> {
+    docs: Vec<u32>,
+    on_doc: &'b mut F,
+}
+
+impl<F: FnMut(u32)> LeafVisitor for DocCallbackVisitor<'_, F> {
+    fn visit_inside_subtree(
+        &mut self,
+        reader: &BkdFieldReader<'_>,
+        leaf_start: usize,
+        subtree_leaves: usize,
+        _subtree_points: u64,
+    ) -> Result<(), BkdError> {
+        for leaf_idx in leaf_start..leaf_start + subtree_leaves {
+            let leaf_bytes = reader.leaf_slice(leaf_idx)?;
+            let header = reader.decode_leaf_header(leaf_bytes)?;
+            let doc_end = BKD_LEAF_HEADER_LEN + header.doc_stream_len as usize;
+            let doc_stream = &leaf_bytes[BKD_LEAF_HEADER_LEN..doc_end];
+            reader.decode_leaf_docs(header, doc_stream, &mut self.docs)?;
+            for &doc_id in &self.docs {
+                (self.on_doc)(doc_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_crossed(
+        &mut self,
+        reader: &BkdFieldReader<'_>,
+        header: BkdLeafHeader,
+        leaf_bytes: &[u8],
+        bounds: QueryBounds,
+    ) -> Result<(), BkdError> {
+        let (doc_stream, prefix, suffixes) =
+            BkdFieldReader::leaf_doc_and_key_slices(header, leaf_bytes);
+        reader.decode_leaf_docs(header, doc_stream, &mut self.docs)?;
+        let prefix_base = BkdFieldReader::prefix_base(prefix);
+        let suffix_len = BKD_KEY_BYTES_1D - usize::from(header.common_prefix_len);
+        for_each_key_in_leaf(
+            prefix_base,
+            suffix_len,
+            suffixes,
+            self.docs.len(),
+            |idx, key| {
+                if bounds.matches(key) {
+                    (self.on_doc)(self.docs[idx]);
+                }
+            },
+        );
         Ok(())
     }
 }

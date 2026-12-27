@@ -32,6 +32,9 @@ pub use section::{
     ID_PRIMARY_INDEX_MAGIC, IdEntry, IdLookupResult, IdPrimaryIndexHeader, IdPrimaryIndexIter,
     IdPrimaryIndexReader, IdPrimaryIndexWriter, SortedIdTable,
 };
+pub(crate) use section::{
+    encode_id_winners_to_section_file, encode_id_winners_to_section_file_with_remaps,
+};
 
 /// Structured errors returned by `ID_PRIMARY_INDEX`, Bloom filter, `docIdLock`, and `FlakeId`
 /// operations.

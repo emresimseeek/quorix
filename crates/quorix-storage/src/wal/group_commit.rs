@@ -2,8 +2,9 @@
 //!
 //! Single-frame writes execute in strictly ONE `write_at(..., SyncMode::Dsync)` round-trip with
 //! zero preceding `fsync()` calls. Multi-frame `CONTINUATION` chains enforce strict durability
-//! ordering: prior fragments are `fsync()`'d before rotating to a new segment (or before writing
-//! `CONT_END` in the same segment), and `CONT_END` commits via `SyncMode::Dsync`.
+//! ordering: prior fragments are `fsync()`'d before rotating to a new segment, and same-segment
+//! `CONT_END` commits the whole segment via `SyncMode::Dsync` (incomplete or reordered chains are
+//! discarded by CRC/XXH3/LSN checks during replay).
 
 use std::fmt;
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use crate::wal::segment_pool::{RetireStats, WalSegmentPool};
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Default maximum number of logical [`WalRecord`] entries coalesced into one group-commit batch.
-pub const DEFAULT_MAX_BATCH_OPS: usize = 1024;
+pub const DEFAULT_MAX_BATCH_OPS: usize = 8192;
 
 /// Default maximum payload bytes coalesced into one single-frame group-commit batch (`1 MiB - 48`).
 pub const DEFAULT_MAX_BATCH_PAYLOAD_BYTES: usize =
@@ -432,16 +433,6 @@ impl<S: StorageIo> WalWriter<S> {
                 if plan.ctx.wal_gen != cur_gen {
                     staged_rotations += 1;
                 }
-                current_seg_unsynced = false;
-            } else if is_last && current_seg_unsynced {
-                // Ensure earlier CONT_START/CONT_MID fragments in the same segment are durable
-                // before CONT_END is written with Dsync.
-                let cur_file = staged
-                    .as_ref()
-                    .map(|(_, f, _)| f)
-                    .or(self.active_file.as_ref())
-                    .expect("unsynced fragment implies an open WAL file");
-                cur_file.fsync().await?;
                 current_seg_unsynced = false;
             }
 

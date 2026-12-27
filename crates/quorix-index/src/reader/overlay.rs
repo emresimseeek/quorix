@@ -73,6 +73,10 @@ impl SegmentReader for OverlaySegment {
         self.inner.primary_id_for_doc(doc_id, sec)
     }
 
+    fn primary_ids_for_docs(&self, doc_ids: &[u32], sec: &SecurityContext) -> Vec<Option<&str>> {
+        self.inner.primary_ids_for_docs(doc_ids, sec)
+    }
+
     fn term_dict(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedTermDict<'_>> {
         if self.overlay(field_id).is_some() {
             return None;
@@ -96,6 +100,17 @@ impl SegmentReader for OverlaySegment {
             return None;
         }
         self.inner.positions_offsets(field_id, sec)
+    }
+
+    fn try_positions_offsets(
+        &self,
+        field_id: FieldId,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<ScopedPositions<'_>>> {
+        if self.overlay(field_id).is_some() {
+            return Ok(None);
+        }
+        self.inner.try_positions_offsets(field_id, sec)
     }
 
     fn doc_values(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedDocValues<'_>> {

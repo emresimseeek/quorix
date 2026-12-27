@@ -3051,21 +3051,28 @@ impl<'de> QueryParser<'de> {
                 ..NeuralSparseQuery::default()
             };
             this.for_each_object_field(|inner, key| match key {
-                "query_tokens" => inner.for_each_object_field(|tok_p, tok_name| {
-                    if tok_name.is_empty() {
-                        return Err(tok_p.error(
-                            "[neural_sparse] query_tokens does not allow empty token keys"
-                                .to_owned(),
-                        ));
-                    }
-                    let w = tok_p.parse_positive_f32_value(&format!(
-                        "[neural_sparse] query_tokens[{tok_name}]"
-                    ))?;
-                    q.query_tokens.push((tok_name.to_owned(), w));
-                    Ok(())
-                }),
+                "query_tokens" => {
+                    q.query_tokens_present = true;
+                    inner.for_each_object_field(|tok_p, tok_name| {
+                        if tok_name.is_empty() {
+                            return Err(tok_p.error(
+                                "[neural_sparse] query_tokens does not allow empty token keys"
+                                    .to_owned(),
+                            ));
+                        }
+                        let w = tok_p.parse_positive_f32_value(&format!(
+                            "[neural_sparse] query_tokens[{tok_name}]"
+                        ))?;
+                        q.query_tokens.push((tok_name.to_owned(), w));
+                        Ok(())
+                    })
+                }
                 "model_id" => {
                     q.model_id = Some(inner.read_string()?);
+                    Ok(())
+                }
+                "analyzer" => {
+                    q.analyzer = Some(inner.read_string()?);
                     Ok(())
                 }
                 "query_text" => {
@@ -3126,10 +3133,25 @@ impl<'de> QueryParser<'de> {
         let q = parsed.ok_or_else(|| {
             self.error_at_prev("[neural_sparse] query requires a target field object")
         })?;
-        if q.query_tokens.is_empty() && q.query_text.is_none() && q.model_id.is_none() {
-            return Err(self.error_at_prev(
-                "[neural_sparse] query requires either [query_tokens] or [query_text]/[model_id]",
-            ));
+        if !q.query_tokens_present && q.query_text.is_none() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "either query_text field or query_tokens field must be provided for [neural_sparse] query".to_owned(),
+            });
+        }
+        if q.query_text.as_deref() == Some("") {
+            return Err(QuorixError::IllegalArgument {
+                reason: "query_text field can not be empty".to_owned(),
+            });
+        }
+        if q.model_id.as_deref() == Some("") {
+            return Err(QuorixError::IllegalArgument {
+                reason: "model_id field can not be empty".to_owned(),
+            });
+        }
+        if q.analyzer.as_deref() == Some("") {
+            return Err(QuorixError::IllegalArgument {
+                reason: "analyzer field can not be empty".to_owned(),
+            });
         }
         Ok(Query::NeuralSparse(q))
     }
