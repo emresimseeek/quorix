@@ -56,6 +56,11 @@ the steps under "From 1.0.8".
 - Very long scripts, SQL conditions and heavy regular expressions are refused or processed instead of stopping the node. The
   limits: 1,000 operators in a row in Painless and PPL, 512 in SQL, 256 `UNION` clauses, 400 PPL commands, and 50,000 states of a
   regular expression, also when `max_determinized_states` asks for more.
+- Transforms, rollups, monitors and policies: two jobs that end at the same time no longer leave the cluster manager with an
+  older state than the other nodes, and a node that is no longer the cluster manager does not write its state any more
+  (part of [#153](https://github.com/emresimseeek/quorix/issues/153)).
+- Helm: a node that needs more than three minutes to recover its data is no longer restarted again and again
+  ([#155](https://github.com/emresimseeek/quorix/issues/155)).
 
 ### Changed
 
@@ -84,6 +89,8 @@ the steps under "From 1.0.8".
 
 ### Added
 
+- The Helm chart is published with every release: `helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.1.0`
+  ([#159](https://github.com/emresimseeek/quorix/issues/159)).
 - `neural_sparse` queries work without a model ([#131](https://github.com/emresimseeek/quorix/issues/131)): the analyzers `bert-uncased` and `mbert-uncased` are built in,
   `analyzer` can be set in the query, and `bert-uncased` is used when neither a model nor `query_tokens` is given. Sparse
   `semantic` fields accept `semantic_field_search_analyzer`.

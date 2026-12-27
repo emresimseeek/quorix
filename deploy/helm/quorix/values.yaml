@@ -131,13 +131,19 @@ probes:
   # security). Cluster: liveness is the same, so a node that waits for a cluster manager is not
   # restarted. Readiness adds --joined: the node must also know its cluster manager (with security
   # it asks as "admin" with the password of the first admin secret).
+  # Time for the recovery after a crash: periodSeconds * failureThreshold, one hour. Readiness and
+  # liveness start when the node has answered once.
+  startup:
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 720
   readiness:
-    initialDelaySeconds: 10
+    initialDelaySeconds: 0
     periodSeconds: 10
     timeoutSeconds: 5
     failureThreshold: 6
   liveness:
-    initialDelaySeconds: 60
+    initialDelaySeconds: 0
     periodSeconds: 20
     timeoutSeconds: 5
     failureThreshold: 6

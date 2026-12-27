@@ -95,9 +95,12 @@ done
 ### Kubernetes (Helm)
 
 ```bash
-helm install quorix deploy/helm/quorix --set replicaCount=3
+helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.1.0 --set replicaCount=3
 kubectl rollout status statefulset/quorix
 ```
+
+The chart is published with every release since 1.1.0, with the same version as the image. From a copy of the repository use
+`deploy/helm/quorix` in place of the `oci://` address, as the examples below do.
 
 `replicaCount` is `1` (default, one node, nothing else changes) or `3` and more. The chart refuses `2`, a
 cluster without persistent volumes, and a cluster with security but without transport certificates. It creates:
@@ -107,6 +110,7 @@ cluster without persistent volumes, and a cluster with security but without tran
   (`discovery.seed_hosts` and `cluster.initial_cluster_manager_nodes` name the first three pods);
 - pod anti-affinity (`cluster.podAntiAffinity`: `hard`, `soft` or `none`; with `hard`, a pod stays pending
   when no separate Kubernetes node is free) and a PodDisruptionBudget that allows one pod to be down;
+- a startup probe that gives a node one hour to recover its data after a crash (`probes.startup`);
 - a readiness probe that passes once the node has found its cluster manager, and a liveness probe that only
   asks whether the node answers, so a node that waits for a majority is taken out of the service but not
   restarted;

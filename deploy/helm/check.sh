@@ -40,6 +40,9 @@ fi
 helm template quorix /chart --set replicaCount=3 --set ml.masterKeySecret.name=ml-key | grep -A4 'QUORIX_ML_MASTER_KEY' \
   | grep -q 'name: ml-key' || { echo "the secret with the key is not used" >&2; exit 1; }
 
+echo "== time for the recovery"
+helm template quorix /chart | grep -A6 'startupProbe:' | grep -q 'failureThreshold: 720' || { echo "no startup probe" >&2; exit 1; }
+
 refused() {
   want=$1; shift
   echo "== must be refused: $*"

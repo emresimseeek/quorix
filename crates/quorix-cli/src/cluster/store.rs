@@ -36,15 +36,26 @@ impl ClusterStore {
     }
 
     async fn commit(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome> {
-        let outcome = self
-            .core
-            .raft
-            .apply_delta_at_leader(
-                delta,
-                &self.core.forwarder,
-                self.core.settings.manager_timeout,
-            )
-            .await?;
+        self.commit_inner(delta, true).await
+    }
+
+    async fn commit_inner(
+        &self,
+        delta: ClusterStateDelta,
+        forward: bool,
+    ) -> QuorixResult<ApplyOutcome> {
+        let outcome = if forward {
+            self.core
+                .raft
+                .apply_delta_at_leader(
+                    delta,
+                    &self.core.forwarder,
+                    self.core.settings.manager_timeout,
+                )
+                .await?
+        } else {
+            self.core.raft.apply_delta(delta).await?
+        };
         // The change is committed; a reader on this node expects to see it.
         self.core
             .raft
@@ -94,13 +105,26 @@ impl MetadataStore for ClusterStore {
 
 impl SyncMetadataStore for ClusterStore {
     fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome> {
+        self.run_commit(delta, true)
+    }
+
+    fn apply_delta_sync_local_leader(
+        &self,
+        delta: ClusterStateDelta,
+    ) -> QuorixResult<ApplyOutcome> {
+        self.run_commit(delta, false)
+    }
+}
+
+impl ClusterStore {
+    fn run_commit(&self, delta: ClusterStateDelta, forward: bool) -> QuorixResult<ApplyOutcome> {
         // A worker thread of the runtime gives its place to others while it waits; a thread
         // outside the runtime or of the blocking pool just waits. Neither can deadlock the
         // commit, which runs on other workers.
         if self.runtime.runtime_flavor() == RuntimeFlavor::MultiThread {
-            tokio::task::block_in_place(|| self.runtime.block_on(self.commit(delta)))
+            tokio::task::block_in_place(|| self.runtime.block_on(self.commit_inner(delta, forward)))
         } else {
-            self.runtime.block_on(self.commit(delta))
+            self.runtime.block_on(self.commit_inner(delta, forward))
         }
     }
 }
