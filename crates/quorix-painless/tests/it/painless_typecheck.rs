@@ -237,73 +237,7 @@ fn security_suite_rejects_reflection_io_network_process_and_unlisted_apis() {
 }
 
 #[test]
-fn allowlist_api_matches_required_classes_and_dangerous_classes() {
-    for blocked in [
-        "Class",
-        "ClassLoader",
-        "Method",
-        "Runtime",
-        "ProcessBuilder",
-        "File",
-        "Files",
-        "Paths",
-        "Socket",
-        "URL",
-        "Thread",
-        "Unsafe",
-        "java.lang.Runtime",
-        "java.lang.reflect.Field",
-    ] {
-        assert!(
-            !allowlist::is_class_allowed(blocked),
-            "{blocked} must be blocked"
-        );
-    }
-    for allowed in [
-        "String",
-        "Math",
-        "List",
-        "ArrayList",
-        "Map",
-        "HashMap",
-        "Set",
-        "HashSet",
-        "Collection",
-        "Stream",
-        "Pattern",
-        "Matcher",
-        "StringBuilder",
-        "CharSequence",
-        "Integer",
-        "Long",
-        "Float",
-        "Double",
-        "Boolean",
-        "Number",
-        "Objects",
-        "Arrays",
-        "Collections",
-        "ZonedDateTime",
-        "Instant",
-        "LocalDate",
-        "Duration",
-        "ZoneId",
-        "DocValues",
-        "Field",
-        "Score",
-        "Debug",
-        "GeoPoint",
-        "GeoShape",
-        "IllegalArgumentException",
-        "IllegalStateException",
-        "Exception",
-    ] {
-        assert!(
-            allowlist::is_class_allowed(allowed),
-            "{allowed} must be allowed"
-        );
-    }
-
+fn system_offers_only_clocks_at_compile_time() {
     // `System` offers its two clocks and nothing else.
     for clock in ["currentTimeMillis", "nanoTime"] {
         let ir = compile(

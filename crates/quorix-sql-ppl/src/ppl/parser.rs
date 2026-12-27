@@ -56,7 +56,11 @@ fn describe_token(kind: &TokenKind) -> String {
     }
 }
 
-const MAX_DEPTH: usize = 64;
+const MAX_DEPTH: usize = 160;
+/// Height of an expression tree. A chain such as `a + b + c` grows by one level per operator without
+/// nesting in the text; the passes behind the parser go down one stack frame per level.
+const MAX_HEIGHT: usize = 1_000;
+const MAX_PIPE_STAGES: usize = 400;
 
 struct PplParser {
     source: String,
@@ -73,6 +77,16 @@ impl PplParser {
             pos: 0,
             depth: 0,
         }
+    }
+
+    fn check_height(&self, height: usize) -> Result<usize, SqlError> {
+        if height > MAX_HEIGHT {
+            return Err(SqlError::syntax_at(
+                format!("PPL expression exceeded maximum of {MAX_HEIGHT} chained operators"),
+                self.peek().span,
+            ));
+        }
+        Ok(height)
     }
 
     fn with_depth<T>(
@@ -232,7 +246,13 @@ impl PplParser {
 
             let mut commands = Vec::new();
             while self.check(&TokenKind::Pipe) {
-                let _ = self.bump();
+                let pipe_tok = self.bump();
+                if commands.len() >= MAX_PIPE_STAGES {
+                    return Err(SqlError::syntax_at(
+                        format!("PPL pipeline exceeded maximum of {MAX_PIPE_STAGES} stages"),
+                        pipe_tok.span,
+                    ));
+                }
                 commands.push(self.parse_command()?);
             }
 
@@ -830,7 +850,7 @@ impl PplParser {
 
     fn parse_fillnull(&mut self, span: Span) -> Result<PplCommand, SqlError> {
         let mode = if self.eat_kw("with") {
-            let value = self.parse_primary()?;
+            let value = self.parse_primary_h()?.0;
             let mut fields = Vec::new();
             if self.eat_kw("in") {
                 while !self.at_cmd_end() {
@@ -846,7 +866,7 @@ impl PplParser {
             loop {
                 let field = self.parse_field_name()?;
                 let _ = self.expect(&TokenKind::Eq, "'='")?;
-                let val = self.parse_primary()?;
+                let val = self.parse_primary_h()?.0;
                 mappings.push((field, val));
                 if self.check(&TokenKind::Comma) {
                     let _ = self.bump();
@@ -857,7 +877,7 @@ impl PplParser {
             FillNullMode::UsingMappings(mappings)
         } else if self.eat_kw("value") {
             let _ = self.expect(&TokenKind::Eq, "'='")?;
-            let value = self.parse_primary()?;
+            let value = self.parse_primary_h()?.0;
             let mut fields = Vec::new();
             while !self.at_cmd_end() {
                 fields.push(self.parse_field_name()?);
@@ -1195,62 +1215,63 @@ impl PplParser {
     // ---------- Expressions ----------
 
     fn parse_expr(&mut self) -> Result<PplExpr, SqlError> {
-        self.with_depth(Self::parse_or)
+        Ok(self.parse_expr_h()?.0)
     }
 
-    fn parse_or(&mut self) -> Result<PplExpr, SqlError> {
-        let mut left = self.parse_and()?;
+    fn parse_expr_h(&mut self) -> Result<(PplExpr, usize), SqlError> {
+        self.with_depth(Self::parse_or_h)
+    }
+
+    fn parse_or_h(&mut self) -> Result<(PplExpr, usize), SqlError> {
+        let mut items = vec![self.parse_and_h()?];
+        let mut spans = Vec::new();
         while self.check(&TokenKind::OrOr) || self.check_kw("or") {
-            let op_span = self.bump().span;
-            let right = self.parse_and()?;
-            left = PplExpr::Binary {
-                op: PplBinaryOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: op_span,
-            };
+            spans.push(self.bump().span);
+            items.push(self.parse_and_h()?);
         }
-        Ok(left)
+        let (expr, h) = balance_ppl_binary(PplBinaryOp::Or, items, spans);
+        Ok((expr, self.check_height(h)?))
     }
 
-    fn parse_and(&mut self) -> Result<PplExpr, SqlError> {
-        let mut left = self.parse_not()?;
+    fn parse_and_h(&mut self) -> Result<(PplExpr, usize), SqlError> {
+        let mut items = vec![self.parse_not_h()?];
+        let mut spans = Vec::new();
         while self.check(&TokenKind::AndAnd) || self.check_kw("and") {
-            let op_span = self.bump().span;
-            let right = self.parse_not()?;
-            left = PplExpr::Binary {
-                op: PplBinaryOp::And,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: op_span,
-            };
+            spans.push(self.bump().span);
+            items.push(self.parse_not_h()?);
         }
-        Ok(left)
+        let (expr, h) = balance_ppl_binary(PplBinaryOp::And, items, spans);
+        Ok((expr, self.check_height(h)?))
     }
 
-    fn parse_not(&mut self) -> Result<PplExpr, SqlError> {
+    fn parse_not_h(&mut self) -> Result<(PplExpr, usize), SqlError> {
         if self.check(&TokenKind::Bang) || self.check_kw("not") {
             return self.with_depth(|this| {
                 let op_span = this.bump().span;
-                let expr = this.parse_not()?;
-                Ok(PplExpr::Unary {
-                    op: PplUnaryOp::Not,
-                    expr: Box::new(expr),
-                    span: op_span,
-                })
+                let (expr, inner_h) = this.parse_not_h()?;
+                let h = this.check_height(inner_h.saturating_add(1))?;
+                Ok((
+                    PplExpr::Unary {
+                        op: PplUnaryOp::Not,
+                        expr: Box::new(expr),
+                        span: op_span,
+                    },
+                    h,
+                ))
             });
         }
-        self.parse_comparison()
+        self.parse_comparison_h()
     }
 
-    fn parse_comparison(&mut self) -> Result<PplExpr, SqlError> {
-        let mut left = self.parse_additive()?;
+    fn parse_comparison_h(&mut self) -> Result<(PplExpr, usize), SqlError> {
+        let (mut left, mut left_h) = self.parse_additive_h()?;
 
         loop {
             if self.check_kw("is") {
                 let op_span = self.bump().span;
                 let negated = self.eat_kw("not");
                 let _ = self.expect_kw("null")?;
+                left_h = self.check_height(left_h.saturating_add(1))?;
                 left = PplExpr::IsNull {
                     expr: Box::new(left),
                     negated,
@@ -1261,7 +1282,8 @@ impl PplParser {
 
             if self.check_kw("like") {
                 let op_span = self.bump().span;
-                let right = self.parse_additive()?;
+                let (right, right_h) = self.parse_additive_h()?;
+                left_h = self.check_height(left_h.max(right_h).saturating_add(1))?;
                 left = PplExpr::Binary {
                     op: PplBinaryOp::Like,
                     left: Box::new(left),
@@ -1283,6 +1305,7 @@ impl PplParser {
                         || self.check_kw_at(1, "explain")
                     {
                         let subsearch = self.parse_subsearch()?;
+                        left_h = self.check_height(left_h.saturating_add(1))?;
                         left = PplExpr::InSubsearch {
                             expr: Box::new(left),
                             negated,
@@ -1291,8 +1314,9 @@ impl PplParser {
                         };
                     } else {
                         let _ = self.bump(); // '['
-                        let values = self.parse_expr_list(&TokenKind::RBracket)?;
+                        let (values, list_h) = self.parse_expr_list_h(&TokenKind::RBracket)?;
                         let _ = self.expect(&TokenKind::RBracket, "']'")?;
+                        left_h = self.check_height(left_h.max(list_h).saturating_add(1))?;
                         left = PplExpr::InList {
                             expr: Box::new(left),
                             negated,
@@ -1302,8 +1326,9 @@ impl PplParser {
                     }
                 } else {
                     let _ = self.expect(&TokenKind::LParen, "'('")?;
-                    let values = self.parse_expr_list(&TokenKind::RParen)?;
+                    let (values, list_h) = self.parse_expr_list_h(&TokenKind::RParen)?;
                     let _ = self.expect(&TokenKind::RParen, "')'")?;
+                    left_h = self.check_height(left_h.max(list_h).saturating_add(1))?;
                     left = PplExpr::InList {
                         expr: Box::new(left),
                         negated,
@@ -1324,7 +1349,8 @@ impl PplParser {
                 _ => break,
             };
             let op_span = self.bump().span;
-            let right = self.parse_additive()?;
+            let (right, right_h) = self.parse_additive_h()?;
+            left_h = self.check_height(left_h.max(right_h).saturating_add(1))?;
             left = PplExpr::Binary {
                 op,
                 left: Box::new(left),
@@ -1333,11 +1359,11 @@ impl PplParser {
             };
         }
 
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_additive(&mut self) -> Result<PplExpr, SqlError> {
-        let mut left = self.parse_multiplicative()?;
+    fn parse_additive_h(&mut self) -> Result<(PplExpr, usize), SqlError> {
+        let (mut left, mut left_h) = self.parse_multiplicative_h()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Plus => PplBinaryOp::Add,
@@ -1345,7 +1371,8 @@ impl PplParser {
                 _ => break,
             };
             let op_span = self.bump().span;
-            let right = self.parse_multiplicative()?;
+            let (right, right_h) = self.parse_multiplicative_h()?;
+            left_h = self.check_height(left_h.max(right_h).saturating_add(1))?;
             left = PplExpr::Binary {
                 op,
                 left: Box::new(left),
@@ -1353,11 +1380,11 @@ impl PplParser {
                 span: op_span,
             };
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_multiplicative(&mut self) -> Result<PplExpr, SqlError> {
-        let mut left = self.parse_unary()?;
+    fn parse_multiplicative_h(&mut self) -> Result<(PplExpr, usize), SqlError> {
+        let (mut left, mut left_h) = self.parse_unary_h()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Star => PplBinaryOp::Mul,
@@ -1366,7 +1393,8 @@ impl PplParser {
                 _ => break,
             };
             let op_span = self.bump().span;
-            let right = self.parse_unary()?;
+            let (right, right_h) = self.parse_unary_h()?;
+            left_h = self.check_height(left_h.max(right_h).saturating_add(1))?;
             left = PplExpr::Binary {
                 op,
                 left: Box::new(left),
@@ -1374,55 +1402,63 @@ impl PplParser {
                 span: op_span,
             };
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_unary(&mut self) -> Result<PplExpr, SqlError> {
+    fn parse_unary_h(&mut self) -> Result<(PplExpr, usize), SqlError> {
         match self.peek().kind {
             TokenKind::Minus => self.with_depth(|this| {
                 let op_span = this.bump().span;
-                let expr = this.parse_unary()?;
-                Ok(PplExpr::Unary {
-                    op: PplUnaryOp::Neg,
-                    expr: Box::new(expr),
-                    span: op_span,
-                })
+                let (expr, inner_h) = this.parse_unary_h()?;
+                let h = this.check_height(inner_h.saturating_add(1))?;
+                Ok((
+                    PplExpr::Unary {
+                        op: PplUnaryOp::Neg,
+                        expr: Box::new(expr),
+                        span: op_span,
+                    },
+                    h,
+                ))
             }),
             TokenKind::Plus => self.with_depth(|this| {
                 let op_span = this.bump().span;
-                let expr = this.parse_unary()?;
-                Ok(PplExpr::Unary {
-                    op: PplUnaryOp::Pos,
-                    expr: Box::new(expr),
-                    span: op_span,
-                })
+                let (expr, inner_h) = this.parse_unary_h()?;
+                let h = this.check_height(inner_h.saturating_add(1))?;
+                Ok((
+                    PplExpr::Unary {
+                        op: PplUnaryOp::Pos,
+                        expr: Box::new(expr),
+                        span: op_span,
+                    },
+                    h,
+                ))
             }),
-            _ => self.parse_primary(),
+            _ => self.parse_primary_h(),
         }
     }
 
-    fn parse_primary(&mut self) -> Result<PplExpr, SqlError> {
+    fn parse_primary_h(&mut self) -> Result<(PplExpr, usize), SqlError> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::IntLit(n) => {
                 let _ = self.bump();
-                Ok(PplExpr::Literal(PplLiteral::Int(n), tok.span))
+                Ok((PplExpr::Literal(PplLiteral::Int(n), tok.span), 1))
             }
             TokenKind::FloatLit(f) => {
                 let _ = self.bump();
-                Ok(PplExpr::Literal(PplLiteral::Float(f), tok.span))
+                Ok((PplExpr::Literal(PplLiteral::Float(f), tok.span), 1))
             }
             TokenKind::StringLit(s) => {
                 let _ = self.bump();
-                Ok(PplExpr::Literal(PplLiteral::String(s), tok.span))
+                Ok((PplExpr::Literal(PplLiteral::String(s), tok.span), 1))
             }
             TokenKind::DurationLit(n, u) => {
                 let _ = self.bump();
-                Ok(PplExpr::Literal(PplLiteral::Duration(n, u), tok.span))
+                Ok((PplExpr::Literal(PplLiteral::Duration(n, u), tok.span), 1))
             }
             TokenKind::LParen => {
                 let _ = self.bump();
-                let inner = self.parse_expr()?;
+                let inner = self.parse_expr_h()?;
                 let _ = self.expect(&TokenKind::RParen, "')'")?;
                 Ok(inner)
             }
@@ -1433,37 +1469,41 @@ impl PplParser {
                     || self.check_kw_at(1, "explain")
                 {
                     let sub = self.parse_subsearch()?;
-                    Ok(PplExpr::Subsearch(Box::new(sub), tok.span))
+                    Ok((PplExpr::Subsearch(Box::new(sub), tok.span), 1))
                 } else {
                     let _ = self.bump();
-                    let elements = self.parse_expr_list(&TokenKind::RBracket)?;
+                    let (elements, max_h) = self.parse_expr_list_h(&TokenKind::RBracket)?;
                     let _ = self.expect(&TokenKind::RBracket, "']'")?;
-                    Ok(PplExpr::Array {
-                        elements,
-                        span: tok.span,
-                    })
+                    let h = self.check_height(max_h.saturating_add(1))?;
+                    Ok((
+                        PplExpr::Array {
+                            elements,
+                            span: tok.span,
+                        },
+                        h,
+                    ))
                 }
             }
             TokenKind::BacktickIdent(_) => {
                 let name = self.parse_field_name()?;
-                Ok(PplExpr::Field(name, tok.span))
+                Ok((PplExpr::Field(name, tok.span), 1))
             }
             TokenKind::Star => {
                 let _ = self.bump();
-                Ok(PplExpr::Field("*".to_string(), tok.span))
+                Ok((PplExpr::Field("*".to_string(), tok.span), 1))
             }
             TokenKind::Ident(ref s) => {
                 if s.eq_ignore_ascii_case("true") && self.peek_at(1).kind != TokenKind::LParen {
                     let _ = self.bump();
-                    return Ok(PplExpr::Literal(PplLiteral::Bool(true), tok.span));
+                    return Ok((PplExpr::Literal(PplLiteral::Bool(true), tok.span), 1));
                 }
                 if s.eq_ignore_ascii_case("false") && self.peek_at(1).kind != TokenKind::LParen {
                     let _ = self.bump();
-                    return Ok(PplExpr::Literal(PplLiteral::Bool(false), tok.span));
+                    return Ok((PplExpr::Literal(PplLiteral::Bool(false), tok.span), 1));
                 }
                 if s.eq_ignore_ascii_case("null") && self.peek_at(1).kind != TokenKind::LParen {
                     let _ = self.bump();
-                    return Ok(PplExpr::Literal(PplLiteral::Null, tok.span));
+                    return Ok((PplExpr::Literal(PplLiteral::Null, tok.span), 1));
                 }
 
                 // Function call: `name(...)`
@@ -1474,25 +1514,33 @@ impl PplParser {
                     if name.eq_ignore_ascii_case("span") {
                         let field = self.parse_field_name()?;
                         let _ = self.expect(&TokenKind::Comma, "','")?;
-                        let interval = self.parse_expr()?;
+                        let (interval, int_h) = self.parse_expr_h()?;
                         let _ = self.expect(&TokenKind::RParen, "')'")?;
-                        return Ok(PplExpr::Span {
-                            field,
-                            interval: Box::new(interval),
-                            span: tok.span,
-                        });
+                        let h = self.check_height(int_h.saturating_add(1))?;
+                        return Ok((
+                            PplExpr::Span {
+                                field,
+                                interval: Box::new(interval),
+                                span: tok.span,
+                            },
+                            h,
+                        ));
                     }
-                    let args = self.parse_expr_list(&TokenKind::RParen)?;
+                    let (args, max_h) = self.parse_expr_list_h(&TokenKind::RParen)?;
                     let _ = self.expect(&TokenKind::RParen, "')'")?;
-                    return Ok(PplExpr::Call {
-                        name,
-                        args,
-                        span: tok.span,
-                    });
+                    let h = self.check_height(max_h.saturating_add(1))?;
+                    return Ok((
+                        PplExpr::Call {
+                            name,
+                            args,
+                            span: tok.span,
+                        },
+                        h,
+                    ));
                 }
 
                 let name = self.parse_field_name()?;
-                Ok(PplExpr::Field(name, tok.span))
+                Ok((PplExpr::Field(name, tok.span), 1))
             }
             _ => Err(SqlError::syntax_at(
                 format!(
@@ -1504,20 +1552,26 @@ impl PplParser {
         }
     }
 
-    fn parse_expr_list(&mut self, terminator: &TokenKind) -> Result<Vec<PplExpr>, SqlError> {
+    fn parse_expr_list_h(
+        &mut self,
+        terminator: &TokenKind,
+    ) -> Result<(Vec<PplExpr>, usize), SqlError> {
         let mut items = Vec::new();
+        let mut max_h = 0usize;
         if self.check(terminator) {
-            return Ok(items);
+            return Ok((items, max_h));
         }
         loop {
-            items.push(self.parse_expr()?);
+            let (item, item_h) = self.parse_expr_h()?;
+            max_h = max_h.max(item_h);
+            items.push(item);
             if self.check(&TokenKind::Comma) {
                 let _ = self.bump();
             } else {
                 break;
             }
         }
-        Ok(items)
+        Ok((items, max_h))
     }
 
     fn parse_bool_value(&mut self) -> Result<bool, SqlError> {
@@ -1585,34 +1639,76 @@ impl PplParser {
     }
 }
 
+/// Folds a run of associative PPL logical operands pairwise into a balanced tree.
+fn balance_ppl_binary(
+    op: PplBinaryOp,
+    mut items: Vec<(PplExpr, usize)>,
+    mut spans: Vec<Span>,
+) -> (PplExpr, usize) {
+    while items.len() > 1 {
+        let mut next_items = Vec::with_capacity(items.len().div_ceil(2));
+        let mut next_spans = Vec::with_capacity(spans.len() / 2);
+        let mut item_iter = items.into_iter();
+        let mut span_iter = spans.into_iter();
+        while let Some((left, lh)) = item_iter.next() {
+            if let Some((right, rh)) = item_iter.next() {
+                let span = span_iter.next().expect("one span per pair");
+                next_items.push((
+                    PplExpr::Binary {
+                        op,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        span,
+                    },
+                    lh.max(rh).saturating_add(1),
+                ));
+                if let Some(carry) = span_iter.next() {
+                    next_spans.push(carry);
+                }
+            } else {
+                next_items.push((left, lh));
+            }
+        }
+        items = next_items;
+        spans = next_spans;
+    }
+    items.pop().expect("non-empty operand run")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn rejects_deeply_nested_expressions_and_subsearches() {
-        let nested_parens = format!(
-            "search source=idx | where {}a = 1{}",
-            "(".repeat(512),
-            ")".repeat(512)
-        );
-        let err = parse_ppl(&nested_parens).expect_err("deep parens must fail");
-        assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+        let handle = std::thread::Builder::new()
+            .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
+            .spawn(|| {
+                let nested_parens = format!(
+                    "search source=idx | where {}a = 1{}",
+                    "(".repeat(512),
+                    ")".repeat(512)
+                );
+                let err = parse_ppl(&nested_parens).expect_err("deep parens must fail");
+                assert!(err.to_string().contains("depth"), "unexpected error: {err}");
 
-        let nested_subsearch = format!(
-            "search source=idx | where a IN {}[search source=idx]{}",
-            "[search source=idx | where a IN ".repeat(200),
-            "]".repeat(200)
-        );
-        let err = parse_ppl(&nested_subsearch).expect_err("deep subsearch must fail");
-        assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+                let nested_subsearch = format!(
+                    "search source=idx | where a IN {}[search source=idx]{}",
+                    "[search source=idx | where a IN ".repeat(200),
+                    "]".repeat(200)
+                );
+                let err = parse_ppl(&nested_subsearch).expect_err("deep subsearch must fail");
+                assert!(err.to_string().contains("depth"), "unexpected error: {err}");
 
-        let nested_brackets = format!(
-            "search source=idx | where a = {}1{}",
-            "[".repeat(512),
-            "]".repeat(512)
-        );
-        let err = parse_ppl(&nested_brackets).expect_err("deep brackets must fail");
-        assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+                let nested_brackets = format!(
+                    "search source=idx | where a = {}1{}",
+                    "[".repeat(512),
+                    "]".repeat(512)
+                );
+                let err = parse_ppl(&nested_brackets).expect_err("deep brackets must fail");
+                assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+            })
+            .expect("spawn");
+        handle.join().expect("thread must not overflow");
     }
 }

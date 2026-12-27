@@ -9,7 +9,12 @@
 //!   and written BEFORE prefix-compressed key suffixes. This lets `CELL_INSIDE_QUERY` decode only
 //!   `doc_id`s without ever touching key bytes.
 
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
 use quorix_common::FieldId;
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::bkd::format::{
     BKD_1D_BYTES_PER_DIM, BKD_1D_NUM_DIMS, BKD_FIELD_DIR_ENTRY_LEN, BKD_INNER_HEADER_LEN,
@@ -24,7 +29,7 @@ use crate::bkd::keys::{
 use crate::bkd::nd::{BkdNdFieldBuilder, encode_nd_field};
 use crate::dwpt::BkdPointBuffer;
 use crate::postings::{BLOCK_LEN, Bp128Codec, MAX_ENCODED_BYTES, encode_varint_u32};
-use crate::qseg::MAX_QSEG_DOC_COUNT;
+use crate::qseg::{MAX_QSEG_DOC_COUNT, SECTION_COPY_BUF_BYTES, TempFileGuard};
 
 /// Per-field accumulator for 1D BKD-Tree points.
 #[derive(Debug, Clone)]
@@ -549,6 +554,236 @@ impl BkdSectionWriter {
 
         Ok(out)
     }
+}
+
+/// Encodes a pre-sorted `(key: u64 LE, doc_id: u32 LE)` point file into an in-memory inner tree
+/// buffer plus a streamed `leaves_guard` file, producing bytes identical to [`encode_field`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sorted_points_file(
+    codec: &Bp128Codec,
+    field_id: FieldId,
+    key_kind: BkdKeyKind,
+    max_points_in_leaf: usize,
+    pts_path: &Path,
+    point_count: usize,
+    min_packed: [u8; BKD_KEY_BYTES_1D],
+    max_packed: [u8; BKD_KEY_BYTES_1D],
+    doc_count: u64,
+    leaves_guard: TempFileGuard,
+) -> Result<(BkdFieldDirEntry, Vec<u8>, TempFileGuard, u64), BkdError> {
+    let io_err = |err: std::io::Error| BkdError::InvalidConfig {
+        reason: format!("BKD spill I/O error: {err}"),
+    };
+    let max_points_u16 =
+        u16::try_from(max_points_in_leaf).map_err(|_| BkdError::InvalidConfig {
+            reason: format!("max_points_in_leaf {max_points_in_leaf} exceeds u16::MAX"),
+        })?;
+    if point_count == 0 {
+        return Ok((
+            BkdFieldDirEntry {
+                field_id: field_id.as_u32(),
+                key_kind: key_kind.as_u8(),
+                num_dims: BKD_1D_NUM_DIMS,
+                bytes_per_dim: BKD_1D_BYTES_PER_DIM,
+                reserved0: 0,
+                max_points_in_leaf: max_points_u16,
+                reserved1: 0,
+                doc_count: 0,
+                point_count: 0,
+                min_packed: [0u8; BKD_KEY_BYTES_1D],
+                max_packed: [0u8; BKD_KEY_BYTES_1D],
+                inner_offset: 0,
+                inner_len: 0,
+                leaves_offset: 0,
+                leaves_len: 0,
+                field_xxh3_64: compute_field_xxh3_64(&[], &[]),
+            },
+            Vec::new(),
+            leaves_guard,
+            0,
+        ));
+    }
+
+    let leaf_count = point_count.div_ceil(max_points_in_leaf);
+    let leaf_count_u32 = u32::try_from(leaf_count).map_err(|_| BkdError::LayoutOverflow {
+        reason: "leaf_count exceeds u32::MAX",
+    })?;
+    let mut inner_nodes = vec![0u8; (leaf_count - 1) * BKD_INNER_NODE_LEN];
+    let mut leaf_offsets: Vec<u32> = Vec::with_capacity(leaf_count);
+    let mut pts_reader = BufReader::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::open(pts_path).map_err(io_err)?,
+    );
+    let mut leaves_out = BufWriter::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::create(leaves_guard.path()).map_err(io_err)?,
+    );
+    let mut leaves_len: u64 = 0;
+    let mut leaf_points = Vec::with_capacity(max_points_in_leaf);
+    let mut leaf_buf = Vec::new();
+    let mut scratch = LeafScratch::default();
+    let mut pending_first: Option<(u64, u32)> = None;
+
+    build_subtree_from_file(
+        codec,
+        1,
+        leaf_count,
+        point_count,
+        &mut pts_reader,
+        &mut pending_first,
+        &mut inner_nodes,
+        &mut leaf_offsets,
+        &mut leaf_points,
+        &mut leaf_buf,
+        &mut leaves_out,
+        &mut leaves_len,
+        &mut scratch,
+    )?;
+    leaves_out.flush().map_err(io_err)?;
+    drop(leaves_out);
+    drop(pts_reader);
+
+    let inner_len = BKD_INNER_HEADER_LEN
+        .checked_add(inner_nodes.len())
+        .and_then(|v| v.checked_add(leaf_count * 4))
+        .ok_or(BkdError::LayoutOverflow {
+            reason: "inner index byte length overflow",
+        })?;
+    let mut inner_buf = Vec::with_capacity(inner_len);
+    inner_buf.extend_from_slice(&leaf_count_u32.to_le_bytes());
+    inner_buf.extend_from_slice(&inner_nodes);
+    for off in leaf_offsets {
+        inner_buf.extend_from_slice(&off.to_le_bytes());
+    }
+
+    let mut hasher = Xxh3::new();
+    hasher.update(&inner_buf);
+    let mut leaves_src = File::open(leaves_guard.path()).map_err(io_err)?;
+    let mut copy_buf = vec![0u8; SECTION_COPY_BUF_BYTES];
+    loop {
+        let n = leaves_src.read(&mut copy_buf).map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&copy_buf[..n]);
+    }
+    let field_xxh3_64 = hasher.digest();
+
+    let entry = BkdFieldDirEntry {
+        field_id: field_id.as_u32(),
+        key_kind: key_kind.as_u8(),
+        num_dims: BKD_1D_NUM_DIMS,
+        bytes_per_dim: BKD_1D_BYTES_PER_DIM,
+        reserved0: 0,
+        max_points_in_leaf: max_points_u16,
+        reserved1: 0,
+        doc_count: doc_count as u32,
+        point_count: point_count as u64,
+        min_packed,
+        max_packed,
+        inner_offset: 0,
+        inner_len: inner_buf.len() as u64,
+        leaves_offset: 0,
+        leaves_len,
+        field_xxh3_64,
+    };
+    Ok((entry, inner_buf, leaves_guard, leaves_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_subtree_from_file(
+    codec: &Bp128Codec,
+    node_id: usize,
+    subtree_leaves: usize,
+    subtree_points: usize,
+    reader: &mut BufReader<File>,
+    pending_first: &mut Option<(u64, u32)>,
+    inner_nodes: &mut [u8],
+    leaf_offsets: &mut Vec<u32>,
+    leaf_points: &mut Vec<(u64, u32)>,
+    leaf_buf: &mut Vec<u8>,
+    leaves_out: &mut BufWriter<File>,
+    leaves_len: &mut u64,
+    scratch: &mut LeafScratch,
+) -> Result<(), BkdError> {
+    let io_err = |err: std::io::Error| BkdError::InvalidConfig {
+        reason: format!("BKD spill I/O error: {err}"),
+    };
+    let read_pt = |r: &mut BufReader<File>| -> Result<(u64, u32), BkdError> {
+        let mut raw = [0u8; 12];
+        r.read_exact(&mut raw).map_err(io_err)?;
+        let key = u64::from_le_bytes(raw[0..8].try_into().expect("8B"));
+        let doc = u32::from_le_bytes(raw[8..12].try_into().expect("4B"));
+        Ok((key, doc))
+    };
+
+    if subtree_leaves == 1 {
+        let units = u32::try_from(*leaves_len / (BKD_LEAF_ALIGN as u64)).map_err(|_| {
+            BkdError::LayoutOverflow {
+                reason: "leaf region offset exceeds u32 * 64B (256 GiB)",
+            }
+        })?;
+        leaf_offsets.push(units);
+        leaf_points.clear();
+        for _ in 0..subtree_points {
+            let pt = match pending_first.take() {
+                Some(p) => p,
+                None => read_pt(reader)?,
+            };
+            leaf_points.push(pt);
+        }
+        leaf_buf.clear();
+        write_leaf(codec, leaf_points, leaf_buf, scratch)?;
+        leaves_out.write_all(leaf_buf).map_err(io_err)?;
+        *leaves_len = leaves_len.saturating_add(leaf_buf.len() as u64);
+        return Ok(());
+    }
+
+    let (left_leaves, right_leaves) = split_leaf_counts(subtree_leaves);
+    let left_points = ((subtree_points as u128) * (left_leaves as u128))
+        .div_ceil(subtree_leaves as u128) as usize;
+    let right_points = subtree_points - left_points;
+
+    build_subtree_from_file(
+        codec,
+        node_id * 2,
+        left_leaves,
+        left_points,
+        reader,
+        pending_first,
+        inner_nodes,
+        leaf_offsets,
+        leaf_points,
+        leaf_buf,
+        leaves_out,
+        leaves_len,
+        scratch,
+    )?;
+    let first_right = match pending_first.take() {
+        Some(p) => p,
+        None => read_pt(reader)?,
+    };
+    let node_pos = (node_id - 1) * BKD_INNER_NODE_LEN;
+    inner_nodes[node_pos] = 0;
+    inner_nodes[node_pos + 1..node_pos + BKD_INNER_NODE_LEN]
+        .copy_from_slice(&first_right.0.to_be_bytes());
+    *pending_first = Some(first_right);
+
+    build_subtree_from_file(
+        codec,
+        node_id * 2 + 1,
+        right_leaves,
+        right_points,
+        reader,
+        pending_first,
+        inner_nodes,
+        leaf_offsets,
+        leaf_points,
+        leaf_buf,
+        leaves_out,
+        leaves_len,
+        scratch,
+    )
 }
 
 fn encode_field(

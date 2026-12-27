@@ -83,6 +83,11 @@ pub fn is_orphan_temp_filename(name: &str) -> bool {
         .is_some_and(|stem| !stem.is_empty())
 }
 
+/// Derived local cache sidecar suffixes stored beside an immutable `.qseg` file
+/// (`seg_<ulid>.qseg.<ext>`). They are never part of `CommitMeta` or remote replication and are
+/// deleted whenever their owning `.qseg` is retired.
+pub const SEGMENT_SIDECAR_SUFFIXES: [&str; 5] = [".qpos", ".qdv1", ".qnrm", ".idtab", ".seqno"];
+
 /// Returns `true` if `name` is a shard segment artifact (`.qseg`, `.qvec`, or `.del`).
 #[must_use]
 pub fn is_segment_artifact_filename(name: &str) -> bool {
@@ -94,6 +99,21 @@ pub fn is_segment_artifact_filename(name: &str) -> bool {
         }
     }
     false
+}
+
+/// If `name` is a derived local sidecar file (`<stem>.qseg.<ext>`), returns its owning `.qseg`
+/// filename (`<stem>.qseg`).
+#[must_use]
+pub fn segment_sidecar_owner(name: &str) -> Option<&str> {
+    for suffix in SEGMENT_SIDECAR_SUFFIXES {
+        if let Some(owner) = name.strip_suffix(suffix)
+            && let Some(stem) = owner.strip_suffix(".qseg")
+            && !stem.is_empty()
+        {
+            return Some(owner);
+        }
+    }
+    None
 }
 
 fn is_safe_single_filename(name: &str) -> bool {

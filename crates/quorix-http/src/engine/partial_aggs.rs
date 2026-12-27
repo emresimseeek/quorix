@@ -91,7 +91,7 @@ impl SingleNodeEngine {
             let total = docs
                 .iter()
                 .zip(segments)
-                .map(|(matches, segment)| matches.count(segment.effective_live_docs(sec).max_doc()))
+                .map(|(matches, segment)| matches.count_live(&segment.effective_live_docs(sec)))
                 .sum();
             let matches = quorix_agg::MatchSource::new(docs);
             let aggs = quorix_agg::execute_partial(
@@ -168,7 +168,12 @@ impl SingleNodeEngine {
                 if scope.segment_range(position).is_empty() {
                     check_values_against_mapping(&own, &mapping, sec)?;
                 }
-                own = self.rewrite_neural_for_search_with_mapping(&own, Some(&mapping), false)?;
+                own = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &own,
+                    Some(&mapping),
+                    Some(&self.analyzers_for_index(&shard.name)),
+                    false,
+                )?;
             } else {
                 own = self.rewrite_neural_for_search(&own, false)?;
             }

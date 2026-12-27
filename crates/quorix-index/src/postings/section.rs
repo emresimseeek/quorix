@@ -11,7 +11,10 @@
 
 use core::fmt;
 use hashbrown::HashSet;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::sync::{OnceLock, RwLock};
+use xxhash_rust::xxh3::Xxh3;
 
 use quorix_common::QuorixError;
 
@@ -223,6 +226,11 @@ pub enum PostingsError {
     Impact(ImpactError),
     /// 2-level skip-list error.
     SkipList(SkipListError),
+    /// Disk I/O error while streaming Section 2 to a temporary file.
+    Io {
+        /// Underlying OS error description.
+        reason: String,
+    },
 }
 
 impl fmt::Display for PostingsError {
@@ -266,6 +274,7 @@ impl fmt::Display for PostingsError {
             Self::Varint(err) => write!(f, "varint error: {err}"),
             Self::Impact(err) => write!(f, "impact error: {err}"),
             Self::SkipList(err) => write!(f, "skip-list error: {err}"),
+            Self::Io { reason } => write!(f, "postings I/O error: {reason}"),
         }
     }
 }
@@ -319,16 +328,38 @@ impl From<PostingsError> for QuorixError {
             PostingsError::Varint(e) => Self::from(e),
             PostingsError::Impact(e) => Self::from(e),
             PostingsError::SkipList(e) => Self::from(e),
+            PostingsError::Io { reason } => Self::Io {
+                reason,
+                caused_by: None,
+            },
         }
     }
 }
 
+struct PostingsSpill {
+    out: BufWriter<File>,
+    guard: crate::qseg::TempFileGuard,
+    hasher: Xxh3,
+}
+
+impl std::fmt::Debug for PostingsSpill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostingsSpill")
+            .field("path", &self.guard.path())
+            .finish()
+    }
+}
+
 /// Builder that emits raw `.qseg` Section 2 (`POSTINGS`) bytes ready for `QsegWriter::add_section`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PostingsSectionWriter {
     buf: Vec<u8>,
+    flushed_len: u64,
+    spill: Option<PostingsSpill>,
     codec: Bp128Codec,
     virtual_base_offset: u64,
+    tail_docs: Vec<u32>,
+    tail_freqs: Vec<u32>,
 }
 
 impl Default for PostingsSectionWriter {
@@ -343,9 +374,33 @@ impl PostingsSectionWriter {
     pub fn new() -> Self {
         Self {
             buf: Vec::new(),
+            flushed_len: 0,
+            spill: None,
             codec: Bp128Codec::new(),
             virtual_base_offset: 0,
+            tail_docs: Vec::new(),
+            tail_freqs: Vec::new(),
         }
+    }
+
+    /// Creates a file-backed Section 2 writer streaming each term straight to `guard`.
+    pub fn with_spill_file(guard: crate::qseg::TempFileGuard) -> Result<Self, PostingsError> {
+        let file = File::create(guard.path()).map_err(|err| PostingsError::Io {
+            reason: err.to_string(),
+        })?;
+        Ok(Self {
+            buf: Vec::new(),
+            flushed_len: 0,
+            spill: Some(PostingsSpill {
+                out: BufWriter::with_capacity(crate::qseg::SECTION_COPY_BUF_BYTES, file),
+                guard,
+                hasher: Xxh3::new(),
+            }),
+            codec: Bp128Codec::new(),
+            virtual_base_offset: 0,
+            tail_docs: Vec::new(),
+            tail_freqs: Vec::new(),
+        })
     }
 
     /// Creates a new writer using an explicit [`Bp128Codec`] and `virtual_base_offset = 0`.
@@ -353,8 +408,12 @@ impl PostingsSectionWriter {
     pub fn with_codec(codec: Bp128Codec) -> Self {
         Self {
             buf: Vec::new(),
+            flushed_len: 0,
+            spill: None,
             codec,
             virtual_base_offset: 0,
+            tail_docs: Vec::new(),
+            tail_freqs: Vec::new(),
         }
     }
 
@@ -363,8 +422,12 @@ impl PostingsSectionWriter {
     pub fn with_virtual_base_offset(virtual_base_offset: u64) -> Self {
         Self {
             buf: Vec::new(),
+            flushed_len: 0,
+            spill: None,
             codec: Bp128Codec::new(),
             virtual_base_offset,
+            tail_docs: Vec::new(),
+            tail_freqs: Vec::new(),
         }
     }
 
@@ -373,8 +436,12 @@ impl PostingsSectionWriter {
     pub fn with_codec_and_virtual_base_offset(codec: Bp128Codec, virtual_base_offset: u64) -> Self {
         Self {
             buf: Vec::new(),
+            flushed_len: 0,
+            spill: None,
             codec,
             virtual_base_offset,
+            tail_docs: Vec::new(),
+            tail_freqs: Vec::new(),
         }
     }
 
@@ -387,14 +454,30 @@ impl PostingsSectionWriter {
         has_freqs: bool,
     ) -> Result<TermPostingMeta, PostingsError> {
         let (doc_freq, total_term_freq) = validate_postings(postings, has_freqs)?;
+        self.write_term_validated(postings, has_freqs, doc_freq, total_term_freq)
+    }
 
+    fn write_term_validated(
+        &mut self,
+        postings: &[PostingInput],
+        has_freqs: bool,
+        doc_freq: u32,
+        total_term_freq: u64,
+    ) -> Result<TermPostingMeta, PostingsError> {
         // Single compact VINT_TAIL for short lists (< 128 postings) with no skip list.
         if postings.len() < BLOCK_LEN {
             let posting_offset = self.current_abs_offset()?;
-            let docs: Vec<u32> = postings.iter().map(|p| p.doc_id).collect();
-            let freqs: Option<Vec<u32>> =
-                has_freqs.then(|| postings.iter().map(|p| p.freq).collect());
-            encode_vint_tail(0, &docs, freqs.as_deref(), &mut self.buf)?;
+            self.tail_docs.clear();
+            self.tail_docs.extend(postings.iter().map(|p| p.doc_id));
+            let freqs = if has_freqs {
+                self.tail_freqs.clear();
+                self.tail_freqs.extend(postings.iter().map(|p| p.freq));
+                Some(self.tail_freqs.as_slice())
+            } else {
+                None
+            };
+            encode_vint_tail(0, &self.tail_docs, freqs, &mut self.buf)?;
+            self.flush_term_if_spilled()?;
             return Ok(TermPostingMeta {
                 posting_offset,
                 skip_offset: 0,
@@ -464,15 +547,16 @@ impl PostingsSectionWriter {
                 abs_off
             } else {
                 let abs_off = self.current_abs_offset()?;
-                let tail_docs: Vec<u32> = chunk.iter().map(|p| p.doc_id).collect();
-                let tail_freqs: Option<Vec<u32>> =
-                    has_freqs.then(|| chunk.iter().map(|p| p.freq).collect());
-                encode_vint_tail(
-                    base_doc_id,
-                    &tail_docs,
-                    tail_freqs.as_deref(),
-                    &mut self.buf,
-                )?;
+                self.tail_docs.clear();
+                self.tail_docs.extend(chunk.iter().map(|p| p.doc_id));
+                let freqs = if has_freqs {
+                    self.tail_freqs.clear();
+                    self.tail_freqs.extend(chunk.iter().map(|p| p.freq));
+                    Some(self.tail_freqs.as_slice())
+                } else {
+                    None
+                };
+                encode_vint_tail(base_doc_id, &self.tail_docs, freqs, &mut self.buf)?;
                 abs_off
             };
 
@@ -489,6 +573,7 @@ impl PostingsSectionWriter {
 
         let skip_offset = self.current_abs_offset()?;
         encode_skip_list(&skip_records, &mut self.buf)?;
+        self.flush_term_if_spilled()?;
 
         Ok(TermPostingMeta {
             posting_offset: first_posting_offset.expect("at least one block emitted"),
@@ -498,6 +583,34 @@ impl PostingsSectionWriter {
             has_freqs,
             container_mode: CONTAINER_MODE_POSTINGS,
         })
+    }
+
+    /// Starts streaming one term's postings straight into Section 2 without buffering all
+    /// postings in a `Vec`.
+    ///
+    /// Call [`PostingsTermStream::push`] in strictly ascending `doc_id` order and finish with
+    /// [`PostingsTermStream::finish`]. Dropping the stream before finishing rolls back any bytes
+    /// written for the incomplete term.
+    #[must_use]
+    pub fn begin_term(&mut self, has_freqs: bool) -> PostingsTermStream<'_> {
+        let start_buf_len = self.buf.len();
+        PostingsTermStream {
+            writer: self,
+            has_freqs,
+            start_buf_len,
+            doc_block: [0_u32; BLOCK_LEN],
+            tf_block: [0_u32; BLOCK_LEN],
+            impacts: ImpactFrontier::new(),
+            blk_len: 0,
+            full_blocks: 0,
+            base_doc_id: 0,
+            prev_doc_id: None,
+            doc_freq: 0,
+            total_term_freq: 0,
+            first_posting_offset: None,
+            skip_records: Vec::new(),
+            finished: false,
+        }
     }
 
     /// Encodes one term as a 64B-aligned 4096-docID chunk `DENSE_BITSET` container
@@ -510,9 +623,18 @@ impl PostingsSectionWriter {
         has_freqs: bool,
     ) -> Result<TermPostingMeta, PostingsError> {
         let _ = validate_postings(postings, has_freqs)?;
+        self.write_term_dense_bitset_validated(postings, has_freqs)
+    }
+
+    fn write_term_dense_bitset_validated(
+        &mut self,
+        postings: &[PostingInput],
+        has_freqs: bool,
+    ) -> Result<TermPostingMeta, PostingsError> {
         self.align_to_cache_line()?;
         let posting_offset = self.current_abs_offset()?;
         let (header, _) = encode_dense_bitset_into(postings, has_freqs, self.codec, &mut self.buf)?;
+        self.flush_term_if_spilled()?;
         Ok(TermPostingMeta {
             posting_offset,
             skip_offset: 0,
@@ -532,11 +654,11 @@ impl PostingsSectionWriter {
         segment_doc_count: u32,
         config: DenseBitsetConfig,
     ) -> Result<TermPostingMeta, PostingsError> {
-        let _ = validate_postings(postings, has_freqs)?;
+        let (doc_freq, total_term_freq) = validate_postings(postings, has_freqs)?;
         if config.should_use_dense_bitset(postings, segment_doc_count) {
-            self.write_term_dense_bitset(postings, has_freqs)
+            self.write_term_dense_bitset_validated(postings, has_freqs)
         } else {
-            self.write_term(postings, has_freqs)
+            self.write_term_validated(postings, has_freqs, doc_freq, total_term_freq)
         }
     }
 
@@ -718,12 +840,60 @@ impl PostingsSectionWriter {
     /// Consumes this writer and returns the raw Section 2 payload bytes.
     #[must_use]
     pub fn finish(self) -> Vec<u8> {
+        debug_assert!(
+            self.spill.is_none(),
+            "use finish_into_qseg for spilled writers"
+        );
         self.buf
+    }
+
+    /// Finalizes Section 2 into `qseg`, streaming directly from the spill file when file-backed.
+    pub fn finish_into_qseg(
+        mut self,
+        qseg: &mut crate::qseg::QsegWriter,
+    ) -> Result<(), crate::qseg::QsegError> {
+        if self.spill.is_some() {
+            self.flush_term_if_spilled()
+                .map_err(|err| crate::qseg::QsegError::Io {
+                    reason: err.to_string(),
+                })?;
+            let mut spill = self.spill.take().expect("spill active");
+            spill
+                .out
+                .flush()
+                .map_err(|err| crate::qseg::QsegError::Io {
+                    reason: err.to_string(),
+                })?;
+            let digest = spill.hasher.digest();
+            let file = crate::qseg::SectionFile::new(spill.guard, self.flushed_len, Some(digest));
+            qseg.add_section_file(crate::qseg::SectionKind::Postings, file)?;
+            return Ok(());
+        }
+        qseg.add_section(crate::qseg::SectionKind::Postings, self.buf)?;
+        Ok(())
+    }
+
+    fn flush_term_if_spilled(&mut self) -> Result<(), PostingsError> {
+        if let Some(spill) = self.spill.as_mut()
+            && !self.buf.is_empty()
+        {
+            spill
+                .out
+                .write_all(&self.buf)
+                .map_err(|err| PostingsError::Io {
+                    reason: err.to_string(),
+                })?;
+            spill.hasher.update(&self.buf);
+            self.flushed_len = self.flushed_len.saturating_add(self.buf.len() as u64);
+            self.buf.clear();
+        }
+        Ok(())
     }
 
     fn current_abs_offset(&self) -> Result<u64, PostingsError> {
         self.virtual_base_offset
-            .checked_add(self.buf.len() as u64)
+            .checked_add(self.flushed_len)
+            .and_then(|v| v.checked_add(self.buf.len() as u64))
             .ok_or(PostingsError::LayoutOverflow {
                 reason: "section absolute offset overflowed u64",
             })
@@ -1138,6 +1308,185 @@ impl<'a> PostingsSectionReader<'a> {
             });
         }
         Ok(idx)
+    }
+}
+
+/// Streaming single-term encoder for [`PostingsSectionWriter`].
+///
+/// Produces byte-for-byte identical output to [`PostingsSectionWriter::write_term`] while holding
+/// only one 128-doc block on the stack plus one [`SkipBlockRecord`] per full block.
+pub struct PostingsTermStream<'a> {
+    writer: &'a mut PostingsSectionWriter,
+    has_freqs: bool,
+    start_buf_len: usize,
+    doc_block: [u32; BLOCK_LEN],
+    tf_block: [u32; BLOCK_LEN],
+    impacts: ImpactFrontier,
+    blk_len: usize,
+    full_blocks: usize,
+    base_doc_id: u32,
+    prev_doc_id: Option<u32>,
+    doc_freq: u32,
+    total_term_freq: u64,
+    first_posting_offset: Option<u64>,
+    skip_records: Vec<SkipBlockRecord>,
+    finished: bool,
+}
+
+impl PostingsTermStream<'_> {
+    /// Appends one posting in strictly ascending `doc_id` order.
+    pub fn push(&mut self, doc_id: u32, freq: u32, norm: u8) -> Result<(), PostingsError> {
+        if doc_id > MAX_DOC_ID {
+            return Err(PostingsError::DocIdOutOfRange { doc_id });
+        }
+        if self.prev_doc_id.is_some_and(|prev| doc_id <= prev) {
+            return Err(PostingsError::NonMonotonicDocIds);
+        }
+        if freq == 0 {
+            return Err(PostingsError::InvalidFrequency { freq });
+        }
+        let next_df = self
+            .doc_freq
+            .checked_add(1)
+            .filter(|&df| df <= MAX_DOC_ID + 1)
+            .ok_or(PostingsError::InvalidDocCount {
+                doc_freq: self.doc_freq,
+            })?;
+        let eff_freq = if self.has_freqs { freq } else { 1 };
+        let next_ttf = self
+            .total_term_freq
+            .checked_add(u64::from(eff_freq))
+            .ok_or(PostingsError::LayoutOverflow {
+                reason: "total_term_freq overflowed u64",
+            })?;
+
+        self.prev_doc_id = Some(doc_id);
+        self.doc_freq = next_df;
+        self.total_term_freq = next_ttf;
+        self.doc_block[self.blk_len] = doc_id;
+        self.tf_block[self.blk_len] = eff_freq;
+        self.impacts.push(eff_freq, norm);
+        self.blk_len += 1;
+
+        if self.blk_len == BLOCK_LEN {
+            self.flush_full_block()?;
+        }
+        Ok(())
+    }
+
+    fn flush_full_block(&mut self) -> Result<(), PostingsError> {
+        self.writer.align_to_cache_line()?;
+        let abs_off = self.writer.current_abs_offset()?;
+        let mut doc_packed = [0_u8; MAX_ENCODED_BYTES];
+        let mut tf_packed = [0_u8; MAX_ENCODED_BYTES];
+        let (doc_bw, doc_len) =
+            self.writer
+                .codec
+                .pack_doc_ids(self.base_doc_id, &self.doc_block, &mut doc_packed)?;
+        let (tf_bw, tf_len, all_tf_one) = if self.has_freqs {
+            let (hdr, len) = self.writer.codec.pack_tfs(&self.tf_block, &mut tf_packed)?;
+            (hdr.bit_width, len, hdr.all_tf_one)
+        } else {
+            (0, 0, true)
+        };
+
+        let mut header = [0_u8; SIMD_BLOCK_HEADER_LEN];
+        let mut flags = BLOCK_TAG_SIMD_BP128;
+        if self.has_freqs {
+            flags |= BLOCK_FLAG_HAS_FREQS;
+        }
+        if all_tf_one {
+            flags |= BLOCK_FLAG_ALL_TF_ONE;
+        }
+        header[0] = flags;
+        header[1] = doc_bw;
+        header[2] = tf_bw;
+
+        self.writer.buf.extend_from_slice(&header);
+        self.writer.buf.extend_from_slice(&doc_packed[..doc_len]);
+        if self.has_freqs && !all_tf_one {
+            self.writer.align_to_cache_line()?;
+            self.writer.buf.extend_from_slice(&tf_packed[..tf_len]);
+        }
+
+        let last_doc_id = self.doc_block[BLOCK_LEN - 1];
+        if self.first_posting_offset.is_none() {
+            self.first_posting_offset = Some(abs_off);
+        }
+        self.skip_records.push(SkipBlockRecord {
+            last_doc_id,
+            absolute_posting_offset: abs_off,
+            impacts: std::mem::replace(&mut self.impacts, ImpactFrontier::new()),
+        });
+        self.base_doc_id = last_doc_id;
+        self.blk_len = 0;
+        self.full_blocks += 1;
+        Ok(())
+    }
+
+    /// Finalizes the term's posting blocks and optional skip list, returning [`TermPostingMeta`].
+    pub fn finish(mut self) -> Result<TermPostingMeta, PostingsError> {
+        if self.doc_freq == 0 {
+            return Err(PostingsError::EmptyPostings);
+        }
+        if self.full_blocks == 0 {
+            let posting_offset = self.writer.current_abs_offset()?;
+            encode_vint_tail(
+                0,
+                &self.doc_block[..self.blk_len],
+                self.has_freqs.then_some(&self.tf_block[..self.blk_len]),
+                &mut self.writer.buf,
+            )?;
+            self.writer.flush_term_if_spilled()?;
+            self.finished = true;
+            return Ok(TermPostingMeta {
+                posting_offset,
+                skip_offset: 0,
+                doc_freq: self.doc_freq,
+                total_term_freq: self.total_term_freq,
+                has_freqs: self.has_freqs,
+                container_mode: CONTAINER_MODE_POSTINGS,
+            });
+        }
+
+        if self.blk_len > 0 {
+            let abs_off = self.writer.current_abs_offset()?;
+            encode_vint_tail(
+                self.base_doc_id,
+                &self.doc_block[..self.blk_len],
+                self.has_freqs.then_some(&self.tf_block[..self.blk_len]),
+                &mut self.writer.buf,
+            )?;
+            let last_doc_id = self.doc_block[self.blk_len - 1];
+            self.skip_records.push(SkipBlockRecord {
+                last_doc_id,
+                absolute_posting_offset: abs_off,
+                impacts: std::mem::replace(&mut self.impacts, ImpactFrontier::new()),
+            });
+        }
+
+        let skip_offset = self.writer.current_abs_offset()?;
+        encode_skip_list(&self.skip_records, &mut self.writer.buf)?;
+        self.writer.flush_term_if_spilled()?;
+        self.finished = true;
+        Ok(TermPostingMeta {
+            posting_offset: self
+                .first_posting_offset
+                .expect("at least one full block emitted"),
+            skip_offset,
+            doc_freq: self.doc_freq,
+            total_term_freq: self.total_term_freq,
+            has_freqs: self.has_freqs,
+            container_mode: CONTAINER_MODE_POSTINGS,
+        })
+    }
+}
+
+impl Drop for PostingsTermStream<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.writer.buf.truncate(self.start_buf_len);
+        }
     }
 }
 

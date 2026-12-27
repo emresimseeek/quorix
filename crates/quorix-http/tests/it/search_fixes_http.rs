@@ -192,6 +192,40 @@ async fn date_bounds_must_fit_their_format() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn aggregations_read_numeric_bounds_in_the_format_of_the_field() {
+    let n = node().await;
+    put(
+        &n,
+        "seconds",
+        json!({"mappings": {"properties": {"at": {"type": "date", "format": "epoch_second"}}}}),
+    )
+    .await;
+    let docs: Vec<_> = (0..10)
+        .map(|i| (i.to_string(), json!({"at": 1_764_547_200 + i}).to_string()))
+        .collect();
+    bulk(&n, "seconds", &docs).await;
+
+    let range = json!({"range": {"at": {"gte": 1_764_547_203, "lte": 1_764_547_206}}});
+    let (status, answer) = search(
+        &n,
+        "seconds",
+        json!({
+            "size": 0,
+            "query": range,
+            "aggs": {
+                "counted": {"value_count": {"field": "at"}},
+                "filtered": {"filter": range}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["hits"]["total"]["value"], 4);
+    assert_eq!(answer["aggregations"]["counted"]["value"], 4);
+    assert_eq!(answer["aggregations"]["filtered"]["doc_count"], 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sort_unmapped_type_and_missing_are_checked() {
     let n = node().await;
     put(

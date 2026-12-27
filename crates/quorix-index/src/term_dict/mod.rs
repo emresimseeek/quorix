@@ -14,7 +14,8 @@ pub use format::{
     TermDictConfig, TermDictError, TermDictFieldDirEntry, TermDictHeader, TermMeta,
 };
 pub use reader::{
-    DEFAULT_QTD2_CHUNK_CACHE_BYTES, FieldTermDictReader, TermDictIter, TermDictSectionReader,
+    DEFAULT_QTD2_CHUNK_CACHE_BYTES, FieldTermDictReader, TermDictCaches, TermDictIter,
+    TermDictSectionReader,
 };
 pub use writer::{
     FieldWriteSummary, TermDictFieldWriter, TermDictSectionWriter, TermDictWriteSummary,

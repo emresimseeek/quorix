@@ -100,6 +100,7 @@ fn main() -> ExitCode {
         CliAction::Migrate(cmd) => {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
+                .thread_stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
                 .build()
             {
                 Ok(rt) => rt,
@@ -140,6 +141,7 @@ fn main() -> ExitCode {
             quorix_http::ingest::user_agent::set_config_dir(config_dir.join("ingest-user-agent"));
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
+                .thread_stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
                 .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE)
                 .on_thread_park(|| {
                     quorix_common::memory_trim::run_requested_collect();

@@ -8,8 +8,9 @@ pub mod positions;
 
 pub use norms::{
     NORMS_ALIGN_BYTES, NORMS_FIELD_ENTRY_LEN, NORMS_V1_HEADER_LEN, NORMS_V1_MAGIC,
-    NORMS_V1_VERSION, NormsError, NormsFieldEntry, NormsHeader, NormsReader, NormsWriter,
-    compute_effective_length, compute_effective_length_from_stream, encode_doc_length_norm,
+    NORMS_V1_VERSION, NormsError, NormsFieldEntry, NormsFileWriter, NormsHeader, NormsReader,
+    NormsWriter, compute_effective_length, compute_effective_length_from_stream,
+    encode_doc_length_norm,
 };
 pub use positions::{
     IndexOptions, POSITIONS_HEADER_LEN, POSITIONS_SECTION_MAGIC, POSITIONS_SECTION_VERSION,

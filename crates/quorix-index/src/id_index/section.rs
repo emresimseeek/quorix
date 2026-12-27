@@ -12,15 +12,22 @@
 //!
 //! `QIDIDX02` sections replace the offsets/entries arrays with a block directory and
 //! delta-varint entry blocks (Zstd or raw). Format version 3 stores log2 of the entries per block
-//! in the header `flags` byte; format version 2 always uses 4096-entry blocks.
+//! in the header `flags` byte; format version 2 always uses 4096-entry blocks. Format version 4
+//! appends an 8-byte-aligned `doc_id -> entry_idx` table and a 16-byte trailer
+//! `[doc_table_offset: u64 LE, doc_count: u32 LE, mode: u32 LE]`.
 //!
 //! Because `.qseg` sections start on 4096-byte page boundaries and `bloom_offset == 64`,
 //! memory-mapped `.qseg` files guarantee hardware 64-byte cache-line alignment for the Bloom
 //! filter block array with zero copying.
 
 use std::cmp::Ordering;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
 
-use quorix_common::{PrimaryTerm, SeqNo};
+use quorix_common::{
+    BreakerKind, CircuitBreakerRegistry, PrimaryTerm, QuorixError, QuorixResult, SegmentUlid, SeqNo,
+};
 
 use crate::id_index::IdIndexError;
 use crate::id_index::bloom::{
@@ -28,7 +35,10 @@ use crate::id_index::bloom::{
     SplitBlockBloomView,
 };
 use crate::postings::{decode_varint_u32, decode_varint_u64, encode_varint_u32, encode_varint_u64};
-use crate::qseg::{MAX_QSEG_DOC_COUNT, QsegReader, QsegWriter, SectionKind};
+use crate::qseg::{
+    MAX_QSEG_DOC_COUNT, QsegReader, QsegWriter, SECTION_COPY_BUF_BYTES, SectionFile, SectionKind,
+    TempFileGuard, temp_section_path,
+};
 
 /// 8-byte magic header identifying Section 10 `ID_PRIMARY_INDEX` v1.
 pub const ID_PRIMARY_INDEX_MAGIC: [u8; 8] = *b"QIDIDX01";
@@ -45,6 +55,82 @@ pub const ID_PRIMARY_INDEX_V2_FORMAT_VERSION: u16 = 2;
 /// Wire format version for `QIDIDX02` sections whose header carries the block size
 /// (`flags` = log2 of the entries per block) and which may store incompressible blocks raw.
 pub const ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION: u16 = 3;
+
+/// Wire format version for `QIDIDX02` sections that append an inline `doc_id -> entry_idx` table
+/// and a 16-byte trailer so document-to-`_id` lookup needs no `.idtab` sidecar.
+pub const ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION: u16 = 4;
+
+/// Fixed byte length of the `QIDIDX02` v4 trailer:
+/// `[doc_table_offset: u64 LE, doc_count: u32 LE, mode: u32 LE]`.
+pub const ID_PRIMARY_INDEX_V2_DOC_TABLE_TRAILER_LEN: usize = 16;
+
+/// `QIDIDX02` v4 doc-table encoding: `doc_count × u32 LE` (`u32::MAX` = absent).
+const DOC_TABLE_MODE_U32: u32 = 0;
+
+/// `QIDIDX02` v4 doc-table encoding: zero payload bytes (`entry_idx == doc_id` for all docs).
+const DOC_TABLE_MODE_IDENTITY: u32 = 1;
+
+/// `QIDIDX02` v4 doc-table encoding: `doc_count × i16 LE` signed delta added to `doc_id`
+/// (`i16::MIN` = absent).
+const DOC_TABLE_MODE_DELTA_I16: u32 = 2;
+
+const DOC_TABLE_ABSENT_U32: u32 = u32::MAX;
+const DOC_TABLE_ABSENT_I16: i16 = i16::MIN;
+
+/// Documents covered per streaming pass when writing a v4 doc table from `winners.tmp`
+/// (4 MiB for `i16`, 8 MiB for `u32`).
+const DOC_TABLE_PASS_DOCS: usize = 2 * 1024 * 1024;
+
+/// Selects the smallest v4 doc-table encoding that can represent all observed entries.
+#[inline]
+fn classify_doc_table_mode(
+    entry_count: usize,
+    doc_count: u32,
+    all_identity: bool,
+    all_i16_delta: bool,
+) -> u32 {
+    if all_identity && doc_count as usize == entry_count {
+        DOC_TABLE_MODE_IDENTITY
+    } else if all_i16_delta {
+        DOC_TABLE_MODE_DELTA_I16
+    } else {
+        DOC_TABLE_MODE_U32
+    }
+}
+
+/// Byte length of the v4 doc-table payload (excluding the 16-byte trailer).
+#[inline]
+fn doc_table_payload_len(doc_count: u32, mode: u32) -> Option<u64> {
+    match mode {
+        DOC_TABLE_MODE_IDENTITY => Some(0),
+        DOC_TABLE_MODE_DELTA_I16 => u64::from(doc_count).checked_mul(2),
+        DOC_TABLE_MODE_U32 => u64::from(doc_count).checked_mul(4),
+        _ => None,
+    }
+}
+
+/// Updates the streaming v4 doc-table mode flags for one `(entry_idx, doc_id)` pair.
+#[inline]
+fn update_doc_table_stats(
+    entry_idx: usize,
+    doc_id: u32,
+    max_doc_id: &mut u32,
+    all_identity: &mut bool,
+    all_i16_delta: &mut bool,
+) {
+    if doc_id > *max_doc_id {
+        *max_doc_id = doc_id;
+    }
+    if *all_identity && doc_id as usize != entry_idx {
+        *all_identity = false;
+    }
+    if *all_i16_delta {
+        let delta = (entry_idx as i64) - i64::from(doc_id);
+        if !(-32_767..=32_767).contains(&delta) {
+            *all_i16_delta = false;
+        }
+    }
+}
 
 /// Number of entries per block in newly written `QIDIDX02` sections.
 pub const ID_PRIMARY_INDEX_V2_BLOCK_ENTRIES: usize = 256;
@@ -178,9 +264,9 @@ pub struct IdPrimaryIndexHeader {
     pub magic: [u8; 8],
     /// Wire format version ([`ID_PRIMARY_INDEX_FORMAT_VERSION`]).
     pub format_version: u16,
-    /// Target bits per key for the Split-Block Bloom Filter (`>= 1`, default `10`).
+    /// Target bits per key for the Split-Block Bloom Filter (`>= 1`, default `16`).
     pub bloom_bits_per_key: u8,
-    /// Flags byte. `0` except in `QIDIDX02` format version 3, where it holds log2 of the
+    /// Flags byte. `0` except in `QIDIDX02` format versions 3 and 4, where it holds log2 of the
     /// entries per block (`1..=16`).
     pub flags: u8,
     /// Number of unique sorted `_id` entries (`<= i32::MAX`).
@@ -206,7 +292,7 @@ impl IdPrimaryIndexHeader {
     #[inline]
     #[must_use]
     pub fn v2_block_entries(&self) -> usize {
-        if self.format_version == ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION {
+        if self.format_version >= ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION {
             1usize << self.flags
         } else {
             ID_PRIMARY_INDEX_V2_LEGACY_BLOCK_ENTRIES
@@ -216,7 +302,15 @@ impl IdPrimaryIndexHeader {
     /// `true` when a `QIDIDX02` block whose `comp_len` equals its `raw_len` is stored raw.
     #[inline]
     fn v2_has_raw_blocks(&self) -> bool {
-        self.format_version == ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION
+        self.format_version >= ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION
+    }
+
+    /// `true` when the section carries an inline `doc_id -> entry_idx` table (`QIDIDX02` v4).
+    #[inline]
+    #[must_use]
+    pub fn v2_has_doc_table(&self) -> bool {
+        self.magic == ID_PRIMARY_INDEX_V2_MAGIC
+            && self.format_version == ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION
     }
 
     /// Serializes this header into its exact 64-byte Little-Endian wire representation.
@@ -245,7 +339,8 @@ impl IdPrimaryIndexHeader {
         let is_v1 =
             magic == ID_PRIMARY_INDEX_MAGIC && format_version == ID_PRIMARY_INDEX_FORMAT_VERSION;
         let is_v2_sized = magic == ID_PRIMARY_INDEX_V2_MAGIC
-            && format_version == ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION;
+            && (format_version == ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION
+                || format_version == ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION);
         let is_v2 = (magic == ID_PRIMARY_INDEX_V2_MAGIC
             && format_version == ID_PRIMARY_INDEX_V2_FORMAT_VERSION)
             || is_v2_sized;
@@ -256,7 +351,10 @@ impl IdPrimaryIndexHeader {
                 });
             }
             return Err(IdIndexError::CorruptSection {
-                reason: format!("unsupported format_version {format_version}"),
+                reason: format!(
+                    "unsupported format_version {format_version}: the segment was written by a \
+                     newer version of Quorix"
+                ),
             });
         }
         let bloom_bits_per_key = bytes[10];
@@ -357,7 +455,7 @@ impl Default for IdPrimaryIndexWriter {
 }
 
 impl IdPrimaryIndexWriter {
-    /// Creates an empty writer configured with [`DEFAULT_BLOOM_BITS_PER_KEY`] (`10`).
+    /// Creates an empty writer configured with [`DEFAULT_BLOOM_BITS_PER_KEY`] (`16`).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -366,7 +464,7 @@ impl IdPrimaryIndexWriter {
         }
     }
 
-    /// Creates an empty writer pre-sized for `capacity` entries at `10` bits/key.
+    /// Creates an empty writer pre-sized for `capacity` entries at `16` bits/key.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -417,6 +515,12 @@ impl IdPrimaryIndexWriter {
 
     /// Encodes a deterministic Little-Endian Section 10 payload without consuming the writer.
     pub fn encode(&self) -> Result<Vec<u8>, IdIndexError> {
+        self.encode_with_doc_table(true)
+    }
+
+    /// Encodes a deterministic Little-Endian Section 10 payload; when `write_doc_table` is
+    /// `false`, emits `QIDIDX02` version 3 so pre-1.1.0 nodes can read the segment.
+    pub fn encode_with_doc_table(&self, write_doc_table: bool) -> Result<Vec<u8>, IdIndexError> {
         if self.entries.len() > MAX_QSEG_DOC_COUNT as usize {
             return Err(IdIndexError::LayoutOverflow {
                 reason: "entry count exceeds i32::MAX",
@@ -429,7 +533,7 @@ impl IdPrimaryIndexWriter {
                 .as_bytes()
                 .cmp(self.entries[b].0.as_bytes())
         });
-        self.encode_sorted_order(&order)
+        self.encode_sorted_order(&order, write_doc_table)
     }
 
     /// Consumes the writer and encodes a deterministic Little-Endian Section 10 payload.
@@ -442,24 +546,38 @@ impl IdPrimaryIndexWriter {
         self.entries
             .sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         let order: Vec<usize> = (0..self.entries.len()).collect();
-        self.encode_sorted_order(&order)
+        self.encode_sorted_order(&order, true)
     }
 
     /// Encodes Section 10 and registers it directly on `writer` as
     /// [`SectionKind::IdPrimaryIndex`], returning the encoded byte length.
     pub fn write_to_qseg(&self, writer: &mut QsegWriter) -> Result<usize, IdIndexError> {
-        let payload = self.encode()?;
+        self.write_to_qseg_with_doc_table(writer, true)
+    }
+
+    /// Encodes Section 10 (v4 when `write_doc_table` is `true`, v3 otherwise) and registers it
+    /// on `writer` as [`SectionKind::IdPrimaryIndex`], returning the encoded byte length.
+    pub fn write_to_qseg_with_doc_table(
+        &self,
+        writer: &mut QsegWriter,
+        write_doc_table: bool,
+    ) -> Result<usize, IdIndexError> {
+        let payload = self.encode_with_doc_table(write_doc_table)?;
         let len = payload.len();
         writer.add_section(SectionKind::IdPrimaryIndex, payload)?;
         Ok(len)
     }
 
-    fn encode_sorted_order(&self, order: &[usize]) -> Result<Vec<u8>, IdIndexError> {
+    fn encode_sorted_order(
+        &self,
+        order: &[usize],
+        write_doc_table: bool,
+    ) -> Result<Vec<u8>, IdIndexError> {
         let src = OrderedEntries {
             entries: &self.entries,
             order,
         };
-        encode_sorted_source(&src, self.bloom_bits_per_key)
+        encode_sorted_source(&src, self.bloom_bits_per_key, write_doc_table)
     }
 
     #[allow(dead_code)]
@@ -514,11 +632,12 @@ impl SortedIdSource for OrderedEntries<'_> {
 fn encode_sorted_source<S: SortedIdSource + ?Sized>(
     src: &S,
     bloom_bits_per_key: u8,
+    write_doc_table: bool,
 ) -> Result<Vec<u8>, IdIndexError> {
     if src.count() == 0 {
         return encode_sorted_v1(src, bloom_bits_per_key);
     }
-    encode_sorted_v2(src, bloom_bits_per_key)
+    encode_sorted_v2_layout(src, bloom_bits_per_key, false, write_doc_table)
 }
 
 /// Table of `(_id, entry)` pairs appended in strictly ascending `_id` byte order.
@@ -598,6 +717,16 @@ impl SortedIdTable {
 
     /// Encodes the table as a Section 10 payload with the given Bloom `bits_per_key`.
     pub fn encode(&self, bloom_bits_per_key: u8) -> Result<Vec<u8>, IdIndexError> {
+        self.encode_with_doc_table(bloom_bits_per_key, true)
+    }
+
+    /// Encodes the table as a Section 10 payload (`QIDIDX02` v4 when `write_doc_table` is `true`,
+    /// v3 otherwise).
+    pub fn encode_with_doc_table(
+        &self,
+        bloom_bits_per_key: u8,
+        write_doc_table: bool,
+    ) -> Result<Vec<u8>, IdIndexError> {
         if bloom_bits_per_key == 0 {
             return Err(IdIndexError::InvalidBitsPerKey {
                 bits_per_key: bloom_bits_per_key,
@@ -608,7 +737,7 @@ impl SortedIdTable {
                 reason: "entry count exceeds i32::MAX",
             });
         }
-        encode_sorted_source(self, bloom_bits_per_key)
+        encode_sorted_source(self, bloom_bits_per_key, write_doc_table)
     }
 
     /// Encodes the table and registers it on `writer` as [`SectionKind::IdPrimaryIndex`],
@@ -618,7 +747,18 @@ impl SortedIdTable {
         bloom_bits_per_key: u8,
         writer: &mut QsegWriter,
     ) -> Result<usize, IdIndexError> {
-        let payload = self.encode(bloom_bits_per_key)?;
+        self.write_to_qseg_with_doc_table(bloom_bits_per_key, writer, true)
+    }
+
+    /// Encodes the table (v4 when `write_doc_table` is `true`, v3 otherwise) and registers it
+    /// on `writer` as [`SectionKind::IdPrimaryIndex`], returning the encoded byte length.
+    pub fn write_to_qseg_with_doc_table(
+        &self,
+        bloom_bits_per_key: u8,
+        writer: &mut QsegWriter,
+        write_doc_table: bool,
+    ) -> Result<usize, IdIndexError> {
+        let payload = self.encode_with_doc_table(bloom_bits_per_key, write_doc_table)?;
         let len = payload.len();
         writer.add_section(SectionKind::IdPrimaryIndex, payload)?;
         Ok(len)
@@ -640,19 +780,16 @@ impl SortedIdSource for SortedIdTable {
     }
 }
 
-fn encode_sorted_v2<S: SortedIdSource + ?Sized>(
-    src: &S,
-    bloom_bits_per_key: u8,
-) -> Result<Vec<u8>, IdIndexError> {
-    encode_sorted_v2_layout(src, bloom_bits_per_key, false)
-}
-
 /// Encodes `QIDIDX02`; `legacy` selects format version 2 (4096-entry blocks, always Zstd).
+/// When `!legacy && write_doc_table`, emits format version 4 with an inline `doc_id -> entry_idx`
+/// table and 16-byte trailer.
 fn encode_sorted_v2_layout<S: SortedIdSource + ?Sized>(
     src: &S,
     bloom_bits_per_key: u8,
     legacy: bool,
+    write_doc_table: bool,
 ) -> Result<Vec<u8>, IdIndexError> {
+    let emit_doc_table = !legacy && write_doc_table;
     let block_entries = if legacy {
         ID_PRIMARY_INDEX_V2_LEGACY_BLOCK_ENTRIES
     } else {
@@ -665,6 +802,9 @@ fn encode_sorted_v2_layout<S: SortedIdSource + ?Sized>(
 
     let mut id_bytes_len = 0u64;
     let mut prev_id: Option<&str> = None;
+    let mut max_doc_id = 0u32;
+    let mut all_identity = true;
+    let mut all_i16_delta = true;
     for idx in 0..count {
         let id = src.id(idx);
         if let Some(prev) = prev_id
@@ -679,6 +819,15 @@ fn encode_sorted_v2_layout<S: SortedIdSource + ?Sized>(
                 .ok_or(IdIndexError::LayoutOverflow {
                     reason: "total _id byte length overflowed u64",
                 })?;
+        if emit_doc_table {
+            update_doc_table_stats(
+                idx,
+                src.entry(idx).doc_id,
+                &mut max_doc_id,
+                &mut all_identity,
+                &mut all_i16_delta,
+            );
+        }
     }
     if id_bytes_len > u64::from(u32::MAX) {
         // Fall back to v1 if raw _id bytes exceed u32 offset range.
@@ -837,12 +986,40 @@ fn encode_sorted_v2_layout<S: SortedIdSource + ?Sized>(
             .ok_or(IdIndexError::LayoutOverflow {
                 reason: "entries_offset alignment overflow",
             })?;
-    let total_len =
+    let comp_end =
         entries_offset
             .checked_add(comp_buf.len() as u64)
             .ok_or(IdIndexError::LayoutOverflow {
-                reason: "section total byte length overflow",
+                reason: "section compressed blocks overflow",
             })?;
+    let doc_table_meta = if emit_doc_table {
+        let doc_count = max_doc_id
+            .checked_add(1)
+            .ok_or(IdIndexError::LayoutOverflow {
+                reason: "doc_table doc_count overflow",
+            })?;
+        let mode = classify_doc_table_mode(count, doc_count, all_identity, all_i16_delta);
+        let dt_offset =
+            comp_end
+                .checked_next_multiple_of(8)
+                .ok_or(IdIndexError::LayoutOverflow {
+                    reason: "doc_table offset alignment overflow",
+                })?;
+        let payload_len =
+            doc_table_payload_len(doc_count, mode).ok_or(IdIndexError::LayoutOverflow {
+                reason: "doc_table byte length overflow",
+            })?;
+        let end = dt_offset
+            .checked_add(payload_len)
+            .and_then(|v| v.checked_add(ID_PRIMARY_INDEX_V2_DOC_TABLE_TRAILER_LEN as u64))
+            .ok_or(IdIndexError::LayoutOverflow {
+                reason: "doc_table total byte length overflow",
+            })?;
+        Some((doc_count, mode, dt_offset, end))
+    } else {
+        None
+    };
+    let total_len = doc_table_meta.map_or(comp_end, |(_, _, _, end)| end);
     let total_len_usize = usize::try_from(total_len).map_err(|_| IdIndexError::LayoutOverflow {
         reason: "section total byte length exceeds usize",
     })?;
@@ -851,6 +1028,8 @@ fn encode_sorted_v2_layout<S: SortedIdSource + ?Sized>(
         magic: ID_PRIMARY_INDEX_V2_MAGIC,
         format_version: if legacy {
             ID_PRIMARY_INDEX_V2_FORMAT_VERSION
+        } else if emit_doc_table {
+            ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION
         } else {
             ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION
         },
@@ -892,8 +1071,706 @@ fn encode_sorted_v2_layout<S: SortedIdSource + ?Sized>(
     debug_assert_eq!(out.len() as u64, entries_offset);
 
     out.extend_from_slice(&comp_buf);
+    if let Some((doc_count, mode, dt_offset, _)) = doc_table_meta {
+        let dt_pad = (dt_offset - comp_end) as usize;
+        out.resize(out.len() + dt_pad, 0u8);
+        debug_assert_eq!(out.len() as u64, dt_offset);
+        match mode {
+            DOC_TABLE_MODE_IDENTITY => {}
+            DOC_TABLE_MODE_DELTA_I16 => {
+                let mut deltas = vec![DOC_TABLE_ABSENT_I16; doc_count as usize];
+                for idx in 0..count {
+                    let doc_id = src.entry(idx).doc_id;
+                    deltas[doc_id as usize] = ((idx as i64) - i64::from(doc_id)) as i16;
+                }
+                for d in deltas {
+                    out.extend_from_slice(&d.to_le_bytes());
+                }
+            }
+            DOC_TABLE_MODE_U32 => {
+                let mut slots = vec![DOC_TABLE_ABSENT_U32; doc_count as usize];
+                for idx in 0..count {
+                    slots[src.entry(idx).doc_id as usize] = idx as u32;
+                }
+                for s in slots {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            _ => unreachable!("classified doc table mode"),
+        }
+        out.extend_from_slice(&dt_offset.to_le_bytes());
+        out.extend_from_slice(&doc_count.to_le_bytes());
+        out.extend_from_slice(&mode.to_le_bytes());
+    }
     debug_assert_eq!(out.len(), total_len_usize);
     Ok(out)
+}
+
+/// Encodes a sorted `winners.tmp` file written by `merge_id_primary_index` into a temporary
+/// `QIDIDX02` [`SectionFile`] without holding all `_id` strings or entries in RAM.
+///
+/// Each record in `winners_path` has layout:
+/// `[id_len: u32 LE][id_bytes: id_len][doc_id: u32 LE][version: u64 LE][seq_no: i64 LE][primary_term: u64 LE]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_id_winners_to_section_file(
+    winners_path: &Path,
+    count: usize,
+    id_bytes_len: u64,
+    bloom_bits_per_key: u8,
+    dir: &Path,
+    ulid: SegmentUlid,
+    breakers: Option<&CircuitBreakerRegistry>,
+    write_doc_table: bool,
+) -> QuorixResult<SectionFile> {
+    encode_id_winners_impl(
+        winners_path,
+        count,
+        id_bytes_len,
+        bloom_bits_per_key,
+        dir,
+        ulid,
+        breakers,
+        write_doc_table,
+        None,
+    )
+}
+
+/// Like [`encode_id_winners_to_section_file`], except each record carries `(seg_idx: u32 LE,
+/// old_doc: u32 LE)` instead of a final `doc_id`, which is remapped inline through `remaps`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_id_winners_to_section_file_with_remaps(
+    winners_path: &Path,
+    count: usize,
+    id_bytes_len: u64,
+    bloom_bits_per_key: u8,
+    dir: &Path,
+    ulid: SegmentUlid,
+    breakers: Option<&CircuitBreakerRegistry>,
+    write_doc_table: bool,
+    remaps: &[Vec<u32>],
+) -> QuorixResult<SectionFile> {
+    encode_id_winners_impl(
+        winners_path,
+        count,
+        id_bytes_len,
+        bloom_bits_per_key,
+        dir,
+        ulid,
+        breakers,
+        write_doc_table,
+        Some(remaps),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_id_winners_impl(
+    winners_path: &Path,
+    count: usize,
+    id_bytes_len: u64,
+    bloom_bits_per_key: u8,
+    dir: &Path,
+    ulid: SegmentUlid,
+    breakers: Option<&CircuitBreakerRegistry>,
+    write_doc_table: bool,
+    remaps: Option<&[Vec<u32>]>,
+) -> QuorixResult<SectionFile> {
+    if bloom_bits_per_key == 0 {
+        return Err(IdIndexError::InvalidBitsPerKey {
+            bits_per_key: bloom_bits_per_key,
+        }
+        .into());
+    }
+    if count > MAX_QSEG_DOC_COUNT as usize {
+        return Err(IdIndexError::LayoutOverflow {
+            reason: "entry count exceeds i32::MAX",
+        }
+        .into());
+    }
+    let io_err = |err: std::io::Error| QuorixError::Io {
+        reason: err.to_string(),
+        caused_by: None,
+    };
+    let out_guard = TempFileGuard::new(temp_section_path(dir, ulid, "id_index"));
+    if count == 0 {
+        let empty = encode_sorted_v1(&SortedIdTable::with_capacity(0, 0), bloom_bits_per_key)?;
+        let mut out = File::create(out_guard.path()).map_err(io_err)?;
+        out.write_all(&empty).map_err(io_err)?;
+        out.flush().map_err(io_err)?;
+        return Ok(SectionFile::new(out_guard, empty.len() as u64, None));
+    }
+
+    let bloom_blocks = count
+        .saturating_mul(usize::from(bloom_bits_per_key))
+        .div_ceil(BLOOM_BLOCK_BITS)
+        .max(1);
+    let bloom_bytes_est = (bloom_blocks as u64).saturating_mul(BLOOM_BLOCK_BYTES as u64);
+    let _bloom_res = match breakers {
+        Some(reg) => Some(reg.reserve(BreakerKind::Fielddata, bloom_bytes_est)?),
+        None => None,
+    };
+    let mut bloom = SplitBlockBloomBuilder::try_with_expected_keys(count, bloom_bits_per_key)?;
+    let bloom_block_count =
+        u32::try_from(bloom.block_count()).map_err(|_| IdIndexError::LayoutOverflow {
+            reason: "Bloom block count exceeds u32::MAX",
+        })?;
+    let bloom_bytes_len = u64::from(bloom_block_count)
+        .checked_mul(BLOOM_BLOCK_BYTES as u64)
+        .ok_or(IdIndexError::LayoutOverflow {
+            reason: "Bloom byte length overflowed u64",
+        })?;
+
+    let read_winner = |reader: &mut BufReader<File>,
+                       id_buf: &mut Vec<u8>|
+     -> QuorixResult<IdEntry> {
+        let mut len_buf = [0u8; 4];
+        reader.read_exact(&mut len_buf).map_err(io_err)?;
+        let id_len = u32::from_le_bytes(len_buf) as usize;
+        id_buf.resize(id_len, 0u8);
+        reader.read_exact(id_buf).map_err(io_err)?;
+        if let Some(per_seg_remaps) = remaps {
+            let mut meta = [0u8; 32];
+            reader.read_exact(&mut meta).map_err(io_err)?;
+            let seg_idx = u32::from_le_bytes(meta[0..4].try_into().expect("4B")) as usize;
+            let old_doc = u32::from_le_bytes(meta[4..8].try_into().expect("4B")) as usize;
+            let doc_id = per_seg_remaps
+                .get(seg_idx)
+                .and_then(|r| r.get(old_doc))
+                .copied()
+                .ok_or_else(|| IdIndexError::CorruptSection {
+                    reason: format!(
+                        "pre-merged ID entry ({seg_idx}, {old_doc}) out of remap range"
+                    ),
+                })?;
+            if doc_id == u32::MAX {
+                return Err(IdIndexError::CorruptSection {
+                    reason: format!(
+                        "pre-merged ID entry ({seg_idx}, {old_doc}) mapped to deleted doc"
+                    ),
+                }
+                .into());
+            }
+            Ok(IdEntry {
+                doc_id,
+                version: u64::from_le_bytes(meta[8..16].try_into().expect("8B")),
+                seq_no: SeqNo::from_raw(i64::from_le_bytes(meta[16..24].try_into().expect("8B")))?,
+                primary_term: PrimaryTerm::new(u64::from_le_bytes(
+                    meta[24..32].try_into().expect("8B"),
+                )),
+            })
+        } else {
+            let mut meta = [0u8; 28];
+            reader.read_exact(&mut meta).map_err(io_err)?;
+            Ok(IdEntry {
+                doc_id: u32::from_le_bytes(meta[0..4].try_into().expect("4B")),
+                version: u64::from_le_bytes(meta[4..12].try_into().expect("8B")),
+                seq_no: SeqNo::from_raw(i64::from_le_bytes(meta[12..20].try_into().expect("8B")))?,
+                primary_term: PrimaryTerm::new(u64::from_le_bytes(
+                    meta[20..28].try_into().expect("8B"),
+                )),
+            })
+        }
+    };
+
+    let mut copy_buf = vec![0u8; SECTION_COPY_BUF_BYTES];
+    let copy_file = |path: &Path, dst: &mut BufWriter<File>, buf: &mut [u8]| -> QuorixResult<u64> {
+        let mut src = File::open(path).map_err(io_err)?;
+        let mut total = 0u64;
+        loop {
+            let n = src.read(buf).map_err(io_err)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).map_err(io_err)?;
+            total = total.saturating_add(n as u64);
+        }
+        Ok(total)
+    };
+
+    // Fallback to v1 if raw `_id` bytes exceed u32 offset range of QIDIDX02.
+    if id_bytes_len > u64::from(u32::MAX) {
+        let offs_guard = TempFileGuard::new(temp_section_path(dir, ulid, "id_offs"));
+        let bytes_guard = TempFileGuard::new(temp_section_path(dir, ulid, "id_bytes"));
+        let entries_guard = TempFileGuard::new(temp_section_path(dir, ulid, "id_ents"));
+        let mut offs_out = BufWriter::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::create(offs_guard.path()).map_err(io_err)?,
+        );
+        let mut bytes_out = BufWriter::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::create(bytes_guard.path()).map_err(io_err)?,
+        );
+        let mut entries_out = BufWriter::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::create(entries_guard.path()).map_err(io_err)?,
+        );
+        let mut src = BufReader::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::open(winners_path).map_err(io_err)?,
+        );
+        let mut id_buf = Vec::new();
+        let mut off = 0u64;
+        for _ in 0..count {
+            let entry = read_winner(&mut src, &mut id_buf)?;
+            let id_str =
+                std::str::from_utf8(&id_buf).map_err(|_| IdIndexError::CorruptSection {
+                    reason: "non-UTF8 _id in merge winners spill".to_owned(),
+                })?;
+            bloom.insert(id_str);
+            offs_out.write_all(&off.to_le_bytes()).map_err(io_err)?;
+            bytes_out.write_all(&id_buf).map_err(io_err)?;
+            off = off.saturating_add(id_buf.len() as u64);
+            entries_out
+                .write_all(&entry.to_le_bytes())
+                .map_err(io_err)?;
+        }
+        offs_out.write_all(&off.to_le_bytes()).map_err(io_err)?;
+        offs_out.flush().map_err(io_err)?;
+        bytes_out.flush().map_err(io_err)?;
+        entries_out.flush().map_err(io_err)?;
+        drop((offs_out, bytes_out, entries_out, src));
+
+        let bloom_offset = ID_PRIMARY_INDEX_HEADER_LEN as u64;
+        let id_offsets_offset = bloom_offset + bloom_bytes_len;
+        let id_bytes_offset = id_offsets_offset + ((count as u64) + 1) * 8;
+        let id_bytes_end = id_bytes_offset + off;
+        let entries_offset = id_bytes_end.next_multiple_of(8);
+        let pad_len = (entries_offset - id_bytes_end) as usize;
+        let header = IdPrimaryIndexHeader {
+            magic: ID_PRIMARY_INDEX_MAGIC,
+            format_version: ID_PRIMARY_INDEX_FORMAT_VERSION,
+            bloom_bits_per_key,
+            flags: 0,
+            entry_count: count as u32,
+            bloom_block_count,
+            reserved: 0,
+            bloom_offset,
+            id_offsets_offset,
+            id_bytes_offset,
+            id_bytes_len: off,
+            entries_offset,
+        };
+        let mut out = BufWriter::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::create(out_guard.path()).map_err(io_err)?,
+        );
+        out.write_all(&header.to_le_bytes()).map_err(io_err)?;
+        bloom.write_blocks_to(&mut out).map_err(io_err)?;
+        drop(bloom);
+        copy_file(offs_guard.path(), &mut out, &mut copy_buf)?;
+        drop(offs_guard);
+        copy_file(bytes_guard.path(), &mut out, &mut copy_buf)?;
+        drop(bytes_guard);
+        if pad_len > 0 {
+            out.write_all(&vec![0u8; pad_len]).map_err(io_err)?;
+        }
+        let ents_len = copy_file(entries_guard.path(), &mut out, &mut copy_buf)?;
+        drop(entries_guard);
+        out.flush().map_err(io_err)?;
+        return Ok(SectionFile::new(out_guard, entries_offset + ents_len, None));
+    }
+
+    let block_entries = ID_PRIMARY_INDEX_V2_BLOCK_ENTRIES;
+    let block_count = count.div_ceil(block_entries);
+    let block_count_u32 = u32::try_from(block_count).map_err(|_| IdIndexError::LayoutOverflow {
+        reason: "block count exceeds u32::MAX",
+    })?;
+    let dir_bytes_len = (block_count as u64)
+        .checked_mul(ID_PRIMARY_INDEX_V2_DIR_ENTRY_LEN as u64)
+        .ok_or(IdIndexError::LayoutOverflow {
+            reason: "block directory byte length overflowed u64",
+        })?;
+
+    let dir_guard = TempFileGuard::new(temp_section_path(dir, ulid, "id_dir"));
+    let bytes_guard = TempFileGuard::new(temp_section_path(dir, ulid, "id_bytes"));
+    let comp_guard = TempFileGuard::new(temp_section_path(dir, ulid, "id_comp"));
+    let mut dir_out = BufWriter::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::create(dir_guard.path()).map_err(io_err)?,
+    );
+    let mut bytes_out = BufWriter::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::create(bytes_guard.path()).map_err(io_err)?,
+    );
+    let mut comp_out = BufWriter::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::create(comp_guard.path()).map_err(io_err)?,
+    );
+
+    let zstd_err = |err: std::io::Error| IdIndexError::CorruptSection {
+        reason: format!("QIDIDX02 Zstd compression failed: {err}"),
+    };
+    let mut compressor =
+        zstd::bulk::Compressor::new(ID_PRIMARY_INDEX_V2_ZSTD_LEVEL).map_err(zstd_err)?;
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false))
+        .map_err(zstd_err)?;
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(false))
+        .map_err(zstd_err)?;
+
+    let mut src = BufReader::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::open(winners_path).map_err(io_err)?,
+    );
+    let mut id_buf = Vec::new();
+    let mut raw_buf = Vec::new();
+    let mut frame_buf = Vec::new();
+    let mut cur_id_off: u32 = 0;
+    let mut comp_written: u64 = 0;
+    let mut entry_idx = 0usize;
+    let mut max_doc_id = 0u32;
+    let mut all_identity = true;
+    let mut all_i16_delta = true;
+    let mut dt_buckets: Vec<Option<(BufWriter<File>, TempFileGuard)>> = Vec::new();
+    let mut dt_inline: Vec<(u32, u32)> = Vec::new();
+    let use_dt_buckets = write_doc_table && count > 65_536;
+    if write_doc_table && !use_dt_buckets {
+        dt_inline.reserve(count);
+    }
+
+    for chunk_start in (0..count).step_by(block_entries) {
+        let chunk_len = (chunk_start + block_entries).min(count) - chunk_start;
+        let first_id_off = cur_id_off;
+        let mut first_id_len: u32 = 0;
+        raw_buf.clear();
+        let mut prev_doc_id = 0i64;
+        let mut prev_version = 0u64;
+        let mut prev_seq_no = 0i64;
+        let mut prev_term = 0u64;
+
+        for i in 0..chunk_len {
+            let entry = read_winner(&mut src, &mut id_buf)?;
+            if write_doc_table {
+                update_doc_table_stats(
+                    entry_idx,
+                    entry.doc_id,
+                    &mut max_doc_id,
+                    &mut all_identity,
+                    &mut all_i16_delta,
+                );
+                if use_dt_buckets {
+                    let b = entry.doc_id as usize / DOC_TABLE_PASS_DOCS;
+                    if dt_buckets.len() <= b {
+                        dt_buckets.resize_with(b + 1, || None);
+                    }
+                    let (bw, _) = match &mut dt_buckets[b] {
+                        Some(pair) => pair,
+                        slot @ None => {
+                            let g = TempFileGuard::new(temp_section_path(
+                                dir,
+                                ulid,
+                                &format!("id_dt_{b}"),
+                            ));
+                            let f = File::create(g.path()).map_err(io_err)?;
+                            slot.insert((BufWriter::with_capacity(64 * 1024, f), g))
+                        }
+                    };
+                    let mut pair = [0u8; 8];
+                    pair[0..4].copy_from_slice(&entry.doc_id.to_le_bytes());
+                    pair[4..8].copy_from_slice(&(entry_idx as u32).to_le_bytes());
+                    bw.write_all(&pair).map_err(io_err)?;
+                } else {
+                    dt_inline.push((entry.doc_id, entry_idx as u32));
+                }
+            }
+            entry_idx += 1;
+            let id_str =
+                std::str::from_utf8(&id_buf).map_err(|_| IdIndexError::CorruptSection {
+                    reason: "non-UTF8 _id in merge winners spill".to_owned(),
+                })?;
+            bloom.insert(id_str);
+            bytes_out.write_all(&id_buf).map_err(io_err)?;
+            let id_len_u32 =
+                u32::try_from(id_buf.len()).map_err(|_| IdIndexError::LayoutOverflow {
+                    reason: "_id length exceeds u32::MAX",
+                })?;
+            if i == 0 {
+                first_id_len = id_len_u32;
+            }
+            cur_id_off =
+                cur_id_off
+                    .checked_add(id_len_u32)
+                    .ok_or(IdIndexError::LayoutOverflow {
+                        reason: "_id byte offset exceeds u32::MAX",
+                    })?;
+            encode_varint_u32(id_len_u32, &mut raw_buf);
+            let doc_id_i64 = i64::from(entry.doc_id);
+            let ver = entry.version;
+            let seq = entry.seq_no.as_i64();
+            let term = entry.primary_term.as_u64();
+            if i == 0 {
+                encode_varint_u32(entry.doc_id, &mut raw_buf);
+                encode_varint_u64(ver, &mut raw_buf);
+                encode_varint_u64(seq as u64, &mut raw_buf);
+                encode_varint_u64(term, &mut raw_buf);
+            } else {
+                encode_varint_u64(zigzag_encode_i64(doc_id_i64 - prev_doc_id), &mut raw_buf);
+                encode_varint_u64(
+                    zigzag_encode_i64(ver.wrapping_sub(prev_version) as i64),
+                    &mut raw_buf,
+                );
+                encode_varint_u64(
+                    zigzag_encode_i64(seq.wrapping_sub(prev_seq_no)),
+                    &mut raw_buf,
+                );
+                encode_varint_u64(
+                    zigzag_encode_i64(term.wrapping_sub(prev_term) as i64),
+                    &mut raw_buf,
+                );
+            }
+            prev_doc_id = doc_id_i64;
+            prev_version = ver;
+            prev_seq_no = seq;
+            prev_term = term;
+        }
+
+        let raw_len = u32::try_from(raw_buf.len()).map_err(|_| IdIndexError::LayoutOverflow {
+            reason: "compressed block raw length exceeds u32::MAX",
+        })?;
+        frame_buf.clear();
+        frame_buf.reserve(zstd::zstd_safe::compress_bound(raw_buf.len()));
+        compressor
+            .compress_to_buffer(&raw_buf, &mut frame_buf)
+            .map_err(zstd_err)?;
+        let compressed: &[u8] = if frame_buf.len() as u64 * 10 > u64::from(raw_len) * 9 {
+            &raw_buf
+        } else {
+            &frame_buf
+        };
+        let comp_off = u32::try_from(comp_written).map_err(|_| IdIndexError::LayoutOverflow {
+            reason: "compressed payload exceeds u32::MAX",
+        })?;
+        let comp_len =
+            u32::try_from(compressed.len()).map_err(|_| IdIndexError::LayoutOverflow {
+                reason: "compressed block length exceeds u32::MAX",
+            })?;
+        comp_out.write_all(compressed).map_err(io_err)?;
+        comp_written = comp_written.saturating_add(compressed.len() as u64);
+        for field in [first_id_off, first_id_len, comp_off, comp_len, raw_len] {
+            dir_out.write_all(&field.to_le_bytes()).map_err(io_err)?;
+        }
+    }
+    dir_out.flush().map_err(io_err)?;
+    bytes_out.flush().map_err(io_err)?;
+    comp_out.flush().map_err(io_err)?;
+    drop((dir_out, bytes_out, comp_out, src));
+    let dt_bucket_guards: Vec<Option<TempFileGuard>> = dt_buckets
+        .into_iter()
+        .map(|opt| {
+            opt.map(|(mut bw, guard)| {
+                bw.flush().map_err(io_err)?;
+                drop(bw);
+                Ok::<TempFileGuard, QuorixError>(guard)
+            })
+            .transpose()
+        })
+        .collect::<QuorixResult<_>>()?;
+
+    let bloom_offset = ID_PRIMARY_INDEX_HEADER_LEN as u64;
+    let dir_offset =
+        bloom_offset
+            .checked_add(bloom_bytes_len)
+            .ok_or(IdIndexError::LayoutOverflow {
+                reason: "dir_offset overflow",
+            })?;
+    let id_bytes_offset =
+        dir_offset
+            .checked_add(dir_bytes_len)
+            .ok_or(IdIndexError::LayoutOverflow {
+                reason: "id_bytes_offset overflow",
+            })?;
+    let id_bytes_end =
+        id_bytes_offset
+            .checked_add(id_bytes_len)
+            .ok_or(IdIndexError::LayoutOverflow {
+                reason: "id_bytes_end overflow",
+            })?;
+    let entries_offset =
+        id_bytes_end
+            .checked_next_multiple_of(8)
+            .ok_or(IdIndexError::LayoutOverflow {
+                reason: "entries_offset alignment overflow",
+            })?;
+    let comp_end =
+        entries_offset
+            .checked_add(comp_written)
+            .ok_or(IdIndexError::LayoutOverflow {
+                reason: "section compressed blocks overflow",
+            })?;
+    let doc_table_meta = if write_doc_table {
+        let doc_count = max_doc_id
+            .checked_add(1)
+            .ok_or(IdIndexError::LayoutOverflow {
+                reason: "doc_table doc_count overflow",
+            })?;
+        let mode = classify_doc_table_mode(count, doc_count, all_identity, all_i16_delta);
+        let dt_offset =
+            comp_end
+                .checked_next_multiple_of(8)
+                .ok_or(IdIndexError::LayoutOverflow {
+                    reason: "doc_table offset alignment overflow",
+                })?;
+        let payload_len =
+            doc_table_payload_len(doc_count, mode).ok_or(IdIndexError::LayoutOverflow {
+                reason: "doc_table byte length overflow",
+            })?;
+        let end = dt_offset
+            .checked_add(payload_len)
+            .and_then(|v| v.checked_add(ID_PRIMARY_INDEX_V2_DOC_TABLE_TRAILER_LEN as u64))
+            .ok_or(IdIndexError::LayoutOverflow {
+                reason: "doc_table total byte length overflow",
+            })?;
+        Some((doc_count, mode, dt_offset, end))
+    } else {
+        None
+    };
+    let total_len = doc_table_meta.map_or(comp_end, |(_, _, _, end)| end);
+
+    let header = IdPrimaryIndexHeader {
+        magic: ID_PRIMARY_INDEX_V2_MAGIC,
+        format_version: if write_doc_table {
+            ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION
+        } else {
+            ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION
+        },
+        bloom_bits_per_key,
+        flags: block_entries.trailing_zeros() as u8,
+        entry_count: count as u32,
+        bloom_block_count,
+        reserved: block_count_u32,
+        bloom_offset,
+        id_offsets_offset: dir_offset,
+        id_bytes_offset,
+        id_bytes_len,
+        entries_offset,
+    };
+    let mut out = BufWriter::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::create(out_guard.path()).map_err(io_err)?,
+    );
+    out.write_all(&header.to_le_bytes()).map_err(io_err)?;
+    bloom.write_blocks_to(&mut out).map_err(io_err)?;
+    drop(bloom);
+    copy_file(dir_guard.path(), &mut out, &mut copy_buf)?;
+    drop(dir_guard);
+    copy_file(bytes_guard.path(), &mut out, &mut copy_buf)?;
+    drop(bytes_guard);
+    let pad_len = (entries_offset - id_bytes_end) as usize;
+    if pad_len > 0 {
+        out.write_all(&vec![0u8; pad_len]).map_err(io_err)?;
+    }
+    let copied_comp = copy_file(comp_guard.path(), &mut out, &mut copy_buf)?;
+    drop(comp_guard);
+    if copied_comp != comp_written {
+        return Err(QuorixError::Io {
+            reason: format!(
+                "id index compressed spill changed size: expected {comp_written}, read {copied_comp}"
+            ),
+            caused_by: None,
+        });
+    }
+    if let Some((doc_count, mode, dt_offset, _)) = doc_table_meta {
+        let dt_pad = (dt_offset - comp_end) as usize;
+        if dt_pad > 0 {
+            out.write_all(&vec![0u8; dt_pad]).map_err(io_err)?;
+        }
+        let doc_count_usize = doc_count as usize;
+        let pass_cap = doc_count_usize.min(DOC_TABLE_PASS_DOCS);
+        let mut emit_buf = Vec::new();
+        let mut read_bucket_pairs =
+            |b: usize, f: &mut dyn FnMut(usize, usize)| -> QuorixResult<()> {
+                if !use_dt_buckets {
+                    let base = b * DOC_TABLE_PASS_DOCS;
+                    let end = (base + DOC_TABLE_PASS_DOCS).min(doc_count_usize);
+                    for &(d, idx) in &dt_inline {
+                        let d_us = d as usize;
+                        if d_us >= base && d_us < end {
+                            f(d_us - base, idx as usize);
+                        }
+                    }
+                    return Ok(());
+                }
+                let Some(Some(guard)) = dt_bucket_guards.get(b) else {
+                    return Ok(());
+                };
+                let base = b * DOC_TABLE_PASS_DOCS;
+                let mut reader = BufReader::with_capacity(
+                    SECTION_COPY_BUF_BYTES,
+                    File::open(guard.path()).map_err(io_err)?,
+                );
+                loop {
+                    let n = reader.read(&mut copy_buf).map_err(io_err)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let mut filled = n;
+                    let rem = filled % 8;
+                    if rem != 0 {
+                        let need = 8 - rem;
+                        reader
+                            .read_exact(&mut copy_buf[filled..filled + need])
+                            .map_err(io_err)?;
+                        filled += need;
+                    }
+                    for rec in copy_buf[..filled].as_chunks::<8>().0 {
+                        let d = u32::from_le_bytes(rec[0..4].try_into().expect("4B")) as usize;
+                        let idx = u32::from_le_bytes(rec[4..8].try_into().expect("4B")) as usize;
+                        f(d - base, idx);
+                    }
+                }
+                Ok(())
+            };
+        match mode {
+            DOC_TABLE_MODE_IDENTITY => {}
+            DOC_TABLE_MODE_DELTA_I16 => {
+                let mut deltas = vec![DOC_TABLE_ABSENT_I16; pass_cap];
+                emit_buf.reserve(pass_cap * 2);
+                for (b, base) in (0..doc_count_usize)
+                    .step_by(DOC_TABLE_PASS_DOCS)
+                    .enumerate()
+                {
+                    let window_len = (base + DOC_TABLE_PASS_DOCS).min(doc_count_usize) - base;
+                    deltas[..window_len].fill(DOC_TABLE_ABSENT_I16);
+                    read_bucket_pairs(b, &mut |local_d, idx| {
+                        let d = base + local_d;
+                        deltas[local_d] = ((idx as i64) - (d as i64)) as i16;
+                    })?;
+                    emit_buf.clear();
+                    for &delta in &deltas[..window_len] {
+                        emit_buf.extend_from_slice(&delta.to_le_bytes());
+                    }
+                    out.write_all(&emit_buf).map_err(io_err)?;
+                }
+            }
+            DOC_TABLE_MODE_U32 => {
+                let mut slots = vec![DOC_TABLE_ABSENT_U32; pass_cap];
+                emit_buf.reserve(pass_cap * 4);
+                for (b, base) in (0..doc_count_usize)
+                    .step_by(DOC_TABLE_PASS_DOCS)
+                    .enumerate()
+                {
+                    let window_len = (base + DOC_TABLE_PASS_DOCS).min(doc_count_usize) - base;
+                    slots[..window_len].fill(DOC_TABLE_ABSENT_U32);
+                    read_bucket_pairs(b, &mut |local_d, idx| {
+                        slots[local_d] = idx as u32;
+                    })?;
+                    emit_buf.clear();
+                    for &slot in &slots[..window_len] {
+                        emit_buf.extend_from_slice(&slot.to_le_bytes());
+                    }
+                    out.write_all(&emit_buf).map_err(io_err)?;
+                }
+            }
+            _ => unreachable!("classified doc table mode"),
+        }
+        drop(dt_bucket_guards);
+        drop(dt_inline);
+        out.write_all(&dt_offset.to_le_bytes()).map_err(io_err)?;
+        out.write_all(&doc_count.to_le_bytes()).map_err(io_err)?;
+        out.write_all(&mode.to_le_bytes()).map_err(io_err)?;
+    }
+    out.flush().map_err(io_err)?;
+    Ok(SectionFile::new(out_guard, total_len, None))
 }
 
 fn encode_sorted_v1<S: SortedIdSource + ?Sized>(
@@ -1043,12 +1920,120 @@ struct V2BlockScratch {
     raw: Vec<u8>,
 }
 
+/// Maximum number of decoded `QIDIDX02` v4 `_id` span blocks cached per thread (16 × ~2 KiB).
+const V2_DOC_SPAN_CACHE_SLOTS: usize = 16;
+
+/// Largest block entry count retained in the per-thread span cache.
+const V2_DOC_SPAN_CACHE_MAX_ENTRIES: usize = 1024;
+
+struct V2DocSpanCacheSlot {
+    ulid: SegmentUlid,
+    block_idx: usize,
+    last_used: u64,
+    spans: Vec<(u32, u32)>,
+}
+
+struct V2DocSpanCache {
+    clock: u64,
+    slots: Vec<V2DocSpanCacheSlot>,
+}
+
+impl V2DocSpanCache {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            slots: Vec::with_capacity(V2_DOC_SPAN_CACHE_SLOTS),
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        ulid: SegmentUlid,
+        block_idx: usize,
+        local_idx: usize,
+    ) -> Option<(u32, u32)> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.ulid == ulid && s.block_idx == block_idx)?;
+        self.clock = self.clock.wrapping_add(1);
+        slot.last_used = self.clock;
+        slot.spans.get(local_idx).copied()
+    }
+
+    fn insert(&mut self, ulid: SegmentUlid, block_idx: usize, spans: Vec<(u32, u32)>) {
+        self.clock = self.clock.wrapping_add(1);
+        if self.slots.len() < V2_DOC_SPAN_CACHE_SLOTS {
+            self.slots.push(V2DocSpanCacheSlot {
+                ulid,
+                block_idx,
+                last_used: self.clock,
+                spans,
+            });
+            return;
+        }
+        let victim = self
+            .slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.last_used)
+            .map_or(0, |(idx, _)| idx);
+        self.slots[victim] = V2DocSpanCacheSlot {
+            ulid,
+            block_idx,
+            last_used: self.clock,
+            spans,
+        };
+    }
+}
+
 thread_local! {
     static V2_BLOCK_SCRATCH: std::cell::RefCell<V2BlockScratch> =
         std::cell::RefCell::new(V2BlockScratch {
             ctx: zstd::zstd_safe::DCtx::create(),
             raw: Vec::new(),
         });
+    static V2_DOC_SPAN_CACHE: std::cell::RefCell<V2DocSpanCache> =
+        std::cell::RefCell::new(V2DocSpanCache::new());
+    #[cfg(test)]
+    static V2_DOC_BLOCK_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Zero-copy view of the `QIDIDX02` v4 inline `doc_id -> entry_idx` table.
+#[derive(Debug, Clone, Copy)]
+struct DocTableView<'a> {
+    bytes: &'a [u8],
+    doc_count: u32,
+    mode: u32,
+}
+
+impl DocTableView<'_> {
+    #[inline]
+    fn entry_index(&self, doc_id: u32, entry_count: u32) -> Option<u32> {
+        if doc_id >= self.doc_count {
+            return None;
+        }
+        match self.mode {
+            DOC_TABLE_MODE_IDENTITY => (doc_id < entry_count).then_some(doc_id),
+            DOC_TABLE_MODE_DELTA_I16 => {
+                let start = (doc_id as usize).checked_mul(2)?;
+                let pair = self.bytes.get(start..start + 2)?;
+                let delta = i16::from_le_bytes([pair[0], pair[1]]);
+                if delta == DOC_TABLE_ABSENT_I16 {
+                    return None;
+                }
+                let idx = i64::from(doc_id) + i64::from(delta);
+                u32::try_from(idx).ok().filter(|&i| i < entry_count)
+            }
+            DOC_TABLE_MODE_U32 => {
+                let start = (doc_id as usize).checked_mul(4)?;
+                let quad = self.bytes.get(start..start + 4)?;
+                let idx = u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                (idx != DOC_TABLE_ABSENT_U32 && idx < entry_count).then_some(idx)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[inline]
@@ -1095,8 +2080,10 @@ pub struct IdPrimaryIndexReader<'a> {
     id_offsets: &'a [u8],
     id_bytes: &'a [u8],
     /// In v1: `entry_count × 32B` `IdEntry` records.
-    /// In v2: Zstd-3 compressed entry/length blocks.
+    /// In v2/v3/v4: Zstd or raw entry/length blocks (doc table excluded on v4).
     entries: &'a [u8],
+    /// Inline `doc_id -> entry_idx` table present only on `QIDIDX02` format version 4.
+    doc_table: Option<DocTableView<'a>>,
     is_v2: bool,
 }
 
@@ -1231,12 +2218,80 @@ impl<'a> IdPrimaryIndexReader<'a> {
                 &bytes[bloom_start..dir_start],
                 header.bloom_bits_per_key,
             )?;
+            let (entries, doc_table) = if header.v2_has_doc_table() {
+                let min_len = entries_start
+                    .checked_add(ID_PRIMARY_INDEX_V2_DOC_TABLE_TRAILER_LEN)
+                    .ok_or_else(|| IdIndexError::CorruptSection {
+                        reason: "QIDIDX02 v4 trailer length overflow".to_owned(),
+                    })?;
+                if bytes.len() < min_len {
+                    return Err(IdIndexError::CorruptSection {
+                        reason: format!(
+                            "QIDIDX02 v4 section truncated: len ({}) < min ({min_len})",
+                            bytes.len()
+                        ),
+                    });
+                }
+                let trailer_start = bytes.len() - ID_PRIMARY_INDEX_V2_DOC_TABLE_TRAILER_LEN;
+                let tr = &bytes[trailer_start..];
+                let dt_offset =
+                    u64::from_le_bytes(tr[0..8].try_into().expect("exact 8-byte trailer offset"));
+                let doc_count =
+                    u32::from_le_bytes(tr[8..12].try_into().expect("exact 4-byte doc count"));
+                let mode =
+                    u32::from_le_bytes(tr[12..16].try_into().expect("exact 4-byte doc table mode"));
+                if dt_offset < expected_entries_offset || !dt_offset.is_multiple_of(8) {
+                    return Err(IdIndexError::CorruptSection {
+                        reason: format!(
+                            "QIDIDX02 v4 invalid doc_table_offset {dt_offset} (entries_offset={expected_entries_offset})"
+                        ),
+                    });
+                }
+                let payload_len = doc_table_payload_len(doc_count, mode).ok_or_else(|| {
+                    IdIndexError::CorruptSection {
+                        reason: format!("QIDIDX02 v4 unknown doc_table mode {mode}"),
+                    }
+                })?;
+                if mode == DOC_TABLE_MODE_IDENTITY && doc_count != header.entry_count {
+                    return Err(IdIndexError::CorruptSection {
+                        reason: format!(
+                            "QIDIDX02 v4 identity doc_count ({doc_count}) != entry_count ({})",
+                            header.entry_count
+                        ),
+                    });
+                }
+                let expected_trailer_start =
+                    dt_offset.checked_add(payload_len).ok_or_else(|| {
+                        IdIndexError::CorruptSection {
+                            reason: "QIDIDX02 v4 doc_table end overflow".to_owned(),
+                        }
+                    })?;
+                if expected_trailer_start != trailer_start as u64 {
+                    return Err(IdIndexError::CorruptSection {
+                        reason: format!(
+                            "QIDIDX02 v4 doc_table length mismatch: expected trailer at {expected_trailer_start}, found {trailer_start}"
+                        ),
+                    });
+                }
+                let dt_start = dt_offset as usize;
+                (
+                    &bytes[entries_start..dt_start],
+                    Some(DocTableView {
+                        bytes: &bytes[dt_start..trailer_start],
+                        doc_count,
+                        mode,
+                    }),
+                )
+            } else {
+                (&bytes[entries_start..], None)
+            };
             return Ok(Self {
                 header,
                 bloom,
                 id_offsets: &bytes[dir_start..id_bytes_start],
                 id_bytes: &bytes[id_bytes_start..id_bytes_end_usize],
-                entries: &bytes[entries_start..],
+                entries,
+                doc_table,
                 is_v2: true,
             });
         }
@@ -1341,6 +2396,7 @@ impl<'a> IdPrimaryIndexReader<'a> {
             id_offsets,
             id_bytes,
             entries,
+            doc_table: None,
             is_v2: false,
         };
 
@@ -1403,6 +2459,203 @@ impl<'a> IdPrimaryIndexReader<'a> {
         self.id_bytes
     }
 
+    /// Returns `true` when this section carries an inline `doc_id -> entry_idx` table
+    /// (`QIDIDX02` format version 4), allowing `_id` lookup without an `.idtab` sidecar.
+    #[inline]
+    #[must_use]
+    pub const fn has_doc_table(&self) -> bool {
+        self.doc_table.is_some()
+    }
+
+    /// Looks up the sorted entry ordinal for `doc_id` from the inline v4 doc table.
+    #[inline]
+    #[must_use]
+    pub fn entry_index_for_doc(&self, doc_id: u32) -> Option<u32> {
+        self.doc_table?.entry_index(doc_id, self.header.entry_count)
+    }
+
+    /// Resolves `doc_id` to its `_id` slice using the inline v4 doc table and a small
+    /// per-thread cache of decoded 256-entry block spans so repeated hits in one block decode
+    /// it only once.
+    #[must_use]
+    pub fn id_for_doc_cached(&self, segment_ulid: SegmentUlid, doc_id: u32) -> Option<&'a str> {
+        let entry_idx = self.entry_index_for_doc(doc_id)? as usize;
+        let block_entries = self.header.v2_block_entries();
+        let block_idx = entry_idx / block_entries;
+        let local_idx = entry_idx % block_entries;
+        let span = if block_entries <= V2_DOC_SPAN_CACHE_MAX_ENTRIES {
+            let cached = V2_DOC_SPAN_CACHE
+                .with(|cell| cell.borrow_mut().lookup(segment_ulid, block_idx, local_idx));
+            if let Some(hit) = cached {
+                hit
+            } else {
+                let mut spans = Vec::new();
+                self.decode_v2_block_spans_into(block_idx, &mut spans)
+                    .ok()?;
+                let hit = spans.get(local_idx).copied()?;
+                V2_DOC_SPAN_CACHE.with(|cell| {
+                    cell.borrow_mut().insert(segment_ulid, block_idx, spans);
+                });
+                hit
+            }
+        } else {
+            let mut spans = Vec::new();
+            self.decode_v2_block_spans_into(block_idx, &mut spans)
+                .ok()?;
+            spans.get(local_idx).copied()?
+        };
+        let raw = self.id_bytes.get(span.0 as usize..span.1 as usize)?;
+        std::str::from_utf8(raw).ok()
+    }
+
+    /// Resolves a batch of `doc_ids` via the inline v4 doc table, sorting lookups by block so
+    /// each compressed 256-entry block is decoded at most once per call.
+    ///
+    /// Returns a vector of `None` values if this section has no inline v4 doc table.
+    #[must_use]
+    pub fn ids_for_docs(&self, segment_ulid: SegmentUlid, doc_ids: &[u32]) -> Vec<Option<&'a str>> {
+        let mut out: Vec<Option<&'a str>> = vec![None; doc_ids.len()];
+        if doc_ids.is_empty() || !self.has_doc_table() {
+            return out;
+        }
+        let block_entries = self.header.v2_block_entries();
+        if block_entries == 0 {
+            return out;
+        }
+        let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(doc_ids.len());
+        for (pos, &doc_id) in doc_ids.iter().enumerate() {
+            if let Some(entry_idx) = self.entry_index_for_doc(doc_id) {
+                let ei = entry_idx as usize;
+                plan.push((ei / block_entries, ei % block_entries, pos));
+            }
+        }
+        if plan.is_empty() {
+            return out;
+        }
+        plan.sort_unstable_by_key(|&(block_idx, local_idx, _)| (block_idx, local_idx));
+        let use_cache = block_entries <= V2_DOC_SPAN_CACHE_MAX_ENTRIES;
+        let mut scratch = Vec::new();
+        let mut start = 0usize;
+        while start < plan.len() {
+            let block_idx = plan[start].0;
+            let mut end = start + 1;
+            while end < plan.len() && plan[end].0 == block_idx {
+                end += 1;
+            }
+            let group = &plan[start..end];
+            if use_cache {
+                let hit_all = V2_DOC_SPAN_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    let Some(slot_idx) = cache
+                        .slots
+                        .iter()
+                        .position(|s| s.ulid == segment_ulid && s.block_idx == block_idx)
+                    else {
+                        return false;
+                    };
+                    let next_clock = cache.clock.wrapping_add(1);
+                    cache.clock = next_clock;
+                    let slot = &mut cache.slots[slot_idx];
+                    slot.last_used = next_clock;
+                    for &(_, local_idx, pos) in group {
+                        if let Some(&(s, e)) = slot.spans.get(local_idx)
+                            && let Some(raw) = self.id_bytes.get(s as usize..e as usize)
+                        {
+                            out[pos] = std::str::from_utf8(raw).ok();
+                        }
+                    }
+                    true
+                });
+                if !hit_all
+                    && self
+                        .decode_v2_block_spans_into(block_idx, &mut scratch)
+                        .is_ok()
+                {
+                    for &(_, local_idx, pos) in group {
+                        if let Some(&(s, e)) = scratch.get(local_idx)
+                            && let Some(raw) = self.id_bytes.get(s as usize..e as usize)
+                        {
+                            out[pos] = std::str::from_utf8(raw).ok();
+                        }
+                    }
+                    let spans = std::mem::take(&mut scratch);
+                    V2_DOC_SPAN_CACHE.with(|cell| {
+                        cell.borrow_mut().insert(segment_ulid, block_idx, spans);
+                    });
+                }
+            } else if self
+                .decode_v2_block_spans_into(block_idx, &mut scratch)
+                .is_ok()
+            {
+                for &(_, local_idx, pos) in group {
+                    if let Some(&(s, e)) = scratch.get(local_idx)
+                        && let Some(raw) = self.id_bytes.get(s as usize..e as usize)
+                    {
+                        out[pos] = std::str::from_utf8(raw).ok();
+                    }
+                }
+            }
+            start = end;
+        }
+        out
+    }
+
+    /// Decodes only the `(start, end)` `_id` byte spans of block `block_idx` for doc-table
+    /// lookups (skips `IdEntry` construction and `SeqNo` validation).
+    fn decode_v2_block_spans_into(
+        &self,
+        block_idx: usize,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<(), IdIndexError> {
+        #[cfg(test)]
+        V2_DOC_BLOCK_DECODES.with(|c| c.set(c.get() + 1));
+        self.with_v2_block_raw(block_idx, |raw, first_id_off, count| {
+            out.clear();
+            out.reserve(count);
+            let mut pos = 0usize;
+            let mut id_cursor = first_id_off;
+            for i in 0..count {
+                let id_len = read_v2_u32(raw, &mut pos, "id_len")?;
+                if i == 0 {
+                    let _ = read_v2_u32(raw, &mut pos, "doc_id")?;
+                    let _ = read_v2_u64(raw, &mut pos, "version")?;
+                    let _ = read_v2_u64(raw, &mut pos, "seq_no")?;
+                    let _ = read_v2_u64(raw, &mut pos, "term")?;
+                } else {
+                    let _ = read_v2_u64(raw, &mut pos, "doc_id delta")?;
+                    let _ = read_v2_u64(raw, &mut pos, "version delta")?;
+                    let _ = read_v2_u64(raw, &mut pos, "seq_no delta")?;
+                    let _ = read_v2_u64(raw, &mut pos, "term delta")?;
+                }
+                let id_end =
+                    id_cursor
+                        .checked_add(id_len)
+                        .ok_or_else(|| IdIndexError::CorruptSection {
+                            reason: "QIDIDX02 _id cursor overflow".to_owned(),
+                        })?;
+                if id_end as usize > self.id_bytes.len() {
+                    return Err(IdIndexError::CorruptSection {
+                        reason: format!(
+                            "QIDIDX02 _id slice [{id_cursor}..{id_end}) exceeds id_bytes len {}",
+                            self.id_bytes.len()
+                        ),
+                    });
+                }
+                out.push((id_cursor, id_end));
+                id_cursor = id_end;
+            }
+            if pos != raw.len() {
+                return Err(IdIndexError::CorruptSection {
+                    reason: format!(
+                        "QIDIDX02 trailing bytes in decoded block {block_idx}: {pos} != {}",
+                        raw.len()
+                    ),
+                });
+            }
+            Ok(())
+        })
+    }
+
     /// Builds an O(1) `doc_id -> (byte_offset, byte_len)` table relative to
     /// [`Self::id_bytes_slice`] in a single sequential pass without allocating `String`s.
     pub fn build_doc_id_offset_table(
@@ -1448,6 +2701,56 @@ impl<'a> IdPrimaryIndexReader<'a> {
             }
         }
         Ok(table.into_boxed_slice())
+    }
+
+    /// Populates `window` for document IDs in `[base_doc, base_doc + window.len())` in a single
+    /// sequential scan over the `_id` table without allocating per-document buffers.
+    pub(crate) fn fill_doc_id_offset_window(
+        &self,
+        base_doc: u32,
+        window: &mut [(u32, u32)],
+    ) -> Result<(), IdIndexError> {
+        let end_doc = base_doc.saturating_add(window.len() as u32);
+        if self.is_v2 {
+            let block_count = self.header.reserved as usize;
+            let mut block = Vec::new();
+            for block_idx in 0..block_count {
+                self.decode_v2_block_into(block_idx, &mut block)?;
+                for &(start, end, entry) in &block {
+                    if entry.doc_id >= base_doc && entry.doc_id < end_doc {
+                        window[(entry.doc_id - base_doc) as usize] =
+                            (start, end.saturating_sub(start));
+                    }
+                }
+            }
+        } else {
+            let entry_count = self.header.entry_count as usize;
+            for idx in 0..entry_count {
+                let start = self.read_offset(idx)?;
+                let end = self.read_offset(idx + 1)?;
+                if start > end || end > self.id_bytes.len() as u64 {
+                    return Err(IdIndexError::CorruptSection {
+                        reason: format!(
+                            "non-monotonic or out-of-bounds _id offsets at index {idx}: [{start}..{end}) vs len {}",
+                            self.id_bytes.len()
+                        ),
+                    });
+                }
+                let entry = self.entry_at(idx)?;
+                if entry.doc_id >= base_doc && entry.doc_id < end_doc {
+                    let start_u32 =
+                        u32::try_from(start).map_err(|_| IdIndexError::LayoutOverflow {
+                            reason: "_id byte offset exceeds u32::MAX",
+                        })?;
+                    let len_u32 =
+                        u32::try_from(end - start).map_err(|_| IdIndexError::LayoutOverflow {
+                            reason: "_id length exceeds u32::MAX",
+                        })?;
+                    window[(entry.doc_id - base_doc) as usize] = (start_u32, len_u32);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Resolves a `(byte_offset, byte_len)` pair from [`Self::build_doc_id_offset_table`]
@@ -2146,7 +3449,10 @@ mod tests {
         let reader = IdPrimaryIndexReader::open(&bytes).expect("open empty");
         assert!(reader.is_empty());
         assert_eq!(reader.entry_count(), 0);
-        assert_eq!(reader.header().bloom_bits_per_key, 10);
+        assert_eq!(
+            reader.header().bloom_bits_per_key,
+            DEFAULT_BLOOM_BITS_PER_KEY
+        );
         assert_eq!(reader.iter().len(), 0);
         assert!(reader.iter().next().is_none());
         reader.verify_integrity().expect("empty integrity");
@@ -2247,27 +3553,40 @@ mod tests {
         let reader = IdPrimaryIndexReader::open(&bytes).expect("open");
         assert_eq!(
             reader.header().format_version,
-            ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION
+            ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION
         );
+        assert!(reader.has_doc_table());
         assert_eq!(
             reader.header().v2_block_entries(),
             ID_PRIMARY_INDEX_V2_BLOCK_ENTRIES
         );
         assert_eq!(reader.header().reserved, 4);
         assert_reader_matches(&bytes, n, |i| format!("id-{i:08}"));
+
+        let v3_bytes = numbered_table(n, |i| format!("id-{i:08}"))
+            .encode_with_doc_table(DEFAULT_BLOOM_BITS_PER_KEY, false)
+            .expect("encode v3");
+        let v3_reader = IdPrimaryIndexReader::open(&v3_bytes).expect("open v3");
+        assert_eq!(
+            v3_reader.header().format_version,
+            ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION
+        );
+        assert!(!v3_reader.has_doc_table());
+        assert_reader_matches(&v3_bytes, n, |i| format!("id-{i:08}"));
     }
 
     #[test]
     fn legacy_4096_entry_sections_stay_readable() {
         let n = ID_PRIMARY_INDEX_V2_LEGACY_BLOCK_ENTRIES + 500;
         let table = numbered_table(n, |i| format!("id-{i:08}"));
-        let bytes = encode_sorted_v2_layout(&table, DEFAULT_BLOOM_BITS_PER_KEY, true)
+        let bytes = encode_sorted_v2_layout(&table, DEFAULT_BLOOM_BITS_PER_KEY, true, false)
             .expect("encode legacy");
         let reader = IdPrimaryIndexReader::open(&bytes).expect("open");
         assert_eq!(
             reader.header().format_version,
             ID_PRIMARY_INDEX_V2_FORMAT_VERSION
         );
+        assert!(!reader.has_doc_table());
         assert_eq!(reader.header().v2_block_entries(), 4096);
         assert_eq!(reader.header().reserved, 2);
         assert_reader_matches(&bytes, n, |i| format!("id-{i:08}"));
@@ -2360,7 +3679,7 @@ mod tests {
         w1.add("a", entry(2, 1, 25, 1)).expect("add");
 
         let mut w2 = IdPrimaryIndexWriter::new()
-            .with_bloom_bits_per_key(10)
+            .with_bloom_bits_per_key(DEFAULT_BLOOM_BITS_PER_KEY)
             .expect("valid bpk");
         w2.add("a", entry(2, 1, 25, 1)).expect("add");
         w2.add("beta", entry(1, 5, 20, 2)).expect("add");
@@ -2478,5 +3797,226 @@ mod tests {
             swapped_reader.verify_integrity(),
             Err(IdIndexError::CorruptSection { .. })
         ));
+    }
+
+    fn write_winners_file(path: &Path, table: &SortedIdTable) -> u64 {
+        let mut out = BufWriter::new(File::create(path).expect("create winners"));
+        let mut id_bytes = 0u64;
+        for (id, entry) in table.iter() {
+            out.write_all(&(id.len() as u32).to_le_bytes())
+                .expect("len");
+            out.write_all(id.as_bytes()).expect("id");
+            out.write_all(&entry.doc_id.to_le_bytes()).expect("doc_id");
+            out.write_all(&entry.version.to_le_bytes())
+                .expect("version");
+            out.write_all(&entry.seq_no.as_i64().to_le_bytes())
+                .expect("seq_no");
+            out.write_all(&entry.primary_term.as_u64().to_le_bytes())
+                .expect("term");
+            id_bytes += id.len() as u64;
+        }
+        out.flush().expect("flush");
+        id_bytes
+    }
+
+    #[test]
+    fn v4_doc_table_modes_streaming_parity_and_unknown_version_rejection() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "quorix-id-v4-test-{}-{}",
+            std::process::id(),
+            crate::qseg::SectionKind::IdPrimaryIndex as u8
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let ulid = SegmentUlid::from_bytes([0x41; 16]);
+
+        // 1. Identity mode (0B payload): entry_idx == doc_id for every doc.
+        let id_table = numbered_table(300, |i| format!("id-{i:08}"));
+        let id_v4 = id_table
+            .encode_with_doc_table(DEFAULT_BLOOM_BITS_PER_KEY, true)
+            .expect("encode identity");
+        let id_v3 = id_table
+            .encode_with_doc_table(DEFAULT_BLOOM_BITS_PER_KEY, false)
+            .expect("encode v3");
+        let id_reader = IdPrimaryIndexReader::open(&id_v4).expect("open identity");
+        assert_eq!(
+            id_reader.doc_table.expect("dt").mode,
+            DOC_TABLE_MODE_IDENTITY
+        );
+        let id_pad = ((id_v3.len() as u64).next_multiple_of(8) - id_v3.len() as u64) as usize;
+        assert_eq!(
+            id_v4.len(),
+            id_v3.len() + id_pad + ID_PRIMARY_INDEX_V2_DOC_TABLE_TRAILER_LEN
+        );
+        for i in 0..300u32 {
+            assert_eq!(
+                id_reader.id_for_doc_cached(ulid, i),
+                Some(format!("id-{i:08}").as_str())
+            );
+        }
+        assert_eq!(id_reader.id_for_doc_cached(ulid, 300), None);
+
+        // 2. Delta i16 mode (2B/doc): small reordering + missing doc gaps (nested/deleted docs).
+        let mut delta_table = SortedIdTable::with_capacity(6, 64);
+        let delta_pairs = [
+            ("a", 1u32),
+            ("b", 0u32),
+            ("c", 4u32),
+            ("d", 3u32),
+            ("e", 6u32),
+        ];
+        for (idx, &(id, doc_id)) in delta_pairs.iter().enumerate() {
+            delta_table
+                .push(id, entry(doc_id, 1, idx as u64 + 1, 1))
+                .expect("push delta");
+        }
+        let delta_v4 = delta_table
+            .encode_with_doc_table(DEFAULT_BLOOM_BITS_PER_KEY, true)
+            .expect("encode delta");
+        let delta_ulid = SegmentUlid::from_bytes([0x42; 16]);
+        let delta_reader = IdPrimaryIndexReader::open(&delta_v4).expect("open delta");
+        assert_eq!(
+            delta_reader.doc_table.expect("dt").mode,
+            DOC_TABLE_MODE_DELTA_I16
+        );
+        for &(id, doc_id) in &delta_pairs {
+            assert_eq!(delta_reader.id_for_doc_cached(delta_ulid, doc_id), Some(id));
+        }
+        assert_eq!(delta_reader.id_for_doc_cached(delta_ulid, 2), None);
+        assert_eq!(delta_reader.id_for_doc_cached(delta_ulid, 5), None);
+        assert_eq!(delta_reader.id_for_doc_cached(delta_ulid, 7), None);
+
+        // 3. U32 mode (4B/doc): delta exceeds i16 range.
+        let mut u32_table = SortedIdTable::with_capacity(2, 16);
+        u32_table.push("a", entry(40_000, 1, 1, 1)).expect("push a");
+        u32_table.push("b", entry(0, 1, 2, 1)).expect("push b");
+        let u32_v4 = u32_table
+            .encode_with_doc_table(DEFAULT_BLOOM_BITS_PER_KEY, true)
+            .expect("encode u32");
+        let u32_ulid = SegmentUlid::from_bytes([0x43; 16]);
+        let u32_reader = IdPrimaryIndexReader::open(&u32_v4).expect("open u32");
+        assert_eq!(u32_reader.doc_table.expect("dt").mode, DOC_TABLE_MODE_U32);
+        assert_eq!(u32_reader.id_for_doc_cached(u32_ulid, 40_000), Some("a"));
+        assert_eq!(u32_reader.id_for_doc_cached(u32_ulid, 0), Some("b"));
+        assert_eq!(u32_reader.id_for_doc_cached(u32_ulid, 1), None);
+
+        // Streaming winners encoder matches in-memory bytes identically across all 3 modes + v3.
+        for (name, table, write_dt, expected) in [
+            ("identity", &id_table, true, &id_v4),
+            ("identity_v3", &id_table, false, &id_v3),
+            ("delta", &delta_table, true, &delta_v4),
+            ("u32", &u32_table, true, &u32_v4),
+        ] {
+            let wp = tmp_dir.join(format!("{name}.winners"));
+            let id_bytes_len = write_winners_file(&wp, table);
+            let sec = encode_id_winners_to_section_file(
+                &wp,
+                table.len(),
+                id_bytes_len,
+                DEFAULT_BLOOM_BITS_PER_KEY,
+                &tmp_dir,
+                ulid,
+                None,
+                write_dt,
+            )
+            .expect("stream encode");
+            let streamed = std::fs::read(sec.path()).expect("read streamed");
+            assert_eq!(&streamed, expected, "streaming mismatch for {name}");
+        }
+
+        // Unknown format version 5 is rejected with a clear message.
+        let mut v5 = id_v4.clone();
+        v5[8..10].copy_from_slice(&5u16.to_le_bytes());
+        let err = IdPrimaryIndexReader::open(&v5).expect_err("reject v5");
+        assert!(
+            err.to_string().contains("unsupported format_version 5"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn v4_doc_table_decodes_each_block_once_across_interleaved_hits() {
+        let n = ID_PRIMARY_INDEX_V2_BLOCK_ENTRIES * 2 + 17;
+        let table = numbered_table(n, |i| format!("doc-{i:08}"));
+        let bytes = table
+            .encode_with_doc_table(DEFAULT_BLOOM_BITS_PER_KEY, true)
+            .expect("encode");
+        let ulid = SegmentUlid::from_bytes([0x99; 16]);
+        let reader = IdPrimaryIndexReader::open(&bytes).expect("open");
+
+        let before = V2_DOC_BLOCK_DECODES.with(std::cell::Cell::get);
+        assert_eq!(reader.id_for_doc_cached(ulid, 5), Some("doc-00000005"));
+        assert_eq!(reader.id_for_doc_cached(ulid, 200), Some("doc-00000200"));
+        assert_eq!(
+            reader.id_for_doc_cached(ulid, ID_PRIMARY_INDEX_V2_BLOCK_ENTRIES as u32 + 10),
+            Some("doc-00000266")
+        );
+        // Re-hit block 0 after touching block 1: still cached, no extra decode.
+        assert_eq!(reader.id_for_doc_cached(ulid, 42), Some("doc-00000042"));
+        let after = V2_DOC_BLOCK_DECODES.with(std::cell::Cell::get);
+        assert_eq!(after - before, 2, "expected 1 decode per touched block");
+    }
+
+    #[test]
+    fn bucketed_v4_doc_table_with_remaps_round_trips() {
+        let count = 70_000usize;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "quorix-id-bucketed-v4-{}-{}",
+            std::process::id(),
+            count
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let winners_path = tmp_dir.join("winners_remapped.tmp");
+        let ulid = SegmentUlid::from_bytes([0x57; 16]);
+        let mut out = BufWriter::new(File::create(&winners_path).expect("create winners"));
+        let mut id_bytes = 0u64;
+        // Reverse order forces DOC_TABLE_MODE_U32 across > 65,536 entries (bucketed path).
+        let remap: Vec<u32> = (0..count).map(|i| (count - 1 - i) as u32).collect();
+        for i in 0..count {
+            let id = format!("id-{i:06}");
+            out.write_all(&(id.len() as u32).to_le_bytes())
+                .expect("len");
+            out.write_all(id.as_bytes()).expect("id");
+            out.write_all(&0u32.to_le_bytes()).expect("seg_idx");
+            out.write_all(&(i as u32).to_le_bytes()).expect("old_doc");
+            out.write_all(&1u64.to_le_bytes()).expect("version");
+            out.write_all(&(i as i64 + 1).to_le_bytes())
+                .expect("seq_no");
+            out.write_all(&1u64.to_le_bytes()).expect("term");
+            id_bytes += id.len() as u64;
+        }
+        out.flush().expect("flush");
+        drop(out);
+        let section = encode_id_winners_to_section_file_with_remaps(
+            &winners_path,
+            count,
+            id_bytes,
+            DEFAULT_BLOOM_BITS_PER_KEY,
+            &tmp_dir,
+            ulid,
+            None,
+            true,
+            &[remap],
+        )
+        .expect("encode bucketed");
+        let bytes = std::fs::read(section.path()).expect("read section");
+        let reader = IdPrimaryIndexReader::open(&bytes).expect("open");
+        assert_eq!(reader.doc_table.expect("dt").mode, DOC_TABLE_MODE_U32);
+        for &i in &[0usize, 1, 255, 256, 65_535, 65_536, count - 1] {
+            let expected_id = format!("id-{i:06}");
+            let expected_doc = (count - 1 - i) as u32;
+            assert_eq!(
+                reader.lookup(&expected_id).expect("lookup").doc_id,
+                expected_doc
+            );
+            assert_eq!(
+                reader.id_for_doc_cached(ulid, expected_doc),
+                Some(expected_id.as_str())
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

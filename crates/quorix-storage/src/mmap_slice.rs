@@ -9,11 +9,120 @@
 
 use std::fmt;
 use std::fs::File;
+use std::io;
 use std::ops::Deref;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 
 use quorix_common::{QuorixError, QuorixResult};
+
+/// Page-access hint applied to an [`MmapSlice`] or a byte range inside it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ReadAdvice {
+    /// Default OS paging and readahead behavior (`MADV_NORMAL`).
+    Normal,
+    /// Expect scattered reads; suppress speculative readahead (`MADV_RANDOM`).
+    Random,
+    /// Expect sequential forward reads; allow aggressive readahead (`MADV_SEQUENTIAL`).
+    Sequential,
+    /// Expect reads in the near future; start asynchronous prefetch (`MADV_WILLNEED`).
+    WillNeed,
+}
+
+impl ReadAdvice {
+    #[cfg(unix)]
+    const fn to_memmap2(self) -> memmap2::Advice {
+        match self {
+            Self::Normal => memmap2::Advice::Normal,
+            Self::Random => memmap2::Advice::Random,
+            Self::Sequential => memmap2::Advice::Sequential,
+            Self::WillNeed => memmap2::Advice::WillNeed,
+        }
+    }
+}
+
+/// Access hint applied to an open buffered file descriptor (`posix_fadvise` on Linux,
+/// `fcntl(F_RDAHEAD)` on macOS for `Random` / `Sequential`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum FileAdvice {
+    /// Default kernel readahead (`POSIX_FADV_NORMAL`).
+    Normal,
+    /// Scattered reads; disable kernel readahead (`POSIX_FADV_RANDOM` / `F_RDAHEAD 0`).
+    Random,
+    /// Sequential forward reads (`POSIX_FADV_SEQUENTIAL` / `F_RDAHEAD 1`).
+    Sequential,
+    /// Prefetch range into the page cache (`POSIX_FADV_WILLNEED`).
+    WillNeed,
+    /// Evict clean cached pages for the range (`POSIX_FADV_DONTNEED`).
+    DontNeed,
+}
+
+/// Applies `advice` to `[offset, offset + len)` of a raw file descriptor (`len == 0` means to EOF).
+#[cfg(unix)]
+pub fn advise_raw_fd(fd: RawFd, advice: FileAdvice, offset: u64, len: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let off = libc::off_t::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflows off_t"))?;
+        let length = libc::off_t::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "len overflows off_t"))?;
+        let flag = match advice {
+            FileAdvice::Normal => libc::POSIX_FADV_NORMAL,
+            FileAdvice::Random => libc::POSIX_FADV_RANDOM,
+            FileAdvice::Sequential => libc::POSIX_FADV_SEQUENTIAL,
+            FileAdvice::WillNeed => libc::POSIX_FADV_WILLNEED,
+            FileAdvice::DontNeed => libc::POSIX_FADV_DONTNEED,
+        };
+        // `posix_fadvise` returns 0 on success or a positive errno directly.
+        // SAFETY: `fd` is supplied by the caller as an open descriptor and `off`/`length >= 0`.
+        let rc = unsafe { libc::posix_fadvise(fd, off, length, flag) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(rc))
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (offset, len);
+        let enable = match advice {
+            FileAdvice::Random => 0,
+            FileAdvice::Sequential => 1,
+            FileAdvice::Normal | FileAdvice::WillNeed | FileAdvice::DontNeed => return Ok(()),
+        };
+        // SAFETY: `fd` is supplied by the caller as an open descriptor and `F_RDAHEAD` takes an int.
+        let rc = unsafe { libc::fcntl(fd, libc::F_RDAHEAD, enable) };
+        if rc == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        let _ = (fd, advice, offset, len);
+        Ok(())
+    }
+}
+
+/// Applies `advice` to `[offset, offset + len)` of `file` (`len == 0` means to EOF).
+#[cfg(unix)]
+pub fn advise_fd_range(file: &File, advice: FileAdvice, offset: u64, len: u64) -> io::Result<()> {
+    advise_raw_fd(file.as_raw_fd(), advice, offset, len)
+}
+
+/// Applies `advice` to `[offset, offset + len)` of `file` (no-op on non-Unix platforms).
+#[cfg(not(unix))]
+pub fn advise_fd_range(
+    _file: &File,
+    _advice: FileAdvice,
+    _offset: u64,
+    _len: u64,
+) -> io::Result<()> {
+    Ok(())
+}
 
 /// Dual-backed read-only slice over an immutable segment or in-memory simulation buffer.
 pub enum MmapSlice {
@@ -103,6 +212,65 @@ impl MmapSlice {
         })
     }
 
+    /// Opens `path` read-only, acquires an advisory shared lock, maps it into memory, and applies
+    /// `advice` across the whole mapping before callers fault pages in.
+    ///
+    /// Advice errors on filesystems that reject `madvise` (for example `EINVAL`/`ENOTSUP`) are
+    /// ignored so segment opening never fails because of a kernel hint.
+    pub fn map_read_only_with_advice(path: &Path, advice: ReadAdvice) -> QuorixResult<Self> {
+        let slice = Self::map_read_only(path)?;
+        if advice != ReadAdvice::Normal {
+            let _ = slice.advise(advice);
+        }
+        Ok(slice)
+    }
+
+    /// Advises the OS how the whole mapping will be accessed. No-op for heap-backed slices.
+    pub fn advise(&self, advice: ReadAdvice) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Self::Mmap { mmap, .. } = self {
+            return mmap.advise(advice.to_memmap2());
+        }
+        #[cfg(not(unix))]
+        let _ = advice;
+        Ok(())
+    }
+
+    /// Advises the OS how `[offset, offset + len)` of this mapping will be accessed.
+    ///
+    /// Rejects ranges exceeding the mapping length; no-op for heap-backed slices and zero length.
+    pub fn advise_range(&self, advice: ReadAdvice, offset: usize, len: usize) -> io::Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if let Self::Mmap { mmap, .. } = self {
+            let end = offset.checked_add(len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "advise range overflow")
+            })?;
+            if end > mmap.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "advise range exceeds mapping length",
+                ));
+            }
+            return mmap.advise_range(advice.to_memmap2(), offset, len);
+        }
+        #[cfg(not(unix))]
+        let _ = (advice, offset);
+        Ok(())
+    }
+
+    /// Hints to the OS to drop clean cached pages for the backing file (`POSIX_FADV_DONTNEED` on
+    /// Linux). Safe while read-only borrows exist because it never unmaps or alters virtual memory.
+    pub fn drop_file_cache(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Self::Mmap { _lock_file, .. } = self {
+            return advise_fd_range(_lock_file, FileAdvice::DontNeed, 0, 0);
+        }
+        Ok(())
+    }
+
     /// Returns the mapped or in-memory bytes as an immutable slice.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
@@ -182,6 +350,41 @@ impl fmt::Debug for MmapSlice {
                 .field("len", &bytes.len())
                 .finish(),
         }
+    }
+}
+
+/// Returns free bytes available to non-root callers on the filesystem containing `path`, or `None`
+/// when unavailable on this platform or if `statvfs` fails.
+#[must_use]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `c_path` is a valid NUL-terminated string and `stat.as_mut_ptr()` points to
+        // properly aligned writable stack storage for `libc::statvfs`.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: `libc::statvfs` returned `0`, so `stat` is fully initialized by the OS.
+        let stat = unsafe { stat.assume_init() };
+        let unit = if stat.f_frsize > 0 {
+            u128::from(stat.f_frsize)
+        } else {
+            u128::from(stat.f_bsize)
+        };
+        let total = u128::from(stat.f_bavail).saturating_mul(unit);
+        Some(total.min(u128::from(u64::MAX)) as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -358,6 +561,38 @@ mod tests {
             let missing = dir.child("does_not_exist.qseg");
             let err = MmapSlice::map_read_only(&missing).expect_err("missing file must error");
             assert!(matches!(err, QuorixError::Io { .. }));
+        }
+
+        #[test]
+        fn advise_helpers_validate_bounds_and_succeed_on_valid_ranges() {
+            let dir = TempDir::new("advise");
+            let path = dir.child("advise.qseg");
+            let payload = vec![7u8; 64 * 1024];
+            {
+                let mut f = File::create(&path).expect("create file");
+                f.write_all(&payload).expect("write payload");
+                f.sync_all().expect("sync file");
+            }
+            let mapped =
+                MmapSlice::map_read_only_with_advice(&path, ReadAdvice::Random).expect("mmap");
+            mapped
+                .advise_range(ReadAdvice::Normal, 0, 4096)
+                .expect("advise range");
+            mapped
+                .advise_range(ReadAdvice::WillNeed, 0, payload.len())
+                .expect("full range");
+            assert!(
+                mapped
+                    .advise_range(ReadAdvice::Normal, payload.len(), 1)
+                    .is_err()
+            );
+            assert!(
+                mapped
+                    .advise_range(ReadAdvice::Normal, usize::MAX, 2)
+                    .is_err()
+            );
+            mapped.drop_file_cache().expect("drop file cache");
+            assert_eq!(&*mapped, payload.as_slice());
         }
     }
 }

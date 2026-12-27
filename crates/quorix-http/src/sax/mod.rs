@@ -22,7 +22,7 @@ pub use dedup::{
     ArenaNumber, ArenaValue, DedupField, DedupObject, DocArenaPool, ParsedDocument, SourceCodecPath,
 };
 pub use ndjson::{
-    BulkActionMeta, BulkOp, BulkStreamStats, parse_bulk_ndjson_stream,
+    BulkActionMeta, BulkOp, BulkStreamStats, parse_bulk_ndjson_framed, parse_bulk_ndjson_stream,
     parse_bulk_ndjson_stream_with_item_errors,
 };
 pub use parser::parse_document_dedup;

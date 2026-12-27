@@ -94,6 +94,54 @@ pub fn check_lease(core: &ClusterCore, lease: Duration) -> QuorixResult<()> {
     }
 }
 
+/// Returns whether this node may answer a `preference=_only_local` read now.
+///
+/// A node that is already caught up but has lost its lease refuses immediately so a cut-off
+/// node never waits or serves stale data. When the node is still finishing startup (new leader
+/// blank entry or waiting for its first heartbeat) or applying committed log entries
+/// (`last_applied < cluster_committed`), wait up to `min(deadline, now + lease)` for Raft
+/// progress before refusing.
+pub async fn wait_local_fresh(
+    core: &ClusterCore,
+    lease: Duration,
+    deadline: tokio::time::Instant,
+) -> bool {
+    if core.is_caught_up() {
+        return check_lease(core, lease).is_ok();
+    }
+    let stop = deadline.min(tokio::time::Instant::now() + lease);
+    loop {
+        let mut changes = core.raft.subscribe();
+        if core.is_caught_up() {
+            return check_lease(core, lease).is_ok();
+        }
+        let now = tokio::time::Instant::now();
+        if now >= stop {
+            return false;
+        }
+        let slice = (stop - now).min(Duration::from_millis(10));
+        tokio::select! {
+            _ = changes.changed() => {}
+            () = tokio::time::sleep(slice) => {}
+        }
+    }
+}
+
+/// Waits via [`wait_local_fresh`] only for `preference=_only_local`; otherwise evaluates
+/// freshness synchronously so other preferences never stall on local catch-up.
+pub async fn local_fresh_for(
+    core: &ClusterCore,
+    preference: &quorix_http::SearchPreference,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let lease = Duration::from_millis(core.settings.raft_timing.election_timeout_max_ms);
+    if matches!(preference, quorix_http::SearchPreference::OnlyLocal) {
+        wait_local_fresh(core, lease, deadline).await
+    } else {
+        core.is_caught_up() && check_lease(core, lease).is_ok()
+    }
+}
+
 /// `true` when `active` copies meet `wanted` for an index with `total` copies.
 #[must_use]
 pub fn active_enough(wanted: ActiveShards, active: u64, total: u64) -> bool {

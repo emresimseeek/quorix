@@ -1,36 +1,47 @@
 //! The `plain` highlighter: re-analyzes the text and cuts fragments with Lucene's rules.
 //!
-//! Tokens are grouped by offset, a group is marked when a query clause matches its token at that
-//! position, and the fragmenter decides before each later group whether a new fragment starts.
-//! Phrase clauses mark a token only inside a phrase match, and the span fragmenter never breaks
-//! a fragment inside one.
+//! Tokens are streamed through the analyzer in one pass with a forward UTF-16 cursor, grouped by
+//! overlapping offset, marked when a query clause matches at that position, and cut by the
+//! fragmenter before each later distinct group. Phrase clauses mark a token only inside a phrase
+//! match, and the span fragmenter never breaks a fragment inside one.
 
 use std::collections::{HashMap, HashSet};
 
-use quorix_analysis::AnalyzerRegistry;
+use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
 
 use super::config::ResolvedHighlightConfig;
 use super::config::{DEFAULT_POST_TAG, DEFAULT_PRE_TAG, Fragmenter};
-use super::extract::{ExtractedQueryTerms, PhraseSpec, analyze_to_tokens};
+use super::extract::{
+    AnalyzerKind, ExtractedQueryTerms, PhraseSpec, analyze_to_tokens, analyzer_kind,
+};
 use super::render::encode_text;
-use super::utf16::{utf16_len, utf16_span_to_byte_range};
+use super::utf16::{Utf16Cursor, utf16_len, utf16_offset_to_byte_floor};
 
 /// Upper bound on the position combinations tried for one sloppy phrase.
 const MAX_PHRASE_COMBINATIONS: usize = 50_000;
 
-struct Tok {
-    term: String,
-    /// Position of the token (the first token of the text is at `0` when its increment is `1`).
-    pos: i64,
-    /// Position increment over the previous token.
-    inc: i64,
-    start_u16: usize,
-    end_u16: usize,
-    start_byte: usize,
-    end_byte: usize,
+/// A token that belongs to at least one phrase clause, retained for position verification.
+pub(super) struct PhraseTok {
+    pub(super) term: String,
+    pub(super) pos: i64,
+    pub(super) start_u16: usize,
 }
 
-/// Tokens that start at or after the end of the previous group; overlapping ones share a group.
+/// Lightweight token event buffered during single-pass phrase highlighting so the analyzer runs
+/// once without allocating strings for non-matching tokens.
+struct PlainEvent {
+    start_byte: usize,
+    end_byte: usize,
+    start_u16: usize,
+    end_u16: usize,
+    inc: i64,
+    pos: i64,
+    free_match: Option<(usize, bool)>,
+    mtq_term_idx: Option<u32>,
+    phrase_term_idx: Option<u32>,
+}
+
+/// Overlapping tokens share a group; only marked groups need to be kept for rendering.
 struct Group {
     start_byte: usize,
     end_byte: usize,
@@ -41,7 +52,33 @@ struct Group {
 struct Frag {
     start_byte: usize,
     end_byte: usize,
-    found: HashSet<String>,
+    found_ids: Vec<usize>,
+    found_mtq: HashSet<String>,
+}
+
+impl Frag {
+    fn new(start_byte: usize, end_byte: usize) -> Self {
+        Self {
+            start_byte,
+            end_byte,
+            found_ids: Vec::new(),
+            found_mtq: HashSet::new(),
+        }
+    }
+
+    fn record_match(&mut self, term_id: usize, term: &str, exact: bool) {
+        if exact {
+            if !self.found_ids.contains(&term_id) {
+                self.found_ids.push(term_id);
+            }
+        } else if !self.found_mtq.contains(term) {
+            self.found_mtq.insert(term.to_owned());
+        }
+    }
+
+    fn distinct_count(&self) -> usize {
+        self.found_ids.len() + self.found_mtq.len()
+    }
 }
 
 /// Lucene's `SimpleSpanFragmenter` / `SimpleFragmenter` state.
@@ -55,27 +92,34 @@ struct FragmentState {
 }
 
 impl FragmentState {
-    fn is_new_fragment(&mut self, tok: &Tok, ranges: &HashMap<String, Vec<(i64, i64)>>) -> bool {
+    fn is_new_fragment(
+        &mut self,
+        term: &str,
+        inc: i64,
+        end_u16: usize,
+        ranges: &HashMap<String, Vec<(i64, i64)>>,
+    ) -> bool {
         if self.span {
-            self.position += tok.inc;
+            self.position += inc;
             if self.wait_for_pos <= self.position {
                 self.wait_for_pos = -1;
             } else if self.wait_for_pos != -1 {
                 return false;
             }
-            if let Some(spans) = ranges.get(&tok.term)
+            if !ranges.is_empty()
+                && let Some(spans) = ranges.get(term)
                 && let Some(&(_, end)) = spans.iter().find(|(start, _)| *start == self.position)
             {
                 self.wait_for_pos = end + 1;
             }
-            let is_new = tok.end_u16 >= self.size.saturating_mul(self.num_frags)
-                && self.text_len_u16.saturating_sub(tok.end_u16) >= (self.size >> 1);
+            let is_new = end_u16 >= self.size.saturating_mul(self.num_frags)
+                && self.text_len_u16.saturating_sub(end_u16) >= (self.size >> 1);
             if is_new {
                 self.num_frags += 1;
             }
             is_new
         } else {
-            let is_new = tok.end_u16 >= self.size.saturating_mul(self.num_frags);
+            let is_new = end_u16 >= self.size.saturating_mul(self.num_frags);
             if is_new {
                 self.num_frags += 1;
             }
@@ -93,17 +137,26 @@ pub(super) fn plain_fragments(
     analyzer_name: &str,
     cfg: &ResolvedHighlightConfig<'_>,
 ) -> Vec<String> {
-    let tokens = tokens_of(text, registry, analyzer_name);
-    if tokens.is_empty() {
-        return Vec::new();
+    if matches!(analyzer_kind(analyzer_name), AnalyzerKind::Shingle(..)) {
+        return plain_fragments_shingle(text, extracted, registry, analyzer_name, cfg);
     }
-    let ranges = phrase_ranges(extracted, &tokens);
-    let marks = |tok: &Tok| -> bool {
-        extracted.matches_free_term(&tok.term)
-            || ranges
-                .get(&tok.term)
-                .is_some_and(|spans| spans.iter().any(|&(s, e)| s <= tok.pos && tok.pos <= e))
+    let Some(analyzer) = resolve_plain_analyzer(registry, analyzer_name) else {
+        return Vec::new();
     };
+    let has_phrases = !extracted.phrase_specs().is_empty();
+    let buf_cap = if analyzer.char_filter_count() > 0 || analyzer.has_stream_filter() {
+        text.len()
+    } else {
+        64
+    };
+    let mut scratch = AnalysisScratch::with_capacity(
+        buf_cap,
+        16,
+        analyzer.char_filter_count(),
+        analyzer.token_filter_count(),
+    );
+    let mut stream = analyzer.pipeline(text, &mut scratch);
+    let mut cursor = Utf16Cursor::new(text);
 
     let mut state = FragmentState {
         span: cfg.fragmenter == Fragmenter::Span,
@@ -114,49 +167,217 @@ pub(super) fn plain_fragments(
         num_frags: 1,
     };
     let whole_text = cfg.number_of_fragments == 0;
-    let mut frags = vec![Frag {
-        start_byte: 0,
-        end_byte: text.len(),
-        found: HashSet::new(),
-    }];
-    let mut groups: Vec<Group> = Vec::new();
+    let no_match_size = cfg.no_match_size;
+    let mut no_match_done = no_match_size == 0;
+    let mut no_match_end = 0_usize;
+    let mut frags = vec![Frag::new(0, text.len())];
+    let mut marked_ranges: Vec<(usize, usize)> = Vec::new();
     let mut group: Option<Group> = None;
     let mut last_end_byte = 0_usize;
+    let mut prev_pos = 0_i64;
+    let mut saw_token = false;
 
-    for tok in &tokens {
-        if let Some(g) = group.take_if(|g| tok.start_u16 >= g.end_u16) {
-            last_end_byte = last_end_byte.max(g.end_byte);
-            groups.push(g);
-            if !whole_text && state.is_new_fragment(tok, &ranges) {
-                frags.push(Frag {
-                    start_byte: last_end_byte,
-                    end_byte: text.len(),
-                    found: HashSet::new(),
-                });
+    if has_phrases {
+        let mut phrase_term_list: Vec<&str> = Vec::new();
+        let mut phrase_term_ids: HashMap<&str, u32> = HashMap::new();
+        for term in extracted
+            .phrase_specs()
+            .iter()
+            .flat_map(|p| p.tokens.iter().map(String::as_str))
+        {
+            if let Ok(next_id) = u32::try_from(phrase_term_list.len())
+                && !phrase_term_ids.contains_key(term)
+            {
+                phrase_term_ids.insert(term, next_id);
+                phrase_term_list.push(term);
             }
         }
-        let marked = marks(tok);
-        if marked && let Some(frag) = frags.last_mut() {
-            frag.found.insert(tok.term.clone());
-        }
-        match group.as_mut() {
-            Some(g) => {
-                g.start_byte = g.start_byte.min(tok.start_byte);
-                g.end_byte = g.end_byte.max(tok.end_byte);
-                g.end_u16 = g.end_u16.max(tok.end_u16);
-                g.marked |= marked;
+        let mut phrase_tokens: Vec<PhraseTok> = Vec::new();
+        let mut mtq_terms: Vec<String> = Vec::new();
+        let mut events: Vec<PlainEvent> = Vec::new();
+        while let Some(tok) = stream.next_token() {
+            let start_u16 = tok.start_utf16 as usize;
+            let end_u16 = tok.end_utf16 as usize;
+            if !no_match_done {
+                if end_u16 >= no_match_size {
+                    if end_u16 == no_match_size {
+                        no_match_end = no_match_size;
+                    }
+                    no_match_done = true;
+                } else {
+                    no_match_end = end_u16;
+                }
             }
-            None => {
-                group = Some(Group {
-                    start_byte: tok.start_byte,
-                    end_byte: tok.end_byte,
-                    end_u16: tok.end_u16,
-                    marked,
+            let abs_pos = prev_pos + i64::from(tok.pos_inc);
+            let inc = abs_pos - prev_pos;
+            let pos = abs_pos - 1;
+            prev_pos = abs_pos;
+            let phrase_term_idx = phrase_term_ids.get(tok.text).copied();
+            if tok.end_utf16 > tok.start_utf16 && phrase_term_idx.is_some() {
+                phrase_tokens.push(PhraseTok {
+                    term: tok.text.to_owned(),
+                    pos,
+                    start_u16,
                 });
             }
+            let Some((start_byte, end_byte)) =
+                cursor.span_to_byte_range(tok.start_utf16, tok.end_utf16)
+            else {
+                continue;
+            };
+            saw_token = true;
+            let free_match = extracted.match_free_term(tok.text);
+            let mtq_term_idx = if matches!(free_match, Some((_, false))) {
+                let idx = u32::try_from(mtq_terms.len()).ok();
+                if idx.is_some() {
+                    mtq_terms.push(tok.text.to_owned());
+                }
+                idx
+            } else {
+                None
+            };
+            events.push(PlainEvent {
+                start_byte,
+                end_byte,
+                start_u16,
+                end_u16,
+                inc,
+                pos,
+                free_match,
+                mtq_term_idx,
+                phrase_term_idx,
+            });
+        }
+        if !saw_token {
+            return Vec::new();
+        }
+        let ranges = phrase_ranges_from_positions(extracted, &phrase_tokens);
+        for ev in events {
+            let term_for_state = ev
+                .phrase_term_idx
+                .map_or("", |i| phrase_term_list[i as usize]);
+            if let Some(g) = group.take_if(|g| ev.start_u16 >= g.end_u16) {
+                last_end_byte = last_end_byte.max(g.end_byte);
+                if g.marked {
+                    marked_ranges.push((g.start_byte, g.end_byte));
+                }
+                if !whole_text && state.is_new_fragment(term_for_state, ev.inc, ev.end_u16, &ranges)
+                {
+                    frags.push(Frag::new(last_end_byte, text.len()));
+                }
+            }
+            let match_info = if let Some((id, exact)) = ev.free_match {
+                Some((
+                    id,
+                    exact,
+                    ev.mtq_term_idx
+                        .map_or("", |i| mtq_terms[i as usize].as_str()),
+                ))
+            } else if let Some(p_idx) = ev.phrase_term_idx {
+                let term = phrase_term_list[p_idx as usize];
+                if ranges
+                    .get(term)
+                    .is_some_and(|spans| spans.iter().any(|&(s, e)| s <= ev.pos && ev.pos <= e))
+                {
+                    extracted.match_exact_id(term).map(|id| (id, true, term))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let marked = match_info.is_some();
+            if let Some((id, exact, term)) = match_info
+                && let Some(frag) = frags.last_mut()
+            {
+                frag.record_match(id, term, exact);
+            }
+            match group.as_mut() {
+                Some(g) => {
+                    g.start_byte = g.start_byte.min(ev.start_byte);
+                    g.end_byte = g.end_byte.max(ev.end_byte);
+                    g.end_u16 = g.end_u16.max(ev.end_u16);
+                    g.marked |= marked;
+                }
+                None => {
+                    group = Some(Group {
+                        start_byte: ev.start_byte,
+                        end_byte: ev.end_byte,
+                        end_u16: ev.end_u16,
+                        marked,
+                    });
+                }
+            }
+        }
+    } else {
+        let empty_ranges: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        while let Some(tok) = stream.next_token() {
+            let start_u16 = tok.start_utf16 as usize;
+            let end_u16 = tok.end_utf16 as usize;
+            if !no_match_done {
+                if end_u16 >= no_match_size {
+                    if end_u16 == no_match_size {
+                        no_match_end = no_match_size;
+                    }
+                    no_match_done = true;
+                } else {
+                    no_match_end = end_u16;
+                }
+            }
+            let Some((start_byte, end_byte)) =
+                cursor.span_to_byte_range(tok.start_utf16, tok.end_utf16)
+            else {
+                continue;
+            };
+            saw_token = true;
+            let abs_pos = prev_pos + i64::from(tok.pos_inc);
+            let inc = abs_pos - prev_pos;
+            prev_pos = abs_pos;
+
+            if let Some(g) = group.take_if(|g| start_u16 >= g.end_u16) {
+                last_end_byte = last_end_byte.max(g.end_byte);
+                if g.marked {
+                    marked_ranges.push((g.start_byte, g.end_byte));
+                }
+                if !whole_text && state.is_new_fragment(tok.text, inc, end_u16, &empty_ranges) {
+                    frags.push(Frag::new(last_end_byte, text.len()));
+                }
+            }
+
+            let match_info = extracted.match_free_term(tok.text);
+            let marked = match_info.is_some();
+            if let Some((id, exact)) = match_info
+                && let Some(frag) = frags.last_mut()
+            {
+                frag.record_match(id, tok.text, exact);
+            }
+
+            match group.as_mut() {
+                Some(g) => {
+                    g.start_byte = g.start_byte.min(start_byte);
+                    g.end_byte = g.end_byte.max(end_byte);
+                    g.end_u16 = g.end_u16.max(end_u16);
+                    g.marked |= marked;
+                }
+                None => {
+                    group = Some(Group {
+                        start_byte,
+                        end_byte,
+                        end_u16,
+                        marked,
+                    });
+                }
+            }
+        }
+        if !saw_token {
+            return Vec::new();
         }
     }
-    groups.extend(group);
+    if let Some(g) = group
+        && g.marked
+    {
+        marked_ranges.push((g.start_byte, g.end_byte));
+    }
     for i in 1..frags.len() {
         frags[i - 1].end_byte = frags[i].start_byte;
     }
@@ -169,15 +390,169 @@ pub(super) fn plain_fragments(
     let mut chosen: Vec<(usize, &Frag)> = frags
         .iter()
         .enumerate()
-        .filter(|(_, f)| !f.found.is_empty())
+        .filter(|(_, f)| f.distinct_count() > 0)
         .collect();
+    if chosen.is_empty() {
+        if no_match_end == 0 {
+            return Vec::new();
+        }
+        let byte_end =
+            utf16_offset_to_byte_floor(text, u32::try_from(no_match_end).unwrap_or(u32::MAX));
+        let slice = &text[..byte_end];
+        return if slice.is_empty() {
+            Vec::new()
+        } else {
+            vec![slice.to_owned()]
+        };
+    }
     // The highlighter returns the best fragment first whatever `order` says; equal scores keep
     // document order.
-    chosen.sort_by(|a, b| b.1.found.len().cmp(&a.1.found.len()).then(a.0.cmp(&b.0)));
+    chosen.sort_by(|a, b| {
+        b.1.distinct_count()
+            .cmp(&a.1.distinct_count())
+            .then(a.0.cmp(&b.0))
+    });
     chosen.truncate(cfg.number_of_fragments.max(1));
     chosen
         .into_iter()
-        .map(|(_, frag)| render(text, frag, &groups, pre, post, cfg.html))
+        .map(|(_, frag)| render(text, frag, &marked_ranges, pre, post, cfg.html))
+        .collect()
+}
+
+fn resolve_plain_analyzer(
+    registry: &AnalyzerRegistry,
+    analyzer_name: &str,
+) -> Option<std::sync::Arc<quorix_analysis::Analyzer>> {
+    let base = match analyzer_kind(analyzer_name) {
+        AnalyzerKind::Plain(name)
+        | AnalyzerKind::SaytRoot(name)
+        | AnalyzerKind::Shingle(_, name) => name,
+    };
+    registry.get(base).or_else(|| registry.get("standard"))
+}
+
+fn plain_fragments_shingle(
+    text: &str,
+    extracted: &ExtractedQueryTerms,
+    registry: &AnalyzerRegistry,
+    analyzer_name: &str,
+    cfg: &ResolvedHighlightConfig<'_>,
+) -> Vec<String> {
+    let has_phrases = !extracted.phrase_specs().is_empty();
+    let tokens = analyze_to_tokens(registry, analyzer_name, text);
+    let ranges = if has_phrases {
+        let phrase_tokens: Vec<PhraseTok> = tokens
+            .iter()
+            .map(|(term, pos_u32, s_u16, _)| PhraseTok {
+                term: term.clone(),
+                pos: i64::from(*pos_u32) - 1,
+                start_u16: *s_u16 as usize,
+            })
+            .collect();
+        phrase_ranges_from_positions(extracted, &phrase_tokens)
+    } else {
+        HashMap::new()
+    };
+    let mut cursor = Utf16Cursor::new(text);
+    let mut state = FragmentState {
+        span: cfg.fragmenter == Fragmenter::Span,
+        size: cfg.fragment_size,
+        text_len_u16: utf16_len(text) as usize,
+        position: -1,
+        wait_for_pos: -1,
+        num_frags: 1,
+    };
+    let whole_text = cfg.number_of_fragments == 0;
+    let mut frags = vec![Frag::new(0, text.len())];
+    let mut marked_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut group: Option<Group> = None;
+    let mut last_end_byte = 0_usize;
+    let mut prev_pos = 0_i64;
+    let mut saw_token = false;
+    for (term, pos_u32, s_u16, e_u16) in tokens {
+        let Some((start_byte, end_byte)) = cursor.span_to_byte_range(s_u16, e_u16) else {
+            continue;
+        };
+        saw_token = true;
+        let abs_pos = i64::from(pos_u32);
+        let inc = abs_pos - prev_pos;
+        let pos = abs_pos - 1;
+        prev_pos = abs_pos;
+        let start_u16 = s_u16 as usize;
+        let end_u16 = e_u16 as usize;
+        if let Some(g) = group.take_if(|g| start_u16 >= g.end_u16) {
+            last_end_byte = last_end_byte.max(g.end_byte);
+            if g.marked {
+                marked_ranges.push((g.start_byte, g.end_byte));
+            }
+            if !whole_text && state.is_new_fragment(&term, inc, end_u16, &ranges) {
+                frags.push(Frag::new(last_end_byte, text.len()));
+            }
+        }
+        let match_info = if let Some((id, exact)) = extracted.match_free_term(&term) {
+            Some((id, exact))
+        } else if has_phrases
+            && ranges
+                .get(&term)
+                .is_some_and(|spans| spans.iter().any(|&(s, e)| s <= pos && pos <= e))
+        {
+            extracted.match_exact_id(&term).map(|id| (id, true))
+        } else {
+            None
+        };
+        let marked = match_info.is_some();
+        if let Some((id, exact)) = match_info
+            && let Some(frag) = frags.last_mut()
+        {
+            frag.record_match(id, &term, exact);
+        }
+        match group.as_mut() {
+            Some(g) => {
+                g.start_byte = g.start_byte.min(start_byte);
+                g.end_byte = g.end_byte.max(end_byte);
+                g.end_u16 = g.end_u16.max(end_u16);
+                g.marked |= marked;
+            }
+            None => {
+                group = Some(Group {
+                    start_byte,
+                    end_byte,
+                    end_u16,
+                    marked,
+                });
+            }
+        }
+    }
+    if !saw_token {
+        return Vec::new();
+    }
+    if let Some(g) = group
+        && g.marked
+    {
+        marked_ranges.push((g.start_byte, g.end_byte));
+    }
+    for i in 1..frags.len() {
+        frags[i - 1].end_byte = frags[i].start_byte;
+    }
+    let pre = cfg.pre_tags.first().map_or(DEFAULT_PRE_TAG, String::as_str);
+    let post = cfg
+        .post_tags
+        .first()
+        .map_or(DEFAULT_POST_TAG, String::as_str);
+    let mut chosen: Vec<(usize, &Frag)> = frags
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.distinct_count() > 0)
+        .collect();
+    chosen.sort_by(|a, b| {
+        b.1.distinct_count()
+            .cmp(&a.1.distinct_count())
+            .then(a.0.cmp(&b.0))
+    });
+    chosen.truncate(cfg.number_of_fragments.max(1));
+    chosen
+        .into_iter()
+        .map(|(_, frag)| render(text, frag, &marked_ranges, pre, post, cfg.html))
         .collect()
 }
 
@@ -192,8 +567,11 @@ pub(super) fn retain_phrase_matches(
     if extracted.phrase_specs().is_empty() {
         return;
     }
-    let tokens = tokens_of(text, registry, analyzer_name);
-    let ranges = phrase_ranges(extracted, &tokens);
+    let Some(analyzer) = resolve_plain_analyzer(registry, analyzer_name) else {
+        return;
+    };
+    let tokens = collect_phrase_tokens(text, extracted, &analyzer);
+    let ranges = phrase_ranges_from_positions(extracted, &tokens);
     let pos_by_start: HashMap<usize, i64> = tokens.iter().map(|t| (t.start_u16, t.pos)).collect();
     spans.retain(|s| {
         extracted.matches_free_term(&s.term)
@@ -205,52 +583,82 @@ pub(super) fn retain_phrase_matches(
     });
 }
 
-fn render(text: &str, frag: &Frag, groups: &[Group], pre: &str, post: &str, html: bool) -> String {
+fn render(
+    text: &str,
+    frag: &Frag,
+    marked_ranges: &[(usize, usize)],
+    pre: &str,
+    post: &str,
+    html: bool,
+) -> String {
     let mut out = String::with_capacity(frag.end_byte - frag.start_byte + 16);
     let mut cursor = frag.start_byte;
-    for g in groups {
-        if g.marked && g.start_byte >= cursor && g.end_byte <= frag.end_byte {
-            out.push_str(&encode_text(&text[cursor..g.start_byte], html));
+    let first = marked_ranges.partition_point(|&(start, _)| start < frag.start_byte);
+    for &(start, end) in &marked_ranges[first..] {
+        if start >= frag.end_byte {
+            break;
+        }
+        if start >= cursor && end <= frag.end_byte {
+            out.push_str(&encode_text(&text[cursor..start], html));
             out.push_str(pre);
-            out.push_str(&encode_text(&text[g.start_byte..g.end_byte], html));
+            out.push_str(&encode_text(&text[start..end], html));
             out.push_str(post);
-            cursor = g.end_byte;
+            cursor = end;
         }
     }
     out.push_str(&encode_text(&text[cursor..frag.end_byte], html));
     out
 }
 
-fn tokens_of(text: &str, registry: &AnalyzerRegistry, analyzer_name: &str) -> Vec<Tok> {
+/// Collects only tokens whose text appears in a phrase spec, streaming with minimal allocations.
+fn collect_phrase_tokens(
+    text: &str,
+    extracted: &ExtractedQueryTerms,
+    analyzer: &quorix_analysis::Analyzer,
+) -> Vec<PhraseTok> {
+    let phrase_terms: HashSet<&str> = extracted
+        .phrase_specs()
+        .iter()
+        .flat_map(|p| p.tokens.iter().map(String::as_str))
+        .collect();
+    if phrase_terms.is_empty() {
+        return Vec::new();
+    }
+    let buf_cap = if analyzer.char_filter_count() > 0 || analyzer.has_stream_filter() {
+        text.len()
+    } else {
+        64
+    };
+    let mut scratch = AnalysisScratch::with_capacity(
+        buf_cap,
+        16,
+        analyzer.char_filter_count(),
+        analyzer.token_filter_count(),
+    );
+    let mut stream = analyzer.pipeline(text, &mut scratch);
     let mut out = Vec::new();
     let mut prev_pos = 0_i64;
-    for (term, pos, start_u16, end_u16) in analyze_to_tokens(registry, analyzer_name, text) {
-        let Some((start_byte, end_byte)) = utf16_span_to_byte_range(text, start_u16, end_u16)
-        else {
-            continue;
-        };
-        let pos = i64::from(pos);
-        out.push(Tok {
-            term,
-            pos: pos - 1,
-            inc: pos - prev_pos,
-            start_u16: start_u16 as usize,
-            end_u16: end_u16 as usize,
-            start_byte,
-            end_byte,
-        });
-        prev_pos = pos;
+    while let Some(tok) = stream.next_token() {
+        let abs_pos = prev_pos + i64::from(tok.pos_inc);
+        prev_pos = abs_pos;
+        if tok.end_utf16 > tok.start_utf16 && phrase_terms.contains(tok.text) {
+            out.push(PhraseTok {
+                term: tok.text.to_owned(),
+                pos: abs_pos - 1,
+                start_u16: tok.start_utf16 as usize,
+            });
+        }
     }
     out
 }
 
 /// Inclusive position ranges of the phrase matches, per term that only phrases match.
-fn phrase_ranges(
+pub(super) fn phrase_ranges_from_positions(
     extracted: &ExtractedQueryTerms,
-    tokens: &[Tok],
+    tokens: &[PhraseTok],
 ) -> HashMap<String, Vec<(i64, i64)>> {
     let mut out: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
-    if extracted.phrase_specs().is_empty() {
+    if extracted.phrase_specs().is_empty() || tokens.is_empty() {
         return out;
     }
     let mut positions: HashMap<&str, Vec<i64>> = HashMap::new();

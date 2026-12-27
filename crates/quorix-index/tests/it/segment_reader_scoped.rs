@@ -1298,7 +1298,7 @@ fn scoped_dwpt_qsrc_and_16b_qnrm_compatibility() {
         }
 
         let sink = QsegFlushSink::in_memory();
-        sink.flush_dwpt(dwpt).expect("flush dwpt");
+        sink.flush_dwpt(&dwpt).expect("flush dwpt");
         let qseg = Arc::new(
             sink.open_reader(ulid)
                 .expect("open")
@@ -2045,4 +2045,101 @@ fn scoped_dense_bitset_shallow_bounds_and_range_impacts_handle_gaps() {
     let mut after = Vec::new();
     cur.for_each_impact_in_range(0, NO_MORE_DOCS, |imp| after.push(imp));
     assert!(after.is_empty());
+}
+
+#[test]
+fn uncached_per_request_bitsets_are_released_when_view_drops() {
+    use std::sync::{Mutex, Weak};
+
+    struct EphemeralBitsetProvider {
+        doc_count: u32,
+        issued: Mutex<Vec<Weak<FixedBitset>>>,
+        next_none: AtomicUsize,
+    }
+
+    impl DlsBitsetProvider for EphemeralBitsetProvider {
+        fn dls_bitset(&self, _: SegmentUlid, sec: &SecurityContext) -> Option<Arc<FixedBitset>> {
+            if self.next_none.load(Ordering::SeqCst) != 0 {
+                return None;
+            }
+            let DlsFilter::Predicate { expr_hash, .. } = sec.dls else {
+                return None;
+            };
+            let mut bs = FixedBitset::new_empty(self.doc_count);
+            bs.set((expr_hash as u32) % self.doc_count);
+            let arc = Arc::new(bs);
+            self.issued.lock().unwrap().push(Arc::downgrade(&arc));
+            Some(arc)
+        }
+    }
+
+    let doc_count = 16u32;
+    let ulid = ulid_from_seed(503);
+    let mut qseg = QsegWriter::new(ulid, doc_count).expect("qseg");
+    qseg.add_field_infos(&FieldInfosProto {
+        schema_version: 1,
+        fields: Vec::new(),
+    })
+    .expect("field infos");
+    let (bundle, _) = qseg.into_bytes().expect("bundle");
+    let qseg = Arc::new(QsegReader::open_bytes(bundle).expect("open"));
+
+    let mut live_docs = LiveDocs::new_all_live(ulid, doc_count).expect("ld");
+    live_docs.delete(3).expect("delete 3");
+    let live = Arc::new(live_docs);
+    let provider = Arc::new(EphemeralBitsetProvider {
+        doc_count,
+        issued: Mutex::new(Vec::new()),
+        next_none: AtomicUsize::new(0),
+    });
+    let reader = QsegSegmentReader::from_qseg(
+        qseg,
+        Some(live),
+        Some(Arc::clone(&provider) as Arc<dyn DlsBitsetProvider>),
+    )
+    .expect("reader");
+
+    for i in 0..200u64 {
+        let sec = SecurityContext::unrestricted()
+            .with_epoch(1)
+            .with_dls(DlsFilter::Predicate {
+                expr_hash: i,
+                raw_query_json: format!(r#"{{"term":{{"owner":"u{i}"}}}}"#),
+                has_user_substitution: true,
+            });
+        let eff = reader.effective_live_docs(&sec);
+        let expected = u32::from((i as u32) % doc_count != 3);
+        assert_eq!(eff.count_ones(), expected);
+        assert_eq!(
+            provider
+                .issued
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .strong_count(),
+            1
+        );
+        drop(eff);
+        assert!(
+            provider
+                .issued
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|w| w.upgrade().is_none()),
+            "per-request bitset stayed alive after view drop at iteration {i}"
+        );
+    }
+
+    // Missing bitset must still expose zero documents.
+    provider.next_none.store(1, Ordering::SeqCst);
+    let sec = SecurityContext::unrestricted()
+        .with_epoch(1)
+        .with_dls(DlsFilter::Predicate {
+            expr_hash: 1,
+            raw_query_json: r#"{"term":{"owner":"missing"}}"#.to_owned(),
+            has_user_substitution: true,
+        });
+    assert_eq!(reader.effective_live_docs(&sec).count_ones(), 0);
 }

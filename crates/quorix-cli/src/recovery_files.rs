@@ -412,7 +412,14 @@ impl CommitPin for DiskCommitPin {
         }
         let want = usize::try_from(file.len - offset).map_or(len, |rest| rest.min(len));
         let mut buf = vec![0u8; want];
-        std::fs::File::open(self.dir.join(name))?.read_exact_at(&mut buf, offset)?;
+        let file = std::fs::File::open(self.dir.join(name))?;
+        let _ = quorix_storage::advise_fd_range(
+            &file,
+            quorix_storage::FileAdvice::Sequential,
+            offset,
+            want as u64,
+        );
+        file.read_exact_at(&mut buf, offset)?;
         Ok(Bytes::from(buf))
     }
 }

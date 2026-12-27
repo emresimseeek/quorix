@@ -554,9 +554,15 @@ impl ShardReaderManager {
                 Arc::clone(&self.tracker),
             ));
             let old = self.current.swap(next);
+            for (ulid, old_reader) in &cached_snapshot {
+                if !next_cache.contains_key(ulid) {
+                    old_reader.mark_evict_on_drop();
+                }
+            }
             *cache = next_cache;
             (generation, old)
         };
+        drop(cached_snapshot);
         drop(prev);
         Ok(generation)
     }

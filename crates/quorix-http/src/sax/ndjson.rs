@@ -347,6 +347,99 @@ where
     Ok(stats)
 }
 
+/// Frames an already-UTF-8-validated NDJSON `_bulk` payload by parsing action lines and
+/// returning the raw byte range of each document line without parsing document bodies twice.
+///
+/// Document-line JSON syntax validation and last-key-wins deduplication are deferred to the
+/// caller's single SAX pass (or sequential fallback for update/pipeline/duplicate-key items).
+pub fn parse_bulk_ndjson_framed<'de, F>(input_str: &'de str, mut on_item: F) -> QuorixResult<()>
+where
+    F: FnMut(&BulkActionMeta<'de>, Option<std::ops::Range<usize>>) -> QuorixResult<()>,
+{
+    let input = input_str.as_bytes();
+    if !input.is_empty() && !input.ends_with(b"\n") {
+        return Err(quorix_common::QuorixError::IllegalArgument {
+            reason: "The bulk request must be terminated by a newline [\\n]".to_owned(),
+        });
+    }
+    let payload_str = input_str
+        .strip_suffix('\n')
+        .map_or(input_str, |s| s.strip_suffix('\r').unwrap_or(s));
+    let payload = payload_str.as_bytes();
+    if payload.is_empty() {
+        return Ok(());
+    }
+
+    // `payload_str` is already UTF-8 validated, so `Read::from(&str)` skips redundant simdutf8
+    // scans; advancing `set_index` keeps framing O(n) across the request.
+    let mut parser = Parser::new(Read::from(payload_str));
+    let mut action_strbuf = Vec::with_capacity(128);
+    let mut current_line: u32 = 1;
+
+    while parser.read.remain() > 0 {
+        let action =
+            parse_action_with_parser(&mut parser, &mut action_strbuf, payload, current_line)?;
+        let has_next_line = consume_ndjson_eol(&mut parser, payload)?;
+        if has_next_line {
+            current_line = current_line.saturating_add(1);
+        }
+
+        if !action.op.requires_source_line() {
+            on_item(&action, None)?;
+            continue;
+        }
+
+        if !has_next_line || parser.read.remain() == 0 {
+            return Err(quorix_common::QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: no requests added;".to_owned(),
+            });
+        }
+
+        let line_start = parser.offset();
+        let tail = &payload[line_start..];
+        let eol_rel = tail.iter().position(|&b| matches!(b, b'\n' | b'\r'));
+        let (doc_rel_end, next_pos) = match eol_rel {
+            Some(rel) if tail[rel] == b'\r' => {
+                if tail.get(rel + 1) != Some(&b'\n') {
+                    return Err(parsing_error(
+                        payload,
+                        line_start + rel,
+                        "bare CR without LF on NDJSON line",
+                    ));
+                }
+                current_line = current_line.saturating_add(1);
+                (rel, line_start + rel + 2)
+            }
+            Some(rel) => {
+                current_line = current_line.saturating_add(1);
+                (rel, line_start + rel + 1)
+            }
+            None => (tail.len(), payload.len()),
+        };
+
+        let mut doc_start = line_start;
+        let mut doc_end = line_start + doc_rel_end;
+        while doc_start < doc_end && matches!(payload[doc_start], b' ' | b'\t') {
+            doc_start += 1;
+        }
+        while doc_end > doc_start && matches!(payload[doc_end - 1], b' ' | b'\t') {
+            doc_end -= 1;
+        }
+        if doc_start == doc_end {
+            return Err(parsing_error(
+                payload,
+                doc_start,
+                "empty document line in NDJSON _bulk stream",
+            ));
+        }
+
+        on_item(&action, Some(doc_start..doc_end))?;
+        parser.read.set_index(next_pos);
+    }
+
+    Ok(())
+}
+
 #[inline]
 fn strip_single_trailing_eol(input: &[u8]) -> &[u8] {
     if let Some(without_lf) = input.strip_suffix(b"\n") {

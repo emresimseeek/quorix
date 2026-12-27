@@ -8,12 +8,19 @@
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`).
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, Write};
+use std::path::{Path, PathBuf};
 
 use fst::MapBuilder;
-use xxhash_rust::xxh3::xxh3_64;
+use quorix_common::SegmentUlid;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::postings::{TermPostingMeta, encode_varint_u32};
-use crate::qseg::{FieldBm25Stats, QsegError, QsegWriter, SectionKind};
+use crate::qseg::{
+    FieldBm25Stats, QsegError, QsegWriter, SECTION_COPY_BUF_BYTES, SectionFile, SectionKind,
+    SectionPart, TempFileGuard, temp_section_path,
+};
 use crate::term_dict::format::{
     FieldTermStats, TERM_DICT_BLOCK_ALIGN, TERM_DICT_DIR_ENTRY_LEN, TERM_DICT_HEADER_LEN,
     TERM_DICT_V2_BLOCKS_PER_CHUNK, TERM_DICT_V2_CHUNK_DIR_ENTRY_LEN, TERM_DICT_V2_ZSTD_LEVEL,
@@ -83,11 +90,23 @@ struct StagedField {
     summary: FieldWriteSummary,
 }
 
+struct TermDictSpill {
+    dir: PathBuf,
+    ulid: SegmentUlid,
+    fields_out: BufWriter<File>,
+    fields_guard: TempFileGuard,
+    fields_len: u64,
+    out_path: PathBuf,
+    copy_buf: Vec<u8>,
+}
+
 /// Builder that encodes per-field prefix FSTs and suffix blocks into Section 1 (`TERM_DICT_FST`)
 /// `QTD2` (chunked Zstd-3) or legacy `QTD1` binary format.
 pub struct TermDictSectionWriter {
     config: TermDictConfig,
     fields: BTreeMap<u32, StagedField>,
+    spilled_entries: Vec<(TermDictFieldDirEntry, FieldWriteSummary)>,
+    spill: Option<TermDictSpill>,
     use_v1: bool,
 }
 
@@ -104,6 +123,8 @@ impl TermDictSectionWriter {
         Self {
             config: TermDictConfig::default(),
             fields: BTreeMap::new(),
+            spilled_entries: Vec::new(),
+            spill: None,
             use_v1: false,
         }
     }
@@ -114,6 +135,37 @@ impl TermDictSectionWriter {
         Ok(Self {
             config,
             fields: BTreeMap::new(),
+            spilled_entries: Vec::new(),
+            spill: None,
+            use_v1: false,
+        })
+    }
+
+    /// Creates a file-backed Section 1 writer that streams every field FST, block-offset table,
+    /// and `QTD2` Zstd chunk directly to `*.tmp` files inside `dir`.
+    pub fn with_spill_dir(
+        config: TermDictConfig,
+        dir: &Path,
+        ulid: SegmentUlid,
+    ) -> Result<Self, TermDictError> {
+        config.validate()?;
+        let fields_path = temp_section_path(dir, ulid, "td_fields");
+        let file = File::create(&fields_path).map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+        Ok(Self {
+            config,
+            fields: BTreeMap::new(),
+            spilled_entries: Vec::new(),
+            spill: Some(TermDictSpill {
+                dir: dir.to_path_buf(),
+                ulid,
+                fields_out: BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, file),
+                fields_guard: TempFileGuard::new(fields_path),
+                fields_len: 0,
+                out_path: temp_section_path(dir, ulid, "termdict"),
+                copy_buf: vec![0u8; SECTION_COPY_BUF_BYTES],
+            }),
             use_v1: false,
         })
     }
@@ -139,10 +191,50 @@ impl TermDictSectionWriter {
         field_id: u32,
         doc_count: u64,
     ) -> Result<TermDictFieldWriter<'_>, TermDictError> {
-        if self.fields.contains_key(&field_id) {
+        if self.fields.contains_key(&field_id)
+            || self
+                .spilled_entries
+                .iter()
+                .any(|(entry, _)| entry.field_id == field_id)
+        {
             return Err(TermDictError::DuplicateField { field_id });
         }
         let pending_cap = self.config.max_block_terms.saturating_mul(2) + 2;
+        let (fst_sink, field_spill) = if let Some(spill) = self.spill.as_ref() {
+            let fst_path = temp_section_path(&spill.dir, spill.ulid, &format!("td_fst_{field_id}"));
+            let off_path = temp_section_path(&spill.dir, spill.ulid, &format!("td_off_{field_id}"));
+            let blk_path = temp_section_path(&spill.dir, spill.ulid, &format!("td_blk_{field_id}"));
+            let fst_file = File::create(&fst_path).map_err(|err| TermDictError::Io {
+                reason: err.to_string(),
+            })?;
+            let off_file = File::create(&off_path).map_err(|err| TermDictError::Io {
+                reason: err.to_string(),
+            })?;
+            let blk_file = File::create(&blk_path).map_err(|err| TermDictError::Io {
+                reason: err.to_string(),
+            })?;
+            let fst_builder =
+                MapBuilder::new(BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, fst_file))
+                    .map_err(|err| TermDictError::Io {
+                        reason: err.to_string(),
+                    })?;
+            (
+                FstSink::File(fst_builder, TempFileGuard::new(fst_path)),
+                Some(FieldSpill {
+                    off_out: BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, off_file),
+                    off_guard: TempFileGuard::new(off_path),
+                    blk_out: BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, blk_file),
+                    blk_guard: TempFileGuard::new(blk_path),
+                    blk_len: 0,
+                    chunk_dir: Vec::new(),
+                    raw_blocks_len: 0,
+                    compressor: None,
+                    comp_buf: Vec::new(),
+                }),
+            )
+        } else {
+            (FstSink::Memory(MapBuilder::memory()), None)
+        };
         Ok(TermDictFieldWriter {
             section: self,
             field_id,
@@ -150,7 +242,8 @@ impl TermDictSectionWriter {
             prev_term: None,
             pending: Vec::with_capacity(pending_cap),
             prev_block_last: None,
-            fst_builder: MapBuilder::memory(),
+            fst_sink,
+            field_spill,
             block_offsets: Vec::new(),
             blocks_buf: Vec::new(),
             block_count: 0,
@@ -193,6 +286,7 @@ impl TermDictSectionWriter {
                 reason: "directory byte size overflowed usize",
             })?;
         let mut out = vec![0u8; TERM_DICT_HEADER_LEN + dir_bytes];
+        let mut aligned_fields_base = false;
         let mut dir_entries = Vec::with_capacity(self.fields.len());
         let mut field_summaries = Vec::with_capacity(self.fields.len());
 
@@ -216,7 +310,14 @@ impl TermDictSectionWriter {
                 continue;
             }
 
-            pad_to_align(&mut out, 8)?;
+            if !aligned_fields_base {
+                // Match the 64B fields base alignment used by finish_to_section_file so both paths
+                // emit identical bytes without knowing field_count before streaming fields.
+                pad_to_align(&mut out, TERM_DICT_BLOCK_ALIGN)?;
+                aligned_fields_base = true;
+            } else {
+                pad_to_align(&mut out, 8)?;
+            }
             let fst_offset = out.len() as u64;
             let fst_len = field.fst_bytes.len() as u64;
             out.extend_from_slice(&field.fst_bytes);
@@ -284,17 +385,256 @@ impl TermDictSectionWriter {
         Ok((out, summary))
     }
 
+    /// Finalizes Section 1 into a temporary [`SectionFile`] when created with [`Self::with_spill_dir`].
+    pub fn finish_to_section_file(
+        mut self,
+    ) -> Result<(SectionFile, TermDictWriteSummary), TermDictError> {
+        let mut spill = self.spill.take().ok_or(TermDictError::Io {
+            reason: "term dict writer is not file-backed".to_owned(),
+        })?;
+        spill.fields_out.flush().map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+        drop(spill.fields_out);
+
+        self.spilled_entries
+            .sort_by_key(|(entry, _)| entry.field_id);
+        let field_count = u32::try_from(self.spilled_entries.len()).map_err(|_| {
+            TermDictError::LayoutOverflow {
+                reason: "field_count exceeds u32::MAX",
+            }
+        })?;
+        let dir_offset = TERM_DICT_HEADER_LEN as u64;
+        let dir_bytes = (field_count as usize)
+            .checked_mul(TERM_DICT_DIR_ENTRY_LEN)
+            .ok_or(TermDictError::LayoutOverflow {
+                reason: "directory byte size overflowed usize",
+            })?;
+        let header_and_dir_len =
+            TERM_DICT_HEADER_LEN
+                .checked_add(dir_bytes)
+                .ok_or(TermDictError::LayoutOverflow {
+                    reason: "header + directory overflowed usize",
+                })?;
+        // Align start of non-empty spilled field payloads to 64B so relative offsets keep 8B/64B alignment.
+        let fields_base = if spill.fields_len == 0 {
+            header_and_dir_len as u64
+        } else {
+            header_and_dir_len
+                .checked_next_multiple_of(TERM_DICT_BLOCK_ALIGN)
+                .ok_or(TermDictError::LayoutOverflow {
+                    reason: "fields base alignment overflowed usize",
+                })? as u64
+        };
+        let pad_len = (fields_base as usize) - header_and_dir_len;
+
+        let out_guard = TempFileGuard::new(spill.out_path);
+        let out_file = File::create(out_guard.path()).map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+        let mut out = BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, out_file);
+        let header = if self.use_v1 {
+            TermDictHeader::new(field_count, dir_offset)
+        } else {
+            TermDictHeader::new_v2(field_count, dir_offset)
+        };
+        out.write_all(&header.to_le_bytes())
+            .map_err(|err| TermDictError::Io {
+                reason: err.to_string(),
+            })?;
+
+        let mut field_summaries = Vec::with_capacity(self.spilled_entries.len());
+        for (mut entry, summary) in self.spilled_entries {
+            if entry.block_count > 0 {
+                entry.fst_offset = entry.fst_offset.checked_add(fields_base).ok_or(
+                    TermDictError::LayoutOverflow {
+                        reason: "fst_offset overflow",
+                    },
+                )?;
+                entry.block_offsets_offset = entry
+                    .block_offsets_offset
+                    .checked_add(fields_base)
+                    .ok_or(TermDictError::LayoutOverflow {
+                        reason: "block_offsets_offset overflow",
+                    })?;
+                entry.blocks_offset = entry.blocks_offset.checked_add(fields_base).ok_or(
+                    TermDictError::LayoutOverflow {
+                        reason: "blocks_offset overflow",
+                    },
+                )?;
+            }
+            out.write_all(&entry.to_le_bytes())
+                .map_err(|err| TermDictError::Io {
+                    reason: err.to_string(),
+                })?;
+            field_summaries.push(summary);
+        }
+        if pad_len > 0 {
+            let zeroes = [0u8; TERM_DICT_BLOCK_ALIGN];
+            out.write_all(&zeroes[..pad_len])
+                .map_err(|err| TermDictError::Io {
+                    reason: err.to_string(),
+                })?;
+        }
+        let mut src = File::open(spill.fields_guard.path()).map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+        let copied = copy_all(&mut src, &mut out, &mut spill.copy_buf)?;
+        if copied != spill.fields_len {
+            return Err(TermDictError::Io {
+                reason: format!(
+                    "term dict fields spill changed size: expected {}, read {copied}",
+                    spill.fields_len
+                ),
+            });
+        }
+        drop(src);
+        drop(spill.fields_guard);
+        out.flush().map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+        let total_len = fields_base.saturating_add(copied);
+        let summary = TermDictWriteSummary {
+            field_count,
+            section_len: total_len as usize,
+            fields: field_summaries,
+        };
+        Ok((SectionFile::new(out_guard, total_len, None), summary))
+    }
+
+    /// Finalizes Section 1 as `[header + directory + pad, td_fields.tmp]`, avoiding an extra
+    /// copy into `termdict.tmp`.
+    pub fn finish_to_section_parts(
+        mut self,
+    ) -> Result<(Vec<SectionPart>, TermDictWriteSummary), TermDictError> {
+        let mut spill = self.spill.take().ok_or(TermDictError::Io {
+            reason: "term dict writer is not file-backed".to_owned(),
+        })?;
+        spill.fields_out.flush().map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+        drop(spill.fields_out);
+
+        self.spilled_entries
+            .sort_by_key(|(entry, _)| entry.field_id);
+        let field_count = u32::try_from(self.spilled_entries.len()).map_err(|_| {
+            TermDictError::LayoutOverflow {
+                reason: "field_count exceeds u32::MAX",
+            }
+        })?;
+        let dir_offset = TERM_DICT_HEADER_LEN as u64;
+        let dir_bytes = (field_count as usize)
+            .checked_mul(TERM_DICT_DIR_ENTRY_LEN)
+            .ok_or(TermDictError::LayoutOverflow {
+                reason: "directory byte size overflowed usize",
+            })?;
+        let header_and_dir_len =
+            TERM_DICT_HEADER_LEN
+                .checked_add(dir_bytes)
+                .ok_or(TermDictError::LayoutOverflow {
+                    reason: "header + directory overflowed usize",
+                })?;
+        let fields_base = if spill.fields_len == 0 {
+            header_and_dir_len as u64
+        } else {
+            header_and_dir_len
+                .checked_next_multiple_of(TERM_DICT_BLOCK_ALIGN)
+                .ok_or(TermDictError::LayoutOverflow {
+                    reason: "fields base alignment overflowed usize",
+                })? as u64
+        };
+        let pad_len = (fields_base as usize) - header_and_dir_len;
+
+        let mut prefix = Vec::with_capacity(fields_base as usize);
+        let header = if self.use_v1 {
+            TermDictHeader::new(field_count, dir_offset)
+        } else {
+            TermDictHeader::new_v2(field_count, dir_offset)
+        };
+        prefix.extend_from_slice(&header.to_le_bytes());
+
+        let mut field_summaries = Vec::with_capacity(self.spilled_entries.len());
+        for (mut entry, summary) in self.spilled_entries {
+            if entry.block_count > 0 {
+                entry.fst_offset = entry.fst_offset.checked_add(fields_base).ok_or(
+                    TermDictError::LayoutOverflow {
+                        reason: "fst_offset overflow",
+                    },
+                )?;
+                entry.block_offsets_offset = entry
+                    .block_offsets_offset
+                    .checked_add(fields_base)
+                    .ok_or(TermDictError::LayoutOverflow {
+                        reason: "block_offsets_offset overflow",
+                    })?;
+                entry.blocks_offset = entry.blocks_offset.checked_add(fields_base).ok_or(
+                    TermDictError::LayoutOverflow {
+                        reason: "blocks_offset overflow",
+                    },
+                )?;
+            }
+            prefix.extend_from_slice(&entry.to_le_bytes());
+            field_summaries.push(summary);
+        }
+        if pad_len > 0 {
+            prefix.resize(prefix.len() + pad_len, 0);
+        }
+
+        let total_len = fields_base.saturating_add(spill.fields_len);
+        let summary = TermDictWriteSummary {
+            field_count,
+            section_len: total_len as usize,
+            fields: field_summaries,
+        };
+        let parts = if spill.fields_len == 0 {
+            drop(spill.fields_guard);
+            vec![SectionPart::Memory(prefix)]
+        } else {
+            vec![
+                SectionPart::Memory(prefix),
+                SectionPart::File(SectionFile::new(spill.fields_guard, spill.fields_len, None)),
+            ]
+        };
+        Ok((parts, summary))
+    }
+
     /// Finalizes Section 1 and appends it to `qseg` as [`SectionKind::TermDictFst`].
     pub fn finish_into_qseg(
         self,
         qseg: &mut QsegWriter,
     ) -> Result<TermDictWriteSummary, QsegError> {
+        if self.spill.is_some() {
+            let (parts, summary) = self
+                .finish_to_section_parts()
+                .map_err(|err| QsegError::Io {
+                    reason: err.to_string(),
+                })?;
+            qseg.add_section_parts(SectionKind::TermDictFst, parts)?;
+            return Ok(summary);
+        }
         let (payload, summary) = self.finish().map_err(|err| QsegError::InvalidArgument {
             reason: err.to_string(),
         })?;
         qseg.add_section(SectionKind::TermDictFst, payload)?;
         Ok(summary)
     }
+}
+
+enum FstSink {
+    Memory(MapBuilder<Vec<u8>>),
+    File(MapBuilder<BufWriter<File>>, TempFileGuard),
+}
+
+struct FieldSpill {
+    off_out: BufWriter<File>,
+    off_guard: TempFileGuard,
+    blk_out: BufWriter<File>,
+    blk_guard: TempFileGuard,
+    blk_len: u64,
+    chunk_dir: Vec<[u32; 3]>,
+    raw_blocks_len: u64,
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    comp_buf: Vec<u8>,
 }
 
 /// Streaming per-field builder enforcing strictly ascending unique terms and O(1) window buffering.
@@ -305,7 +645,8 @@ pub struct TermDictFieldWriter<'a> {
     prev_term: Option<Vec<u8>>,
     pending: Vec<(Vec<u8>, TermMeta)>,
     prev_block_last: Option<Vec<u8>>,
-    fst_builder: MapBuilder<Vec<u8>>,
+    fst_sink: FstSink,
+    field_spill: Option<FieldSpill>,
     block_offsets: Vec<u64>,
     blocks_buf: Vec<u8>,
     block_count: u32,
@@ -418,17 +759,257 @@ impl TermDictFieldWriter<'_> {
         }
 
         if self.block_count > 0 {
-            self.block_offsets.push(self.blocks_buf.len() as u64);
+            if let Some(fspill) = self.field_spill.as_mut() {
+                if !self.section.use_v1 && !self.blocks_buf.is_empty() {
+                    flush_qtd2_chunk(&mut self.blocks_buf, fspill)?;
+                }
+                fspill
+                    .off_out
+                    .write_all(&fspill.raw_blocks_len.to_le_bytes())
+                    .map_err(|err| TermDictError::Io {
+                        reason: err.to_string(),
+                    })?;
+            } else {
+                self.block_offsets.push(self.blocks_buf.len() as u64);
+            }
+        }
+
+        if let Some(mut fspill) = self.field_spill.take() {
+            let (fst_builder, fst_guard) = match self.fst_sink {
+                FstSink::File(b, g) => (b, g),
+                FstSink::Memory(_) => unreachable!("spilled field uses file FST sink"),
+            };
+            let stats = FieldTermStats {
+                field_id: self.field_id,
+                doc_count: self.doc_count,
+                term_count: self.term_count,
+                sum_doc_freq: self.sum_doc_freq,
+                sum_total_term_freq: self.sum_total_term_freq,
+            };
+            if self.block_count == 0 {
+                let summary = FieldWriteSummary {
+                    stats,
+                    block_count: 0,
+                    fst_len: 0,
+                    blocks_len: 0,
+                    raw_term_bytes: self.raw_term_bytes,
+                };
+                self.section.spilled_entries.push((
+                    TermDictFieldDirEntry {
+                        field_id: self.field_id,
+                        block_count: 0,
+                        doc_count: self.doc_count,
+                        term_count: 0,
+                        sum_doc_freq: 0,
+                        sum_total_term_freq: 0,
+                        fst_offset: 0,
+                        fst_len: 0,
+                        block_offsets_offset: 0,
+                        blocks_offset: 0,
+                        blocks_len: 0,
+                        field_xxh3_64: xxh3_64(&[]),
+                    },
+                    summary.clone(),
+                ));
+                return Ok(summary);
+            }
+
+            let mut fst_out = fst_builder
+                .into_inner()
+                .map_err(|_| TermDictError::CorruptFst {
+                    reason: "failed to finalize field FST builder",
+                })?;
+            fst_out.flush().map_err(|err| TermDictError::Io {
+                reason: err.to_string(),
+            })?;
+            let fst_len = fst_out.stream_position().map_err(|err| TermDictError::Io {
+                reason: err.to_string(),
+            })?;
+            drop(fst_out);
+            fspill.off_out.flush().map_err(|err| TermDictError::Io {
+                reason: err.to_string(),
+            })?;
+            drop(fspill.off_out);
+            fspill.blk_out.flush().map_err(|err| TermDictError::Io {
+                reason: err.to_string(),
+            })?;
+            drop(fspill.blk_out);
+
+            let sec_spill = self.section.spill.as_mut().expect("section spill active");
+            let write_pad =
+                |spill: &mut TermDictSpill, align: usize| -> Result<(), TermDictError> {
+                    let aligned = (spill.fields_len as usize)
+                        .checked_next_multiple_of(align)
+                        .ok_or(TermDictError::LayoutOverflow {
+                            reason: "buffer alignment overflowed usize",
+                        })? as u64;
+                    let pad = (aligned - spill.fields_len) as usize;
+                    if pad > 0 {
+                        let zeroes = [0u8; TERM_DICT_BLOCK_ALIGN];
+                        spill.fields_out.write_all(&zeroes[..pad]).map_err(|err| {
+                            TermDictError::Io {
+                                reason: err.to_string(),
+                            }
+                        })?;
+                        spill.fields_len = aligned;
+                    }
+                    Ok(())
+                };
+
+            write_pad(sec_spill, 8)?;
+            let fst_offset = sec_spill.fields_len;
+            let mut hasher = Xxh3::new();
+            let mut fst_src = File::open(fst_guard.path()).map_err(|err| TermDictError::Io {
+                reason: err.to_string(),
+            })?;
+            let copied_fst = copy_all_hashed(
+                &mut fst_src,
+                &mut sec_spill.fields_out,
+                &mut sec_spill.copy_buf,
+                &mut hasher,
+            )?;
+            sec_spill.fields_len = sec_spill.fields_len.saturating_add(copied_fst);
+            drop(fst_src);
+            drop(fst_guard);
+
+            let off_aligned = (sec_spill.fields_len as usize)
+                .checked_next_multiple_of(8)
+                .ok_or(TermDictError::LayoutOverflow {
+                    reason: "buffer alignment overflowed usize",
+                })? as u64;
+            let off_pad = (off_aligned - sec_spill.fields_len) as usize;
+            if off_pad > 0 {
+                let z = [0u8; 8];
+                write_hashed(&mut sec_spill.fields_out, &z[..off_pad], &mut hasher)?;
+                sec_spill.fields_len = off_aligned;
+            }
+            let block_offsets_offset = sec_spill.fields_len;
+            let mut off_src =
+                File::open(fspill.off_guard.path()).map_err(|err| TermDictError::Io {
+                    reason: err.to_string(),
+                })?;
+            let copied_off = copy_all_hashed(
+                &mut off_src,
+                &mut sec_spill.fields_out,
+                &mut sec_spill.copy_buf,
+                &mut hasher,
+            )?;
+            sec_spill.fields_len = sec_spill.fields_len.saturating_add(copied_off);
+            drop(off_src);
+            drop(fspill.off_guard);
+
+            let blk_aligned = (sec_spill.fields_len as usize)
+                .checked_next_multiple_of(TERM_DICT_BLOCK_ALIGN)
+                .ok_or(TermDictError::LayoutOverflow {
+                    reason: "buffer alignment overflowed usize",
+                })? as u64;
+            let blk_pad = (blk_aligned - sec_spill.fields_len) as usize;
+            if blk_pad > 0 {
+                let z = [0u8; TERM_DICT_BLOCK_ALIGN];
+                write_hashed(&mut sec_spill.fields_out, &z[..blk_pad], &mut hasher)?;
+                sec_spill.fields_len = blk_aligned;
+            }
+            let blocks_offset = sec_spill.fields_len;
+            let blocks_len = if self.section.use_v1 {
+                let mut blk_src =
+                    File::open(fspill.blk_guard.path()).map_err(|err| TermDictError::Io {
+                        reason: err.to_string(),
+                    })?;
+                let copied = copy_all_hashed(
+                    &mut blk_src,
+                    &mut sec_spill.fields_out,
+                    &mut sec_spill.copy_buf,
+                    &mut hasher,
+                )?;
+                sec_spill.fields_len = sec_spill.fields_len.saturating_add(copied);
+                copied
+            } else {
+                let chunk_count_u32 = u32::try_from(fspill.chunk_dir.len()).map_err(|_| {
+                    TermDictError::LayoutOverflow {
+                        reason: "QTD2 chunk count exceeds u32::MAX",
+                    }
+                })?;
+                let bpc_u32 = u32::try_from(TERM_DICT_V2_BLOCKS_PER_CHUNK).map_err(|_| {
+                    TermDictError::LayoutOverflow {
+                        reason: "QTD2 blocks_per_chunk exceeds u32::MAX",
+                    }
+                })?;
+                write_hashed(
+                    &mut sec_spill.fields_out,
+                    &chunk_count_u32.to_le_bytes(),
+                    &mut hasher,
+                )?;
+                write_hashed(
+                    &mut sec_spill.fields_out,
+                    &bpc_u32.to_le_bytes(),
+                    &mut hasher,
+                )?;
+                for [off, len, raw_len] in &fspill.chunk_dir {
+                    write_hashed(&mut sec_spill.fields_out, &off.to_le_bytes(), &mut hasher)?;
+                    write_hashed(&mut sec_spill.fields_out, &len.to_le_bytes(), &mut hasher)?;
+                    write_hashed(
+                        &mut sec_spill.fields_out,
+                        &raw_len.to_le_bytes(),
+                        &mut hasher,
+                    )?;
+                }
+                let hdr_len =
+                    (8 + fspill.chunk_dir.len() * TERM_DICT_V2_CHUNK_DIR_ENTRY_LEN) as u64;
+                let mut blk_src =
+                    File::open(fspill.blk_guard.path()).map_err(|err| TermDictError::Io {
+                        reason: err.to_string(),
+                    })?;
+                let copied = copy_all_hashed(
+                    &mut blk_src,
+                    &mut sec_spill.fields_out,
+                    &mut sec_spill.copy_buf,
+                    &mut hasher,
+                )?;
+                sec_spill.fields_len = sec_spill
+                    .fields_len
+                    .saturating_add(hdr_len)
+                    .saturating_add(copied);
+                hdr_len.saturating_add(copied)
+            };
+            drop(fspill.blk_guard);
+
+            let field_xxh3_64 = hasher.digest();
+            let summary = FieldWriteSummary {
+                stats,
+                block_count: self.block_count,
+                fst_len,
+                blocks_len: fspill.raw_blocks_len,
+                raw_term_bytes: self.raw_term_bytes,
+            };
+            self.section.spilled_entries.push((
+                TermDictFieldDirEntry {
+                    field_id: self.field_id,
+                    block_count: self.block_count,
+                    doc_count: self.doc_count,
+                    term_count: self.term_count,
+                    sum_doc_freq: self.sum_doc_freq,
+                    sum_total_term_freq: self.sum_total_term_freq,
+                    fst_offset,
+                    fst_len,
+                    block_offsets_offset,
+                    blocks_offset,
+                    blocks_len,
+                    field_xxh3_64,
+                },
+                summary.clone(),
+            ));
+            return Ok(summary);
         }
 
         let fst_bytes = if self.block_count == 0 {
             Vec::new()
         } else {
-            self.fst_builder
-                .into_inner()
-                .map_err(|_| TermDictError::CorruptFst {
+            match self.fst_sink {
+                FstSink::Memory(b) => b.into_inner().map_err(|_| TermDictError::CorruptFst {
                     reason: "failed to finalize field FST builder",
-                })?
+                })?,
+                FstSink::File(..) => unreachable!("memory field uses memory FST sink"),
+            }
         };
 
         let stats = FieldTermStats {
@@ -492,53 +1073,203 @@ impl TermDictFieldWriter<'_> {
             &first_term[..lcp + 1]
         };
 
-        self.fst_builder
-            .insert(floor_key, u64::from(block_idx))
-            .map_err(|_| TermDictError::CorruptFst {
-                reason: "floor key insertion rejected by FST builder",
-            })?;
-
-        if block_idx > 0 && self.section.use_v1 {
-            pad_to_align(&mut self.blocks_buf, TERM_DICT_BLOCK_ALIGN)?;
+        match &mut self.fst_sink {
+            FstSink::Memory(b) => b.insert(floor_key, u64::from(block_idx)),
+            FstSink::File(b, _) => b.insert(floor_key, u64::from(block_idx)),
         }
-        self.block_offsets.push(self.blocks_buf.len() as u64);
+        .map_err(|_| TermDictError::CorruptFst {
+            reason: "floor key insertion rejected by FST builder",
+        })?;
 
-        let common_len = lcp_len(first_term, last_term);
-        let common_len_u32 =
-            u32::try_from(common_len).map_err(|_| TermDictError::LayoutOverflow {
-                reason: "common prefix length exceeds u32::MAX",
-            })?;
-
-        self.blocks_buf
-            .extend_from_slice(&term_count_u16.to_le_bytes());
-        encode_varint_u32(common_len_u32, &mut self.blocks_buf);
-        self.blocks_buf.extend_from_slice(&first_term[..common_len]);
-
-        let mut prev_rem: &[u8] = &[];
-        for (idx, (term, meta)) in drained.iter().enumerate() {
-            let rem = &term[common_len..];
-            let shared = if idx == 0 { 0 } else { lcp_len(prev_rem, rem) };
-            let suffix = &rem[shared..];
-
-            let shared_u32 = u32::try_from(shared).map_err(|_| TermDictError::LayoutOverflow {
-                reason: "shared prefix length exceeds u32::MAX",
-            })?;
-            let suffix_u32 =
-                u32::try_from(suffix.len()).map_err(|_| TermDictError::LayoutOverflow {
-                    reason: "suffix length exceeds u32::MAX",
+        if let Some(fspill) = self.field_spill.as_mut() {
+            if block_idx > 0 && self.section.use_v1 {
+                pad_to_align(&mut self.blocks_buf, TERM_DICT_BLOCK_ALIGN)?;
+            }
+            let block_off = fspill.raw_blocks_len;
+            fspill
+                .off_out
+                .write_all(&block_off.to_le_bytes())
+                .map_err(|err| TermDictError::Io {
+                    reason: err.to_string(),
                 })?;
-
-            encode_varint_u32(shared_u32, &mut self.blocks_buf);
-            encode_varint_u32(suffix_u32, &mut self.blocks_buf);
-            self.blocks_buf.extend_from_slice(suffix);
-            encode_term_meta(meta, &mut self.blocks_buf);
-            prev_rem = rem;
+            let before = self.blocks_buf.len();
+            encode_suffix_block_into(
+                term_count_u16,
+                first_term,
+                last_term,
+                &drained,
+                &mut self.blocks_buf,
+            )?;
+            let added = (self.blocks_buf.len() - before) as u64;
+            fspill.raw_blocks_len = fspill.raw_blocks_len.saturating_add(added);
+            if self.section.use_v1 {
+                fspill
+                    .blk_out
+                    .write_all(&self.blocks_buf)
+                    .map_err(|err| TermDictError::Io {
+                        reason: err.to_string(),
+                    })?;
+                fspill.blk_len = fspill.blk_len.saturating_add(self.blocks_buf.len() as u64);
+                self.blocks_buf.clear();
+            } else if next_block_count.is_multiple_of(TERM_DICT_V2_BLOCKS_PER_CHUNK as u32) {
+                flush_qtd2_chunk(&mut self.blocks_buf, fspill)?;
+            }
+        } else {
+            if block_idx > 0 && self.section.use_v1 {
+                pad_to_align(&mut self.blocks_buf, TERM_DICT_BLOCK_ALIGN)?;
+            }
+            self.block_offsets.push(self.blocks_buf.len() as u64);
+            encode_suffix_block_into(
+                term_count_u16,
+                first_term,
+                last_term,
+                &drained,
+                &mut self.blocks_buf,
+            )?;
         }
 
         self.prev_block_last = Some(drained.last().expect("non-empty block").0.clone());
         self.block_count = next_block_count;
         Ok(())
     }
+}
+
+fn encode_suffix_block_into(
+    term_count_u16: u16,
+    first_term: &[u8],
+    last_term: &[u8],
+    drained: &[(Vec<u8>, TermMeta)],
+    out: &mut Vec<u8>,
+) -> Result<(), TermDictError> {
+    let common_len = lcp_len(first_term, last_term);
+    let common_len_u32 = u32::try_from(common_len).map_err(|_| TermDictError::LayoutOverflow {
+        reason: "common prefix length exceeds u32::MAX",
+    })?;
+
+    out.extend_from_slice(&term_count_u16.to_le_bytes());
+    encode_varint_u32(common_len_u32, out);
+    out.extend_from_slice(&first_term[..common_len]);
+
+    let mut prev_rem: &[u8] = &[];
+    for (idx, (term, meta)) in drained.iter().enumerate() {
+        let rem = &term[common_len..];
+        let shared = if idx == 0 { 0 } else { lcp_len(prev_rem, rem) };
+        let suffix = &rem[shared..];
+
+        let shared_u32 = u32::try_from(shared).map_err(|_| TermDictError::LayoutOverflow {
+            reason: "shared prefix length exceeds u32::MAX",
+        })?;
+        let suffix_u32 =
+            u32::try_from(suffix.len()).map_err(|_| TermDictError::LayoutOverflow {
+                reason: "suffix length exceeds u32::MAX",
+            })?;
+
+        encode_varint_u32(shared_u32, out);
+        encode_varint_u32(suffix_u32, out);
+        out.extend_from_slice(suffix);
+        encode_term_meta(meta, out);
+        prev_rem = rem;
+    }
+    Ok(())
+}
+
+fn flush_qtd2_chunk(
+    blocks_buf: &mut Vec<u8>,
+    fspill: &mut FieldSpill,
+) -> Result<(), TermDictError> {
+    let raw_len = u32::try_from(blocks_buf.len()).map_err(|_| TermDictError::LayoutOverflow {
+        reason: "QTD2 chunk raw length exceeds u32::MAX",
+    })?;
+    let compressor = match fspill.compressor.as_mut() {
+        Some(c) => c,
+        None => {
+            let c = zstd::bulk::Compressor::new(TERM_DICT_V2_ZSTD_LEVEL).map_err(|_| {
+                TermDictError::CorruptBlock {
+                    reason: "QTD2 Zstd compressor initialization failed",
+                }
+            })?;
+            fspill.compressor.insert(c)
+        }
+    };
+    fspill.comp_buf.clear();
+    fspill
+        .comp_buf
+        .reserve(zstd::zstd_safe::compress_bound(blocks_buf.len()));
+    compressor
+        .compress_to_buffer(blocks_buf, &mut fspill.comp_buf)
+        .map_err(|_| TermDictError::CorruptBlock {
+            reason: "QTD2 Zstd chunk compression failed",
+        })?;
+    let comp_off = u32::try_from(fspill.blk_len).map_err(|_| TermDictError::LayoutOverflow {
+        reason: "QTD2 compressed payload exceeds u32::MAX",
+    })?;
+    let comp_len =
+        u32::try_from(fspill.comp_buf.len()).map_err(|_| TermDictError::LayoutOverflow {
+            reason: "QTD2 compressed chunk exceeds u32::MAX",
+        })?;
+    fspill
+        .blk_out
+        .write_all(&fspill.comp_buf)
+        .map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+    fspill.blk_len = fspill.blk_len.saturating_add(fspill.comp_buf.len() as u64);
+    fspill.chunk_dir.push([comp_off, comp_len, raw_len]);
+    blocks_buf.clear();
+    Ok(())
+}
+
+fn write_hashed(
+    out: &mut BufWriter<File>,
+    bytes: &[u8],
+    hasher: &mut Xxh3,
+) -> Result<(), TermDictError> {
+    out.write_all(bytes).map_err(|err| TermDictError::Io {
+        reason: err.to_string(),
+    })?;
+    hasher.update(bytes);
+    Ok(())
+}
+
+fn copy_all(
+    src: &mut File,
+    dst: &mut BufWriter<File>,
+    buf: &mut [u8],
+) -> Result<u64, TermDictError> {
+    let mut total = 0u64;
+    loop {
+        let n = src.read(buf).map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n]).map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+        total = total.saturating_add(n as u64);
+    }
+    Ok(total)
+}
+
+fn copy_all_hashed(
+    src: &mut File,
+    dst: &mut BufWriter<File>,
+    buf: &mut [u8],
+    hasher: &mut Xxh3,
+) -> Result<u64, TermDictError> {
+    let mut total = 0u64;
+    loop {
+        let n = src.read(buf).map_err(|err| TermDictError::Io {
+            reason: err.to_string(),
+        })?;
+        if n == 0 {
+            break;
+        }
+        write_hashed(dst, &buf[..n], hasher)?;
+        total = total.saturating_add(n as u64);
+    }
+    Ok(total)
 }
 
 /// Chooses cut `k` in `lo..=hi` minimizing `lcp_len(pending[k-1], pending[k])`, tie-breaking
@@ -600,6 +1331,12 @@ fn encode_qtd2_chunks(
     let mut dir: Vec<[u32; 3]> = Vec::with_capacity(chunk_count);
     let mut comp_data: Vec<u8> = Vec::new();
 
+    let mut compressor = zstd::bulk::Compressor::new(TERM_DICT_V2_ZSTD_LEVEL).map_err(|_| {
+        TermDictError::CorruptBlock {
+            reason: "QTD2 Zstd compressor initialization failed",
+        }
+    })?;
+    let mut comp_buf: Vec<u8> = Vec::new();
     for c in 0..chunk_count {
         let b_start = c * bpc;
         let b_end = (b_start + bpc).min(block_count);
@@ -609,19 +1346,22 @@ fn encode_qtd2_chunks(
         let raw_len = u32::try_from(slice.len()).map_err(|_| TermDictError::LayoutOverflow {
             reason: "QTD2 chunk raw length exceeds u32::MAX",
         })?;
-        let comp = zstd::bulk::compress(slice, TERM_DICT_V2_ZSTD_LEVEL).map_err(|_| {
-            TermDictError::CorruptBlock {
+        comp_buf.clear();
+        comp_buf.reserve(zstd::zstd_safe::compress_bound(slice.len()));
+        compressor
+            .compress_to_buffer(slice, &mut comp_buf)
+            .map_err(|_| TermDictError::CorruptBlock {
                 reason: "QTD2 Zstd chunk compression failed",
-            }
-        })?;
+            })?;
         let comp_off =
             u32::try_from(comp_data.len()).map_err(|_| TermDictError::LayoutOverflow {
                 reason: "QTD2 compressed payload exceeds u32::MAX",
             })?;
-        let comp_len = u32::try_from(comp.len()).map_err(|_| TermDictError::LayoutOverflow {
-            reason: "QTD2 compressed chunk exceeds u32::MAX",
-        })?;
-        comp_data.extend_from_slice(&comp);
+        let comp_len =
+            u32::try_from(comp_buf.len()).map_err(|_| TermDictError::LayoutOverflow {
+                reason: "QTD2 compressed chunk exceeds u32::MAX",
+            })?;
+        comp_data.extend_from_slice(&comp_buf);
         dir.push([comp_off, comp_len, raw_len]);
     }
 

@@ -16,7 +16,7 @@ pub mod recovery;
 pub mod schema;
 
 pub use manager::{
-    CommitReport, DEFAULT_RETAIN_PREVIOUS_COMMITS, NoPinnedSegments, SegmentPinSet,
+    CommitError, CommitReport, DEFAULT_RETAIN_PREVIOUS_COMMITS, NoPinnedSegments, SegmentPinSet,
     ShardCommitManager,
 };
 pub use recovery::{
@@ -28,9 +28,10 @@ pub use schema::{
     COMMIT_META_FORMAT_VERSION, COMMIT_META_HEADER_LEN, COMMIT_META_MAGIC, COMMIT_META_MIN_LEN,
     COMMIT_META_PREFIX, COMMIT_META_SUFFIX, COMMIT_META_TEMP_SUFFIX, COMMIT_META_TRAILER_LEN,
     CommitDecodeError, CommitMeta, CommitMetaProto, MAX_COMMIT_META_FILE_BYTES,
-    MAX_COMMIT_META_PAYLOAD_BYTES, ORPHAN_TEMP_SUFFIX, SegmentFileRef, commit_meta_filename,
-    commit_meta_temp_filename, decode_commit_meta, encode_commit_meta, is_orphan_temp_filename,
-    is_segment_artifact_filename, parse_commit_meta_filename,
+    MAX_COMMIT_META_PAYLOAD_BYTES, ORPHAN_TEMP_SUFFIX, SEGMENT_SIDECAR_SUFFIXES, SegmentFileRef,
+    commit_meta_filename, commit_meta_temp_filename, decode_commit_meta, encode_commit_meta,
+    is_orphan_temp_filename, is_segment_artifact_filename, parse_commit_meta_filename,
+    segment_sidecar_owner,
 };
 
 const BUFFERED_CHUNK_MAX_BYTES: usize = 64 * 1024;

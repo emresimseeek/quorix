@@ -433,6 +433,11 @@ pub enum DocValuesError {
         /// Block dictionary length.
         dict_len: u8,
     },
+    /// Disk I/O error while streaming Section 4 to temporary files.
+    Io {
+        /// Underlying OS error description.
+        reason: String,
+    },
 }
 
 impl fmt::Display for DocValuesError {
@@ -559,6 +564,7 @@ impl fmt::Display for DocValuesError {
                 f,
                 "TABLE_DICT ordinal {ordinal} out of bounds for dict_len={dict_len} in block {block_idx}"
             ),
+            Self::Io { reason } => write!(f, "doc_values I/O error: {reason}"),
         }
     }
 }
@@ -587,6 +593,10 @@ impl From<DocValuesError> for QuorixError {
                 reason: err.to_string(),
             },
             DocValuesError::Bp128(bp_err) => Self::from(bp_err),
+            DocValuesError::Io { reason } => Self::Io {
+                reason,
+                caused_by: None,
+            },
             other => Self::StorageCorruption {
                 reason: other.to_string(),
                 caused_by: None,

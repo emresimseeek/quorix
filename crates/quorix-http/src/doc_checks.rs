@@ -202,13 +202,18 @@ mod tests {
 
     #[test]
     fn misspelled_update_field_gets_a_suggestion() {
-        let QuorixError::Parsing { reason, .. } = unknown_update_field("dac") else {
-            panic!("parsing error expected");
-        };
-        assert_eq!(
-            reason,
-            "[UpdateRequest] unknown field [dac] did you mean [doc]?"
-        );
+        for (field, expected) in [
+            (
+                "dac",
+                "[UpdateRequest] unknown field [dac] did you mean [doc]?",
+            ),
+            ("zzzzzzzz", "[UpdateRequest] unknown field [zzzzzzzz]"),
+        ] {
+            let QuorixError::Parsing { reason, .. } = unknown_update_field(field) else {
+                panic!("parsing error expected");
+            };
+            assert_eq!(reason, expected);
+        }
     }
 
     #[test]
@@ -231,20 +236,42 @@ mod tests {
     }
 
     #[test]
-    fn append_only_follows_the_setting() {
-        let mut settings = quorix_common::IndexSettings::new(1, 0);
-        assert!(!is_append_only(&settings));
-        settings
+    fn an_append_only_index_takes_only_new_documents() {
+        let mut meta = IndexMetadata {
+            uuid: quorix_common::IndexUuid::from_bytes([1; 16]),
+            name: "logs".to_owned(),
+            settings: quorix_common::IndexSettings::new(1, 0),
+            mapping: Default::default(),
+            shards: std::sync::Arc::from([]),
+            allocation: Default::default(),
+            shard_allocations: Vec::new(),
+        };
+        assert!(check_append_only(&meta, "DELETE", Some("a")).is_ok());
+
+        meta.settings
             .extra
             .insert("index.append_only.enabled".to_owned(), "true".to_owned());
-        assert!(is_append_only(&settings));
-    }
-
-    #[test]
-    fn far_off_update_field_gets_none() {
-        let QuorixError::Parsing { reason, .. } = unknown_update_field("zzzzzzzz") else {
-            panic!("parsing error expected");
-        };
-        assert_eq!(reason, "[UpdateRequest] unknown field [zzzzzzzz]");
+        assert!(check_append_only(&meta, "INDEX", None).is_ok());
+        for (op, expected) in [
+            (
+                "INDEX",
+                "Validation Failed: 1: Operation [INDEX] is not allowed with a custom document id a as setting `index.append_only.enabled` is enabled for this index: logs;",
+            ),
+            (
+                "UPDATE",
+                "Validation Failed: 1: Operation [UPDATE] is not allowed as setting `index.append_only.enabled` is enabled for this index: logs;",
+            ),
+            (
+                "DELETE",
+                "Validation Failed: 1: Operation [DELETE] is not allowed as setting `index.append_only.enabled` is enabled for this index: logs;",
+            ),
+        ] {
+            let Err(QuorixError::IndexRuleViolation { reason }) =
+                check_append_only(&meta, op, Some("a"))
+            else {
+                panic!("{op} must be refused");
+            };
+            assert_eq!(reason, expected);
+        }
     }
 }

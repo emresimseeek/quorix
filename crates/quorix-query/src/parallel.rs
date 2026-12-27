@@ -132,6 +132,7 @@ fn query_thread_pool() -> Option<&'static rayon::ThreadPool> {
         }
         rayon::ThreadPoolBuilder::new()
             .num_threads(cores)
+            .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
             .thread_name(|idx| format!("quorix-query-{idx}"))
             .build()
             .ok()

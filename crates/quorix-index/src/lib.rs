@@ -18,6 +18,7 @@ pub mod norms_positions;
 pub mod postings;
 pub mod qseg;
 pub mod reader;
+pub(crate) mod sidecar;
 pub mod star_tree;
 pub mod stored_fields;
 pub mod templates;
@@ -69,10 +70,10 @@ pub use doc_values::{
     PRESENCE_BITMAP_WORDS, PresenceBitmap, PresenceKind, PresenceSlice,
     SORTED_KEYWORD_FORMAT_VERSION, SORTED_KEYWORD_HEADER_LEN, SORTED_KEYWORD_MAGIC,
     SUB_BATCHES_PER_BLOCK, SortedKeywordColumnHeader, SortedKeywordColumnReader,
-    SortedKeywordDictIter, TABLE_DICT_MAX_LEN, compute_i64_gcd_quotient_bounds,
-    compute_u64_gcd_quotient_bounds, decode_doc_values_bytes, encode_front_coded_dict, gcd_u64,
-    gcd_u128, maybe_compress_doc_values_zstd, padded_offset_table_bytes, table_dict_max_bit_width,
-    valid_doc_mask_1024,
+    SortedKeywordDictIter, TABLE_DICT_MAX_LEN, TwoBucketCounts, WindowRangeRelation,
+    compute_i64_gcd_quotient_bounds, compute_u64_gcd_quotient_bounds, decode_doc_values_bytes,
+    encode_front_coded_dict, gcd_u64, gcd_u128, maybe_compress_doc_values_zstd,
+    padded_offset_table_bytes, table_dict_max_bit_width, valid_doc_mask_1024,
 };
 pub use dwpt::{
     BYTE4_TO_INT_LUT, BkdPointBuffer, CommittedWrite, ConcurrencyCheck,
@@ -88,8 +89,8 @@ pub use dwpt::{
     STORED_FIELDS_LZ4_MAGIC, STORED_FIELDS_LZ4_VERSION, STORED_FIELDS_SECTION_MAGIC,
     STORED_FIELDS_SECTION_VERSION, STORED_FIELDS_ZSTD_BLOCK_TARGET_BYTES, STORED_FIELDS_ZSTD_LEVEL,
     STORED_FIELDS_ZSTD_MAGIC, SegmentSwap, StoredFieldsSectionReader, StoredSourceArena,
-    TermDictArena, TermEntry, TextFieldOptions, TombstoneRef, VersionType, WriteScope,
-    build_qseg_writer, byte4_to_int, decode_norms_bytes, encode_norms_section,
+    TermDecodeEvent, TermDictArena, TermEntry, TextFieldOptions, TombstoneRef, VersionType,
+    WriteScope, build_qseg_writer, byte4_to_int, decode_norms_bytes, encode_norms_section,
     encode_stored_fields_lz4, encode_stored_fields_qstf, encode_stored_fields_qstf_shared,
     encode_stored_fields_section, encode_stored_fields_zstd, int_to_byte4,
     maybe_compress_norms_zstd,
@@ -205,9 +206,10 @@ pub use qseg::{
     MAX_QSEG_DOC_COUNT, MAX_QSEG_FOOTER_LEN, QSEG_FILENAME_PREFIX, QSEG_FILENAME_SUFFIX,
     QSEG_FOOTER_ALIGN, QSEG_FORMAT_VERSION, QSEG_HEADER_LEN, QSEG_MAGIC, QSEG_MIN_BUNDLE_LEN,
     QSEG_SECTION_ALIGN, QSEG_TRAILER_LEN, QSEG_TRAILER_MAGIC, QsegError, QsegReader,
-    QsegWriteSummary, QsegWriter, SectionEntry, SectionKind, SegmentFooterProto, SegmentHeader,
-    SegmentTrailer, decode_field_infos, decode_segment_footer, encode_field_infos,
-    encode_segment_footer, parse_qseg_filename, qseg_filename, verify_file_xxh3_128_streaming,
+    QsegWriteSummary, QsegWriter, SECTION_COPY_BUF_BYTES, SectionEntry, SectionFile, SectionKind,
+    SegmentFooterProto, SegmentHeader, SegmentTrailer, TempFileGuard, decode_field_infos,
+    decode_segment_footer, encode_field_infos, encode_segment_footer, parse_qseg_filename,
+    qseg_filename, temp_section_path, verify_file_xxh3_128_streaming,
 };
 pub use quorix_vector::{
     KnnCacheKey, KnnCacheStats, KnnCircuitBreakerConfig, KnnEntryBreakdown, KnnGraphCache,
@@ -254,7 +256,7 @@ pub use term_dict::{
     DEFAULT_MAX_BLOCK_TERMS, DEFAULT_MIN_BLOCK_TERMS, FieldTermDictReader, FieldTermStats,
     FieldWriteSummary, KNOWN_TERM_FLAGS_MASK, TERM_DICT_BLOCK_ALIGN, TERM_DICT_DIR_ENTRY_LEN,
     TERM_DICT_FORMAT_VERSION, TERM_DICT_HEADER_LEN, TERM_DICT_MAGIC, TERM_FLAG_HAS_FREQS,
-    TERM_FLAG_HAS_OFFSETS, TERM_FLAG_HAS_POSITIONS, TermDictConfig, TermDictError,
+    TERM_FLAG_HAS_OFFSETS, TERM_FLAG_HAS_POSITIONS, TermDictCaches, TermDictConfig, TermDictError,
     TermDictFieldDirEntry, TermDictFieldWriter, TermDictHeader, TermDictIter,
     TermDictSectionReader, TermDictSectionWriter, TermDictWriteSummary, TermMeta,
 };
@@ -277,13 +279,3 @@ pub const UPSTREAM_CRATES: &[&str] = &[
     quorix_analysis::CRATE_NAME,
     quorix_vector::CRATE_NAME,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-index");
-    }
-}

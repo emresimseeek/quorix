@@ -18,7 +18,7 @@ use crate::ingest::extra;
 use crate::ingest::grok::{GrokFieldType, compile_grok};
 
 /// Maximum recursive `pipeline` processor nesting depth.
-pub const MAX_PIPELINE_DEPTH: usize = 16;
+pub const MAX_PIPELINE_DEPTH: usize = 32;
 
 /// Parsed ingest pipeline definition.
 #[derive(Debug, Clone)]
@@ -125,8 +125,8 @@ impl PipelineDef {
                 ));
             }
         };
-        let processors = parse_processor_list(map.get("processors"), true)?;
-        let on_failure = parse_processor_list(map.get("on_failure"), false)?;
+        let processors = parse_processor_list(map.get("processors"), true, 0)?;
+        let on_failure = parse_processor_list(map.get("on_failure"), false, 0)?;
         if matches!(map.get("on_failure"), Some(IngestValue::Array(items)) if items.is_empty()) {
             return Err(ConfigError::plain(format!(
                 "pipeline [{id}] cannot have an empty on_failure option defined"
@@ -207,6 +207,7 @@ fn error_message(err: &QuorixError) -> String {
 fn parse_processor_list(
     val: Option<&IngestValue>,
     required: bool,
+    depth: usize,
 ) -> Result<Vec<ProcessorConfig>, ConfigError> {
     let Some(val) = val else {
         if required {
@@ -224,12 +225,15 @@ fn parse_processor_list(
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        out.extend(parse_processor_configs(item)?);
+        out.extend(parse_processor_configs(item, depth)?);
     }
     Ok(out)
 }
 
-fn parse_processor_configs(val: &IngestValue) -> Result<Vec<ProcessorConfig>, ConfigError> {
+fn parse_processor_configs(
+    val: &IngestValue,
+    depth: usize,
+) -> Result<Vec<ProcessorConfig>, ConfigError> {
     let IngestValue::Object(outer) = val else {
         return Err(ConfigError::plain(
             "each processor definition must be a JSON object",
@@ -237,12 +241,19 @@ fn parse_processor_configs(val: &IngestValue) -> Result<Vec<ProcessorConfig>, Co
     };
     let mut out = Vec::with_capacity(outer.len());
     for (kind_name, inner_val) in outer {
-        out.push(parse_single_processor_entry(kind_name, inner_val)?);
+        out.push(parse_single_processor_entry(kind_name, inner_val, depth)?);
     }
     Ok(out)
 }
 
 fn parse_processor_config(val: &IngestValue) -> Result<ProcessorConfig, ConfigError> {
+    parse_processor_config_depth(val, 0)
+}
+
+fn parse_processor_config_depth(
+    val: &IngestValue,
+    depth: usize,
+) -> Result<ProcessorConfig, ConfigError> {
     let IngestValue::Object(outer) = val else {
         return Err(ConfigError::plain(
             "each processor definition must be a JSON object",
@@ -254,13 +265,21 @@ fn parse_processor_config(val: &IngestValue) -> Result<ProcessorConfig, ConfigEr
         ));
     }
     let (kind_name, inner_val) = outer.iter().next().unwrap();
-    parse_single_processor_entry(kind_name, inner_val)
+    parse_single_processor_entry(kind_name, inner_val, depth)
 }
 
 fn parse_single_processor_entry(
     kind_name: &str,
     inner_val: &IngestValue,
+    depth: usize,
 ) -> Result<ProcessorConfig, ConfigError> {
+    if depth >= MAX_PIPELINE_DEPTH {
+        return Err(ConfigError::processor(
+            kind_name,
+            None,
+            format!("processor nesting exceeded maximum depth ({MAX_PIPELINE_DEPTH})"),
+        ));
+    }
     let params_owned;
     let params = match inner_val {
         IngestValue::Object(params) => params,
@@ -333,7 +352,7 @@ fn parse_single_processor_entry(
             format!("No processor type exists with name [{kind_name}]"),
         ));
     }
-    let on_failure = parse_processor_list(params.get("on_failure"), false)?;
+    let on_failure = parse_processor_list(params.get("on_failure"), false, depth + 1)?;
     if matches!(params.get("on_failure"), Some(IngestValue::Array(items)) if items.is_empty()) {
         return Err(ConfigError::property(
             kind_name,
@@ -361,7 +380,7 @@ fn parse_single_processor_entry(
         }
     }
     config::check_params(kind_name, tag.as_deref(), params)?;
-    validate_processor_params(kind_name, tag.as_deref(), params)?;
+    validate_processor_params(kind_name, tag.as_deref(), params, depth)?;
 
     Ok(ProcessorConfig {
         kind_name: kind_name.to_owned(),
@@ -433,6 +452,7 @@ fn validate_processor_params(
     kind: &str,
     tag: Option<&str>,
     params: &BTreeMap<String, IngestValue>,
+    depth: usize,
 ) -> Result<(), ConfigError> {
     let prop = |name: &str, reason: &str| ConfigError::property(kind, tag, name, reason);
     match kind {
@@ -495,7 +515,7 @@ fn validate_processor_params(
         }
         "foreach" => match params.get("processor") {
             Some(IngestValue::Object(o)) if o.len() == 1 => {
-                parse_processor_config(&IngestValue::Object(o.clone()))?;
+                parse_processor_config_depth(&IngestValue::Object(o.clone()), depth + 1)?;
             }
             _ => return Err(prop("processor", "Must specify exactly one processor type")),
         },
@@ -2876,7 +2896,12 @@ fn proc_foreach(
     let Some(nested_val) = p.get("processor") else {
         return Err(illegal("[foreach] requires [processor]"));
     };
-    let nested_cfg = parse_processor_config(nested_val)?;
+    if depth >= MAX_PIPELINE_DEPTH {
+        return Err(illegal(format!(
+            "foreach nesting exceeded maximum depth ({MAX_PIPELINE_DEPTH})"
+        )));
+    }
+    let nested_cfg = parse_processor_config_depth(nested_val, depth + 1)?;
     let Some(val) = doc.get_field_owned(&field) else {
         if ignore_missing {
             return Ok(());
@@ -2907,7 +2932,7 @@ fn proc_foreach(
             }
             continue;
         }
-        execute_single_processor(&nested_cfg, doc, lookup, None, depth, &mut runtime)?;
+        execute_single_processor(&nested_cfg, doc, lookup, None, depth + 1, &mut runtime)?;
         if let Some(v) = doc.ingest_meta.remove("_value") {
             updated.push(v);
         }
@@ -2996,6 +3021,32 @@ fn eval_if_condition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_deeply_nested_foreach_processors() {
+        let mut node = IngestValue::Object(BTreeMap::from([(
+            "lowercase".to_owned(),
+            IngestValue::Object(BTreeMap::from([(
+                "field".to_owned(),
+                IngestValue::Str("a".to_owned()),
+            )])),
+        )]));
+        for _ in 0..=MAX_PIPELINE_DEPTH {
+            node = IngestValue::Object(BTreeMap::from([(
+                "foreach".to_owned(),
+                IngestValue::Object(BTreeMap::from([
+                    ("field".to_owned(), IngestValue::Str("a".to_owned())),
+                    ("processor".to_owned(), node),
+                ])),
+            )]));
+        }
+        let err = parse_processor_config(&node).expect_err("deep foreach must fail");
+        assert!(
+            err.reason.contains("maximum depth"),
+            "unexpected: {}",
+            err.reason
+        );
+    }
 
     #[test]
     fn java_replace_all_rules_table() {

@@ -261,8 +261,6 @@ impl<F: HttpHandler> HttpHandler for RootInfoHandler<F> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use hyper::header::CONTENT_TYPE;
 
     use super::*;
@@ -309,13 +307,6 @@ mod tests {
                 r#""tagline":"The OpenSearch Project: https://opensearch.org/"}"#
             )
         );
-
-        // Verify exact key set using typed deserialization with deny_unknown_fields.
-        let mut keys = BTreeSet::new();
-        for key in ["name", "cluster_name", "cluster_uuid", "version", "tagline"] {
-            keys.insert(key);
-        }
-        assert_eq!(keys.len(), 5);
     }
 
     #[cfg(not(miri))] // Miri has no kqueue/epoll or OS sockets

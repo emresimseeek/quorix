@@ -31,16 +31,20 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 /// Default Zstd compression level for dictionary-trained force-merge blocks.
 pub const DEFAULT_ZSTD_DICT_LEVEL: i32 = 6;
 
+/// Zstd compression level used by explicit force merges when recompressing pays off.
+pub const FORCE_MERGE_ZSTD_DICT_LEVEL: i32 = 3;
+
 /// Zstd compression level of dictionary blocks written by background merges.
-pub const MERGE_ZSTD_DICT_LEVEL: i32 = 3;
+pub const MERGE_ZSTD_DICT_LEVEL: i32 = 1;
 
 /// Zstd compression level of dictionary blocks written at flush time.
 pub const FLUSH_ZSTD_DICT_LEVEL: i32 = 1;
 
-/// Default target uncompressed payload size per dictionary-compressed block (`8 KiB`).
+/// Default target uncompressed payload size per dictionary-compressed block (`80 KiB`).
 ///
-/// Each block costs one `32` byte block-index entry (`0.4 %` of its raw size).
-pub const DEFAULT_ZSTD_DICT_BLOCK_TARGET_BYTES: usize = 8 * 1024;
+/// Packs ~630 small log records or two ~38 KiB text documents per block while keeping index
+/// overhead under `0.04%` and point-lookup decompression fast.
+pub const DEFAULT_ZSTD_DICT_BLOCK_TARGET_BYTES: usize = 80 * 1024;
 
 /// Raw bytes sampled for the dictionary of a flush or background-merge `ZstdDict` section (`1 MiB`).
 pub const ZSTD_DICT_FAST_TRAINING_BYTES: usize = 1024 * 1024;
@@ -402,6 +406,11 @@ pub enum StoredFieldsError {
         /// Diagnostic description.
         reason: String,
     },
+    /// Disk I/O error while streaming Section 7 to temporary files.
+    Io {
+        /// Underlying OS error description.
+        reason: String,
+    },
 }
 
 impl fmt::Display for StoredFieldsError {
@@ -521,6 +530,7 @@ impl fmt::Display for StoredFieldsError {
             Self::CorruptBlockPayload { block_idx, reason } => {
                 write!(f, "corrupt stored_fields block {block_idx}: {reason}")
             }
+            Self::Io { reason } => write!(f, "stored_fields I/O error: {reason}"),
         }
     }
 }
@@ -539,6 +549,10 @@ impl From<StoredFieldsError> for QuorixError {
             },
             StoredFieldsError::CompressionFailed { .. } => Self::Internal {
                 reason: err.to_string(),
+                caused_by: None,
+            },
+            StoredFieldsError::Io { reason } => Self::Io {
+                reason,
                 caused_by: None,
             },
             other => Self::StorageCorruption {

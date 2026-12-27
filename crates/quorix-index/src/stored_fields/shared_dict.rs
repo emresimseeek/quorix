@@ -345,23 +345,20 @@ mod tests {
     }
 
     #[test]
-    fn spread_samples_covers_first_and_last_chunk() {
+    fn spread_samples_covers_first_last_and_edge_cases() {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         let samples = spread_samples(&data, 40_000, 4_000);
         assert_eq!(samples.len(), 10);
         assert_eq!(samples[0], &data[..4_000]);
         assert_eq!(samples[9], &data[96_000..]);
         assert!(samples.iter().all(|s| s.len() == 4_000));
-    }
 
-    #[test]
-    fn spread_samples_edge_cases() {
         assert!(spread_samples(&[], 10, 4).is_empty());
         assert!(spread_samples(&[1, 2, 3], 0, 4).is_empty());
         assert_eq!(spread_samples(&[1, 2, 3], 100, 4), vec![&[1u8, 2, 3][..]]);
-        let data = [7u8; 10];
-        assert_eq!(spread_samples(&data, 4, 4).len(), 1);
-        assert_eq!(spread_samples(&data, 100, 4).len(), 2);
+        let short = [7u8; 10];
+        assert_eq!(spread_samples(&short, 4, 4).len(), 1);
+        assert_eq!(spread_samples(&short, 100, 4).len(), 2);
     }
 
     #[test]

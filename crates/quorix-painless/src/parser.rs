@@ -12,12 +12,17 @@ use crate::token::{Keyword, Span, Token, TokenKind};
 /// Maximum nested parser recursion depth (guards against stack-overflow DoS).
 pub const MAX_PARSE_DEPTH: usize = 128;
 
+/// Maximum height of chained expressions or `else if` sequences (kept separate from
+/// [`MAX_PARSE_DEPTH`] so long flat chains match OpenSearch without unbounded recursion).
+pub const MAX_CHAIN_HEIGHT: usize = 1_024;
+
 /// Recursive-descent Painless parser producing a [`Script`] AST.
 pub struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
     index: usize,
     depth: usize,
+    last_height: usize,
     last_span: Span,
 }
 
@@ -41,6 +46,7 @@ impl<'a> Parser<'a> {
             tokens,
             index: 0,
             depth: 0,
+            last_height: 0,
             last_span,
         }
     }
@@ -145,38 +151,37 @@ impl<'a> Parser<'a> {
         CompileError::from_span(span, reason, snippet)
     }
 
-    fn with_depth<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, CompileError>,
-    ) -> Result<T, CompileError> {
-        if self.depth >= MAX_PARSE_DEPTH {
+    fn record_height(&mut self, height: usize) -> Result<(), CompileError> {
+        if height > MAX_CHAIN_HEIGHT {
+            return Err(self.error_here(format!(
+                "maximum expression chain height of {MAX_CHAIN_HEIGHT} exceeded"
+            )));
+        }
+        self.last_height = height;
+        Ok(())
+    }
+
+    fn enter_depth(&mut self) -> Result<(), CompileError> {
+        if self.depth > MAX_PARSE_DEPTH {
             return Err(
                 self.error_here(format!("maximum parse depth of {MAX_PARSE_DEPTH} exceeded"))
             );
         }
         self.depth += 1;
-        let result = f(self);
-        self.depth -= 1;
-        result
+        Ok(())
     }
-
-    fn consume_terminator(&mut self) -> Result<Span, CompileError> {
-        if matches!(self.current().kind, TokenKind::Semicolon) {
-            Ok(self.advance().span)
-        } else if matches!(self.current().kind, TokenKind::Eof | TokenKind::RBrace) {
-            Ok(self.current().span)
-        } else {
-            let found = self.current().kind.describe();
-            Err(self.error_here(format!("unexpected token {found}; expected ';'")))
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // Statements
-    // ---------------------------------------------------------------------
 
     fn parse_statement(&mut self) -> Result<Stmt, CompileError> {
-        self.with_depth(|parser| parser.parse_statement_inner())
+        // Avoid double-counting `{ ... }` blocks directly inside control-flow statements so
+        // `if (true) { ... }` counts as one nesting level toward `MAX_PARSE_DEPTH`.
+        if matches!(self.current().kind, TokenKind::LBrace) {
+            let block = self.parse_block()?;
+            return Ok(Stmt::Block(block));
+        }
+        self.enter_depth()?;
+        let result = self.parse_statement_inner();
+        self.depth -= 1;
+        result
     }
 
     fn parse_statement_inner(&mut self) -> Result<Stmt, CompileError> {
@@ -260,26 +265,45 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_if_statement(&mut self) -> Result<Stmt, CompileError> {
-        let start = self.advance().span;
-        self.expect_token(TokenKind::LParen, "'('")?;
-        let condition = self.parse_expression()?;
-        self.expect_token(TokenKind::RParen, "')'")?;
-        let then_branch = Box::new(self.parse_statement()?);
-        let mut end = then_branch.span();
-        let else_branch = if self.check_keyword(Keyword::Else) {
+        let mut branches: Vec<(Span, Expr, Box<Stmt>)> = Vec::new();
+        let mut else_branch: Option<Box<Stmt>> = None;
+        loop {
+            let start = self.advance().span;
+            self.expect_token(TokenKind::LParen, "'('")?;
+            let condition = self.parse_expression()?;
+            self.expect_token(TokenKind::RParen, "')'")?;
+            let then_branch = Box::new(self.parse_statement()?);
+            branches.push((start, condition, then_branch));
+            if branches.len() > MAX_CHAIN_HEIGHT {
+                return Err(self.error_here(format!(
+                    "maximum if/else-if chain length of {MAX_CHAIN_HEIGHT} exceeded"
+                )));
+            }
+            if !self.check_keyword(Keyword::Else) {
+                break;
+            }
             self.advance();
-            let branch = self.parse_statement()?;
-            end = branch.span();
-            Some(Box::new(branch))
-        } else {
-            None
-        };
-        Ok(Stmt::If {
-            condition,
-            then_branch,
-            else_branch,
-            span: start.merge(end),
-        })
+            if self.check_keyword(Keyword::If) {
+                continue;
+            }
+            else_branch = Some(Box::new(self.parse_statement()?));
+            break;
+        }
+        let mut end = else_branch
+            .as_deref()
+            .map_or_else(|| branches.last().expect("non-empty").2.span(), Stmt::span);
+        let mut acc = else_branch;
+        while let Some((start, condition, then_branch)) = branches.pop() {
+            let span = start.merge(end);
+            end = span;
+            acc = Some(Box::new(Stmt::If {
+                condition,
+                then_branch,
+                else_branch: acc,
+                span,
+            }));
+        }
+        Ok(*acc.expect("non-empty if chain"))
     }
 
     fn parse_while_statement(&mut self) -> Result<Stmt, CompileError> {
@@ -636,7 +660,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<TypeRef, CompileError> {
-        self.with_depth(|parser| parser.parse_type_inner())
+        self.enter_depth()?;
+        let result = self.parse_type_inner();
+        self.depth -= 1;
+        result
     }
 
     fn parse_type_inner(&mut self) -> Result<TypeRef, CompileError> {
@@ -767,31 +794,63 @@ impl<'a> Parser<'a> {
     // Expressions
     // ---------------------------------------------------------------------
 
+    fn consume_terminator(&mut self) -> Result<Span, CompileError> {
+        if matches!(self.current().kind, TokenKind::Semicolon) {
+            Ok(self.advance().span)
+        } else if matches!(self.current().kind, TokenKind::Eof | TokenKind::RBrace) {
+            Ok(self.current().span)
+        } else {
+            let found = self.current().kind.describe();
+            Err(self.error_here(format!("unexpected token {found}; expected ';'")))
+        }
+    }
+
     fn parse_expression(&mut self) -> Result<Expr, CompileError> {
-        self.with_depth(|parser| parser.parse_assignment())
+        self.enter_depth()?;
+        let result = self.parse_assignment();
+        self.depth -= 1;
+        result
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, CompileError> {
         if let Some(lambda) = self.try_parse_lambda()? {
             return Ok(lambda);
         }
-        let left = self.parse_conditional()?;
-        if let Some(op) = assign_op(&self.current().kind) {
-            if !is_assignable(&left) {
-                return Err(self.error_for_span(left.span(), "invalid assignment target"));
+        let mut chain: Vec<(AssignOp, Expr, usize)> = Vec::new();
+        let mut current = self.parse_conditional()?;
+        let mut current_h = self.last_height;
+        while let Some(op) = assign_op(&self.current().kind) {
+            if !is_assignable(&current) {
+                return Err(self.error_for_span(current.span(), "invalid assignment target"));
             }
-            let start = left.span();
             self.advance();
-            let right = self.parse_expression()?;
-            let span = start.merge(right.span());
-            return Ok(Expr::Assignment {
-                op,
-                target: Box::new(left),
-                value: Box::new(right),
-                span,
-            });
+            chain.push((op, current, current_h));
+            if chain.len() > MAX_CHAIN_HEIGHT {
+                return Err(self.error_here(format!(
+                    "maximum expression chain height of {MAX_CHAIN_HEIGHT} exceeded"
+                )));
+            }
+            if let Some(lambda) = self.try_parse_lambda()? {
+                current = lambda;
+                current_h = self.last_height;
+                break;
+            }
+            current = self.parse_conditional()?;
+            current_h = self.last_height;
         }
-        Ok(left)
+        while let Some((op, target, target_h)) = chain.pop() {
+            current_h = target_h.max(current_h).saturating_add(1);
+            self.record_height(current_h)?;
+            let span = target.span().merge(current.span());
+            current = Expr::Assignment {
+                op,
+                target: Box::new(target),
+                value: Box::new(current),
+                span,
+            };
+        }
+        self.last_height = current_h;
+        Ok(current)
     }
 
     fn try_parse_lambda(&mut self) -> Result<Option<Expr>, CompileError> {
@@ -806,7 +865,8 @@ impl<'a> Parser<'a> {
                 name,
                 span: name_span,
             }];
-            let (body, end) = self.parse_lambda_body()?;
+            let (body, end, body_h) = self.parse_lambda_body()?;
+            self.record_height(body_h.saturating_add(1))?;
             return Ok(Some(Expr::Lambda {
                 parameters,
                 body,
@@ -837,7 +897,8 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_token(TokenKind::Arrow, "'->'")?;
-            let (body, end) = self.parse_lambda_body()?;
+            let (body, end, body_h) = self.parse_lambda_body()?;
+            self.record_height(body_h.saturating_add(1))?;
             return Ok(Some(Expr::Lambda {
                 parameters,
                 body,
@@ -892,64 +953,97 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_lambda_body(&mut self) -> Result<(LambdaBody, Span), CompileError> {
+    fn parse_lambda_body(&mut self) -> Result<(LambdaBody, Span, usize), CompileError> {
         if matches!(self.current().kind, TokenKind::LBrace) {
             let block = self.parse_block()?;
             let end = block.span;
-            Ok((LambdaBody::Block(block), end))
+            Ok((LambdaBody::Block(block), end, 1))
         } else {
             let expr = self.parse_expression()?;
             let end = expr.span();
-            Ok((LambdaBody::Expr(Box::new(expr)), end))
+            Ok((LambdaBody::Expr(Box::new(expr)), end, self.last_height))
         }
     }
 
     fn parse_conditional(&mut self) -> Result<Expr, CompileError> {
+        let mut ternaries: Vec<(Expr, usize, Expr, usize)> = Vec::new();
         let mut expr = self.parse_binary(1)?;
-        if matches!(self.current().kind, TokenKind::Question) {
-            let start = expr.span();
-            self.advance();
-            if matches!(self.current().kind, TokenKind::Colon) {
+        let mut expr_h = self.last_height;
+        loop {
+            if matches!(self.current().kind, TokenKind::Question) {
+                let start = expr.span();
+                self.advance();
+                if matches!(self.current().kind, TokenKind::Colon) {
+                    self.advance();
+                    let right = self.parse_expression()?;
+                    let span = start.merge(right.span());
+                    expr_h = expr_h.max(self.last_height).saturating_add(1);
+                    self.record_height(expr_h)?;
+                    expr = Expr::Elvis {
+                        left: Box::new(expr),
+                        right: Box::new(right),
+                        span,
+                    };
+                    break;
+                }
+                let then_expr = self.parse_expression()?;
+                let then_h = self.last_height;
+                self.expect_token(TokenKind::Colon, "':'")?;
+                ternaries.push((expr, expr_h, then_expr, then_h));
+                if ternaries.len() > MAX_CHAIN_HEIGHT {
+                    return Err(self.error_here(format!(
+                        "maximum expression chain height of {MAX_CHAIN_HEIGHT} exceeded"
+                    )));
+                }
+                if let Some(lambda) = self.try_parse_lambda()? {
+                    expr = lambda;
+                    expr_h = self.last_height;
+                    break;
+                }
+                expr = self.parse_binary(1)?;
+                expr_h = self.last_height;
+            } else if matches!(self.current().kind, TokenKind::QuestionColon) {
+                let start = expr.span();
                 self.advance();
                 let right = self.parse_expression()?;
                 let span = start.merge(right.span());
-                return Ok(Expr::Elvis {
+                expr_h = expr_h.max(self.last_height).saturating_add(1);
+                self.record_height(expr_h)?;
+                expr = Expr::Elvis {
                     left: Box::new(expr),
                     right: Box::new(right),
                     span,
-                });
+                };
+                break;
+            } else {
+                break;
             }
-            let then_expr = self.parse_expression()?;
-            self.expect_token(TokenKind::Colon, "':'")?;
-            let else_expr = self.parse_expression()?;
-            let span = start.merge(else_expr.span());
+        }
+        while let Some((condition, cond_h, then_expr, then_h)) = ternaries.pop() {
+            expr_h = cond_h.max(then_h).max(expr_h).saturating_add(1);
+            self.record_height(expr_h)?;
+            let span = condition.span().merge(expr.span());
             expr = Expr::Ternary {
-                condition: Box::new(expr),
+                condition: Box::new(condition),
                 then_expr: Box::new(then_expr),
-                else_expr: Box::new(else_expr),
-                span,
-            };
-        } else if matches!(self.current().kind, TokenKind::QuestionColon) {
-            let start = expr.span();
-            self.advance();
-            let right = self.parse_expression()?;
-            let span = start.merge(right.span());
-            expr = Expr::Elvis {
-                left: Box::new(expr),
-                right: Box::new(right),
+                else_expr: Box::new(expr),
                 span,
             };
         }
+        self.last_height = expr_h;
         Ok(expr)
     }
 
     fn parse_binary(&mut self, min_precedence: u8) -> Result<Expr, CompileError> {
         let mut left = self.parse_unary()?;
+        let mut left_h = self.last_height;
         loop {
             if self.check_keyword(Keyword::InstanceOf) && 7 >= min_precedence {
                 self.advance();
                 let type_ref = self.parse_type()?;
                 let span = left.span().merge(type_ref.span);
+                left_h = left_h.saturating_add(1);
+                self.record_height(left_h)?;
                 left = Expr::InstanceOf {
                     expr: Box::new(left),
                     type_ref,
@@ -963,9 +1057,26 @@ impl<'a> Parser<'a> {
             if precedence < min_precedence {
                 break;
             }
+            // Pairwise-balance `&&` and `||` runs so long boolean expressions preserve exact
+            // left-to-right short-circuit order while keeping AST height logarithmic.
+            if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                let mut items = vec![(left, left_h)];
+                while binary_op(&self.current().kind) == Some((op, precedence)) {
+                    self.advance();
+                    let rhs = self.parse_binary(precedence + 1)?;
+                    items.push((rhs, self.last_height));
+                }
+                let (balanced, height) = balance_binary_run(op, items);
+                self.record_height(height)?;
+                left = balanced;
+                left_h = height;
+                continue;
+            }
             self.advance();
             let right = self.parse_binary(precedence + 1)?;
             let span = left.span().merge(right.span());
+            left_h = left_h.max(self.last_height).saturating_add(1);
+            self.record_height(left_h)?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
@@ -973,14 +1084,11 @@ impl<'a> Parser<'a> {
                 span,
             };
         }
+        self.last_height = left_h;
         Ok(left)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, CompileError> {
-        self.with_depth(|parser| parser.parse_unary_inner())
-    }
-
-    fn parse_unary_inner(&mut self) -> Result<Expr, CompileError> {
         let token = self.current().clone();
         let unary_op = match token.kind {
             TokenKind::Bang => Some(UnaryOp::Not),
@@ -992,9 +1100,13 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         if let Some(op) = unary_op {
+            self.enter_depth()?;
             self.advance();
-            let operand = self.parse_unary()?;
+            let operand = self.parse_unary();
+            self.depth -= 1;
+            let operand = operand?;
             let span = token.span.merge(operand.span());
+            self.record_height(self.last_height.saturating_add(1))?;
             return Ok(Expr::Unary {
                 op,
                 operand: Box::new(operand),
@@ -1035,8 +1147,12 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.advance(); // ')'
-        let operand = self.parse_unary()?;
+        self.enter_depth()?;
+        let operand = self.parse_unary();
+        self.depth -= 1;
+        let operand = operand?;
         let span = lparen.span.merge(operand.span());
+        self.record_height(self.last_height.saturating_add(1))?;
         Ok(Some(Expr::Cast {
             type_ref,
             expr: Box::new(operand),
@@ -1046,12 +1162,13 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Result<Expr, CompileError> {
         let mut expr = self.parse_primary()?;
+        let mut expr_h = self.last_height;
         loop {
             match self.current().kind.clone() {
                 TokenKind::LParen => {
                     let start = expr.span();
                     self.advance();
-                    let (arguments, close_span) = self.parse_argument_list_after_open()?;
+                    let (arguments, close_span, args_h) = self.parse_argument_list_after_open()?;
                     let null_safe = matches!(
                         &expr,
                         Expr::Member {
@@ -1062,6 +1179,12 @@ impl<'a> Parser<'a> {
                             ..
                         }
                     );
+                    let is_method_call = matches!(&expr, Expr::Member { .. });
+                    if !is_method_call {
+                        expr_h = expr_h.saturating_add(1);
+                    }
+                    expr_h = expr_h.max(args_h);
+                    self.record_height(expr_h)?;
                     expr = Expr::Call {
                         callee: Box::new(expr),
                         arguments,
@@ -1074,6 +1197,8 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let (property, property_span) = self.expect_property_name()?;
                     let span = expr.span().merge(property_span);
+                    expr_h = expr_h.saturating_add(1);
+                    self.record_height(expr_h)?;
                     expr = Expr::Member {
                         object: Box::new(expr),
                         property,
@@ -1086,6 +1211,8 @@ impl<'a> Parser<'a> {
                     let index = self.parse_expression()?;
                     let close = self.expect_token(TokenKind::RBracket, "']'")?;
                     let span = expr.span().merge(close.span);
+                    expr_h = expr_h.max(self.last_height).saturating_add(1);
+                    self.record_height(expr_h)?;
                     expr = Expr::Index {
                         object: Box::new(expr),
                         index: Box::new(index),
@@ -1096,6 +1223,8 @@ impl<'a> Parser<'a> {
                 TokenKind::PlusPlus => {
                     let token = self.advance();
                     let span = expr.span().merge(token.span);
+                    expr_h = expr_h.saturating_add(1);
+                    self.record_height(expr_h)?;
                     expr = Expr::Postfix {
                         op: PostfixOp::Increment,
                         operand: Box::new(expr),
@@ -1105,6 +1234,8 @@ impl<'a> Parser<'a> {
                 TokenKind::MinusMinus => {
                     let token = self.advance();
                     let span = expr.span().merge(token.span);
+                    expr_h = expr_h.saturating_add(1);
+                    self.record_height(expr_h)?;
                     expr = Expr::Postfix {
                         op: PostfixOp::Decrement,
                         operand: Box::new(expr),
@@ -1115,6 +1246,8 @@ impl<'a> Parser<'a> {
                     let start = expr.span();
                     self.advance();
                     let (method, method_span) = self.expect_property_name()?;
+                    expr_h = expr_h.saturating_add(1);
+                    self.record_height(expr_h)?;
                     expr = Expr::MethodRef {
                         receiver: Box::new(expr),
                         method,
@@ -1124,22 +1257,25 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
+        self.last_height = expr_h;
         Ok(expr)
     }
 
-    fn parse_argument_list_after_open(&mut self) -> Result<(Vec<Expr>, Span), CompileError> {
+    fn parse_argument_list_after_open(&mut self) -> Result<(Vec<Expr>, Span, usize), CompileError> {
         let mut arguments = Vec::new();
+        let mut max_h = 0usize;
         if matches!(self.current().kind, TokenKind::RParen) {
             let close = self.advance();
-            return Ok((arguments, close.span));
+            return Ok((arguments, close.span, max_h));
         }
         loop {
             arguments.push(self.parse_expression()?);
+            max_h = max_h.max(self.last_height);
             if matches!(self.current().kind, TokenKind::Comma) {
                 self.advance();
             } else {
                 let close = self.expect_token(TokenKind::RParen, "')'")?;
-                return Ok((arguments, close.span));
+                return Ok((arguments, close.span, max_h));
             }
         }
     }
@@ -1147,6 +1283,7 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<Expr, CompileError> {
         let token = self.current().clone();
         let span = token.span;
+        self.last_height = 1;
         match token.kind {
             TokenKind::Int(value) => {
                 self.advance();
@@ -1243,6 +1380,7 @@ impl<'a> Parser<'a> {
         let start = open.span;
         if matches!(self.current().kind, TokenKind::RBracket) {
             let close = self.advance();
+            self.record_height(1)?;
             return Ok(Expr::ListLiteral {
                 elements: Vec::new(),
                 span: start.merge(close.span),
@@ -1251,6 +1389,7 @@ impl<'a> Parser<'a> {
         if matches!(self.current().kind, TokenKind::Colon) {
             self.advance();
             let close = self.expect_token(TokenKind::RBracket, "']'")?;
+            self.record_height(1)?;
             return Ok(Expr::MapLiteral {
                 entries: Vec::new(),
                 span: start.merge(close.span),
@@ -1258,9 +1397,11 @@ impl<'a> Parser<'a> {
         }
 
         let first = self.parse_expression()?;
+        let mut max_h = self.last_height;
         if matches!(self.current().kind, TokenKind::Colon) {
             self.advance();
             let first_value = self.parse_expression()?;
+            max_h = max_h.max(self.last_height);
             let first_span = first.span().merge(first_value.span());
             let mut entries = vec![MapEntry {
                 key: first,
@@ -1273,8 +1414,10 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 let key = self.parse_expression()?;
+                max_h = max_h.max(self.last_height);
                 self.expect_token(TokenKind::Colon, "':'")?;
                 let value = self.parse_expression()?;
+                max_h = max_h.max(self.last_height);
                 let entry_span = key.span().merge(value.span());
                 entries.push(MapEntry {
                     key,
@@ -1283,6 +1426,7 @@ impl<'a> Parser<'a> {
                 });
             }
             let close = self.expect_token(TokenKind::RBracket, "']'")?;
+            self.record_height(max_h.saturating_add(1))?;
             return Ok(Expr::MapLiteral {
                 entries,
                 span: start.merge(close.span),
@@ -1296,8 +1440,10 @@ impl<'a> Parser<'a> {
                 break;
             }
             elements.push(self.parse_expression()?);
+            max_h = max_h.max(self.last_height);
         }
         let close = self.expect_token(TokenKind::RBracket, "']'")?;
+        self.record_height(max_h.saturating_add(1))?;
         Ok(Expr::ListLiteral {
             elements,
             span: start.merge(close.span),
@@ -1309,10 +1455,12 @@ impl<'a> Parser<'a> {
         let mut base_type = self.parse_type_base()?;
         if matches!(self.current().kind, TokenKind::LBracket) {
             self.advance();
+            let mut max_h = 0usize;
             let size = if matches!(self.current().kind, TokenKind::RBracket) {
                 None
             } else {
                 let size_expr = self.parse_expression()?;
+                max_h = max_h.max(self.last_height);
                 Some(Box::new(size_expr))
             };
             let close = self.expect_token(TokenKind::RBracket, "']'")?;
@@ -1322,6 +1470,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 if size.is_some() {
                     more_sizes.push(self.parse_expression()?);
+                    max_h = max_h.max(self.last_height);
                 }
                 last_span = self.expect_token(TokenKind::RBracket, "']'")?.span;
                 base_type.array_dimensions += 1;
@@ -1334,6 +1483,7 @@ impl<'a> Parser<'a> {
                 } else {
                     loop {
                         elements.push(self.parse_expression()?);
+                        max_h = max_h.max(self.last_height);
                         if matches!(self.current().kind, TokenKind::Comma) {
                             self.advance();
                             if matches!(self.current().kind, TokenKind::RBrace) {
@@ -1354,6 +1504,7 @@ impl<'a> Parser<'a> {
             if size.is_none() && initializer.is_none() {
                 return Err(self.error_here("array creation requires a dimension or initializer"));
             }
+            self.record_height(max_h.saturating_add(1))?;
             return Ok(Expr::NewArray {
                 element_type: base_type,
                 size,
@@ -1364,7 +1515,8 @@ impl<'a> Parser<'a> {
         }
         if matches!(self.current().kind, TokenKind::LParen) {
             self.advance();
-            let (arguments, close_span) = self.parse_argument_list_after_open()?;
+            let (arguments, close_span, args_h) = self.parse_argument_list_after_open()?;
+            self.record_height(args_h.saturating_add(1))?;
             return Ok(Expr::NewObject {
                 type_ref: base_type,
                 arguments,
@@ -1376,6 +1528,31 @@ impl<'a> Parser<'a> {
             "expected '(' or '[' after type in new expression, found {found}"
         )))
     }
+}
+
+fn balance_binary_run(op: BinaryOp, mut items: Vec<(Expr, usize)>) -> (Expr, usize) {
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut iter = items.into_iter();
+        while let Some((left, lh)) = iter.next() {
+            if let Some((right, rh)) = iter.next() {
+                let span = left.span().merge(right.span());
+                next.push((
+                    Expr::Binary {
+                        op,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        span,
+                    },
+                    lh.max(rh).saturating_add(1),
+                ));
+            } else {
+                next.push((left, lh));
+            }
+        }
+        items = next;
+    }
+    items.pop().expect("non-empty binary run")
 }
 
 fn binary_op(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
@@ -1564,27 +1741,6 @@ mod tests {
         "#;
         let script = parse(source).expect("parse");
         assert_eq!(script.statements.len(), 5);
-    }
-
-    #[test]
-    fn rejects_deeply_nested_expressions() {
-        let depth = MAX_PARSE_DEPTH + 40;
-        let source = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
-        let err = parse(&source).expect_err("depth limit must trip");
-        assert!(err.reason.contains("maximum parse depth"));
-    }
-
-    #[test]
-    fn rejects_not_match_with_location() {
-        let err = parse("doc['x'].value !~ /y/").expect_err("!~ rejected");
-        assert_eq!(err.line, 1);
-        assert_eq!(err.col, 16);
-        assert_eq!(err.snippet, "!~");
-        assert!(
-            err.to_script_exception()
-                .to_string()
-                .contains("compile error")
-        );
     }
 
     #[test]

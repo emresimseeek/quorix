@@ -129,6 +129,13 @@ impl StandardTokenizer {
         StandardTokenStream::new(self, input)
     }
 
+    /// Creates a reference stream using the scalar/DFA implementation without the SIMD/SWAR path.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reference_stream<'t, 'i>(&'t self, input: &'i str) -> StandardReferenceStream<'t, 'i> {
+        StandardReferenceStream::new(self, input)
+    }
+
     #[inline(always)]
     fn save_cursor_mid_stream(
         cursor: &mut TokenizerCursor,
@@ -155,37 +162,24 @@ impl StandardTokenizer {
         cursor: &mut TokenizerCursor,
         start: usize,
         start_utf16: u32,
+        dead_enl_end: usize,
     ) -> Option<TokenRef<'a>> {
         let (end, _) = chunk_prefix(input, start, input.len(), self.max_token_length);
         Self::save_cursor_mid_stream(cursor, start, start_utf16, 0);
-        match self.scan_next(&input[..end], cursor) {
-            Some(token) => {
-                // If leading chars were skipped inside the window, retry from the token start
-                // against the full input so the sliding window sees the remaining characters.
-                if token.start_utf16 > start_utf16 {
-                    let token_start = token.text.as_ptr() as usize - input.as_ptr() as usize;
-                    let token_start_utf16 = token.start_utf16;
-                    Self::save_cursor_mid_stream(cursor, token_start, token_start_utf16, 0);
-                    return self.scan_next(input, cursor);
-                }
-                Some(token)
-            }
-            None => {
-                // Match Lucene's fallback rule: skip one code point when the window has no token.
-                let (_, ch_len, ch_utf16) = decode_and_classify(input.as_bytes(), start);
-                Self::save_cursor_mid_stream(
-                    cursor,
-                    start + ch_len,
-                    start_utf16.saturating_add(ch_utf16),
-                    0,
-                );
-                self.scan_next(input, cursor)
-            }
+        // The window is no longer than the limit, so this scan never opens another window.
+        let token = self.scan_reference_next(&input[..end], cursor);
+        if dead_enl_end > cursor.byte_pos {
+            cursor.state = u32::try_from(dead_enl_end).unwrap_or(0);
         }
+        token
     }
 
     #[inline(always)]
-    fn scan_next<'a>(&self, input: &'a str, cursor: &mut TokenizerCursor) -> Option<TokenRef<'a>> {
+    pub(crate) fn scan_reference_next<'a>(
+        &self,
+        input: &'a str,
+        cursor: &mut TokenizerCursor,
+    ) -> Option<TokenRef<'a>> {
         let len = input.len();
         let mut pos = cursor.byte_pos;
         if pos >= len {
@@ -204,73 +198,139 @@ impl StandardTokenizer {
 
         let bytes = input.as_bytes();
 
-        while pos < len {
-            // 1. Fast ASCII delimiter skip.
-            let skip_start = pos;
-            while pos < len && ASCII_START_SKIP[usize::from(bytes[pos])] {
-                pos += 1;
+        // 1. Fast ASCII delimiter skip.
+        let skip_start = pos;
+        while pos < len && ASCII_START_SKIP[usize::from(bytes[pos])] {
+            pos += 1;
+        }
+        if pos != skip_start {
+            cur_utf16 =
+                cur_utf16.saturating_add(u32::try_from(pos - skip_start).unwrap_or(u32::MAX));
+            if pos >= len {
+                cursor.byte_pos = len;
+                cursor.utf16_byte_pos = len;
+                cursor.utf16_pos = cur_utf16;
+                cursor.state = 0;
+                return None;
             }
-            if pos != skip_start {
-                cur_utf16 =
-                    cur_utf16.saturating_add(u32::try_from(pos - skip_start).unwrap_or(u32::MAX));
-                if pos >= len {
+        }
+
+        // 2. Fast ASCII <ALPHANUM> / <NUM> scan (also active inside mixed UTF-8 documents).
+        let b0 = bytes[pos];
+        if self.max_token_length == 1 && b0 >= 0xF0 {
+            // Lucene reads into a buffer of `max_token_length` code units. A surrogate pair
+            // does not fit into one unit, and Lucene takes that for the end of the input.
+            for ch in input[pos..].chars() {
+                cur_utf16 = cur_utf16.saturating_add(ch.len_utf16() as u32);
+            }
+            cursor.byte_pos = len;
+            cursor.utf16_byte_pos = len;
+            cursor.utf16_pos = cur_utf16;
+            cursor.state = 0;
+            return None;
+        }
+        let sc0 = ASCII_SCAN[usize::from(b0)];
+        if sc0 == FAST_LETTER || sc0 == FAST_DIGIT {
+            let mut kind_bits = sc0;
+            let mut end = pos + 1;
+            // One byte over the limit decides that a window is needed. Reading on to the end
+            // of the word would repeat for every window of a long word.
+            let scan_end = len.min(end.saturating_add(self.max_token_length));
+            while end < scan_end {
+                let sc = ASCII_SCAN[usize::from(bytes[end])];
+                if !matches!(sc, FAST_LETTER | FAST_DIGIT) {
                     break;
                 }
+                kind_bits |= sc;
+                end += 1;
             }
-
-            // 2. Fast ASCII <ALPHANUM> / <NUM> scan (also active inside mixed UTF-8 documents).
-            let b0 = bytes[pos];
-            let sc0 = ASCII_SCAN[usize::from(b0)];
-            if sc0 == FAST_LETTER || sc0 == FAST_DIGIT {
-                let mut has_letter = sc0 == FAST_LETTER;
-                let mut end = pos + 1;
-                while end < len {
-                    let sc = ASCII_SCAN[usize::from(bytes[end])];
-                    if sc == FAST_LETTER {
-                        has_letter = true;
-                        end += 1;
-                    } else if sc == FAST_DIGIT {
-                        end += 1;
+            if end - pos > self.max_token_length {
+                return self.scan_window(input, cursor, pos, cur_utf16, dead_enl_end);
+            }
+            let has_letter = (kind_bits & FAST_LETTER) != 0;
+            let stop = if end < len {
+                ASCII_SCAN[usize::from(bytes[end])]
+            } else {
+                FAST_BREAK
+            };
+            if stop == FAST_BREAK
+                || (stop == FAST_MID_PUNCT
+                    && (end + 1 >= len || ASCII_SCAN[usize::from(bytes[end + 1])] == FAST_BREAK))
+            {
+                let start_byte = pos;
+                let start_utf16 = cur_utf16;
+                let emit_end = end;
+                let emit_end_utf16 =
+                    start_utf16.saturating_add(u32::try_from(end - start_byte).unwrap_or(u32::MAX));
+                let saved_dead = if emit_end >= len { 0 } else { dead_enl_end };
+                Self::save_cursor_mid_stream(cursor, emit_end, emit_end_utf16, saved_dead);
+                return Some(TokenRef {
+                    text: &input[start_byte..emit_end],
+                    start_utf16,
+                    end_utf16: emit_end_utf16,
+                    pos_inc: 1,
+                    pos_len: 1,
+                    kind: if has_letter {
+                        TokenKind::Alphanum
                     } else {
-                        break;
-                    }
-                }
-                let stop = if end < len {
-                    ASCII_SCAN[usize::from(bytes[end])]
-                } else {
-                    FAST_BREAK
-                };
-                if stop == FAST_BREAK
-                    || (stop == FAST_MID_PUNCT
-                        && (end + 1 >= len
-                            || ASCII_SCAN[usize::from(bytes[end + 1])] == FAST_BREAK))
-                {
-                    let start_byte = pos;
-                    let start_utf16 = cur_utf16;
-                    if end - start_byte > self.max_token_length {
-                        return self.scan_window(input, cursor, start_byte, start_utf16);
-                    }
-                    let emit_end = end;
-                    let emit_end_utf16 = start_utf16
-                        .saturating_add(u32::try_from(end - start_byte).unwrap_or(u32::MAX));
-                    let saved_dead = if emit_end >= len { 0 } else { dead_enl_end };
-                    Self::save_cursor_mid_stream(cursor, emit_end, emit_end_utf16, saved_dead);
-                    return Some(TokenRef {
-                        text: &input[start_byte..emit_end],
-                        start_utf16,
-                        end_utf16: emit_end_utf16,
-                        pos_inc: 1,
-                        pos_len: 1,
-                        kind: if has_letter {
-                            TokenKind::Alphanum
-                        } else {
-                            TokenKind::Num
-                        },
-                    });
-                }
+                        TokenKind::Num
+                    },
+                });
             }
+        }
 
-            // 3. Exact minimized UAX #29 + UTS #51 DFA scan.
+        // 3. Exact minimized UAX #29 + UTS #51 DFA scan.
+        self.scan_dfa_step(input, cursor, pos, cur_utf16, dead_enl_end)
+    }
+
+    /// Opens a `max_token_length` window directly for callers that already stopped one byte past
+    /// the limit on an ASCII alphanumeric span.
+    #[inline(always)]
+    pub(crate) fn scan_window_at<'a>(
+        &self,
+        input: &'a str,
+        cursor: &mut TokenizerCursor,
+        start: usize,
+        start_utf16: u32,
+        dead_enl_end: usize,
+    ) -> Option<TokenRef<'a>> {
+        self.scan_window(input, cursor, start, start_utf16, dead_enl_end)
+    }
+
+    /// Runs the exact UAX #29 + UTS #51 DFA starting at `(pos, cur_utf16, dead_enl_end)` without
+    /// re-running the leading ASCII skip/scan loops.
+    #[inline(always)]
+    pub(crate) fn scan_dfa_at<'a>(
+        &self,
+        input: &'a str,
+        cursor: &mut TokenizerCursor,
+        pos: usize,
+        cur_utf16: u32,
+        dead_enl_end: usize,
+    ) -> Option<TokenRef<'a>> {
+        self.scan_dfa_step(input, cursor, pos, cur_utf16, dead_enl_end)
+    }
+
+    #[inline(always)]
+    fn scan_dfa_step<'a>(
+        &self,
+        input: &'a str,
+        cursor: &mut TokenizerCursor,
+        mut pos: usize,
+        mut cur_utf16: u32,
+        mut dead_enl_end: usize,
+    ) -> Option<TokenRef<'a>> {
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        'start: while pos < len {
+            if self.max_token_length == 1 && bytes[pos] >= 0xF0 {
+                // Lucene reads into a buffer of `max_token_length` code units. A surrogate pair
+                // does not fit into one unit, and Lucene takes that for the end of the input.
+                for ch in input[pos..].chars() {
+                    cur_utf16 = cur_utf16.saturating_add(ch.len_utf16() as u32);
+                }
+                break;
+            }
             let (cls0, len0, u16_0) = decode_and_classify(bytes, pos);
             let s1 = dfa_step(STATE_START, cls0);
             if s1 == STATE_DEAD || (s1 == STATE_ENL && pos < dead_enl_end) {
@@ -294,7 +354,8 @@ impl StandardTokenizer {
             let mut first_restart: Option<(usize, u32)> = None;
             let mut zwj_run_start: Option<(usize, u32)> = None;
 
-            while j < len {
+            // With a limit of one code unit no token has a second character.
+            while j < len && self.max_token_length > 1 {
                 let (cls, ch_len, ch_utf16) = decode_and_classify(bytes, j);
                 if last_accept == ACCEPT_NONE {
                     if cls == CLS_ZWJ {
@@ -329,6 +390,42 @@ impl StandardTokenizer {
                 scan_utf16 = scan_utf16.saturating_add(ch_utf16);
                 let acc = dfa_accept(state);
                 if acc != ACCEPT_NONE {
+                    if scan_utf16.saturating_sub(start_utf16) as usize > self.max_token_length {
+                        if last_accept != ACCEPT_NONE {
+                            return self.scan_window(
+                                input,
+                                cursor,
+                                start_byte,
+                                start_utf16,
+                                dead_enl_end,
+                            );
+                        }
+                        // The first place where a token may end is outside of the window, so none
+                        // starts here. In a run of `_` the same holds for every `_` whose window
+                        // ends before `j`; trying them one by one would read the run again and
+                        // again. Other characters inside of the run may still start a token.
+                        pos = start_byte + len0;
+                        cur_utf16 = start_utf16.saturating_add(u16_0);
+                        if s1 == STATE_ENL {
+                            for ch in input[pos..j].chars() {
+                                if scan_utf16.saturating_sub(cur_utf16) as usize
+                                    <= self.max_token_length
+                                {
+                                    break;
+                                }
+                                pos += ch.len_utf8();
+                                cur_utf16 = cur_utf16.saturating_add(ch.len_utf16() as u32);
+                            }
+                            dead_enl_end = pos;
+                            if let Some((r_byte, r_utf16)) = first_restart
+                                && r_byte < pos
+                            {
+                                pos = r_byte;
+                                cur_utf16 = r_utf16;
+                            }
+                        }
+                        continue 'start;
+                    }
                     last_accept = acc;
                     last_end_byte = j;
                     last_end_utf16 = scan_utf16;
@@ -336,11 +433,6 @@ impl StandardTokenizer {
             }
 
             if last_accept != ACCEPT_NONE {
-                let tok_utf16_len = (last_end_utf16.saturating_sub(start_utf16)) as usize;
-
-                if tok_utf16_len > self.max_token_length {
-                    return self.scan_window(input, cursor, start_byte, start_utf16);
-                }
                 let (emit_end_byte, emit_end_utf16) = (last_end_byte, last_end_utf16);
                 let saved_dead = if emit_end_byte >= len {
                     0
@@ -376,6 +468,10 @@ impl StandardTokenizer {
         cursor.state = 0;
         None
     }
+    #[inline(always)]
+    fn scan_next<'a>(&self, input: &'a str, cursor: &mut TokenizerCursor) -> Option<TokenRef<'a>> {
+        crate::fast_ascii::scan_standard_next::<true>(input, cursor, self.max_token_length)
+    }
 }
 
 impl Tokenizer for StandardTokenizer {
@@ -400,6 +496,60 @@ impl Tokenizer for StandardTokenizer {
         } else {
             0
         }
+    }
+
+    #[inline(always)]
+    fn standard_max_token_length(&self) -> Option<usize> {
+        Some(self.max_token_length)
+    }
+}
+
+/// Reference scalar/DFA token stream kept for differential parity tests.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct StandardReferenceStream<'t, 'i> {
+    tokenizer: &'t StandardTokenizer,
+    input: &'i str,
+    cursor: TokenizerCursor,
+}
+
+impl<'t, 'i> StandardReferenceStream<'t, 'i> {
+    /// Creates a new reference stream positioned at the start of `input`.
+    #[must_use]
+    pub fn new(tokenizer: &'t StandardTokenizer, input: &'i str) -> Self {
+        let mut cursor = TokenizerCursor::new();
+        tokenizer.reset_cursor(input, &mut cursor);
+        Self {
+            tokenizer,
+            input,
+            cursor,
+        }
+    }
+
+    /// Returns the number of trailing skipped positions after EOF.
+    #[must_use]
+    pub const fn trailing_skipped_positions(&self) -> u32 {
+        if self.cursor.byte_pos >= self.input.len() {
+            self.cursor.state
+        } else {
+            0
+        }
+    }
+}
+
+impl TokenStream for StandardReferenceStream<'_, '_> {
+    #[inline(always)]
+    fn next_token<'a>(&'a mut self) -> Option<TokenRef<'a>> {
+        self.tokenizer
+            .scan_reference_next(self.input, &mut self.cursor)
+    }
+}
+
+impl<'i> ResettableTokenStream<'i> for StandardReferenceStream<'_, 'i> {
+    #[inline(always)]
+    fn reset(&mut self, input: &'i str) {
+        self.input = input;
+        self.tokenizer.reset_cursor(input, &mut self.cursor);
     }
 }
 
@@ -703,6 +853,58 @@ mod tests {
             .map(|t| t.text)
             .collect();
         assert_eq!(parts, vec!["exam", "ple", "com"]);
+    }
+
+    #[test]
+    fn long_runs_and_surrogates_split_like_opensearch() {
+        // Answers of `_analyze` of OpenSearch 3.10.1.
+        let run = "_".repeat(9000) + "a";
+        let last_window = "_".repeat(254) + "a";
+        type Tokens<'a> = &'a [(&'a str, u32, u32)];
+        let cases: &[(usize, &str, Tokens<'_>)] = &[
+            (1, "🚀", &[]),
+            (1, "🚀🚀", &[]),
+            (1, "a🚀b", &[("a", 0, 1)]),
+            (1, "__a", &[("a", 2, 3)]),
+            (1, "1\u{fe0f}\u{20e3}", &[("1", 0, 1)]),
+            (2, "🚀🚀", &[("🚀", 0, 2), ("🚀", 2, 4)]),
+            (2, "👩\u{200d}👩", &[("👩", 0, 2), ("👩", 3, 5)]),
+            (
+                2,
+                "a'\u{301}\u{301}\u{301}\u{301}b",
+                &[("a", 0, 1), ("b", 6, 7)],
+            ),
+            (2, "🇹🇷🇹🇷", &[]),
+            (3, "👩\u{200d}👩", &[("👩\u{200d}", 0, 3), ("👩", 3, 5)]),
+            (3, "_🏻__カ", &[("🏻", 1, 3), ("__カ", 3, 6)]),
+            (3, "_____ab", &[("__a", 3, 6), ("b", 6, 7)]),
+            (3, "__a__b", &[("__a", 0, 3), ("__b", 3, 6)]),
+            (3, "_\u{301}_\u{301}_\u{301}a", &[("_\u{301}a", 4, 7)]),
+            (
+                3,
+                "\u{200d}\u{200d}\u{200d}\u{200d}\u{200d}🚀",
+                &[("\u{200d}🚀", 4, 7)],
+            ),
+            (255, &run, &[(&last_window, 8746, 9001)]),
+        ];
+        for (max, input, expected) in cases {
+            let got: Vec<_> = StandardTokenizer::with_max_token_length(*max)
+                .stream(input)
+                .collect_owned()
+                .into_iter()
+                .map(|t| (t.text, t.start_utf16, t.end_utf16))
+                .collect();
+            let want: Vec<_> = expected
+                .iter()
+                .map(|(text, start, end)| ((*text).to_owned(), *start, *end))
+                .collect();
+            assert_eq!(
+                got,
+                want,
+                "input={:?} max={max}",
+                &input[..input.len().min(40)]
+            );
+        }
     }
 
     #[test]

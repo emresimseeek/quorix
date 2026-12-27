@@ -1,11 +1,9 @@
-//! ICU4X boundary scanning (`SentenceSegmenter`, `WordSegmenter`, `Chars`), passage generation,
-//! and Lucene 10 BM25 passage scoring (`UnifiedHighlighter` `DefaultPassageScorer` style).
+//! Boundary scanning (ICU4J 2.4 sentence/word break rules and char boundaries), passage
+//! generation, and Lucene 10 BM25 passage scoring (`UnifiedHighlighter` `DefaultPassageScorer`).
 
 use std::collections::HashMap;
 
-use icu_segmenter::options::{SentenceBreakInvariantOptions, WordBreakInvariantOptions};
-use icu_segmenter::{SentenceSegmenter, WordSegmenter};
-
+use super::break_rules::{sentence_boundaries, word_boundaries};
 use super::config::{BoundaryScanner, HighlightOrder, HighlightType};
 use super::extract::HighlightSpan;
 use super::utf16::{snap_byte_ceil, snap_byte_floor, utf16_len};
@@ -38,28 +36,8 @@ pub fn compute_boundaries(text: &str, scanner: BoundaryScanner) -> Vec<usize> {
         return vec![0];
     }
     match scanner {
-        BoundaryScanner::Sentence => {
-            let segmenter = SentenceSegmenter::new(SentenceBreakInvariantOptions::default());
-            let mut b: Vec<usize> = segmenter.segment_str(text).collect();
-            if b.first() != Some(&0) {
-                b.insert(0, 0);
-            }
-            if b.last() != Some(&text.len()) {
-                b.push(text.len());
-            }
-            b
-        }
-        BoundaryScanner::Word => {
-            let segmenter = WordSegmenter::new_auto(WordBreakInvariantOptions::default());
-            let mut b: Vec<usize> = segmenter.segment_str(text).collect();
-            if b.first() != Some(&0) {
-                b.insert(0, 0);
-            }
-            if b.last() != Some(&text.len()) {
-                b.push(text.len());
-            }
-            b
-        }
+        BoundaryScanner::Sentence => sentence_boundaries(text),
+        BoundaryScanner::Word => word_boundaries(text),
         BoundaryScanner::Chars => {
             let mut b: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
             b.push(text.len());
@@ -70,6 +48,7 @@ pub fn compute_boundaries(text: &str, scanner: BoundaryScanner) -> Vec<usize> {
 
 /// Selects and orders the top passages for `text` given extracted match spans.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn select_passages(
     text: &str,
     spans: &[HighlightSpan],
@@ -79,6 +58,29 @@ pub fn select_passages(
     number_of_fragments: usize,
     order: HighlightOrder,
 ) -> Vec<ScoredPassage> {
+    select_passages_inner(
+        text,
+        spans,
+        highlight_type,
+        scanner,
+        fragment_size,
+        number_of_fragments,
+        order,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_passages_inner(
+    text: &str,
+    spans: &[HighlightSpan],
+    highlight_type: HighlightType,
+    scanner: BoundaryScanner,
+    fragment_size: usize,
+    number_of_fragments: usize,
+    order: HighlightOrder,
+    split_para_sep: bool,
+) -> Vec<ScoredPassage> {
     if text.is_empty() || spans.is_empty() {
         return Vec::new();
     }
@@ -86,9 +88,21 @@ pub fn select_passages(
     // `number_of_fragments == 0`: return the entire field with all matches highlighted.
     if number_of_fragments == 0 {
         let score = score_passage(text, 0, text.len(), spans);
+        let (start_byte, end_byte) = if highlight_type == HighlightType::Unified {
+            // Matches OpenSearch `CustomPassageFormatter`: strip trailing separator and trim `<= ' '`.
+            let stripped = text.trim_end_matches(['\u{2029}', '\0']);
+            let slice = stripped.trim_matches(|c| c <= ' ');
+            let lead = stripped.len() - stripped.trim_start_matches(|c| c <= ' ').len();
+            (lead, lead + slice.len())
+        } else {
+            (0, text.len())
+        };
+        if end_byte <= start_byte {
+            return Vec::new();
+        }
         return vec![ScoredPassage {
-            start_byte: 0,
-            end_byte: text.len(),
+            start_byte,
+            end_byte,
             score,
         }];
     }
@@ -103,6 +117,7 @@ pub fn select_passages(
             fragment_size,
             number_of_fragments,
             order,
+            split_para_sep,
         );
     }
 

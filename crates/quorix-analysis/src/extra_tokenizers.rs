@@ -4,6 +4,14 @@
 //!
 //! Pure safe Rust (`#![deny(unsafe_code)]`) with exact UTF-16 `start_utf16` / `end_utf16` offsets.
 
+use icu_properties::props::{
+    Emoji, ExtendedPictographic, GeneralCategory, GraphemeClusterBreak, Ideographic, LineBreak,
+    Script, WordBreak,
+};
+use icu_properties::script::ScriptWithExtensionsBorrowed;
+use icu_properties::{
+    CodePointMapData, CodePointMapDataBorrowed, CodePointSetData, CodePointSetDataBorrowed,
+};
 use icu_segmenter::WordSegmenter;
 use icu_segmenter::WordSegmenterBorrowed;
 use icu_segmenter::options::WordBreakInvariantOptions;
@@ -733,104 +741,658 @@ fn is_cjk_or_emoji(ch: char) -> bool {
         || is_emoji_like(ch)
 }
 
-fn classify_segment(segment: &str) -> Option<TokenKind> {
-    let mut has_alnum = false;
-    let mut has_digit = false;
-    let mut has_letter = false;
-    let mut has_ideographic = false;
-    let mut has_hiragana = false;
-    let mut has_katakana = false;
-    let mut has_hangul = false;
-    let mut has_sea = false;
-    let mut has_emoji = false;
+/// Cached `icu_properties` tables used by `icu_tokenizer` to match Lucene's `ScriptIterator`,
+/// `BreakIteratorWrapper`, and `DefaultICUTokenizerConfig` (`cjkAsWords = true`,
+/// `myanmarAsWords = true`, as configured by OpenSearch 3.10.1).
+#[derive(Clone, Copy)]
+struct IcuProps {
+    script_ext: ScriptWithExtensionsBorrowed<'static>,
+    gc: CodePointMapDataBorrowed<'static, GeneralCategory>,
+    wb: CodePointMapDataBorrowed<'static, WordBreak>,
+    lb: CodePointMapDataBorrowed<'static, LineBreak>,
+    gcb: CodePointMapDataBorrowed<'static, GraphemeClusterBreak>,
+    emoji: CodePointSetDataBorrowed<'static>,
+    ext_pict: CodePointSetDataBorrowed<'static>,
+    ideographic: CodePointSetDataBorrowed<'static>,
+}
 
-    for ch in segment.chars() {
-        if is_ideographic(ch) {
-            has_ideographic = true;
-            has_alnum = true;
-        } else if is_hiragana(ch) {
-            has_hiragana = true;
-            has_alnum = true;
-        } else if is_katakana(ch) {
-            has_katakana = true;
-            has_alnum = true;
-        } else if is_hangul(ch) {
-            has_hangul = true;
-            has_alnum = true;
-        } else if is_southeast_asian(ch) {
-            has_sea = true;
-            has_alnum = true;
-        } else if is_emoji_like(ch) {
-            has_emoji = true;
-            has_alnum = true;
-        } else if ch.is_numeric() {
-            has_digit = true;
-            has_alnum = true;
-        } else if ch.is_alphabetic() {
-            has_letter = true;
-            has_alnum = true;
+impl IcuProps {
+    fn new() -> Self {
+        Self {
+            script_ext: icu_properties::script::ScriptWithExtensions::new(),
+            gc: CodePointMapData::<GeneralCategory>::new(),
+            wb: CodePointMapData::<WordBreak>::new(),
+            lb: CodePointMapData::<LineBreak>::new(),
+            gcb: CodePointMapData::<GraphemeClusterBreak>::new(),
+            emoji: CodePointSetData::new::<Emoji>(),
+            ext_pict: CodePointSetData::new::<ExtendedPictographic>(),
+            ideographic: CodePointSetData::new::<Ideographic>(),
         }
     }
 
-    if !has_alnum {
-        return None;
+    #[inline]
+    fn is_han(self, ch: char) -> bool {
+        self.script_ext.get_script_val(ch) == Script::Han
     }
-    if has_sea {
-        Some(TokenKind::SoutheastAsian)
-    } else if has_ideographic {
-        Some(TokenKind::Ideographic)
-    } else if has_hiragana {
-        Some(TokenKind::Hiragana)
-    } else if has_katakana {
-        Some(TokenKind::Katakana)
-    } else if has_hangul {
-        Some(TokenKind::Hangul)
-    } else if has_emoji && !has_letter && !has_digit {
-        Some(TokenKind::Emoji)
-    } else if has_digit && !has_letter {
-        Some(TokenKind::Num)
-    } else {
-        Some(TokenKind::Alphanum)
+
+    #[inline]
+    fn is_hiragana(self, ch: char) -> bool {
+        self.script_ext.get_script_val(ch) == Script::Hiragana
+    }
+
+    #[inline]
+    fn is_katakana_wb(self, ch: char) -> bool {
+        self.wb.get(ch) == WordBreak::Katakana
+    }
+
+    #[inline]
+    fn is_extend(self, ch: char) -> bool {
+        self.wb.get(ch) == WordBreak::Extend && !self.is_han(ch)
+    }
+
+    #[inline]
+    fn is_ex_fm(self, ch: char) -> bool {
+        self.is_extend(ch) || matches!(self.wb.get(ch), WordBreak::Format | WordBreak::ZWJ)
+    }
+
+    #[inline]
+    fn is_complex_context(self, ch: char) -> bool {
+        self.lb.get(ch) == LineBreak::ComplexContext
+    }
+
+    #[inline]
+    fn is_sa_letter(self, ch: char) -> bool {
+        self.is_complex_context(ch)
+            && !self.is_extend(ch)
+            && self.gcb.get(ch) != GraphemeClusterBreak::Control
+    }
+
+    #[inline]
+    fn is_dictionary_cjk(self, ch: char) -> bool {
+        is_hangul_syllable(ch)
+            || matches!(
+                self.script_ext.get_script_val(ch),
+                Script::Han | Script::Hiragana
+            )
+            || self.is_katakana_wb(ch)
+    }
+
+    #[inline]
+    fn is_aletter_plus(self, ch: char) -> bool {
+        (self.wb.get(ch) == WordBreak::ALetter && !self.is_dictionary_cjk(ch))
+            || self.is_sa_letter(ch)
+    }
+
+    #[inline]
+    fn is_hebrew_letter(self, ch: char) -> bool {
+        self.wb.get(ch) == WordBreak::HebrewLetter
+    }
+
+    #[inline]
+    fn is_extend_num_let(self, ch: char) -> bool {
+        self.wb.get(ch) == WordBreak::ExtendNumLet
+    }
+
+    #[inline]
+    fn is_mid_a(self, ch: char) -> bool {
+        matches!(
+            self.wb.get(ch),
+            WordBreak::MidLetter | WordBreak::MidNumLet | WordBreak::SingleQuote
+        )
+    }
+
+    #[inline]
+    fn is_combining_mark(self, ch: char) -> bool {
+        matches!(
+            self.gc.get(ch),
+            GeneralCategory::SpacingMark
+                | GeneralCategory::NonspacingMark
+                | GeneralCategory::EnclosingMark
+        )
+    }
+
+    #[inline]
+    fn is_emoji_or_ext_pict(self, ch: char) -> bool {
+        self.emoji.contains(ch) || self.ext_pict.contains(ch)
+    }
+
+    #[inline]
+    fn is_emoji_segment(self, seg: &str) -> bool {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !self.is_emoji_or_ext_pict(first) {
+            return false;
+        }
+        if matches!(first, '*' | '#' | '0'..='9' | '©' | '®' | '™' | '〰' | '〽') {
+            matches!(chars.next(), Some('\u{FE0F}' | '\u{20E3}'))
+        } else {
+            true
+        }
+    }
+
+    #[inline]
+    fn wb_class(self, ch: char) -> WbClass {
+        let wb = self.wb.get(ch);
+        if wb == WordBreak::Numeric {
+            WbClass::Numeric
+        } else if wb == WordBreak::ExtendNumLet {
+            WbClass::ExtendNumLet
+        } else if wb == WordBreak::HebrewLetter
+            || (wb == WordBreak::ALetter && !self.is_dictionary_cjk(ch))
+            || self.is_sa_letter(ch)
+        {
+            WbClass::ALetterPlus
+        } else {
+            WbClass::Other
+        }
     }
 }
 
-/// Shared ICU4X word segmenter helper for `thai` and `icu_tokenizer`.
-fn next_icu_segment_token<'a>(
+#[inline]
+fn is_hangul_syllable(ch: char) -> bool {
+    ('\u{AC00}'..='\u{D7A3}').contains(&ch)
+}
+
+#[inline]
+fn is_common_or_inherited(script: Script) -> bool {
+    script == Script::Common || script == Script::Inherited
+}
+
+/// Maps a code point's script for script-run grouping, matching Lucene `ScriptIterator(true)`.
+#[inline]
+fn map_script_for_run(ch: char, script_ext: ScriptWithExtensionsBorrowed<'_>) -> Script {
+    let cp = ch as u32;
+    if cp < 128 {
+        return if ch.is_ascii_alphabetic() {
+            Script::Latin
+        } else {
+            Script::Common
+        };
+    }
+    if (0xFF10..=0xFF19).contains(&cp) {
+        // Fullwidth digits must not enter the CJK dictionary breaker, or they get treated as
+        // punctuation.
+        return Script::Latin;
+    }
+    let sc = script_ext.get_script_val(ch);
+    if matches!(sc, Script::Han | Script::Hiragana | Script::Katakana) {
+        Script::Japanese
+    } else {
+        sc
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum RunScript {
+    Other = 0,
+    Japanese = 1,
+    Hangul = 2,
+}
+
+impl RunScript {
+    #[inline]
+    fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Japanese,
+            2 => Self::Hangul,
+            _ => Self::Other,
+        }
+    }
+
+    #[inline]
+    fn from_script(sc: Script) -> Self {
+        if sc == Script::Japanese {
+            Self::Japanese
+        } else if sc == Script::Hangul {
+            Self::Hangul
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WbClass {
+    Other,
+    ALetterPlus,
+    Numeric,
+    ExtendNumLet,
+}
+
+/// Returns `(run_end_byte, run_script)` for the script run starting at `start`.
+fn next_script_run(input: &str, start: usize, props: IcuProps) -> (usize, RunScript) {
+    let mut script = Script::Common;
+    let mut pos = start;
+    for ch in input[start..].chars() {
+        let sc = map_script_for_run(ch, props.script_ext);
+        let compatible = script == sc
+            || is_common_or_inherited(script)
+            || is_common_or_inherited(sc)
+            || props.script_ext.has_script(ch, script);
+        if compatible || props.is_combining_mark(ch) {
+            pos += ch.len_utf8();
+            if is_common_or_inherited(script) && !is_common_or_inherited(sc) {
+                script = sc;
+            }
+        } else {
+            break;
+        }
+    }
+    (pos, RunScript::from_script(script))
+}
+
+#[inline]
+fn is_all_ex_fm(s: &str, props: IcuProps) -> bool {
+    !s.is_empty() && s.chars().all(|c| props.is_ex_fm(c))
+}
+
+#[inline]
+fn is_cr_lf_nl(ch: char, props: IcuProps) -> bool {
+    matches!(
+        props.wb.get(ch),
+        WordBreak::CR | WordBreak::LF | WordBreak::Newline
+    )
+}
+
+#[inline]
+fn last_base_char(s: &str, props: IcuProps) -> Option<char> {
+    s.chars().rev().find(|&c| !props.is_ex_fm(c))
+}
+
+#[inline]
+fn is_mid_ex_fm_segment(s: &str, props: IcuProps) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    props.is_mid_a(first) && chars.all(|c| props.is_ex_fm(c))
+}
+
+/// Pushes one segment end offset for a non-Japanese run, merging boundaries that `icu_segmenter`
+/// introduces around `LineBreak=SA` characters but Lucene's `Default.rbbi` keeps joined (WB4,
+/// WB6/WB7, WB9/WB10, WB13a/WB13b, and WB3c `ZWJ × Extended_Pictographic`).
+fn push_other_segment_end(
+    input: &str,
+    run_start: usize,
+    ends: &mut Vec<usize>,
+    cur_end: usize,
+    props: IcuProps,
+) {
+    let cur_start = ends.last().copied().unwrap_or(run_start);
+    let cur = &input[cur_start..cur_end];
+    let Some(cur_first) = cur.chars().next() else {
+        return;
+    };
+
+    if let Some(&prev_end) = ends.last() {
+        let len = ends.len();
+        let prev_start = if len >= 2 { ends[len - 2] } else { run_start };
+        let prev = &input[prev_start..prev_end];
+
+        // WB4: attach trailing Extend/Format/ZWJ to the preceding non-newline segment.
+        if is_all_ex_fm(cur, props)
+            && !is_all_ex_fm(prev, props)
+            && prev.chars().next().is_some_and(|c| !is_cr_lf_nl(c, props))
+        {
+            ends[len - 1] = cur_end;
+            return;
+        }
+
+        // WB3c: keep ZWJ + Extended_Pictographic together so status resets as in Default.rbbi.
+        if prev.ends_with('\u{200D}') && props.ext_pict.contains(cur_first) {
+            ends[len - 1] = cur_end;
+            return;
+        }
+
+        let prev_last = prev.chars().next_back();
+        let prev_base = last_base_char(prev, props);
+        let prev_ends_non_sa_ex_fm =
+            prev_last.is_some_and(|c| props.is_ex_fm(c) && !props.is_complex_context(c));
+        let cur_is_sa = props.is_sa_letter(cur_first);
+        let prev_base_is_sa = prev_base.is_some_and(|c| props.is_sa_letter(c));
+
+        // WB4 across a non-SA Extend/Format/ZWJ before SA (e.g. U+00AD or U+2060 inside Thai).
+        if prev_ends_non_sa_ex_fm && prev_base_is_sa && cur_is_sa {
+            ends[len - 1] = cur_end;
+            return;
+        }
+
+        // WB6/WB7 when at least one letter side is SA (e.g. "พ.ศ", "ก'ข").
+        if len >= 2
+            && is_mid_ex_fm_segment(prev, props)
+            && (props.is_aletter_plus(cur_first) || props.is_hebrew_letter(cur_first))
+        {
+            let prev2_start = if len >= 3 { ends[len - 3] } else { run_start };
+            let prev2 = &input[prev2_start..prev_start];
+            if let Some(p2_base) = last_base_char(prev2, props)
+                && (props.is_aletter_plus(p2_base) || props.is_hebrew_letter(p2_base))
+                && (props.is_sa_letter(p2_base) || cur_is_sa)
+            {
+                ends.pop();
+                let new_len = ends.len();
+                ends[new_len - 1] = cur_end;
+                return;
+            }
+        }
+
+        // WB9/WB10/WB13a/WB13b when touching SA (do not join two SA words directly; those are
+        // dictionary boundaries).
+        if let Some(p_base) = prev_base
+            && (prev_base_is_sa
+                || cur_is_sa
+                || (prev_ends_non_sa_ex_fm && props.wb_class(p_base) != WbClass::Other))
+        {
+            let p_cls = props.wb_class(p_base);
+            let c_cls = props.wb_class(cur_first);
+            let join = matches!(
+                (p_cls, c_cls),
+                (WbClass::ALetterPlus, WbClass::Numeric)
+                    | (WbClass::Numeric, WbClass::ALetterPlus)
+                    | (WbClass::ALetterPlus, WbClass::ExtendNumLet)
+                    | (WbClass::Numeric, WbClass::ExtendNumLet)
+                    | (WbClass::ExtendNumLet, WbClass::ExtendNumLet)
+                    | (WbClass::ExtendNumLet, WbClass::ALetterPlus)
+                    | (WbClass::ExtendNumLet, WbClass::Numeric)
+            );
+            if join && !(prev_base_is_sa && cur_is_sa) {
+                ends[len - 1] = cur_end;
+                return;
+            }
+        }
+    }
+
+    ends.push(cur_end);
+}
+
+/// Pushes segment ends for a `Japanese` (Han/Hiragana/Katakana) script run.
+fn push_japanese_segment_end(
+    input: &str,
+    run_start: usize,
+    ends: &mut Vec<usize>,
+    cur_end: usize,
+    props: IcuProps,
+) {
+    let cur_start = ends.last().copied().unwrap_or(run_start);
+    let cur = &input[cur_start..cur_end];
+    if let Some(&prev_end) = ends.last() {
+        let len = ends.len();
+        let prev_start = if len >= 2 { ends[len - 2] } else { run_start };
+        let prev = &input[prev_start..prev_end];
+        if is_all_ex_fm(cur, props)
+            && !is_all_ex_fm(prev, props)
+            && prev.chars().next().is_some_and(|c| !is_cr_lf_nl(c, props))
+        {
+            ends[len - 1] = cur_end;
+            return;
+        }
+    }
+    ends.push(cur_end);
+}
+
+/// Fills `ends` (in reverse order, nearest end last) for one script run `[run_start, run_end)`.
+fn segment_icu_run(
     segmenter: WordSegmenterBorrowed<'static>,
-    input: &'a str,
-    cursor: &mut TokenizerCursor,
-    thai_mode: bool,
-) -> Option<TokenRef<'a>> {
-    if cursor.byte_pos >= input.len() {
+    input: &str,
+    run_start: usize,
+    run_end: usize,
+    run_script: RunScript,
+    props: IcuProps,
+    ends: &mut Vec<usize>,
+) {
+    let run = &input[run_start..run_end];
+    match run_script {
+        RunScript::Japanese => {
+            let mut prev = run_start;
+            for boundary in segmenter.segment_str(run) {
+                let end = run_start + boundary;
+                if end <= prev {
+                    continue;
+                }
+                prev = end;
+                push_japanese_segment_end(input, run_start, ends, end, props);
+            }
+        }
+        RunScript::Hangul => {
+            // In Lucene Default.rbbi, Hangul syllables chain only with other Hangul syllables and
+            // do not attach Extend/Format/Numeric/ExtendNumLet/Jamo.
+            let mut pos = run_start;
+            while pos < run_end {
+                let ch = input[pos..run_end].chars().next().expect("non-empty slice");
+                if is_hangul_syllable(ch) {
+                    pos += ch.len_utf8();
+                    while pos < run_end {
+                        let next_ch = input[pos..run_end].chars().next().expect("non-empty slice");
+                        if is_hangul_syllable(next_ch) {
+                            pos += next_ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    // Consume trailing Extend/Format/ZWJ (and WB3c ZWJ+Extended_Pictographic) so
+                    // Default.rbbi rule 4/3c drops status just like Lucene.
+                    let mut saw_ex_fm = false;
+                    while pos < run_end {
+                        let next_ch = input[pos..run_end].chars().next().expect("non-empty slice");
+                        if props.is_ex_fm(next_ch) {
+                            saw_ex_fm = true;
+                            pos += next_ch.len_utf8();
+                        } else if saw_ex_fm
+                            && input[..pos].ends_with('\u{200D}')
+                            && props.ext_pict.contains(next_ch)
+                        {
+                            pos += next_ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    ends.push(pos);
+                } else {
+                    let sub_start = pos;
+                    while pos < run_end {
+                        let next_ch = input[pos..run_end].chars().next().expect("non-empty slice");
+                        if is_hangul_syllable(next_ch) {
+                            break;
+                        }
+                        pos += next_ch.len_utf8();
+                    }
+                    let mut prev = sub_start;
+                    for boundary in segmenter.segment_str(&input[sub_start..pos]) {
+                        let end = sub_start + boundary;
+                        if end <= prev {
+                            continue;
+                        }
+                        prev = end;
+                        push_other_segment_end(input, sub_start, ends, end, props);
+                    }
+                }
+            }
+        }
+        RunScript::Other => {
+            let mut prev = run_start;
+            for boundary in segmenter.segment_str(run) {
+                let end = run_start + boundary;
+                if end <= prev {
+                    continue;
+                }
+                prev = end;
+                push_other_segment_end(input, run_start, ends, end, props);
+            }
+        }
+    }
+    ends.reverse();
+}
+
+/// Classifies one segmented span according to Lucene `Default.rbbi`, `BreakIteratorWrapper`, and
+/// `DefaultICUTokenizerConfig` (`cjkAsWords = true`).
+fn classify_icu_segment(seg: &str, run_script: RunScript, props: IcuProps) -> Option<TokenKind> {
+    if seg.is_empty() {
+        return None;
+    }
+    if props.is_emoji_segment(seg) {
+        return Some(TokenKind::Emoji);
+    }
+
+    // In Lucene Default.rbbi, HangulSyllable has no trailing ExFm* allowed.
+    if run_script == RunScript::Hangul && seg.chars().next().is_some_and(is_hangul_syllable) {
+        return if seg.chars().all(is_hangul_syllable) {
+            Some(TokenKind::Hangul)
+        } else {
+            None
+        };
+    }
+
+    // Walk backward from the end skipping Extend/Format/ZWJ, because Default.rbbi assigns rule
+    // status based on the token's ending base character.
+    let mut rev = seg.chars().rev().filter(|&c| !props.is_ex_fm(c));
+    let last = rev.next()?;
+
+    // The middle dot separates words and is never a token.
+    if last == '・' {
         return None;
     }
 
-    // The previous token ended on a boundary, so segmentation can resume right there.
-    let base = cursor.byte_pos;
-    let mut prev = 0usize;
-    for boundary in segmenter.segment_str(&input[base..]) {
-        if boundary <= prev {
-            continue;
+    if props.is_extend_num_let(last) {
+        // A standalone '_' is status 0; "__" or "<word>_" inherits the preceding word status.
+        if let Some(prev) = rev.find(|&c| !props.is_extend_num_let(c)) {
+            return classify_icu_base(prev, run_script, props);
         }
-        let seg_start = base + prev;
-        let seg_end = base + boundary;
-        prev = boundary;
+        let ex_count = seg.chars().filter(|&c| props.is_extend_num_let(c)).count();
+        return if ex_count >= 2 {
+            Some(match run_script {
+                RunScript::Hangul => TokenKind::Hangul,
+                _ => TokenKind::Alphanum,
+            })
+        } else {
+            None
+        };
+    }
 
-        let seg = &input[seg_start..seg_end];
-        let Some(kind) = classify_segment(seg) else {
+    if props.wb.get(last) == WordBreak::SingleQuote {
+        // Default.rbbi rule 7a: Hebrew_Letter ExFm* Single_Quote {200}.
+        return if let Some(prev) = rev.next()
+            && props.is_hebrew_letter(prev)
+        {
+            Some(TokenKind::Alphanum)
+        } else {
+            None
+        };
+    }
+
+    classify_icu_base(last, run_script, props)
+}
+
+/// Checks whether a standalone CJK iteration mark (`々` or `〻`) sits next to another CJK
+/// character in `input` so it matches ICU4C's CJK dictionary rule (isolated `々` is skipped,
+/// while `漢々` / `々漢` / `々々` emit `<IDEOGRAPHIC>`).
+#[inline]
+fn is_cjk_iter_in_run(input: &str, start: usize, end: usize, props: IcuProps) -> bool {
+    let is_cjk_neighbor = |c: char| {
+        props.is_han(c)
+            || props.is_hiragana(c)
+            || props.is_katakana_wb(c)
+            || matches!(c, '\u{3005}' | '\u{303B}')
+    };
+    input[..start]
+        .chars()
+        .next_back()
+        .is_some_and(is_cjk_neighbor)
+        || input[end..].chars().next().is_some_and(is_cjk_neighbor)
+}
+
+#[inline]
+fn classify_icu_base(ch: char, run_script: RunScript, props: IcuProps) -> Option<TokenKind> {
+    // CJK iteration marks (々, 〻) have Script=Han in Unicode but only emit when adjacent to
+    // another CJK character (handled in `next_icu_token`).
+    if matches!(ch, '\u{3005}' | '\u{303B}') {
+        return None;
+    }
+    if props.wb.get(ch) == WordBreak::Numeric {
+        return Some(TokenKind::Num);
+    }
+    if run_script == RunScript::Japanese
+        && (props.ideographic.contains(ch)
+            || props.is_han(ch)
+            || props.is_hiragana(ch)
+            || props.is_katakana_wb(ch))
+    {
+        return Some(TokenKind::Ideographic);
+    }
+    if props.is_katakana_wb(ch) || props.is_hiragana(ch) {
+        return Some(TokenKind::Katakana);
+    }
+    if props.ideographic.contains(ch) && props.is_han(ch) {
+        return Some(TokenKind::Ideographic);
+    }
+    if is_hangul_syllable(ch) {
+        return Some(TokenKind::Hangul);
+    }
+    if props.is_hebrew_letter(ch) || props.is_aletter_plus(ch) {
+        return Some(if run_script == RunScript::Hangul {
+            TokenKind::Hangul
+        } else {
+            TokenKind::Alphanum
+        });
+    }
+    None
+}
+
+/// Script-run + dictionary word segmentation for `icu_tokenizer`.
+fn next_icu_token<'a>(
+    segmenter: WordSegmenterBorrowed<'static>,
+    props: IcuProps,
+    input: &'a str,
+    cursor: &mut TokenizerCursor,
+) -> Option<TokenRef<'a>> {
+    while cursor.byte_pos < input.len() {
+        let start = cursor.byte_pos;
+        let Some(end) = cursor.segment_ends.pop() else {
+            let (run_end, run_script) = next_script_run(input, start, props);
+            if run_end <= start {
+                break;
+            }
+            cursor.state = run_script as u32;
+            segment_icu_run(
+                segmenter,
+                input,
+                start,
+                run_end,
+                run_script,
+                props,
+                &mut cursor.segment_ends,
+            );
+            if cursor.segment_ends.is_empty() {
+                cursor.byte_pos = run_end;
+            }
             continue;
         };
-        let final_kind = if thai_mode { TokenKind::Word } else { kind };
-        let start_utf16 = cursor.advance_utf16(input, seg_start);
-        let end_utf16 = cursor.advance_utf16(input, seg_end);
-        cursor.byte_pos = seg_end;
+        cursor.byte_pos = end;
+        let text = &input[start..end];
+        let run_script = RunScript::from_u32(cursor.state);
+        let kind = if run_script == RunScript::Japanese
+            && text
+                .chars()
+                .rev()
+                .find(|&c| !props.is_ex_fm(c))
+                .is_some_and(|c| matches!(c, '\u{3005}' | '\u{303B}'))
+            && (text.chars().filter(|&c| !props.is_ex_fm(c)).count() >= 2
+                || is_cjk_iter_in_run(input, start, end, props))
+        {
+            TokenKind::Ideographic
+        } else if let Some(k) = classify_icu_segment(text, run_script, props) {
+            k
+        } else {
+            continue;
+        };
         return Some(TokenRef {
-            text: seg,
-            start_utf16,
-            end_utf16,
+            text,
+            start_utf16: cursor.advance_utf16(input, start),
+            end_utf16: cursor.advance_utf16(input, end),
             pos_inc: 1,
             pos_len: 1,
-            kind: final_kind,
+            kind,
         });
     }
 
@@ -850,7 +1412,10 @@ fn is_thai_dict(ch: char) -> bool {
 
 fn is_thai_ignore(ch: char) -> bool {
     use icu_properties::props::GeneralCategory as G;
+    // Observed in OpenSearch 3.10.1: soft hyphen (U+00AD) acts as mid-word, not ignore, while
+    // other format/nonspacing/enclosing marks attach to adjacent words and numbers.
     !is_thai_dict(ch)
+        && ch != '\u{00AD}'
         && matches!(
             general_category(ch),
             G::NonspacingMark | G::EnclosingMark | G::Format
@@ -938,8 +1503,21 @@ fn skip_thai_ignore(s: &str, mut pos: usize) -> usize {
     pos
 }
 
-/// Consumes a `<word>` run from OpenJDK's `BreakIteratorRules_th` starting at `pos`:
-/// `(<let>+(<mid-word><let>+)*){<danda>}`. Returns `None` if `s[pos..]` does not start with `<let>`.
+/// Pre-number characters observed in OpenSearch 3.10.1 `thai` (`#`, `.`, and currency symbols
+/// other than `¢`).
+#[inline]
+fn is_thai_pre_num(ch: char) -> bool {
+    use icu_properties::props::GeneralCategory as G;
+    matches!(ch, '#' | '.') || (ch != '¢' && general_category(ch) == G::CurrencySymbol)
+}
+
+/// Post-number characters observed in OpenSearch 3.10.1 `thai`.
+#[inline]
+fn is_thai_post_num(ch: char) -> bool {
+    matches!(ch, '%' | '&' | '¢' | '\u{066A}' | '\u{2030}' | '\u{2031}')
+}
+
+/// Consumes a non-Thai word run starting at `pos`, keeping trailing ignore characters attached.
 fn take_thai_word(s: &str, mut pos: usize) -> Option<usize> {
     let first = s[pos..].chars().next()?;
     if !is_thai_letter(first) {
@@ -963,15 +1541,15 @@ fn take_thai_word(s: &str, mut pos: usize) -> Option<usize> {
                 }
             }
             if matches!(ch, '\u{0964}' | '\u{0965}') {
-                pos = next_pos + ch.len_utf8();
+                return Some(skip_thai_ignore(s, next_pos + ch.len_utf8()));
             }
         }
-        return Some(pos);
+        return Some(next_pos);
     }
 }
 
-/// Consumes a `<number>` run from OpenJDK's `BreakIteratorRules_th` starting at `pos`:
-/// `(<dgt>+(<mid-num><dgt>+)*)`. Returns `None` if `s[pos..]` does not start with `<dgt>`.
+/// Consumes a non-Thai number run starting at `pos`, keeping trailing ignore characters and one
+/// optional post-number symbol (`%`, `&`, `¢`, `٪`, `‰`, `‱`) attached.
 fn take_thai_number(s: &str, mut pos: usize) -> Option<usize> {
     let first = s[pos..].chars().next()?;
     if !is_thai_digit(first) {
@@ -994,13 +1572,16 @@ fn take_thai_number(s: &str, mut pos: usize) -> Option<usize> {
                     continue;
                 }
             }
+            if is_thai_post_num(ch) {
+                return Some(skip_thai_ignore(s, next_pos + ch.len_utf8()));
+            }
         }
-        return Some(pos);
+        return Some(next_pos);
     }
 }
 
-/// Matches Lucene `ThaiTokenizer` (OpenJDK `BreakIteratorRules_th` + `isLetterOrDigit` check on
-/// the first code point of each segment), using ICU4X dictionary segmentation for Thai runs.
+/// Matches observed OpenSearch 3.10.1 `thai` tokenizer behavior using ICU4X dictionary
+/// segmentation for Thai runs and black-box-verified word/number rules for non-Thai text.
 fn next_thai_token<'a>(
     segmenter: WordSegmenterBorrowed<'static>,
     input: &'a str,
@@ -1010,53 +1591,88 @@ fn next_thai_token<'a>(
         let start = cursor.byte_pos;
         let ch = input[start..].chars().next()?;
 
+        if let Some(end) = cursor.segment_ends.pop() {
+            cursor.byte_pos = end;
+            if is_java_letter_or_digit(ch) {
+                return Some(TokenRef {
+                    text: &input[start..end],
+                    start_utf16: cursor.advance_utf16(input, start),
+                    end_utf16: cursor.advance_utf16(input, end),
+                    pos_inc: 1,
+                    pos_len: 1,
+                    kind: TokenKind::Word,
+                });
+            }
+            continue;
+        }
+
         if is_thai_dict(ch) {
             let mut run_end = start + ch.len_utf8();
             while let Some(next_ch) = input[run_end..].chars().next() {
-                if is_thai_dict(next_ch) {
+                if is_thai_dict(next_ch) || is_thai_ignore(next_ch) {
                     run_end += next_ch.len_utf8();
                 } else {
                     break;
                 }
             }
-            // Include optional paiyannoi/maiyamok suffixes that belong to the Thai run.
-            if let Some('\u{0E2F}') = input[run_end..].chars().next() {
-                run_end += '\u{0E2F}'.len_utf8();
+            // OpenSearch attaches at most one trailing paiyannoi (ฯ) or maiyamok (ๆ).
+            if let Some(suffix @ ('\u{0E2F}' | '\u{0E46}')) = input[run_end..].chars().next() {
+                run_end = skip_thai_ignore(input, run_end + suffix.len_utf8());
             }
-            if let Some('\u{0E46}') = input[run_end..].chars().next() {
-                run_end += '\u{0E46}'.len_utf8();
-            }
-            let slice = &input[start..run_end];
-            let mut prev = 0usize;
-            for boundary in segmenter.segment_str(slice) {
-                if boundary <= prev {
-                    continue;
+            cursor.segment_ends.push(run_end);
+            let run = &input[start..run_end];
+            if run.chars().any(is_thai_ignore) {
+                // Ignore characters (such as ZWSP) do not split Thai words in OpenSearch `thai`;
+                // strip them before dictionary segmentation and map boundaries back to include
+                // trailing ignore characters on the preceding segment.
+                let mut stripped = String::with_capacity(run.len());
+                let mut ends_map = Vec::with_capacity(run.len());
+                let mut rel = 0usize;
+                while rel < run.len() {
+                    let c = run[rel..].chars().next().expect("non-empty slice");
+                    let next_rel = rel + c.len_utf8();
+                    if is_thai_ignore(c) {
+                        if let Some(last) = ends_map.last_mut() {
+                            *last = start + next_rel;
+                        }
+                    } else {
+                        stripped.push(c);
+                        for _ in 0..c.len_utf8() {
+                            ends_map.push(start + next_rel);
+                        }
+                    }
+                    rel = next_rel;
                 }
-                let seg_start = start + prev;
-                let seg_end = start + boundary;
-                prev = boundary;
-                let seg = &input[seg_start..seg_end];
-                if seg.chars().next().is_some_and(is_java_letter_or_digit) {
-                    let start_utf16 = cursor.advance_utf16(input, seg_start);
-                    let end_utf16 = cursor.advance_utf16(input, seg_end);
-                    cursor.byte_pos = seg_end;
-                    return Some(TokenRef {
-                        text: seg,
-                        start_utf16,
-                        end_utf16,
-                        pos_inc: 1,
-                        pos_len: 1,
-                        kind: TokenKind::Word,
-                    });
+                for boundary in segmenter.segment_str(&stripped) {
+                    if boundary > 0 && boundary < stripped.len() {
+                        let abs = ends_map[boundary - 1];
+                        if abs > start && abs < run_end {
+                            cursor.segment_ends.push(abs);
+                        }
+                    }
+                }
+            } else {
+                for boundary in segmenter.segment_str(run) {
+                    if boundary > 0 && start + boundary < run_end {
+                        cursor.segment_ends.push(start + boundary);
+                    }
                 }
             }
-            let _ = cursor.advance_utf16(input, run_end);
-            cursor.byte_pos = run_end;
+            cursor.segment_ends[1..].reverse();
             continue;
         }
 
-        // OpenJDK `BreakIteratorRules_th`: `{<word>}(<number><word>)*{<number>}`
-        let end = if let Some(mut p) = take_thai_word(input, start) {
+        let end = if is_thai_pre_num(ch)
+            && let Some(mut p) =
+                take_thai_number(input, skip_thai_ignore(input, start + ch.len_utf8()))
+        {
+            // Currency/`#`/`.` followed by a number consumes the number and any chained
+            // `(word num)* word?` without emitting a token, matching OpenSearch 3.10.1.
+            while let Some(word_end) = take_thai_word(input, p) {
+                p = take_thai_number(input, word_end).unwrap_or(word_end);
+            }
+            p
+        } else if let Some(mut p) = take_thai_word(input, start) {
             while let Some(num_end) = take_thai_number(input, p) {
                 p = take_thai_word(input, num_end).unwrap_or(num_end);
             }
@@ -1067,30 +1683,30 @@ fn next_thai_token<'a>(
             }
             p
         } else if is_thai_kata(ch) || is_thai_cjk_diacrit(ch) {
-            let mut p = start + ch.len_utf8();
+            let mut p = skip_thai_ignore(input, start + ch.len_utf8());
             while let Some(c) = input[p..].chars().next() {
                 if is_thai_kata(c) || is_thai_cjk_diacrit(c) {
-                    p += c.len_utf8();
+                    p = skip_thai_ignore(input, p + c.len_utf8());
                 } else {
                     break;
                 }
             }
             p
         } else if is_thai_hira(ch) {
-            let mut p = start + ch.len_utf8();
+            let mut p = skip_thai_ignore(input, start + ch.len_utf8());
             while let Some(c) = input[p..].chars().next() {
                 if is_thai_hira(c) || is_thai_cjk_diacrit(c) {
-                    p += c.len_utf8();
+                    p = skip_thai_ignore(input, p + c.len_utf8());
                 } else {
                     break;
                 }
             }
             p
         } else if is_thai_kanji(ch) {
-            let mut p = start + ch.len_utf8();
+            let mut p = skip_thai_ignore(input, start + ch.len_utf8());
             while let Some(c) = input[p..].chars().next() {
                 if is_thai_kanji(c) {
-                    p += c.len_utf8();
+                    p = skip_thai_ignore(input, p + c.len_utf8());
                 } else {
                     break;
                 }
@@ -1119,8 +1735,8 @@ fn next_thai_token<'a>(
     None
 }
 
-/// OpenSearch 3.10.1 `thai` tokenizer matching Lucene `ThaiTokenizer`: dictionary segmentation for
-/// Thai text and OpenJDK `BreakIteratorRules_th` word/number rules for non-Thai tokens.
+/// OpenSearch 3.10.1 `thai` tokenizer: dictionary segmentation for Thai runs and matching
+/// word/number boundary rules for non-Thai text.
 #[derive(Clone, Copy)]
 pub struct ThaiTokenizer {
     segmenter: WordSegmenterBorrowed<'static>,
@@ -1154,11 +1770,16 @@ impl Tokenizer for ThaiTokenizer {
     }
 }
 
-/// OpenSearch 3.10.1 `icu_tokenizer` backed by `icu_segmenter::WordSegmenter` (`new_auto`) for
-/// CJK, Thai, Latin, Arabic, Cyrillic, and Emoji with exact UTF-8 & UTF-16 offsets.
+/// OpenSearch 3.10.1 `icu_tokenizer` backed by `icu_segmenter::WordSegmenter` with Lucene script
+/// runs and UAX #29 token classification (`cjk_as_words` and `myanmar_as_words` enabled, matching
+/// OpenSearch 3.10.1).
+///
+/// Like OpenSearch it splits with the dictionaries. The LSTM models of ICU4X split Thai text at
+/// about five times as many places differently.
 #[derive(Clone, Copy)]
 pub struct IcuTokenizer {
     segmenter: WordSegmenterBorrowed<'static>,
+    props: IcuProps,
 }
 
 impl std::fmt::Debug for IcuTokenizer {
@@ -1174,18 +1795,19 @@ impl Default for IcuTokenizer {
 }
 
 impl IcuTokenizer {
-    /// Creates an `IcuTokenizer` using ICU4X auto word segmentation (LSTM + dictionary).
+    /// Creates an `IcuTokenizer` using ICU4X dictionary word segmentation.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            segmenter: WordSegmenter::new_auto(WordBreakInvariantOptions::default()),
+            segmenter: WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()),
+            props: IcuProps::new(),
         }
     }
 }
 
 impl Tokenizer for IcuTokenizer {
     fn next_token<'a>(&self, input: &'a str, cursor: &mut TokenizerCursor) -> Option<TokenRef<'a>> {
-        next_icu_segment_token(self.segmenter, input, cursor, false)
+        next_icu_token(self.segmenter, self.props, input, cursor)
     }
 }
 
@@ -2244,6 +2866,178 @@ impl Tokenizer for CharGroupTokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icu_tokenizer_splits_thai_with_the_dictionary() {
+        // Answer of `_analyze` of OpenSearch 3.10.1 with `analysis-icu`.
+        let input = "กรุงเทพมหานครเป็นเมืองหลวง 東京・大阪";
+        let tok = IcuTokenizer::new();
+        let mut cursor = TokenizerCursor::new();
+        tok.reset_cursor(input, &mut cursor);
+        let mut got = Vec::new();
+        while let Some(token) = tok.next_token(input, &mut cursor) {
+            got.push(token.text);
+        }
+        assert_eq!(got, ["กรุงเทพมหานคร", "เป็น", "เมือง", "หลวง", "東京", "大阪"]);
+    }
+
+    fn collect_icu(input: &str) -> Vec<(&str, u32, u32, u32, &'static str)> {
+        let tok = IcuTokenizer::new();
+        let mut cursor = TokenizerCursor::new();
+        tok.reset_cursor(input, &mut cursor);
+        let mut got = Vec::new();
+        let mut pos = 0u32;
+        while let Some(t) = tok.next_token(input, &mut cursor) {
+            got.push((t.text, t.start_utf16, t.end_utf16, pos, t.kind.as_str()));
+            pos += t.pos_inc;
+        }
+        got
+    }
+
+    fn collect_thai(input: &str) -> Vec<(&str, u32, u32, u32)> {
+        let tok = ThaiTokenizer::new();
+        let mut cursor = TokenizerCursor::new();
+        tok.reset_cursor(input, &mut cursor);
+        let mut got = Vec::new();
+        let mut pos = 0u32;
+        while let Some(t) = tok.next_token(input, &mut cursor) {
+            got.push((t.text, t.start_utf16, t.end_utf16, pos));
+            pos += t.pos_inc;
+        }
+        got
+    }
+
+    #[test]
+    fn icu_tokenizer_matches_opensearch_types_offsets_and_scripts() {
+        // Exact answers from OpenSearch 3.10.1 `_analyze` with `analysis-icu`; only "はな" stays
+        // joined due to the ICU4X vs ICU4J Japanese dictionary difference.
+        assert_eq!(
+            collect_icu("はな カナ 漢字 a1 ½ 🇹🇷 ประเทศ"),
+            [
+                ("はな", 0, 2, 0, "<IDEOGRAPHIC>"),
+                ("カナ", 3, 5, 1, "<IDEOGRAPHIC>"),
+                ("漢字", 6, 8, 2, "<IDEOGRAPHIC>"),
+                ("a1", 9, 11, 3, "<NUM>"),
+                ("🇹🇷", 14, 18, 4, "<EMOJI>"),
+                ("ประเทศ", 19, 25, 5, "<ALPHANUM>"),
+            ]
+        );
+        assert_eq!(
+            collect_icu("1a 1a2 a_1 a1_ _a1 a1.2 1.2a Ⅳ"),
+            [
+                ("1a", 0, 2, 0, "<ALPHANUM>"),
+                ("1a2", 3, 6, 1, "<NUM>"),
+                ("a_1", 7, 10, 2, "<NUM>"),
+                ("a1_", 11, 14, 3, "<NUM>"),
+                ("_a1", 15, 18, 4, "<NUM>"),
+                ("a1.2", 19, 23, 5, "<NUM>"),
+                ("1.2a", 24, 28, 6, "<ALPHANUM>"),
+                ("Ⅳ", 29, 30, 7, "<ALPHANUM>"),
+            ]
+        );
+        assert_eq!(
+            collect_icu("🇺🇸🇯🇵 🇹🇷🇦 #️⃣ 1️⃣ © ©️ 👨\u{200D}👩\u{200D}👧\u{200D}👦"),
+            [
+                ("🇺🇸", 0, 4, 0, "<EMOJI>"),
+                ("🇯🇵", 4, 8, 1, "<EMOJI>"),
+                ("🇹🇷", 9, 13, 2, "<EMOJI>"),
+                ("🇦", 13, 15, 3, "<EMOJI>"),
+                ("#️⃣", 16, 19, 4, "<EMOJI>"),
+                ("1️⃣", 20, 23, 5, "<EMOJI>"),
+                ("©️", 26, 28, 6, "<EMOJI>"),
+                ("👨\u{200D}👩\u{200D}👧\u{200D}👦", 29, 40, 7, "<EMOJI>"),
+            ]
+        );
+        assert_eq!(
+            collect_icu(
+                "พ.ศ.2567 ก123 123ก ก\u{00AD}ข ก\u{200B}ข ０１東 한글123 한_글 ㄱ123 漢々漢 々 ー ・"
+            ),
+            [
+                ("พ.ศ", 0, 3, 0, "<ALPHANUM>"),
+                ("2567", 4, 8, 1, "<NUM>"),
+                ("ก123", 9, 13, 2, "<NUM>"),
+                ("123ก", 14, 18, 3, "<ALPHANUM>"),
+                ("ก\u{00AD}ข", 19, 22, 4, "<ALPHANUM>"),
+                ("ก", 23, 24, 5, "<ALPHANUM>"),
+                ("ข", 25, 26, 6, "<ALPHANUM>"),
+                ("０１", 27, 29, 7, "<NUM>"),
+                ("東", 29, 30, 8, "<IDEOGRAPHIC>"),
+                ("한글", 31, 33, 9, "<HANGUL>"),
+                ("123", 33, 36, 10, "<NUM>"),
+                ("한", 37, 38, 11, "<HANGUL>"),
+                ("글", 39, 40, 12, "<HANGUL>"),
+                ("ㄱ123", 41, 45, 13, "<NUM>"),
+                ("漢", 46, 47, 14, "<IDEOGRAPHIC>"),
+                // ICU4X keeps "々漢" joined (dictionary difference vs ICU4J).
+                ("々漢", 47, 49, 15, "<IDEOGRAPHIC>"),
+                ("ー", 52, 53, 16, "<IDEOGRAPHIC>"),
+            ]
+        );
+        assert_eq!(collect_icu("ー"), [("ー", 0, 1, 0, "<KATAKANA>")]);
+    }
+
+    #[test]
+    fn thai_tokenizer_matches_opensearch_marks_and_numbers() {
+        // Exact answers from OpenSearch 3.10.1 `_analyze` with `thai`.
+        assert_eq!(
+            collect_thai(
+                "नमस्ते សួស្តី ສະບາຍດີ ရန်ကုန်မြို့ 1️⃣ ก\u{200B}ข ก\u{00AD}ข ₪500 ฿100\u{200B}שלום 75% 8.033% 500%% กฯๆ กๆฯ"
+            ),
+            [
+                ("नमस्ते", 0, 6, 0),
+                ("សួស្តី", 7, 13, 1),
+                ("ສະບາຍດີ", 14, 21, 2),
+                ("ရန်ကုန်မြို့", 22, 34, 3),
+                ("1️⃣", 35, 38, 4),
+                ("ก\u{200B}ข", 39, 42, 5),
+                ("ก", 43, 44, 6),
+                ("ข", 45, 46, 7),
+                ("75%", 62, 65, 8),
+                ("8.033%", 66, 72, 9),
+                ("500%", 73, 77, 10),
+                ("กฯ", 79, 81, 11),
+                ("ๆ", 81, 82, 12),
+                ("กๆ", 83, 85, 13),
+                ("ฯ", 85, 86, 14),
+            ]
+        );
+    }
+
+    #[test]
+    fn icu_tokenizer_finds_the_words_of_the_whole_text() {
+        // Long runs of scripts that require dictionary segmentation, plus mixed ASCII/CJK/Thai.
+        let input = "ประเทศไทยเป็นประเทศที่ตั้งอยู่ในเอเชีย log 42; 東京都は日本の首都です。 ".repeat(200);
+        let tok = IcuTokenizer::new();
+        let mut cursor = TokenizerCursor::new();
+        tok.reset_cursor(&input, &mut cursor);
+        let mut got = Vec::new();
+        while let Some(token) = tok.next_token(&input, &mut cursor) {
+            got.push(token.text);
+        }
+        assert_eq!(got.len(), 200 * 17);
+        assert_eq!(
+            &got[..17],
+            &[
+                "ประเทศไทย",
+                "เป็น",
+                "ประเทศ",
+                "ที่",
+                "ตั้ง",
+                "อยู่",
+                "ใน",
+                "เอเชีย",
+                "log",
+                "42",
+                "東京",
+                "都",
+                "は",
+                "日本",
+                "の",
+                "首都",
+                "です",
+            ]
+        );
+    }
 
     #[test]
     fn thai_tokenizer_keeps_hyphenated_and_dotted_words() {

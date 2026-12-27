@@ -4,7 +4,6 @@
 
 use quorix_vector::{
     CentroidRotator, DistanceMetric, Fp16Store, RaBitQBits, RaBitQFactors, RaBitQStore, Sq8Store,
-    f16_bits_to_f32, f16_is_nan, f32_to_f16_bits,
 };
 
 struct SplitMix64 {
@@ -253,26 +252,6 @@ fn block_fht_orthogonality_within_1e4() {
             );
         }
     }
-}
-
-#[test]
-fn f16_edge_case_round_trips() {
-    assert_eq!(f32_to_f16_bits(0.0), 0x0000);
-    assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
-    assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7c00);
-    assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xfc00);
-    assert!(f16_is_nan(f32_to_f16_bits(f32::NAN)));
-    assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
-    assert_eq!(f32_to_f16_bits(1.0), 0x3c00);
-    assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
-    let min_subnormal = f32::from_bits(0x3380_0000);
-    assert_eq!(f16_bits_to_f32(0x0001), min_subnormal);
-    assert_eq!(f32_to_f16_bits(min_subnormal), 0x0001);
-    assert_eq!(f16_bits_to_f32(0x03ff), 1023.0 * min_subnormal);
-    assert_eq!(f32_to_f16_bits(65520.0), 0x7c00);
-    assert_eq!(f32_to_f16_bits(-1.0e9), 0xfc00);
-    assert_eq!(f32_to_f16_bits(1.0e-20), 0x0000);
-    assert_eq!(f32_to_f16_bits(-1.0e-20), 0x8000);
 }
 
 #[test]

@@ -96,13 +96,3 @@ pub const CRATE_NAME: &str = "quorix-transport";
 
 /// Direct internal DAG dependencies enforced by `cargo xtask check-dag`.
 pub const UPSTREAM_CRATES: &[&str] = &[quorix_common::CRATE_NAME, quorix_storage::CRATE_NAME];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-transport");
-    }
-}

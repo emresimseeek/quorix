@@ -879,3 +879,76 @@ fn section6_score_transform_binary_hamming_and_single_transform_rescore() {
     assert_eq!(bin_hits[1].0, 2);
     assert!((bin_hits[1].1 - 0.2).abs() < 1e-5);
 }
+
+#[test]
+fn vector_section_decode_accounts_and_enforces_knn_breaker() {
+    use quorix_common::{BreakerKind, BreakerLimits, CircuitBreakerRegistry, QuorixError};
+    use quorix_vector::{HnswConfig, HnswIndex, HnswQuantization};
+
+    let dim = 16usize;
+    let count = 64usize;
+    let flat: Vec<f32> = (0..count * dim).map(|i| (i as f32) * 0.01).collect();
+    let doc_ids: Vec<u32> = (0..count as u32).collect();
+    let store = FastScanFlatStore::build_from_flat(&flat, dim, RaBitQBits::One, 64, 7).unwrap();
+    let hnsw = HnswIndex::build_from_flat(
+        &flat,
+        dim,
+        HnswConfig {
+            m: 4,
+            ef_construction: 16,
+            metric: DistanceMetric::L2,
+            quantization: HnswQuantization::RaBitQ4,
+            block_size: 64,
+            seed: 9,
+            num_threads: 1,
+        },
+    )
+    .unwrap();
+    let mut writer = VectorSectionWriter::new();
+    writer
+        .add_flat_fastscan_field("emb_flat", DistanceMetric::L2, doc_ids.clone(), store)
+        .unwrap();
+    writer
+        .add_hnsw_field("emb_hnsw", doc_ids, hnsw, None)
+        .unwrap();
+    let encoded = writer.encode().unwrap();
+
+    let uncounted = VectorSectionReader::decode(&encoded).unwrap();
+    let expected = uncounted.heap_bytes() as u64;
+    assert!(expected > 0);
+    // Estimate must stay within actual allocated vector heap (excluding small Vec overhead).
+    assert!(
+        expected >= (count * dim / 2) as u64 + (count * 4 * 2) as u64,
+        "heap estimate {expected} missed per-vector arrays"
+    );
+
+    let limits = BreakerLimits {
+        parent: expected * 2,
+        request: expected,
+        in_flight_requests: expected,
+        fielddata: expected,
+        knn: expected,
+        script: expected,
+    };
+    let reg = CircuitBreakerRegistry::with_batch_size(limits, 0);
+    let reader = VectorSectionReader::decode_with_breakers(&encoded, Some(&reg)).unwrap();
+    assert_eq!(reg.estimated_bytes(BreakerKind::Knn), expected);
+    assert_eq!(reg.estimated_bytes(BreakerKind::Parent), expected);
+    drop(reader);
+    assert_eq!(reg.estimated_bytes(BreakerKind::Knn), 0);
+    assert_eq!(reg.estimated_bytes(BreakerKind::Parent), 0);
+
+    let tight = CircuitBreakerRegistry::with_batch_size(
+        BreakerLimits {
+            knn: expected - 1,
+            ..limits
+        },
+        0,
+    );
+    let err = VectorSectionReader::decode_with_breakers(&encoded, Some(&tight)).unwrap_err();
+    assert!(matches!(
+        err,
+        VectorSectionError::CircuitBreaking(QuorixError::CircuitBreaking { .. })
+    ));
+    assert_eq!(tight.estimated_bytes(BreakerKind::Knn), 0);
+}

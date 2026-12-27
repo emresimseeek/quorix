@@ -371,6 +371,47 @@ impl HnswVectorStore {
         buf
     }
 
+    /// Computes the heap bytes that [`Self::decode_bytes`] will allocate, reading only the header.
+    pub fn encoded_heap_bytes(bytes: &[u8]) -> Result<usize, VectorError> {
+        if bytes.len() < STORE_HEADER_LEN || bytes[0..4] != STORE_MAGIC {
+            return Err(VectorError::InvalidHnswFormat(
+                "invalid HNSW vector store magic or header".to_owned(),
+            ));
+        }
+        let version = read_u16(bytes, 4)?;
+        if version != STORE_FORMAT_VERSION {
+            return Err(VectorError::InvalidHnswFormat(format!(
+                "unsupported HNSW vector store version {version}"
+            )));
+        }
+        let quant = HnswQuantization::from_tag(bytes[6])?;
+        let dim = read_u32(bytes, 8)? as usize;
+        let count = read_u32(bytes, 12)? as usize;
+        let codes_len = read_u64(bytes, 48)? as usize;
+        let centroid_bytes = if matches!(quant, HnswQuantization::Fp32) {
+            0usize
+        } else {
+            dim.checked_mul(4).ok_or_else(|| {
+                VectorError::InvalidHnswFormat("centroid byte length overflow".to_owned())
+            })?
+        };
+        let factors_bytes = match quant {
+            HnswQuantization::RaBitQ1
+            | HnswQuantization::RaBitQ2
+            | HnswQuantization::RaBitQ4
+            | HnswQuantization::Sq8 => count
+                .checked_mul(std::mem::size_of::<RaBitQFactors>())
+                .ok_or_else(|| {
+                    VectorError::InvalidHnswFormat("factors byte length overflow".to_owned())
+                })?,
+            HnswQuantization::Fp16 | HnswQuantization::Fp32 => 0usize,
+        };
+        codes_len
+            .checked_add(centroid_bytes)
+            .and_then(|v| v.checked_add(factors_bytes))
+            .ok_or_else(|| VectorError::InvalidHnswFormat("store heap size overflow".to_owned()))
+    }
+
     /// Decodes a vector store previously emitted by [`Self::encode_bytes`].
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, VectorError> {
         if bytes.len() < STORE_HEADER_LEN || bytes[0..4] != STORE_MAGIC {

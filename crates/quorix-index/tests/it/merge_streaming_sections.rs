@@ -14,11 +14,10 @@ use std::sync::Arc;
 use quorix_common::{FieldId, PrimaryTerm, SegmentUlid, SeqNo};
 use quorix_index::{
     BkdFieldBuilder, BkdKeyKind, BkdSectionWriter, ColumnBlockStream, ColumnKind,
-    CompactionOptions, CompactionResult, DOC_VALUES_BLOCK_DOCS, DocValuesSectionWriter,
-    FrontCodedDictBuilder, IdEntry, IdIndexError, IdPrimaryIndexReader, IdPrimaryIndexWriter,
-    KeywordDictionary, LiveDocs, MISSING_KEYWORD_ORDINAL, MergeSegmentInput, QsegReader,
-    QsegWriter, SectionKind, SortedIdTable, compact_segments, encode_front_coded_dict,
-    maybe_compress_doc_values_zstd,
+    CompactionOptions, CompactionResult, DEFAULT_BLOOM_BITS_PER_KEY, DOC_VALUES_BLOCK_DOCS,
+    DocValuesSectionWriter, FrontCodedDictBuilder, IdEntry, IdIndexError, IdPrimaryIndexReader,
+    IdPrimaryIndexWriter, KeywordDictionary, LiveDocs, MISSING_KEYWORD_ORDINAL, MergeSegmentInput,
+    QsegReader, QsegWriter, SectionKind, SortedIdTable, compact_segments, encode_front_coded_dict,
 };
 use quorix_storage::MmapSlice;
 
@@ -289,7 +288,7 @@ fn sorted_id_table_encodes_like_the_unsorted_writer() {
         }
         assert_eq!(table.len(), count);
         assert_eq!(
-            table.encode(10).unwrap(),
+            table.encode(DEFAULT_BLOOM_BITS_PER_KEY).unwrap(),
             writer.finish().unwrap(),
             "{count}"
         );
@@ -459,10 +458,9 @@ fn merged_sections_match_one_shot_sections_for_live_documents() {
     dv.add_i64_column(FieldId::new(NUMBER_FIELD), &numbers)
         .unwrap();
     let (raw, _) = dv.finish().unwrap();
-    let expected_dv = maybe_compress_doc_values_zstd(raw);
     assert_eq!(
         merged.verify_section(SectionKind::DocValues).unwrap(),
-        expected_dv.as_slice()
+        raw.as_slice()
     );
 
     let old_to_new = |seg: usize, doc: u32| -> Option<u32> {

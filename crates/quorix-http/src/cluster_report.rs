@@ -21,6 +21,7 @@ use crate::engine::SingleNodeEngine;
 use crate::host_stats::{disk_usage, file_descriptors, load_average, process_rss, total_memory};
 use crate::json_out::{write_bool, write_json_str, write_key, write_u64};
 use crate::node_fanout::{FANOUT_TIMEOUT, get_from_nodes};
+use crate::routing_ops::{SearchPreference, only_nodes_error, preference_hash, resolve_node_ids};
 
 /// Documents and bytes of one copy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1070,14 +1071,107 @@ pub(crate) fn write_state_nodes(out: &mut Vec<u8>, view: &ClusterView) {
     out.push(b'}');
 }
 
-/// Body of `_search_shards`: for every shard the started copies, and the nodes they are on.
+/// Filters and orders a shard's started/relocating copies according to `preference`.
+fn select_search_shard_copies<'a>(
+    view: &ClusterView,
+    index: &str,
+    shard: u32,
+    candidates: Vec<&'a ShardRouting>,
+    preference: &SearchPreference,
+) -> QuorixResult<Vec<&'a ShardRouting>> {
+    let has_primary = candidates.iter().any(|r| r.primary);
+    let picked: Vec<&'a ShardRouting> = match preference {
+        SearchPreference::Default => candidates,
+        SearchPreference::Local => {
+            let (mut local, rest): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .partition(|r| r.node_id.as_ref() == Some(&view.local.id));
+            local.extend(rest);
+            local
+        }
+        SearchPreference::OnlyLocal => candidates
+            .into_iter()
+            .filter(|r| r.node_id.as_ref() == Some(&view.local.id))
+            .collect(),
+        SearchPreference::Primary => candidates.into_iter().filter(|r| r.primary).collect(),
+        SearchPreference::PrimaryFirst => {
+            let (mut primary, rest): (Vec<_>, Vec<_>) =
+                candidates.into_iter().partition(|r| r.primary);
+            primary.extend(rest);
+            primary
+        }
+        SearchPreference::Replica => {
+            if !has_primary {
+                Vec::new()
+            } else {
+                candidates.into_iter().filter(|r| !r.primary).collect()
+            }
+        }
+        SearchPreference::ReplicaFirst => {
+            if !has_primary {
+                Vec::new()
+            } else {
+                let (mut replicas, primary): (Vec<_>, Vec<_>) =
+                    candidates.into_iter().partition(|r| !r.primary);
+                replicas.extend(primary);
+                replicas
+            }
+        }
+        SearchPreference::SearchReplica => Vec::new(),
+        SearchPreference::OnlyNodes(selectors) => {
+            let matched = resolve_node_ids(
+                view.nodes().iter().map(Arc::as_ref),
+                Some(&view.local.id),
+                view.manager.as_ref(),
+                selectors,
+            );
+            let filtered: Vec<_> = candidates
+                .into_iter()
+                .filter(|r| r.node_id.as_ref().is_some_and(|id| matched.contains(id)))
+                .collect();
+            if filtered.is_empty() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: only_nodes_error(selectors, index, shard),
+                });
+            }
+            filtered
+        }
+        SearchPreference::PreferNodes(selectors) => {
+            let matched = resolve_node_ids(
+                view.nodes().iter().map(Arc::as_ref),
+                Some(&view.local.id),
+                view.manager.as_ref(),
+                selectors,
+            );
+            let (mut preferred, rest): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .partition(|r| r.node_id.as_ref().is_some_and(|id| matched.contains(id)));
+            preferred.extend(rest);
+            preferred
+        }
+        SearchPreference::Custom(text) => {
+            let mut list = candidates;
+            list.sort_by_key(|r| {
+                let node_id = r.node_id.as_ref();
+                let hash = node_id.map_or(u64::MAX, |n| preference_hash(text, index, shard, n));
+                (hash, node_id.map_or("", NodeId::as_str))
+            });
+            list
+        }
+    };
+    Ok(picked)
+}
+
+/// Body of `_search_shards`: for every shard the matching started copies, and the nodes they are
+/// on.
 pub(crate) fn write_search_shards(
     out: &mut Vec<u8>,
     view: &ClusterView,
     indices: &[&IndexView],
     selected: &std::collections::BTreeMap<String, std::collections::BTreeSet<u32>>,
     aliases: &std::collections::BTreeMap<String, serde_json::Value>,
-) {
+    preference: &SearchPreference,
+) -> QuorixResult<()> {
     let mut used: Vec<&NodeId> = Vec::new();
     let mut shards = Vec::new();
     shards.push(b'[');
@@ -1097,16 +1191,24 @@ pub(crate) fn write_search_shards(
                 at = end;
                 continue;
             }
+            let candidates: Vec<&ShardRouting> = index.routing[at..end]
+                .iter()
+                .filter(|r| matches!(r.state, ShardState::Started | ShardState::Relocating))
+                .collect();
+            let chosen = select_search_shard_copies(
+                view,
+                &index.name,
+                shard.as_u32(),
+                candidates,
+                preference,
+            )?;
             if !first_group {
                 shards.push(b',');
             }
             first_group = false;
             shards.push(b'[');
             let mut first = true;
-            for routing in index.routing[at..end]
-                .iter()
-                .filter(|r| matches!(r.state, ShardState::Started | ShardState::Relocating))
-            {
+            for routing in chosen {
                 if !first {
                     shards.push(b',');
                 }
@@ -1161,6 +1263,7 @@ pub(crate) fn write_search_shards(
     out.extend_from_slice(b"},\"shards\":");
     out.extend_from_slice(&shards);
     out.push(b'}');
+    Ok(())
 }
 
 /// Id, description and levels of a block.

@@ -13,7 +13,7 @@ pub mod varint;
 
 pub use bp128::{
     BLOCK_LEN, Bp128Codec, Bp128Error, MAX_BIT_WIDTH, MAX_ENCODED_BYTES, QUADS_PER_BLOCK,
-    TfBlockHeader, encoded_bytes,
+    TfBlockHeader, encoded_bytes, unpack_one,
 };
 pub use dense_bitset::{
     DEFAULT_DENSE_CHUNK_MIN_DOCS, DEFAULT_DENSE_MIN_DOC_FREQ, DENSE_BITSET_FORMAT_VERSION,

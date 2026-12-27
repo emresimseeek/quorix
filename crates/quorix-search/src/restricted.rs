@@ -132,6 +132,17 @@ impl SegmentReader for RestrictedSegment {
         self.segment.positions_offsets(field_id, &self.rules)
     }
 
+    fn try_positions_offsets(
+        &self,
+        field_id: FieldId,
+        _: &SecurityContext,
+    ) -> QuorixResult<Option<ScopedPositions<'_>>> {
+        if self.is_masked(field_id) {
+            return Ok(None);
+        }
+        self.segment.try_positions_offsets(field_id, &self.rules)
+    }
+
     fn doc_values(&self, field_id: FieldId, _: &SecurityContext) -> Option<ScopedDocValues<'_>> {
         let values = self.segment.doc_values(field_id, &self.rules);
         if self.is_masked(field_id) {

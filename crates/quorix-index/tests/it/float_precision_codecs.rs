@@ -26,7 +26,7 @@ fn half_float_rounds_to_binary16_with_ties_to_even() {
 }
 
 #[test]
-fn scaled_float_cursor_round_trips_every_decoded_value() {
+fn scaled_float_cursor_round_trips_and_splits_between_values() {
     for sf in [1.0, 10.0, 100.0, 1000.0, 3.0, 0.5] {
         for l in -3000_i64..3000 {
             let rendered = decode_scaled_float(l, sf);
@@ -39,10 +39,6 @@ fn scaled_float_cursor_round_trips_every_decoded_value() {
             }
         }
     }
-}
-
-#[test]
-fn scaled_float_cursor_between_stored_values_splits_strictly() {
     // 19.995 lies between 1999 (19.99) and 2000 (20.0) at scaling factor 100.
     assert_eq!(scaled_float_cursor_long(19.995, 100.0, false), Some(1999));
     assert_eq!(scaled_float_cursor_long(19.995, 100.0, true), Some(2000));

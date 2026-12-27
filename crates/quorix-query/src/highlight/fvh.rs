@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use quorix_analysis::AnalyzerRegistry;
 use quorix_common::{QuorixError, QuorixResult};
 
+use super::break_rules::sentence_preceding_u16;
 use super::config::{BoundaryScanner, HighlightOrder, ResolvedHighlightConfig};
 use super::extract::{ExtractedQueryTerms, FlatQuery, analyze_to_tokens};
 use super::render::encode_text;
@@ -168,15 +169,29 @@ pub(super) fn fvh_fragments(
         .phrase_limit
         .and_then(|limit| usize::try_from(limit).ok())
         .unwrap_or(DEFAULT_PHRASE_LIMIT);
-    let mut lists: Vec<Vec<Match>> = fields
-        .iter()
-        .map(|field| {
-            let tokens = tokens_of(values, registry, &field.analyzer);
-            let words: BTreeSet<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
-            let tree = Tree::new(&expand(flatten(&field.terms, &words)));
-            read_matches(tokens, &tree, limit)
-        })
-        .collect();
+    let mut token_cache: Vec<(&str, Vec<Token>)> = Vec::new();
+    let mut lists: Vec<Vec<Match>> = Vec::with_capacity(fields.len());
+    for (idx, field) in fields.iter().enumerate() {
+        let reused_later = fields[idx + 1..]
+            .iter()
+            .any(|later| later.analyzer == field.analyzer);
+        let tokens = if let Some(pos) = token_cache.iter().position(|(a, _)| *a == field.analyzer) {
+            if reused_later {
+                token_cache[pos].1.clone()
+            } else {
+                token_cache.swap_remove(pos).1
+            }
+        } else {
+            let analyzed = tokens_of(values, registry, &field.analyzer);
+            if reused_later {
+                token_cache.push((field.analyzer.as_str(), analyzed.clone()));
+            }
+            analyzed
+        };
+        let words: BTreeSet<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
+        let tree = Tree::new(&expand(flatten(&field.terms, &words)));
+        lists.push(read_matches(tokens, &tree, limit));
+    }
     let matches = if lists.len() == 1 {
         lists.pop().unwrap_or_default()
     } else {
@@ -660,6 +675,10 @@ impl<'a> Text<'a> {
                     .map(|back| start - back)
                     .find(|&at| self.is_boundary(self.units[at - 1]));
                 found.unwrap_or(if scan >= start { 0 } else { start })
+            }
+            Some(BoundaryScanner::Sentence) => {
+                let text = String::from_utf16_lossy(&self.units);
+                sentence_preceding_u16(&text, start)
             }
             Some(scanner) => {
                 let text = String::from_utf16_lossy(&self.units[..start]);

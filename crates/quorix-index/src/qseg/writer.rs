@@ -5,6 +5,7 @@
 //! ([`QsegWriter::write_to_writer`]) and streaming 4KB-aligned `AlignedBuf` writes through
 //! [`StorageIo`] ([`QsegWriter::write_to_storage`]). All paths emit bit-for-bit identical output.
 
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::qseg::format::{
     CODEC_FLAG_NONE, MAX_QSEG_DOC_COUNT, MAX_QSEG_FOOTER_LEN, QSEG_HEADER_LEN, QSEG_SECTION_ALIGN,
-    QSEG_TRAILER_LEN, QsegError, SectionKind, SegmentHeader, SegmentTrailer, TRAILER_FILE_HASH_LEN,
+    QSEG_TRAILER_LEN, QsegError, SectionKind, SegmentHeader, SegmentTrailer,
     TRAILER_HASH_PREFIX_LEN, qseg_filename,
 };
 use crate::qseg::proto::{
@@ -25,7 +26,137 @@ use crate::qseg::proto::{
 };
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Buffer size used when copying file-backed `.qseg` sections into the final bundle.
+pub const SECTION_COPY_BUF_BYTES: usize = 256 * 1024;
 const ZERO_PAGE: [u8; QSEG_SECTION_ALIGN] = [0u8; QSEG_SECTION_ALIGN];
+
+/// Builds a deterministic sibling `*.tmp` path beside `seg_<ulid>.qseg`.
+///
+/// Every path produced here ends in `.tmp`, matching `quorix_storage::ORPHAN_TEMP_SUFFIX` so
+/// startup crash recovery removes leftovers automatically.
+#[must_use]
+pub fn temp_section_path(dir: &Path, ulid: SegmentUlid, tag: &str) -> PathBuf {
+    dir.join(format!("seg_{ulid}.qseg.{tag}.tmp"))
+}
+
+/// Removes a temporary spill file on drop unless disarmed (e.g. converted into a [`SectionFile`]).
+#[derive(Debug)]
+pub struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    /// Creates a guard that removes `path` when dropped.
+    #[must_use]
+    pub const fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// Borrows the guarded path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.path.as_deref().expect("temp file guard still armed")
+    }
+
+    /// Disarms the guard and returns the path without deleting the file.
+    #[must_use]
+    pub fn disarm(mut self) -> PathBuf {
+        self.path.take().expect("temp file guard still armed")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Temporary file backing one `.qseg` section until copied into the final `.qseg.tmp` bundle.
+///
+/// Automatically deletes the file on drop (including after errors or unwinding).
+#[derive(Debug)]
+pub struct SectionFile {
+    guard: TempFileGuard,
+    len: u64,
+    xxh3_64: Option<u64>,
+}
+
+impl SectionFile {
+    /// Wraps an already-flushed temporary section file of `len` bytes.
+    ///
+    /// Pass `xxh3_64 = Some(hash)` when the hash was computed during writing; otherwise
+    /// [`QsegWriter`] hashes the section while copying it into the bundle (still one pass).
+    #[must_use]
+    pub const fn new(guard: TempFileGuard, len: u64, xxh3_64: Option<u64>) -> Self {
+        Self {
+            guard,
+            len,
+            xxh3_64,
+        }
+    }
+
+    /// Borrows the temporary file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.guard.path()
+    }
+
+    /// Byte length of the section payload.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Returns `true` if the section file is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// One contiguous slice of a multi-part `.qseg` section payload.
+#[derive(Debug)]
+pub enum SectionPart {
+    /// Small in-memory prefix or suffix (such as a section header, directory, or dictionary).
+    Memory(Vec<u8>),
+    /// File-backed body streamed directly into the bundle and unlinked on drop.
+    File(SectionFile),
+}
+
+impl SectionPart {
+    const fn len(&self) -> u64 {
+        match self {
+            Self::Memory(bytes) => bytes.len() as u64,
+            Self::File(file) => file.len,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SectionPayload {
+    Memory(Vec<u8>),
+    File(SectionFile),
+    Parts(Vec<SectionPart>),
+}
+
+impl SectionPayload {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Memory(bytes) => bytes.len() as u64,
+            Self::File(file) => file.len,
+            Self::Parts(parts) => parts.iter().map(SectionPart::len).sum(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DirectPrefix {
+    kind: SectionKind,
+    file: SectionFile,
+    base_offset: u64,
+}
 
 /// Summary metadata returned after serializing or persisting a `.qseg` v1.2 bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,8 +220,7 @@ impl QsegWriteSummary {
     }
 }
 
-struct PreparedBundle {
-    header_bytes: [u8; QSEG_HEADER_LEN],
+struct BundleMeta {
     footer_bytes: Vec<u8>,
     footer_offset: u64,
     footer_len: u32,
@@ -98,16 +228,16 @@ struct PreparedBundle {
     trailer_prefix: [u8; TRAILER_HASH_PREFIX_LEN],
     file_len: u64,
     section_count: u16,
-    section_offsets: Vec<u64>,
 }
 
 /// Builder that emits 4KB-aligned immutable `.qseg` v1.2 segment bundles.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct QsegWriter {
     segment_ulid: SegmentUlid,
     doc_count: u32,
     codec_flags: u16,
-    sections: Vec<(SectionKind, Vec<u8>)>,
+    sections: Vec<(SectionKind, SectionPayload)>,
+    direct_prefix: Option<DirectPrefix>,
     seen_sections: [bool; SectionKind::COUNT],
     index_sort_spec: Vec<IndexSortField>,
     field_stats: Vec<FieldBm25Stats>,
@@ -125,6 +255,7 @@ impl QsegWriter {
             doc_count,
             codec_flags: CODEC_FLAG_NONE,
             sections: Vec::new(),
+            direct_prefix: None,
             seen_sections: [false; SectionKind::COUNT],
             index_sort_spec: Vec::new(),
             field_stats: Vec::new(),
@@ -162,8 +293,78 @@ impl QsegWriter {
             return Err(QsegError::DuplicateSection { kind });
         }
         *slot = true;
-        self.sections.push((kind, payload.into()));
+        self.sections
+            .push((kind, SectionPayload::Memory(payload.into())));
         Ok(self)
+    }
+
+    /// Appends a file-backed section payload that is streamed into the bundle and deleted on
+    /// completion (or drop), rejecting duplicate [`SectionKind`] entries.
+    pub fn add_section_file(
+        &mut self,
+        kind: SectionKind,
+        file: SectionFile,
+    ) -> Result<&mut Self, QsegError> {
+        let slot = &mut self.seen_sections[kind as usize];
+        if *slot {
+            return Err(QsegError::DuplicateSection { kind });
+        }
+        *slot = true;
+        self.sections.push((kind, SectionPayload::File(file)));
+        Ok(self)
+    }
+
+    /// Appends a multi-part section payload whose parts are concatenated in order without
+    /// materializing an intermediate combined section file.
+    pub fn add_section_parts(
+        &mut self,
+        kind: SectionKind,
+        parts: Vec<SectionPart>,
+    ) -> Result<&mut Self, QsegError> {
+        let slot = &mut self.seen_sections[kind as usize];
+        if *slot {
+            return Err(QsegError::DuplicateSection { kind });
+        }
+        *slot = true;
+        self.sections.push((kind, SectionPayload::Parts(parts)));
+        Ok(self)
+    }
+
+    /// Registers a section already written inside a `.qseg.tmp` file starting at `base_offset`.
+    ///
+    /// When finalized via [`Self::write_in_place_to_path`] on that exact path at
+    /// [`QSEG_SECTION_ALIGN`], the payload is hashed and left in place with zero extra writes.
+    pub fn set_direct_prefix(
+        &mut self,
+        kind: SectionKind,
+        file: SectionFile,
+        base_offset: u64,
+    ) -> Result<&mut Self, QsegError> {
+        if self.direct_prefix.is_some() {
+            return Err(QsegError::InvalidArgument {
+                reason: "direct prefix section already registered".to_owned(),
+            });
+        }
+        let slot = &mut self.seen_sections[kind as usize];
+        if *slot {
+            return Err(QsegError::DuplicateSection { kind });
+        }
+        *slot = true;
+        self.direct_prefix = Some(DirectPrefix {
+            kind,
+            file,
+            base_offset,
+        });
+        Ok(self)
+    }
+
+    /// Returns `true` when this writer holds a direct-prefix section already written at offset
+    /// [`QSEG_SECTION_ALIGN`] inside `path`.
+    #[must_use]
+    pub fn direct_prefix_matches_path(&self, path: &Path) -> bool {
+        self.direct_prefix.as_ref().is_some_and(|prefix| {
+            prefix.base_offset == QSEG_SECTION_ALIGN as u64 && prefix.file.path() == path
+        })
     }
 
     /// Appends every section of `other` after the sections already present, in `other`'s order.
@@ -171,12 +372,26 @@ impl QsegWriter {
     /// Only sections are taken; `other`'s codec flags, sort spec and footer statistics are
     /// ignored. Rejects a [`SectionKind`] that is already present, leaving `self` unchanged.
     pub fn append_sections_from(&mut self, other: Self) -> Result<&mut Self, QsegError> {
+        if let Some(prefix) = &other.direct_prefix {
+            if self.direct_prefix.is_some() {
+                return Err(QsegError::InvalidArgument {
+                    reason: "cannot combine two direct prefix sections".to_owned(),
+                });
+            }
+            if self.seen_sections[prefix.kind as usize] {
+                return Err(QsegError::DuplicateSection { kind: prefix.kind });
+            }
+        }
         if let Some((kind, _)) = other
             .sections
             .iter()
             .find(|(kind, _)| self.seen_sections[*kind as usize])
         {
             return Err(QsegError::DuplicateSection { kind: *kind });
+        }
+        if let Some(prefix) = other.direct_prefix {
+            self.seen_sections[prefix.kind as usize] = true;
+            self.direct_prefix = Some(prefix);
         }
         for (kind, payload) in other.sections {
             self.seen_sections[kind as usize] = true;
@@ -232,193 +447,11 @@ impl QsegWriter {
         self
     }
 
-    /// Serializes this bundle into an owned `Vec<u8>` without performing any I/O.
+    /// Serializes this bundle into an owned `Vec<u8>`.
     pub fn to_bytes(&self) -> Result<(Vec<u8>, QsegWriteSummary), QsegError> {
-        let plan = self.prepare_plan()?;
-        let total_len = usize::try_from(plan.file_len).map_err(|_| QsegError::LayoutOverflow {
-            reason: "bundle byte length exceeds usize",
-        })?;
-        let mut out = vec![0u8; total_len];
-
-        out[..QSEG_HEADER_LEN].copy_from_slice(&plan.header_bytes);
-
-        for ((_, payload), &offset) in self.sections.iter().zip(&plan.section_offsets) {
-            let start = usize::try_from(offset).map_err(|_| QsegError::LayoutOverflow {
-                reason: "section offset exceeds usize",
-            })?;
-            let end = start
-                .checked_add(payload.len())
-                .ok_or(QsegError::LayoutOverflow {
-                    reason: "section end offset overflow",
-                })?;
-            out[start..end].copy_from_slice(payload);
-        }
-
-        let footer_start =
-            usize::try_from(plan.footer_offset).map_err(|_| QsegError::LayoutOverflow {
-                reason: "footer offset exceeds usize",
-            })?;
-        let footer_end =
-            footer_start
-                .checked_add(plan.footer_bytes.len())
-                .ok_or(QsegError::LayoutOverflow {
-                    reason: "footer end offset overflow",
-                })?;
-        out[footer_start..footer_end].copy_from_slice(&plan.footer_bytes);
-
-        let trailer_start =
-            usize::try_from(plan.trailer_offset).map_err(|_| QsegError::LayoutOverflow {
-                reason: "trailer offset exceeds usize",
-            })?;
-        out[trailer_start..trailer_start + TRAILER_HASH_PREFIX_LEN]
-            .copy_from_slice(&plan.trailer_prefix);
-
-        let hash_end = total_len - TRAILER_FILE_HASH_LEN;
-        let mut hasher = Xxh3::new();
-        hasher.update(&out[..hash_end]);
-        let file_xxh3_128 = hasher.digest128();
-        out[hash_end..total_len].copy_from_slice(&file_xxh3_128.to_le_bytes());
-
-        let summary = self.build_summary(PathBuf::new(), &plan, file_xxh3_128);
-        Ok((out, summary))
-    }
-
-    /// Consumes this writer and serializes the bundle into one owned `Vec<u8>` of exactly the
-    /// bundle length. Each section payload is released as soon as it has been copied, so the
-    /// peak is one bundle plus the payloads not yet copied, and the output is not zero-filled
-    /// first.
-    pub fn into_bytes(self) -> Result<(Vec<u8>, QsegWriteSummary), QsegError> {
-        let plan = self.prepare_plan()?;
-        let total_len = usize::try_from(plan.file_len).map_err(|_| QsegError::LayoutOverflow {
-            reason: "bundle byte length exceeds usize",
-        })?;
-        let mut out = Vec::with_capacity(total_len);
-        let summary = self.write_prepared(plan, &mut out)?;
-        debug_assert_eq!(out.len(), total_len);
-        Ok((out, summary))
-    }
-
-    /// Consumes this writer and streams the bundle sequentially to `out`, releasing each
-    /// section payload as soon as it has been written.
-    ///
-    /// The bytes are identical to [`Self::into_bytes`]. The whole-file `XXH3-128` is computed
-    /// incrementally while writing. The caller owns durability: flush `out`, `fsync` the file,
-    /// rename it into place and `fsync` the directory.
-    pub fn write_to_writer<W: std::io::Write>(
-        self,
-        out: &mut W,
-    ) -> Result<QsegWriteSummary, QsegError> {
-        let plan = self.prepare_plan()?;
-        self.write_prepared(plan, out)
-    }
-
-    fn write_prepared<W: std::io::Write>(
-        mut self,
-        plan: PreparedBundle,
-        out: &mut W,
-    ) -> Result<QsegWriteSummary, QsegError> {
-        let sections = std::mem::take(&mut self.sections);
-        let mut sink = HashingSink {
-            out,
-            hasher: Xxh3::new(),
-        };
-
-        // Offset 0..64: header; 64..4096: zero padding.
-        sink.write_hashed(&plan.header_bytes)?;
-        sink.write_zeroes_hashed((QSEG_SECTION_ALIGN - QSEG_HEADER_LEN) as u64)?;
-
-        // Offset 4096..footer_offset: 4KB-aligned sections with zero padding.
-        let mut cursor = QSEG_SECTION_ALIGN as u64;
-        for ((_, payload), &section_offset) in sections.into_iter().zip(&plan.section_offsets) {
-            debug_assert_eq!(cursor, section_offset);
-            if payload.is_empty() {
-                continue;
-            }
-            sink.write_hashed(&payload)?;
-            let padded_len = (payload.len() as u64)
-                .checked_next_multiple_of(QSEG_SECTION_ALIGN as u64)
-                .ok_or(QsegError::LayoutOverflow {
-                    reason: "section padding overflow",
-                })?;
-            sink.write_zeroes_hashed(padded_len - payload.len() as u64)?;
-            cursor += padded_len;
-            drop(payload);
-        }
-        debug_assert_eq!(cursor, plan.footer_offset);
-
-        // Footer payload + zero padding up to trailer_offset.
-        sink.write_hashed(&plan.footer_bytes)?;
-        cursor += plan.footer_bytes.len() as u64;
-        sink.write_zeroes_hashed(plan.trailer_offset - cursor)?;
-
-        // Trailer prefix [0..48] (hashed), then file_xxh3_128 [48..64] (unhashed).
-        sink.write_hashed(&plan.trailer_prefix)?;
-        let file_xxh3_128 = sink.hasher.digest128();
-        sink.out
-            .write_all(&file_xxh3_128.to_le_bytes())
-            .map_err(io_error)?;
-
-        Ok(self.build_summary(PathBuf::new(), &plan, file_xxh3_128))
-    }
-
-    /// Streams the `.qseg` bundle sequentially to `path` via pooled 4KB-aligned `AlignedBuf`
-    /// chunks and calls `fsync()` before returning.
-    pub async fn write_to_storage<S: StorageIo>(
-        &self,
-        io: &S,
-        buf_pool: &Arc<AlignedBufPool>,
-        path: &Path,
-    ) -> Result<QsegWriteSummary, QsegError> {
-        let plan = self.prepare_plan()?;
-        let file = io
-            .open_buffered(path, quorix_storage::OpenFlags::create_truncate())
-            .await
-            .map_err(QsegError::from_io_error)?;
-
-        let mut writer = StreamingFileWriter::new(&file, buf_pool);
-
-        // Offset 0..64: header; 64..4096: zero padding.
-        writer.write_hashed(&plan.header_bytes).await?;
-        let header_pad = (QSEG_SECTION_ALIGN - QSEG_HEADER_LEN) as u64;
-        writer.write_zeroes_hashed(header_pad).await?;
-
-        // Offset 4096..footer_offset: 4KB-aligned sections with zero padding.
-        let mut cursor = QSEG_SECTION_ALIGN as u64;
-        for ((_, payload), &section_offset) in self.sections.iter().zip(&plan.section_offsets) {
-            debug_assert_eq!(cursor, section_offset);
-            if !payload.is_empty() {
-                writer.write_hashed(payload).await?;
-                cursor += payload.len() as u64;
-                let padded_len = (payload.len() as u64)
-                    .checked_next_multiple_of(QSEG_SECTION_ALIGN as u64)
-                    .ok_or(QsegError::LayoutOverflow {
-                        reason: "section padding overflow",
-                    })?;
-                let pad_bytes = padded_len - payload.len() as u64;
-                writer.write_zeroes_hashed(pad_bytes).await?;
-                cursor += pad_bytes;
-            }
-        }
-        debug_assert_eq!(cursor, plan.footer_offset);
-
-        // Footer payload + zero padding up to trailer_offset.
-        writer.write_hashed(&plan.footer_bytes).await?;
-        cursor += plan.footer_bytes.len() as u64;
-        let footer_pad = plan.trailer_offset - cursor;
-        writer.write_zeroes_hashed(footer_pad).await?;
-
-        // Trailer prefix [0..48] (hashed), then file_xxh3_128 [48..64] (unhashed).
-        writer.write_hashed(&plan.trailer_prefix).await?;
-        let file_xxh3_128 = writer.finish_with_digest(plan.file_len).await?;
-
-        file.fsync().await.map_err(QsegError::from_io_error)?;
-
-        Ok(self.build_summary(path.to_path_buf(), &plan, file_xxh3_128))
-    }
-
-    fn prepare_plan(&self) -> Result<PreparedBundle, QsegError> {
+        let total_sections = self.sections.len() + usize::from(self.direct_prefix.is_some());
         let section_count =
-            u16::try_from(self.sections.len()).map_err(|_| QsegError::LayoutOverflow {
+            u16::try_from(total_sections).map_err(|_| QsegError::LayoutOverflow {
                 reason: "section count exceeds u16::MAX",
             })?;
         let header = SegmentHeader::new(
@@ -430,35 +463,577 @@ impl QsegWriter {
         let header_bytes = header.to_le_bytes();
 
         let align = QSEG_SECTION_ALIGN as u64;
-        let mut cur_offset = align;
-        let mut section_entries = Vec::with_capacity(self.sections.len());
-        let mut section_offsets = Vec::with_capacity(self.sections.len());
+        let mut cursor = align;
+        let mut section_entries = Vec::with_capacity(total_sections);
+        let mut total_hint = QSEG_SECTION_ALIGN;
+        if let Some(prefix) = &self.direct_prefix {
+            let padded = prefix.file.len.checked_next_multiple_of(align).ok_or(
+                QsegError::LayoutOverflow {
+                    reason: "section padding overflow",
+                },
+            )?;
+            total_hint = total_hint.saturating_add(usize::try_from(padded).unwrap_or(0));
+        }
+        for (_, payload) in &self.sections {
+            let padded =
+                payload
+                    .len()
+                    .checked_next_multiple_of(align)
+                    .ok_or(QsegError::LayoutOverflow {
+                        reason: "section padding overflow",
+                    })?;
+            total_hint = total_hint.saturating_add(usize::try_from(padded).unwrap_or(0));
+        }
+        let mut out = Vec::with_capacity(total_hint.saturating_add(QSEG_SECTION_ALIGN));
+        let mut sink = HashingSink {
+            out: &mut out,
+            hasher: Xxh3::new(),
+        };
+        sink.write_hashed(&header_bytes)?;
+        sink.write_zeroes_hashed((QSEG_SECTION_ALIGN - QSEG_HEADER_LEN) as u64)?;
 
+        let mut copy_buf: Vec<u8> = Vec::new();
+        if let Some(prefix) = &self.direct_prefix {
+            if copy_buf.is_empty() {
+                copy_buf.resize(SECTION_COPY_BUF_BYTES, 0);
+            }
+            let (len, section_hash) =
+                copy_file_slice_hashed(&prefix.file, prefix.base_offset, &mut copy_buf, &mut sink)?;
+            push_section_entry(
+                prefix.kind,
+                len,
+                section_hash,
+                align,
+                &mut cursor,
+                &mut section_entries,
+                &mut sink,
+            )?;
+        }
         for (kind, payload) in &self.sections {
-            debug_assert!(cur_offset.is_multiple_of(align));
-            let len = payload.len() as u64;
-            let section_hash = xxh3_64(payload);
+            let (len, section_hash) = match payload {
+                SectionPayload::Memory(bytes) => {
+                    let hash = xxh3_64(bytes);
+                    sink.write_hashed(bytes)?;
+                    (bytes.len() as u64, hash)
+                }
+                SectionPayload::File(file) => {
+                    if copy_buf.is_empty() {
+                        copy_buf.resize(SECTION_COPY_BUF_BYTES, 0);
+                    }
+                    copy_file_slice_hashed(file, 0, &mut copy_buf, &mut sink)?
+                }
+                SectionPayload::Parts(parts) => {
+                    if copy_buf.is_empty() {
+                        copy_buf.resize(SECTION_COPY_BUF_BYTES, 0);
+                    }
+                    copy_parts_hashed(parts, &mut copy_buf, &mut sink)?
+                }
+            };
+            push_section_entry(
+                *kind,
+                len,
+                section_hash,
+                align,
+                &mut cursor,
+                &mut section_entries,
+                &mut sink,
+            )?;
+        }
+
+        let meta = self.finalize_bundle_meta(section_count, section_entries, cursor)?;
+        sink.write_hashed(&meta.footer_bytes)?;
+        cursor += meta.footer_bytes.len() as u64;
+        sink.write_zeroes_hashed(meta.trailer_offset - cursor)?;
+        sink.write_hashed(&meta.trailer_prefix)?;
+        let file_xxh3_128 = sink.hasher.digest128();
+        sink.out
+            .write_all(&file_xxh3_128.to_le_bytes())
+            .map_err(io_error)?;
+
+        let summary = self.build_summary(PathBuf::new(), &meta, file_xxh3_128);
+        Ok((out, summary))
+    }
+
+    /// Consumes this writer and serializes the bundle into one owned `Vec<u8>` of exactly the
+    /// bundle length. Each section payload is released (and file-backed temp files deleted) as
+    /// soon as it has been copied.
+    pub fn into_bytes(self) -> Result<(Vec<u8>, QsegWriteSummary), QsegError> {
+        let align = QSEG_SECTION_ALIGN as u64;
+        let mut total_hint = QSEG_SECTION_ALIGN;
+        if let Some(prefix) = &self.direct_prefix {
+            let padded = prefix.file.len.checked_next_multiple_of(align).ok_or(
+                QsegError::LayoutOverflow {
+                    reason: "section padding overflow",
+                },
+            )?;
+            total_hint = total_hint.saturating_add(usize::try_from(padded).unwrap_or(0));
+        }
+        for (_, payload) in &self.sections {
+            let padded =
+                payload
+                    .len()
+                    .checked_next_multiple_of(align)
+                    .ok_or(QsegError::LayoutOverflow {
+                        reason: "section padding overflow",
+                    })?;
+            total_hint = total_hint.saturating_add(usize::try_from(padded).unwrap_or(0));
+        }
+        let mut out = Vec::with_capacity(total_hint.saturating_add(QSEG_SECTION_ALIGN));
+        let summary = self.write_prepared(&mut out)?;
+        Ok((out, summary))
+    }
+
+    /// Consumes this writer and streams the bundle sequentially to `out`, releasing each
+    /// section payload (and deleting each temporary section file) as soon as it has been written.
+    ///
+    /// The bytes are identical to [`Self::into_bytes`]. Section `XXH3-64` and whole-file
+    /// `XXH3-128` digests are computed in one pass while writing. The caller owns durability:
+    /// flush `out`, `fsync` the file, rename it into place and `fsync` the directory.
+    pub fn write_to_writer<W: std::io::Write>(
+        self,
+        out: &mut W,
+    ) -> Result<QsegWriteSummary, QsegError> {
+        self.write_prepared(out)
+    }
+
+    /// Completes a `.qseg.tmp` file that already holds the registered direct-prefix section at
+    /// offset [`QSEG_SECTION_ALIGN`], avoiding any rewrite of that section.
+    ///
+    /// Writes the header at offset 0, reads the direct-prefix section once sequentially to compute
+    /// both its `XXH3-64` digest and its contribution to `file_xxh3_128`, streams the remaining
+    /// sections (unlinking each temp file as soon as copied), writes the footer and trailer, calls
+    /// `sync_data()`, and disarms the direct-prefix [`TempFileGuard`] only after success.
+    pub fn write_in_place_to_path(
+        mut self,
+        path: &Path,
+        buf_capacity: usize,
+    ) -> Result<QsegWriteSummary, QsegError> {
+        let Some(prefix) = self.direct_prefix.take() else {
+            return Err(QsegError::InvalidArgument {
+                reason: "write_in_place_to_path requires a direct prefix section".to_owned(),
+            });
+        };
+        if prefix.base_offset != QSEG_SECTION_ALIGN as u64 || prefix.file.path() != path {
+            return Err(QsegError::InvalidArgument {
+                reason: format!(
+                    "direct prefix {}@offset {} does not match {}@{}",
+                    prefix.file.path().display(),
+                    prefix.base_offset,
+                    path.display(),
+                    QSEG_SECTION_ALIGN
+                ),
+            });
+        }
+
+        let sections = std::mem::take(&mut self.sections);
+        let total_sections = sections.len() + 1;
+        let section_count =
+            u16::try_from(total_sections).map_err(|_| QsegError::LayoutOverflow {
+                reason: "section count exceeds u16::MAX",
+            })?;
+        let header = SegmentHeader::new(
+            self.segment_ulid,
+            self.doc_count,
+            section_count,
+            self.codec_flags,
+        )?;
+        let header_bytes = header.to_le_bytes();
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(io_error)?;
+
+        let mut file_hasher = Xxh3::new();
+        let mut header_page = [0u8; QSEG_SECTION_ALIGN];
+        header_page[..QSEG_HEADER_LEN].copy_from_slice(&header_bytes);
+        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        file.write_all(&header_page).map_err(io_error)?;
+        file_hasher.update(&header_page);
+
+        let mut copy_buf = vec![0u8; SECTION_COPY_BUF_BYTES];
+        let mut prefix_hasher = Xxh3::new();
+        let mut remaining = prefix.file.len;
+        while remaining > 0 {
+            let take = (copy_buf.len() as u64).min(remaining) as usize;
+            let n = file.read(&mut copy_buf[..take]).map_err(io_error)?;
+            if n == 0 {
+                return Err(QsegError::Io {
+                    reason: format!(
+                        "direct prefix {} truncated: expected {} bytes, {} remaining",
+                        path.display(),
+                        prefix.file.len,
+                        remaining
+                    ),
+                });
+            }
+            prefix_hasher.update(&copy_buf[..n]);
+            file_hasher.update(&copy_buf[..n]);
+            remaining -= n as u64;
+        }
+        let prefix_hash = prefix_hasher.digest();
+
+        // Position at the exact end of the direct-prefix payload before wrapping in BufWriter.
+        let align = QSEG_SECTION_ALIGN as u64;
+        file.seek(SeekFrom::Start(align + prefix.file.len))
+            .map_err(io_error)?;
+        let mut out = std::io::BufWriter::with_capacity(buf_capacity, file);
+        let mut sink = HashingSink {
+            out: &mut out,
+            hasher: file_hasher,
+        };
+        let mut cursor = align;
+        let mut section_entries = Vec::with_capacity(total_sections);
+        push_section_entry(
+            prefix.kind,
+            prefix.file.len,
+            prefix_hash,
+            align,
+            &mut cursor,
+            &mut section_entries,
+            &mut sink,
+        )?;
+        Self::write_remaining_sections(
+            sections,
+            align,
+            &mut cursor,
+            &mut section_entries,
+            &mut copy_buf,
+            &mut sink,
+        )?;
+
+        let meta = self.finalize_bundle_meta(section_count, section_entries, cursor)?;
+        sink.write_hashed(&meta.footer_bytes)?;
+        cursor += meta.footer_bytes.len() as u64;
+        sink.write_zeroes_hashed(meta.trailer_offset - cursor)?;
+        sink.write_hashed(&meta.trailer_prefix)?;
+        let file_xxh3_128 = sink.hasher.digest128();
+        sink.out
+            .write_all(&file_xxh3_128.to_le_bytes())
+            .map_err(io_error)?;
+
+        let file = out.into_inner().map_err(|err| io_error(err.into_error()))?;
+        file.sync_data().map_err(io_error)?;
+        drop(file);
+        // Caller renames `path` into its final `.qseg` name right after this succeeds.
+        let _ = prefix.file.guard.disarm();
+        Ok(self.build_summary(PathBuf::new(), &meta, file_xxh3_128))
+    }
+
+    fn write_prepared<W: std::io::Write>(
+        mut self,
+        out: &mut W,
+    ) -> Result<QsegWriteSummary, QsegError> {
+        let direct_prefix = self.direct_prefix.take();
+        let sections = std::mem::take(&mut self.sections);
+        let total_sections = sections.len() + usize::from(direct_prefix.is_some());
+        let section_count =
+            u16::try_from(total_sections).map_err(|_| QsegError::LayoutOverflow {
+                reason: "section count exceeds u16::MAX",
+            })?;
+        let header = SegmentHeader::new(
+            self.segment_ulid,
+            self.doc_count,
+            section_count,
+            self.codec_flags,
+        )?;
+        let header_bytes = header.to_le_bytes();
+
+        let mut sink = HashingSink {
+            out,
+            hasher: Xxh3::new(),
+        };
+
+        // Offset 0..64: header; 64..4096: zero padding.
+        sink.write_hashed(&header_bytes)?;
+        sink.write_zeroes_hashed((QSEG_SECTION_ALIGN - QSEG_HEADER_LEN) as u64)?;
+
+        // Offset 4096..footer_offset: 4KB-aligned sections with zero padding.
+        let align = QSEG_SECTION_ALIGN as u64;
+        let mut cursor = align;
+        let mut section_entries = Vec::with_capacity(total_sections);
+        let mut copy_buf: Vec<u8> = Vec::new();
+        if let Some(prefix) = direct_prefix {
+            if copy_buf.is_empty() {
+                copy_buf.resize(SECTION_COPY_BUF_BYTES, 0);
+            }
+            let (len, section_hash) =
+                copy_file_slice_hashed(&prefix.file, prefix.base_offset, &mut copy_buf, &mut sink)?;
+            let kind = prefix.kind;
+            drop(prefix);
+            push_section_entry(
+                kind,
+                len,
+                section_hash,
+                align,
+                &mut cursor,
+                &mut section_entries,
+                &mut sink,
+            )?;
+        }
+        Self::write_remaining_sections(
+            sections,
+            align,
+            &mut cursor,
+            &mut section_entries,
+            &mut copy_buf,
+            &mut sink,
+        )?;
+
+        let meta = self.finalize_bundle_meta(section_count, section_entries, cursor)?;
+
+        // Footer payload + zero padding up to trailer_offset.
+        sink.write_hashed(&meta.footer_bytes)?;
+        cursor += meta.footer_bytes.len() as u64;
+        sink.write_zeroes_hashed(meta.trailer_offset - cursor)?;
+
+        // Trailer prefix [0..48] (hashed), then file_xxh3_128 [48..64] (unhashed).
+        sink.write_hashed(&meta.trailer_prefix)?;
+        let file_xxh3_128 = sink.hasher.digest128();
+        sink.out
+            .write_all(&file_xxh3_128.to_le_bytes())
+            .map_err(io_error)?;
+
+        Ok(self.build_summary(PathBuf::new(), &meta, file_xxh3_128))
+    }
+
+    fn write_remaining_sections<W: std::io::Write>(
+        sections: Vec<(SectionKind, SectionPayload)>,
+        align: u64,
+        cursor: &mut u64,
+        section_entries: &mut Vec<SectionEntry>,
+        copy_buf: &mut Vec<u8>,
+        sink: &mut HashingSink<'_, W>,
+    ) -> Result<(), QsegError> {
+        for (kind, payload) in sections {
+            let (len, section_hash) = match payload {
+                SectionPayload::Memory(bytes) => {
+                    let hash = xxh3_64(&bytes);
+                    sink.write_hashed(&bytes)?;
+                    let len = bytes.len() as u64;
+                    drop(bytes);
+                    (len, hash)
+                }
+                SectionPayload::File(file) => {
+                    if copy_buf.is_empty() {
+                        copy_buf.resize(SECTION_COPY_BUF_BYTES, 0);
+                    }
+                    let res = copy_file_slice_hashed(&file, 0, copy_buf, sink)?;
+                    // Explicitly unlink the section temp file before moving to the next section.
+                    drop(file);
+                    res
+                }
+                SectionPayload::Parts(parts) => {
+                    if copy_buf.is_empty() {
+                        copy_buf.resize(SECTION_COPY_BUF_BYTES, 0);
+                    }
+                    let mut section_hasher = Xxh3::new();
+                    let mut len = 0u64;
+                    for part in parts {
+                        match part {
+                            SectionPart::Memory(bytes) => {
+                                section_hasher.update(&bytes);
+                                sink.write_hashed(&bytes)?;
+                                len = len.checked_add(bytes.len() as u64).ok_or(
+                                    QsegError::LayoutOverflow {
+                                        reason: "section length overflow",
+                                    },
+                                )?;
+                            }
+                            SectionPart::File(file) => {
+                                let copied = copy_raw_file_part(
+                                    &file,
+                                    0,
+                                    copy_buf,
+                                    &mut section_hasher,
+                                    sink,
+                                )?;
+                                drop(file);
+                                len = len.checked_add(copied).ok_or(QsegError::LayoutOverflow {
+                                    reason: "section length overflow",
+                                })?;
+                            }
+                        }
+                    }
+                    (len, section_hasher.digest())
+                }
+            };
+            push_section_entry(
+                kind,
+                len,
+                section_hash,
+                align,
+                cursor,
+                section_entries,
+                sink,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Streams the `.qseg` bundle sequentially to `path` via pooled 4KB-aligned `AlignedBuf`
+    /// chunks and calls `fsync()` before returning.
+    pub async fn write_to_storage<S: StorageIo>(
+        &self,
+        io: &S,
+        buf_pool: &Arc<AlignedBufPool>,
+        path: &Path,
+    ) -> Result<QsegWriteSummary, QsegError> {
+        let total_sections = self.sections.len() + usize::from(self.direct_prefix.is_some());
+        let section_count =
+            u16::try_from(total_sections).map_err(|_| QsegError::LayoutOverflow {
+                reason: "section count exceeds u16::MAX",
+            })?;
+        let header = SegmentHeader::new(
+            self.segment_ulid,
+            self.doc_count,
+            section_count,
+            self.codec_flags,
+        )?;
+        let header_bytes = header.to_le_bytes();
+
+        let file = io
+            .open_buffered(path, quorix_storage::OpenFlags::create_truncate())
+            .await
+            .map_err(QsegError::from_io_error)?;
+
+        let mut writer = StreamingFileWriter::new(&file, buf_pool);
+
+        // Offset 0..64: header; 64..4096: zero padding.
+        writer.write_hashed(&header_bytes).await?;
+        let header_pad = (QSEG_SECTION_ALIGN - QSEG_HEADER_LEN) as u64;
+        writer.write_zeroes_hashed(header_pad).await?;
+
+        // Offset 4096..footer_offset: 4KB-aligned sections with zero padding.
+        let align = QSEG_SECTION_ALIGN as u64;
+        let mut cursor = align;
+        let mut section_entries = Vec::with_capacity(total_sections);
+        let mut copy_buf: Vec<u8> = Vec::new();
+        if let Some(prefix) = &self.direct_prefix {
+            if copy_buf.is_empty() {
+                copy_buf.resize(SECTION_COPY_BUF_BYTES, 0);
+            }
+            let (len, section_hash) = stream_file_slice_hashed(
+                &prefix.file,
+                prefix.base_offset,
+                &mut copy_buf,
+                &mut writer,
+            )
+            .await?;
             section_entries.push(SectionEntry {
-                kind: kind.as_u32(),
-                offset: cur_offset,
+                kind: prefix.kind.as_u32(),
+                offset: cursor,
                 len,
                 xxh3_64: section_hash,
             });
-            section_offsets.push(cur_offset);
-
-            let padded_len =
-                len.checked_next_multiple_of(align)
+            if len > 0 {
+                let padded_len =
+                    len.checked_next_multiple_of(align)
+                        .ok_or(QsegError::LayoutOverflow {
+                            reason: "section padding overflow",
+                        })?;
+                writer.write_zeroes_hashed(padded_len - len).await?;
+                cursor = cursor
+                    .checked_add(padded_len)
                     .ok_or(QsegError::LayoutOverflow {
-                        reason: "aligned section length overflow",
+                        reason: "segment offset overflow",
                     })?;
-            cur_offset = cur_offset
-                .checked_add(padded_len)
-                .ok_or(QsegError::LayoutOverflow {
-                    reason: "segment offset overflow",
-                })?;
+            }
+        }
+        for (kind, payload) in &self.sections {
+            let (len, section_hash) = match payload {
+                SectionPayload::Memory(bytes) => {
+                    let hash = xxh3_64(bytes);
+                    writer.write_hashed(bytes).await?;
+                    (bytes.len() as u64, hash)
+                }
+                SectionPayload::File(sec_file) => {
+                    if copy_buf.is_empty() {
+                        copy_buf.resize(SECTION_COPY_BUF_BYTES, 0);
+                    }
+                    stream_file_slice_hashed(sec_file, 0, &mut copy_buf, &mut writer).await?
+                }
+                SectionPayload::Parts(parts) => {
+                    if copy_buf.is_empty() {
+                        copy_buf.resize(SECTION_COPY_BUF_BYTES, 0);
+                    }
+                    let mut section_hasher = Xxh3::new();
+                    let mut len = 0u64;
+                    for part in parts {
+                        match part {
+                            SectionPart::Memory(bytes) => {
+                                section_hasher.update(bytes);
+                                writer.write_hashed(bytes).await?;
+                                len = len.checked_add(bytes.len() as u64).ok_or(
+                                    QsegError::LayoutOverflow {
+                                        reason: "section length overflow",
+                                    },
+                                )?;
+                            }
+                            SectionPart::File(sec_file) => {
+                                let copied = stream_raw_file_part(
+                                    sec_file,
+                                    0,
+                                    &mut copy_buf,
+                                    &mut section_hasher,
+                                    &mut writer,
+                                )
+                                .await?;
+                                len = len.checked_add(copied).ok_or(QsegError::LayoutOverflow {
+                                    reason: "section length overflow",
+                                })?;
+                            }
+                        }
+                    }
+                    (len, section_hasher.digest())
+                }
+            };
+            section_entries.push(SectionEntry {
+                kind: kind.as_u32(),
+                offset: cursor,
+                len,
+                xxh3_64: section_hash,
+            });
+            if len > 0 {
+                let padded_len =
+                    len.checked_next_multiple_of(align)
+                        .ok_or(QsegError::LayoutOverflow {
+                            reason: "section padding overflow",
+                        })?;
+                writer.write_zeroes_hashed(padded_len - len).await?;
+                cursor = cursor
+                    .checked_add(padded_len)
+                    .ok_or(QsegError::LayoutOverflow {
+                        reason: "segment offset overflow",
+                    })?;
+            }
         }
 
-        let footer_offset = cur_offset;
+        let meta = self.finalize_bundle_meta(section_count, section_entries, cursor)?;
+
+        // Footer payload + zero padding up to trailer_offset.
+        writer.write_hashed(&meta.footer_bytes).await?;
+        cursor += meta.footer_bytes.len() as u64;
+        let footer_pad = meta.trailer_offset - cursor;
+        writer.write_zeroes_hashed(footer_pad).await?;
+
+        // Trailer prefix [0..48] (hashed), then file_xxh3_128 [48..64] (unhashed).
+        writer.write_hashed(&meta.trailer_prefix).await?;
+        let file_xxh3_128 = writer.finish_with_digest(meta.file_len).await?;
+
+        file.fsync().await.map_err(QsegError::from_io_error)?;
+
+        Ok(self.build_summary(path.to_path_buf(), &meta, file_xxh3_128))
+    }
+
+    fn finalize_bundle_meta(
+        &self,
+        section_count: u16,
+        section_entries: Vec<SectionEntry>,
+        footer_offset: u64,
+    ) -> Result<BundleMeta, QsegError> {
+        let align = QSEG_SECTION_ALIGN as u64;
         let footer = SegmentFooterProto {
             sections: section_entries,
             index_sort_spec: self.index_sort_spec.clone(),
@@ -497,8 +1072,7 @@ impl QsegWriter {
         let trailer_prefix =
             SegmentTrailer::prefix_le_bytes(footer_offset, footer_len, footer_xxh3_64);
 
-        Ok(PreparedBundle {
-            header_bytes,
+        Ok(BundleMeta {
             footer_bytes,
             footer_offset,
             footer_len,
@@ -506,27 +1080,228 @@ impl QsegWriter {
             trailer_prefix,
             file_len,
             section_count,
-            section_offsets,
         })
     }
 
     fn build_summary(
         &self,
         path: PathBuf,
-        plan: &PreparedBundle,
+        meta: &BundleMeta,
         file_xxh3_128: u128,
     ) -> QsegWriteSummary {
         QsegWriteSummary {
             path,
-            file_len: plan.file_len,
+            file_len: meta.file_len,
             segment_ulid: self.segment_ulid,
             doc_count: self.doc_count,
-            section_count: plan.section_count,
+            section_count: meta.section_count,
             file_xxh3_128,
-            footer_offset: plan.footer_offset,
-            footer_len: plan.footer_len,
+            footer_offset: meta.footer_offset,
+            footer_len: meta.footer_len,
         }
     }
+}
+
+fn push_section_entry<W: std::io::Write>(
+    kind: SectionKind,
+    len: u64,
+    section_hash: u64,
+    align: u64,
+    cursor: &mut u64,
+    section_entries: &mut Vec<SectionEntry>,
+    sink: &mut HashingSink<'_, W>,
+) -> Result<(), QsegError> {
+    section_entries.push(SectionEntry {
+        kind: kind.as_u32(),
+        offset: *cursor,
+        len,
+        xxh3_64: section_hash,
+    });
+    if len > 0 {
+        let padded_len = len
+            .checked_next_multiple_of(align)
+            .ok_or(QsegError::LayoutOverflow {
+                reason: "section padding overflow",
+            })?;
+        sink.write_zeroes_hashed(padded_len - len)?;
+        *cursor = cursor
+            .checked_add(padded_len)
+            .ok_or(QsegError::LayoutOverflow {
+                reason: "segment offset overflow",
+            })?;
+    }
+    Ok(())
+}
+
+fn copy_file_slice_hashed<W: std::io::Write>(
+    file: &SectionFile,
+    base_offset: u64,
+    copy_buf: &mut [u8],
+    sink: &mut HashingSink<'_, W>,
+) -> Result<(u64, u64), QsegError> {
+    let mut section_hasher = file.xxh3_64.is_none().then(Xxh3::new);
+    let mut src = std::fs::File::open(file.path()).map_err(io_error)?;
+    if base_offset > 0 {
+        src.seek(SeekFrom::Start(base_offset)).map_err(io_error)?;
+    }
+    let mut remaining = file.len;
+    let mut copied = 0u64;
+    while remaining > 0 {
+        let take = (copy_buf.len() as u64).min(remaining) as usize;
+        let n = src.read(&mut copy_buf[..take]).map_err(io_error)?;
+        if n == 0 {
+            return Err(QsegError::Io {
+                reason: format!(
+                    "section temp file {} changed size: expected {} bytes, read {copied}",
+                    file.path().display(),
+                    file.len
+                ),
+            });
+        }
+        if let Some(h) = section_hasher.as_mut() {
+            h.update(&copy_buf[..n]);
+        }
+        sink.write_hashed(&copy_buf[..n])?;
+        copied += n as u64;
+        remaining -= n as u64;
+    }
+    let hash = file
+        .xxh3_64
+        .unwrap_or_else(|| section_hasher.expect("hasher active").digest());
+    Ok((copied, hash))
+}
+
+fn copy_raw_file_part<W: std::io::Write>(
+    file: &SectionFile,
+    base_offset: u64,
+    copy_buf: &mut [u8],
+    section_hasher: &mut Xxh3,
+    sink: &mut HashingSink<'_, W>,
+) -> Result<u64, QsegError> {
+    let mut src = std::fs::File::open(file.path()).map_err(io_error)?;
+    if base_offset > 0 {
+        src.seek(SeekFrom::Start(base_offset)).map_err(io_error)?;
+    }
+    let mut remaining = file.len;
+    let mut copied = 0u64;
+    while remaining > 0 {
+        let take = (copy_buf.len() as u64).min(remaining) as usize;
+        let n = src.read(&mut copy_buf[..take]).map_err(io_error)?;
+        if n == 0 {
+            return Err(QsegError::Io {
+                reason: format!(
+                    "section temp file {} changed size: expected {} bytes, read {copied}",
+                    file.path().display(),
+                    file.len
+                ),
+            });
+        }
+        section_hasher.update(&copy_buf[..n]);
+        sink.write_hashed(&copy_buf[..n])?;
+        copied += n as u64;
+        remaining -= n as u64;
+    }
+    Ok(copied)
+}
+
+fn copy_parts_hashed<W: std::io::Write>(
+    parts: &[SectionPart],
+    copy_buf: &mut [u8],
+    sink: &mut HashingSink<'_, W>,
+) -> Result<(u64, u64), QsegError> {
+    let mut section_hasher = Xxh3::new();
+    let mut len = 0u64;
+    for part in parts {
+        match part {
+            SectionPart::Memory(bytes) => {
+                section_hasher.update(bytes);
+                sink.write_hashed(bytes)?;
+                len = len
+                    .checked_add(bytes.len() as u64)
+                    .ok_or(QsegError::LayoutOverflow {
+                        reason: "section length overflow",
+                    })?;
+            }
+            SectionPart::File(file) => {
+                let copied = copy_raw_file_part(file, 0, copy_buf, &mut section_hasher, sink)?;
+                len = len.checked_add(copied).ok_or(QsegError::LayoutOverflow {
+                    reason: "section length overflow",
+                })?;
+            }
+        }
+    }
+    Ok((len, section_hasher.digest()))
+}
+
+async fn stream_file_slice_hashed<F: RandomReadWrite>(
+    sec_file: &SectionFile,
+    base_offset: u64,
+    copy_buf: &mut [u8],
+    writer: &mut StreamingFileWriter<'_, F>,
+) -> Result<(u64, u64), QsegError> {
+    let mut src = std::fs::File::open(sec_file.path()).map_err(io_error)?;
+    if base_offset > 0 {
+        src.seek(SeekFrom::Start(base_offset)).map_err(io_error)?;
+    }
+    let mut section_hasher = sec_file.xxh3_64.is_none().then(Xxh3::new);
+    let mut remaining = sec_file.len;
+    let mut copied = 0u64;
+    while remaining > 0 {
+        let take = (copy_buf.len() as u64).min(remaining) as usize;
+        let n = src.read(&mut copy_buf[..take]).map_err(io_error)?;
+        if n == 0 {
+            return Err(QsegError::Io {
+                reason: format!(
+                    "section temp file {} changed size: expected {} bytes, read {copied}",
+                    sec_file.path().display(),
+                    sec_file.len
+                ),
+            });
+        }
+        if let Some(h) = section_hasher.as_mut() {
+            h.update(&copy_buf[..n]);
+        }
+        writer.write_hashed(&copy_buf[..n]).await?;
+        copied += n as u64;
+        remaining -= n as u64;
+    }
+    let hash = sec_file
+        .xxh3_64
+        .unwrap_or_else(|| section_hasher.expect("hasher active").digest());
+    Ok((copied, hash))
+}
+
+async fn stream_raw_file_part<F: RandomReadWrite>(
+    sec_file: &SectionFile,
+    base_offset: u64,
+    copy_buf: &mut [u8],
+    section_hasher: &mut Xxh3,
+    writer: &mut StreamingFileWriter<'_, F>,
+) -> Result<u64, QsegError> {
+    let mut src = std::fs::File::open(sec_file.path()).map_err(io_error)?;
+    if base_offset > 0 {
+        src.seek(SeekFrom::Start(base_offset)).map_err(io_error)?;
+    }
+    let mut remaining = sec_file.len;
+    let mut copied = 0u64;
+    while remaining > 0 {
+        let take = (copy_buf.len() as u64).min(remaining) as usize;
+        let n = src.read(&mut copy_buf[..take]).map_err(io_error)?;
+        if n == 0 {
+            return Err(QsegError::Io {
+                reason: format!(
+                    "section temp file {} changed size: expected {} bytes, read {copied}",
+                    sec_file.path().display(),
+                    sec_file.len
+                ),
+            });
+        }
+        section_hasher.update(&copy_buf[..n]);
+        writer.write_hashed(&copy_buf[..n]).await?;
+        copied += n as u64;
+        remaining -= n as u64;
+    }
+    Ok(copied)
 }
 
 fn io_error(err: std::io::Error) -> QsegError {
@@ -779,5 +1554,84 @@ mod tests {
             summary.to_segment_file_ref_with_live_docs(11),
             Err(QsegError::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn direct_prefix_and_section_parts_match_reader_verification() {
+        let dir =
+            std::env::temp_dir().join(format!("quorix_qseg_direct_prefix_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ulid = SegmentUlid::from_bytes([0x55; 16]);
+        let tmp_path = dir.join(format!("{}.tmp", qseg_filename(ulid)));
+        let part_path = temp_section_path(&dir, ulid, "part");
+
+        let pos_payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let mut f = std::fs::File::create(&tmp_path).expect("create qseg tmp");
+        f.seek(SeekFrom::Start(QSEG_SECTION_ALIGN as u64))
+            .expect("seek");
+        f.write_all(&pos_payload).expect("write prefix");
+        f.flush().expect("flush");
+        drop(f);
+
+        let stored_head = b"HEAD-".to_vec();
+        let stored_body = vec![0xABu8; 7000];
+        std::fs::write(&part_path, &stored_body).expect("write part");
+
+        let mut writer = QsegWriter::new(ulid, 3).expect("writer");
+        writer
+            .set_direct_prefix(
+                SectionKind::PositionsOffsets,
+                SectionFile::new(
+                    TempFileGuard::new(tmp_path.clone()),
+                    pos_payload.len() as u64,
+                    None,
+                ),
+                QSEG_SECTION_ALIGN as u64,
+            )
+            .expect("set direct prefix");
+        writer
+            .add_section_parts(
+                SectionKind::StoredFields,
+                vec![
+                    SectionPart::Memory(stored_head.clone()),
+                    SectionPart::File(SectionFile::new(
+                        TempFileGuard::new(part_path.clone()),
+                        stored_body.len() as u64,
+                        None,
+                    )),
+                ],
+            )
+            .expect("add parts");
+        assert!(writer.direct_prefix_matches_path(&tmp_path));
+
+        let (expected_bytes, expected_summary) = writer.to_bytes().expect("to_bytes");
+        let actual_summary = writer
+            .write_in_place_to_path(&tmp_path, 64 * 1024)
+            .expect("write in place");
+        let actual_bytes = std::fs::read(&tmp_path).expect("read tmp");
+        assert_eq!(actual_summary, expected_summary);
+        assert_eq!(actual_bytes, expected_bytes);
+        assert!(
+            !part_path.exists(),
+            "section part temp file must be unlinked"
+        );
+
+        let reader = crate::qseg::QsegReader::open_path_mmap(&tmp_path).expect("open mmap");
+        reader.verify_full_file_xxh3_128().expect("verify file");
+        assert_eq!(
+            reader
+                .verify_section(SectionKind::PositionsOffsets)
+                .expect("verify pos"),
+            pos_payload.as_slice()
+        );
+        let mut expected_stored = stored_head;
+        expected_stored.extend_from_slice(&stored_body);
+        assert_eq!(
+            reader
+                .verify_section(SectionKind::StoredFields)
+                .expect("verify stored"),
+            expected_stored.as_slice()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

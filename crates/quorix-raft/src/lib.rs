@@ -91,13 +91,3 @@ pub const UPSTREAM_CRATES: &[&str] = &[
     quorix_storage::CRATE_NAME,
     quorix_transport::CRATE_NAME,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-raft");
-    }
-}

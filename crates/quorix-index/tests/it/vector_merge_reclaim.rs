@@ -200,7 +200,13 @@ fn vector_merge_reclaims_deletes_preserves_transform_and_dls_fls() {
     let eff_live = EffectiveLiveDocs::from_parts(max_merged_doc, None, Some(dls_mask.as_view()));
     let allow_ctx = SecurityContext::unrestricted();
     let scoped = reader
-        .scoped_vector_reader(&allow_ctx, eff_live, FieldId::new(0), "embedding", None)
+        .scoped_vector_reader(
+            &allow_ctx,
+            eff_live.clone(),
+            FieldId::new(0),
+            "embedding",
+            None,
+        )
         .expect("scoped reader allowed");
     let ratio = scoped.effective_delete_ratio();
     assert!(
@@ -223,7 +229,13 @@ fn vector_merge_reclaims_deletes_preserves_transform_and_dls_fls() {
         SecurityContext::unrestricted().with_fls(FlsPolicy::Exclude(vec!["embedding".to_owned()]));
     assert!(
         reader
-            .scoped_vector_reader(&deny_ctx, eff_live, FieldId::new(0), "embedding", None)
+            .scoped_vector_reader(
+                &deny_ctx,
+                eff_live.clone(),
+                FieldId::new(0),
+                "embedding",
+                None
+            )
             .is_none()
     );
 }

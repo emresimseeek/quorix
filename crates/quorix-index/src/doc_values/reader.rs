@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::sync::OnceLock;
 use std::vec;
 
 use pulp::bytemuck;
@@ -23,7 +24,7 @@ use crate::doc_values::numeric::{
     eval_raw_f64_range_1024, eval_raw_i64_range_1024, eval_raw_u64_range_1024,
     eval_table_dict_match_chunks_1024, eval_u32_range_chunks_1024, is_i64_or_date,
     matches_f64_range, matches_i64_range, matches_u64_range, read_dict_u64, read_raw_u64,
-    reconstruct_i64, reconstruct_u64, table_dict_ordinals_offset, unpack_chunk_128,
+    reconstruct_i64, reconstruct_u64, table_dict_ordinals_offset, unpack_chunk_one,
 };
 use crate::doc_values::presence::{
     PresenceKind, PresenceSlice, valid_doc_mask_1024, validate_bitmap_tail_zero_bytes,
@@ -315,6 +316,8 @@ impl<'a> DocValuesSectionReader<'a> {
             col_bytes,
             block_offsets: Cow::Owned(block_offsets),
             window_bounds: Cow::Borrowed(&[]),
+            lazy_window_index: None,
+            lazy_dict_stats: None,
             codec,
             open_block: Cell::new(None),
         })
@@ -389,6 +392,38 @@ impl<'a> DocValuesSectionReader<'a> {
             col_bytes: &bytes[start..end],
             block_offsets: Cow::Borrowed(block_offsets),
             window_bounds: Cow::Borrowed(window_bounds),
+            lazy_window_index: None,
+            lazy_dict_stats: None,
+            codec: Bp128Codec::new(),
+            open_block: Cell::new(None),
+        }
+    }
+
+    /// Opens a zero-copy [`NumericColumnReader`] whose per-1024-doc bounds, sortedness flag, and
+    /// optional `TABLE_DICT` block/segment counts are built lazily on first use.
+    pub(crate) fn open_numeric_column_lazy(
+        bytes: &'a [u8],
+        doc_count: u32,
+        entry: &FieldColumnDirEntry,
+        column_kind: ColumnKind,
+        block_offsets: &'a [u64],
+        lazy_window_index: &'a OnceLock<Option<Box<NumericWindowIndex>>>,
+        lazy_dict_stats: &'a OnceLock<Option<Box<TableDictStats>>>,
+    ) -> NumericColumnReader<'a> {
+        let start = entry.data_offset as usize;
+        let end = (entry.data_offset + entry.data_len) as usize;
+        NumericColumnReader {
+            field_id: FieldId::new(entry.field_id),
+            column_kind,
+            multi_valued: entry.is_multi_valued(),
+            doc_count,
+            data_offset: entry.data_offset,
+            data_len: entry.data_len,
+            col_bytes: &bytes[start..end],
+            block_offsets: Cow::Borrowed(block_offsets),
+            window_bounds: Cow::Borrowed(&[]),
+            lazy_window_index: Some(lazy_window_index),
+            lazy_dict_stats: Some(lazy_dict_stats),
             codec: Bp128Codec::new(),
             open_block: Cell::new(None),
         }
@@ -581,6 +616,23 @@ const WINDOW_FLAG_HAS_MISSING: u8 = 2;
 /// Bounds cover all present (non-missing) documents in the window regardless of deletions or
 /// DLS filtering, so pruning is strictly conservative (false keeps are possible; false skips
 /// are impossible). Never expose raw bounds in user-facing responses.
+/// Pair of `(bucket_index, doc_count)` entries returned by
+/// [`NumericColumnReader::count_one_or_two_buckets_window_i64`].
+pub type TwoBucketCounts = ((i64, u32), (i64, u32));
+
+/// Conservative classification of a 1024-doc numeric window against an inclusive sortable range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowRangeRelation {
+    /// Every valid document is missing or outside the range.
+    Outside,
+    /// Every present value lies inside the range (missing docs, if any, must still be masked out).
+    Inside,
+    /// At least one value may lie inside and another outside.
+    Crosses,
+    /// Window bounds are unavailable or unaligned.
+    Unknown,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NumericWindowBounds {
     /// Minimum sortable `u64` key among present values (`u64::MAX` when empty).
@@ -625,6 +677,22 @@ impl NumericWindowBounds {
     #[inline]
     pub const fn has_missing(self) -> bool {
         (self.flags & WINDOW_FLAG_HAS_MISSING) != 0
+    }
+
+    /// Classifies this window's present values against the inclusive sortable range `[lo, hi]`.
+    #[must_use]
+    #[inline]
+    pub const fn range_relation(self, lo: u64, hi: u64) -> WindowRangeRelation {
+        if !self.has_present() {
+            return WindowRangeRelation::Outside;
+        }
+        if self.max_sortable < lo || self.min_sortable > hi {
+            WindowRangeRelation::Outside
+        } else if self.min_sortable >= lo && self.max_sortable <= hi {
+            WindowRangeRelation::Inside
+        } else {
+            WindowRangeRelation::Crosses
+        }
     }
 
     /// Returns `true` if any document in `[base_doc, base_doc + 1024)` could compare strictly
@@ -672,6 +740,83 @@ impl NumericWindowBounds {
             base_doc < bottom_doc
         }
     }
+
+    /// Returns `true` if any document in this window could compare at or after a cursor lead key
+    /// (`Some(sortable)` for a finite key, `None` for `Missing`). Ties stay `true` so later sort
+    /// keys and tie-breakers decide them.
+    #[must_use]
+    #[inline]
+    pub const fn can_follow_cursor(
+        self,
+        desc: bool,
+        missing_first: bool,
+        cursor_sortable: Option<u64>,
+    ) -> bool {
+        let Some(cursor) = cursor_sortable else {
+            return missing_first || self.has_missing();
+        };
+        if !missing_first && self.has_missing() {
+            return true;
+        }
+        if !self.has_present() {
+            return false;
+        }
+        if desc {
+            self.min_sortable <= cursor
+        } else {
+            self.max_sortable >= cursor
+        }
+    }
+}
+
+/// Counts all 128 ordinals of a full `SIMD-BP128` `TABLE_DICT` chunk directly from packed bytes
+/// when `bit_width` divides 32 (`0, 1, 2, 4`). Because histogram counting is order-independent,
+/// the 4-lane vertical layout requires no lane shuffle and no unpacked `[u32; 128]` scratch buffer.
+#[inline]
+fn count_packed_table_dict_chunk(bw: u8, chunk_bytes: &[u8], ord_counts: &mut [u64; 64]) {
+    match bw {
+        0 => ord_counts[0] += BLOCK_LEN as u64,
+        1 => {
+            let w0 = u64::from_le_bytes(chunk_bytes[0..8].try_into().expect("16B chunk"));
+            let w1 = u64::from_le_bytes(chunk_bytes[8..16].try_into().expect("16B chunk"));
+            let ones = u64::from(w0.count_ones() + w1.count_ones());
+            ord_counts[1] += ones;
+            ord_counts[0] += (BLOCK_LEN as u64) - ones;
+        }
+        2 => {
+            let mut t0 = [0_u32; 4];
+            let mut t1 = [0_u32; 4];
+            let mut t2 = [0_u32; 4];
+            let mut t3 = [0_u32; 4];
+            for &b in chunk_bytes {
+                t0[(b & 3) as usize] += 1;
+                t1[((b >> 2) & 3) as usize] += 1;
+                t2[((b >> 4) & 3) as usize] += 1;
+                t3[((b >> 6) & 3) as usize] += 1;
+            }
+            for i in 0..4 {
+                ord_counts[i] += u64::from(t0[i] + t1[i] + t2[i] + t3[i]);
+            }
+        }
+        4 => {
+            let mut t0 = [0_u32; 16];
+            let mut t1 = [0_u32; 16];
+            let mut t2 = [0_u32; 16];
+            let mut t3 = [0_u32; 16];
+            for pair in chunk_bytes.as_chunks::<2>().0 {
+                let b0 = pair[0];
+                let b1 = pair[1];
+                t0[(b0 & 0x0f) as usize] += 1;
+                t1[(b0 >> 4) as usize] += 1;
+                t2[(b1 & 0x0f) as usize] += 1;
+                t3[(b1 >> 4) as usize] += 1;
+            }
+            for i in 0..16 {
+                ord_counts[i] += u64::from(t0[i] + t1[i] + t2[i] + t3[i]);
+            }
+        }
+        _ => unreachable!("only bit widths 0, 1, 2, 4 take the packed direct path"),
+    }
 }
 
 #[inline]
@@ -696,6 +841,64 @@ fn chunk_selected(active_mask: &[u64; SELECTION_MASK_WORDS], chunk: usize) -> bo
 }
 
 /// Zero-copy reader for a single numeric, date, or boolean column in Section 4 (`DOC_VALUES`).
+/// Maximum flat `u16` ordinal counter entries cached per segment (~4 MiB).
+const MAX_CACHED_DICT_COUNT_ENTRIES: usize = 2_000_000;
+
+#[derive(Debug, Clone, Copy)]
+struct BlockDictMeta {
+    offset: u32,
+    len: u16,
+    present: u16,
+    /// `0` = other encoding, `1` = `CONST` (or `ALL_MISSING`), `2` = `TABLE_DICT`.
+    kind: u8,
+}
+
+/// Lazily computed per-4096-doc `TABLE_DICT` ordinal counts and (when every block is `CONST`,
+/// `ALL_MISSING`, or `TABLE_DICT`) segment-level `(i64, u64)` totals.
+#[derive(Debug)]
+pub(crate) struct TableDictStats {
+    blocks: Box<[BlockDictMeta]>,
+    counts: Box<[u16]>,
+    segment_totals: Option<Box<[(i64, u64)]>>,
+    segment_present: u64,
+}
+
+/// Cached per-1024-doc numeric bounds together with whether present values are non-decreasing
+/// across window boundaries and whether any window holds missing documents.
+#[derive(Debug)]
+pub(crate) struct NumericWindowIndex {
+    pub(crate) bounds: Box<[NumericWindowBounds]>,
+    pub(crate) is_sorted: bool,
+    pub(crate) has_any_missing: bool,
+}
+
+impl NumericWindowIndex {
+    fn from_bounds(bounds: Box<[NumericWindowBounds]>) -> Self {
+        let mut is_sorted = true;
+        let mut has_any_missing = false;
+        let mut prev_max: Option<u64> = None;
+        for &b in bounds.iter() {
+            if b.has_missing() {
+                has_any_missing = true;
+            }
+            if !b.has_present() {
+                continue;
+            }
+            if let Some(pm) = prev_max
+                && b.min_sortable < pm
+            {
+                is_sorted = false;
+            }
+            prev_max = Some(b.max_sortable);
+        }
+        Self {
+            bounds,
+            is_sorted,
+            has_any_missing,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NumericColumnReader<'a> {
     field_id: FieldId,
@@ -707,6 +910,8 @@ pub struct NumericColumnReader<'a> {
     col_bytes: &'a [u8],
     block_offsets: Cow<'a, [u64]>,
     window_bounds: Cow<'a, [NumericWindowBounds]>,
+    lazy_window_index: Option<&'a OnceLock<Option<Box<NumericWindowIndex>>>>,
+    lazy_dict_stats: Option<&'a OnceLock<Option<Box<TableDictStats>>>>,
     codec: Bp128Codec,
     /// Last opened single-valued block: consecutive 1024-doc windows of one 4096-doc block reuse
     /// the decoded header and validated bitmap instead of re-opening the block per window.
@@ -714,6 +919,506 @@ pub struct NumericColumnReader<'a> {
 }
 
 impl<'a> NumericColumnReader<'a> {
+    #[inline]
+    fn ensure_window_index(&self) -> Option<(&[NumericWindowBounds], bool, bool)> {
+        if let Some(lock) = self.lazy_window_index {
+            let opt = lock.get_or_init(|| {
+                if self.multi_valued
+                    || !matches!(
+                        self.column_kind,
+                        ColumnKind::NumericI64
+                            | ColumnKind::NumericU64
+                            | ColumnKind::NumericF64
+                            | ColumnKind::DateMillis
+                    )
+                    || self.doc_count == 0
+                    || self.block_offsets.len() < 2
+                {
+                    return None;
+                }
+                self.compute_all_window_bounds()
+                    .ok()
+                    .map(|b| Box::new(NumericWindowIndex::from_bounds(b)))
+            });
+            return opt
+                .as_deref()
+                .map(|idx| (&*idx.bounds, idx.is_sorted, idx.has_any_missing));
+        }
+        (!self.window_bounds.is_empty()).then_some((&*self.window_bounds, false, true))
+    }
+
+    #[inline]
+    fn ensure_window_bounds(&self) -> Option<(&[NumericWindowBounds], bool)> {
+        self.ensure_window_index().map(|(b, s, _)| (b, s))
+    }
+
+    fn ensure_dict_stats(&self) -> Option<&TableDictStats> {
+        let lock = self.lazy_dict_stats?;
+        lock.get_or_init(|| self.compute_table_dict_stats().ok().flatten())
+            .as_deref()
+    }
+
+    fn compute_table_dict_stats(&self) -> Result<Option<Box<TableDictStats>>, DocValuesError> {
+        if self.multi_valued
+            || !is_i64_or_date(self.column_kind)
+            || self.doc_count == 0
+            || self.block_offsets.len() < 2
+        {
+            return Ok(None);
+        }
+        let block_count = self.block_count();
+        let mut blocks = Vec::with_capacity(block_count);
+        let mut counts: Vec<u16> = Vec::new();
+        let mut totals: std::collections::BTreeMap<i64, u64> = std::collections::BTreeMap::new();
+        let mut all_const_or_dict = true;
+        let mut segment_present = 0_u64;
+        let mut any_table_dict = false;
+
+        for block_idx in 0..block_count {
+            let block = self.open_single_block(block_idx)?;
+            let presence_kind = block.header.presence()?;
+            let valid_docs = block.header.value_count;
+            let enc = block.header.encoding_kind()?;
+            if presence_kind == PresenceKind::AllMissing {
+                blocks.push(BlockDictMeta {
+                    offset: 0,
+                    len: 0,
+                    present: 0,
+                    kind: 1,
+                });
+                continue;
+            }
+            match enc {
+                NumericEncoding::Const => {
+                    let present = if presence_kind == PresenceKind::AllPresent {
+                        valid_docs
+                    } else {
+                        let mut p = 0_u32;
+                        for sub in 0..(valid_docs as usize).div_ceil(SELECTION_MASK_DOCS as usize) {
+                            let sub_valid = (valid_docs as usize
+                                - sub * SELECTION_MASK_DOCS as usize)
+                                .min(SELECTION_MASK_DOCS as usize)
+                                as u32;
+                            let words = block.presence.sub_batch_words_1024(sub);
+                            let vm = valid_doc_mask_1024(sub_valid);
+                            p += words
+                                .iter()
+                                .zip(vm.iter())
+                                .map(|(&a, &b)| (a & b).count_ones())
+                                .sum::<u32>();
+                        }
+                        p
+                    };
+                    if all_const_or_dict && present > 0 {
+                        *totals.entry(block.header.min_val).or_insert(0) += u64::from(present);
+                        segment_present = segment_present.saturating_add(u64::from(present));
+                    }
+                    blocks.push(BlockDictMeta {
+                        offset: 0,
+                        len: 0,
+                        present: present as u16,
+                        kind: 1,
+                    });
+                }
+                NumericEncoding::TableDict => {
+                    any_table_dict = true;
+                    let dlen = usize::from(block.header.dict_len);
+                    if counts.len() + dlen > MAX_CACHED_DICT_COUNT_ENTRIES {
+                        return Ok(None);
+                    }
+                    let offset =
+                        u32::try_from(counts.len()).map_err(|_| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "cached dict count offset overflow".to_owned(),
+                        })?;
+                    let mut ord_counts = [0_u64; 64];
+                    let num_sub = (valid_docs as usize).div_ceil(SELECTION_MASK_DOCS as usize);
+                    let ord_off = table_dict_ordinals_offset(block.header.dict_len);
+                    let ord_bytes = block.payload.get(ord_off..).ok_or_else(|| {
+                        DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT ordinal stream".to_owned(),
+                        }
+                    })?;
+                    let dict_bytes = block.payload.get(..dlen * 8).ok_or_else(|| {
+                        DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT dictionary".to_owned(),
+                        }
+                    })?;
+                    let active_chunks = (valid_docs as usize).div_ceil(BLOCK_LEN);
+                    for sub in 0..num_sub {
+                        let sub_start = sub * SELECTION_MASK_DOCS as usize;
+                        let sub_valid =
+                            (valid_docs as usize - sub_start).min(SELECTION_MASK_DOCS as usize);
+                        let vm = valid_doc_mask_1024(sub_valid as u32);
+                        let pres_mask = if presence_kind == PresenceKind::AllPresent {
+                            vm
+                        } else {
+                            let words = block.presence.sub_batch_words_1024(sub);
+                            let mut out = [0_u64; SELECTION_MASK_WORDS];
+                            for i in 0..SELECTION_MASK_WORDS {
+                                out[i] = words[i] & vm[i];
+                            }
+                            out
+                        };
+                        self.accumulate_table_dict_sub_batch_into(
+                            &block.header,
+                            ord_bytes,
+                            sub,
+                            sub_valid,
+                            active_chunks,
+                            &pres_mask,
+                            block_idx,
+                            &mut ord_counts,
+                        )?;
+                    }
+                    if let Some((bad_off, _)) = ord_counts[dlen..]
+                        .iter()
+                        .enumerate()
+                        .find(|&(_, &cnt)| cnt != 0)
+                    {
+                        return Err(DocValuesError::DictOrdinalOutOfBounds {
+                            block_idx,
+                            ordinal: (dlen + bad_off) as u32,
+                            dict_len: block.header.dict_len,
+                        });
+                    }
+                    let mut present = 0_u64;
+                    for (ord, raw) in dict_bytes.as_chunks::<8>().0.iter().enumerate() {
+                        let cnt = ord_counts[ord];
+                        counts.push(cnt as u16);
+                        present += cnt;
+                        if all_const_or_dict && cnt > 0 {
+                            let bytes: [u8; 8] = *raw;
+                            let val = u64::from_le_bytes(bytes) as i64;
+                            *totals.entry(val).or_insert(0) += cnt;
+                        }
+                    }
+                    if all_const_or_dict {
+                        segment_present = segment_present.saturating_add(present);
+                    }
+                    blocks.push(BlockDictMeta {
+                        offset,
+                        len: dlen as u16,
+                        present: present as u16,
+                        kind: 2,
+                    });
+                }
+                NumericEncoding::GcdForBp | NumericEncoding::Raw64B => {
+                    all_const_or_dict = false;
+                    blocks.push(BlockDictMeta {
+                        offset: 0,
+                        len: 0,
+                        present: 0,
+                        kind: 0,
+                    });
+                }
+            }
+        }
+        if !any_table_dict && !all_const_or_dict {
+            return Ok(None);
+        }
+        let segment_totals = all_const_or_dict.then(|| totals.into_iter().collect());
+        Ok(Some(Box::new(TableDictStats {
+            blocks: blocks.into_boxed_slice(),
+            counts: counts.into_boxed_slice(),
+            segment_totals,
+            segment_present,
+        })))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_table_dict_sub_batch_into(
+        &self,
+        header: &NumericBlockHeader,
+        ord_bytes: &[u8],
+        sub_batch: usize,
+        block_valid: usize,
+        active_chunks: usize,
+        out_presence: &[u64; SELECTION_MASK_WORDS],
+        block_idx: usize,
+        ord_counts: &mut [u64; 64],
+    ) -> Result<(), DocValuesError> {
+        let first_chunk = sub_batch * CHUNKS_PER_SUB_BATCH;
+        let mut unpack_mask = [0_u64; SELECTION_MASK_WORDS];
+        let mut any_unpack = false;
+        let mut bp_off = chunk_byte_offset(&header.chunk_bit_widths, first_chunk);
+
+        for c in 0..CHUNKS_PER_SUB_BATCH {
+            let chunk_idx = first_chunk + c;
+            if chunk_idx >= active_chunks {
+                break;
+            }
+            let c_base = c * BLOCK_LEN;
+            if c_base >= block_valid {
+                break;
+            }
+            let bw = header.chunk_bit_widths[chunk_idx];
+            let chunk_len = encoded_bytes(bw);
+            let w0 = out_presence[c * 2];
+            let w1 = out_presence[c * 2 + 1];
+            if w0 == 0 && w1 == 0 {
+                bp_off += chunk_len;
+                continue;
+            }
+            let take = (block_valid - c_base).min(BLOCK_LEN);
+            if w0 == u64::MAX && w1 == u64::MAX && take == BLOCK_LEN && matches!(bw, 0 | 1 | 2 | 4)
+            {
+                let slice = ord_bytes.get(bp_off..bp_off + chunk_len).ok_or_else(|| {
+                    DocValuesError::CorruptBlock {
+                        block_idx,
+                        reason: "truncated SIMD-BP128 sub-batch payload".to_owned(),
+                    }
+                })?;
+                count_packed_table_dict_chunk(bw, slice, ord_counts);
+            } else {
+                unpack_mask[c * 2] = w0;
+                unpack_mask[c * 2 + 1] = w1;
+                any_unpack = true;
+            }
+            bp_off += chunk_len;
+        }
+
+        if any_unpack {
+            let chunks = self.unpack_selected_sub_batch_chunks(
+                header,
+                ord_bytes,
+                sub_batch,
+                block_idx,
+                &unpack_mask,
+            )?;
+            let mut c0 = [0_u32; 64];
+            let mut c1 = [0_u32; 64];
+            let mut c2 = [0_u32; 64];
+            let mut c3 = [0_u32; 64];
+            for (c, chunk) in chunks.iter().enumerate() {
+                let c_base = c * BLOCK_LEN;
+                if c_base >= block_valid {
+                    break;
+                }
+                let w0 = unpack_mask[c * 2];
+                let w1 = unpack_mask[c * 2 + 1];
+                if w0 == 0 && w1 == 0 {
+                    continue;
+                }
+                let take = (block_valid - c_base).min(BLOCK_LEN);
+                let src = &chunk[..take];
+                for (wi, &word) in [w0, w1].iter().enumerate() {
+                    let base = wi << 6;
+                    if word == u64::MAX && base + 64 <= take {
+                        let slice = &src[base..base + 64];
+                        for q in slice.as_chunks::<4>().0 {
+                            c0[(q[0] & 63) as usize] += 1;
+                            c1[(q[1] & 63) as usize] += 1;
+                            c2[(q[2] & 63) as usize] += 1;
+                            c3[(q[3] & 63) as usize] += 1;
+                        }
+                        continue;
+                    }
+                    let mut w = word;
+                    while w != 0 {
+                        let bit = w.trailing_zeros() as usize;
+                        let idx = base + bit;
+                        if idx < take {
+                            ord_counts[(src[idx] & 63) as usize] += 1;
+                        }
+                        w &= w - 1;
+                    }
+                }
+            }
+            for i in 0..64 {
+                ord_counts[i] += u64::from(c0[i] + c1[i] + c2[i] + c3[i]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Emits precomputed segment-level `(value, count)` pairs when every block is `CONST`,
+    /// `ALL_MISSING`, or `TABLE_DICT`, returning the total present document count.
+    pub fn accumulate_segment_terms_i64(
+        &self,
+        mut on_value: impl FnMut(i64, u64),
+    ) -> Result<Option<u64>, DocValuesError> {
+        self.ensure_single_valued()?;
+        self.ensure_i64_or_date()?;
+        let Some(stats) = self.ensure_dict_stats() else {
+            return Ok(None);
+        };
+        let Some(totals) = stats.segment_totals.as_deref() else {
+            return Ok(None);
+        };
+        for &(val, cnt) in totals {
+            on_value(val, cnt);
+        }
+        Ok(Some(stats.segment_present))
+    }
+
+    /// Emits precomputed `(value, count)` pairs for the full 4096-doc block `block_idx` when it is
+    /// `CONST`, `ALL_MISSING`, or `TABLE_DICT`, returning the present document count in the block.
+    pub fn accumulate_block_terms_i64(
+        &self,
+        block_idx: usize,
+        mut on_value: impl FnMut(i64, u64),
+    ) -> Result<Option<u64>, DocValuesError> {
+        self.ensure_single_valued()?;
+        self.ensure_i64_or_date()?;
+        let Some(stats) = self.ensure_dict_stats() else {
+            return Ok(None);
+        };
+        let Some(&meta) = stats.blocks.get(block_idx) else {
+            return Ok(None);
+        };
+        match meta.kind {
+            1 => {
+                if meta.present > 0 {
+                    let block = self.open_single_block(block_idx)?;
+                    on_value(block.header.min_val, u64::from(meta.present));
+                }
+                Ok(Some(u64::from(meta.present)))
+            }
+            2 => {
+                let block = self.open_single_block(block_idx)?;
+                let dlen = usize::from(meta.len);
+                let dict_bytes =
+                    block
+                        .payload
+                        .get(..dlen * 8)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT dictionary".to_owned(),
+                        })?;
+                let start = meta.offset as usize;
+                let block_counts = &stats.counts[start..start + dlen];
+                for (raw, &cnt) in dict_bytes.as_chunks::<8>().0.iter().zip(block_counts) {
+                    if cnt > 0 {
+                        let bytes: [u8; 8] = *raw;
+                        on_value(u64::from_le_bytes(bytes) as i64, u64::from(cnt));
+                    }
+                }
+                Ok(Some(u64::from(meta.present)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Walks a sorted single-valued `i64`/`DateMillis` column in O(buckets * log(windows)) using
+    /// precomputed window bounds, emitting whole uniform bucket counts to `on_bucket` and calling
+    /// `on_crossing_window(base_doc)` only for windows crossing a bucket or `hard_bounds` edge.
+    ///
+    /// Returns `Ok(false)` when window bounds are unavailable or not non-decreasing.
+    pub fn for_each_sorted_fixed_bucket_runs_i64(
+        &self,
+        interval_ms: i64,
+        offset_ms: i64,
+        hard_bounds: Option<(i64, i64)>,
+        mut on_bucket: impl FnMut(i64, u64),
+        mut on_crossing_window: impl FnMut(u32),
+    ) -> Result<bool, DocValuesError> {
+        self.ensure_single_valued()?;
+        self.ensure_i64_or_date()?;
+        let Some((bounds, is_sorted, has_any_missing)) = self.ensure_window_index() else {
+            return Ok(false);
+        };
+        if !is_sorted || interval_ms <= 0 {
+            return Ok(false);
+        }
+        let n = bounds.len();
+        let (hmin, hmax) = hard_bounds.unwrap_or((i64::MIN, i64::MAX));
+        let hmin_s = i64_to_sortable_u64(hmin);
+        let hmax_s = i64_to_sortable_u64(hmax);
+        let mut w = 0_usize;
+        if hard_bounds.is_some() {
+            w = bounds.partition_point(|b| !b.has_present() || b.max_sortable < hmin_s);
+        }
+        while w < n {
+            let bnd = bounds[w];
+            if !bnd.has_present() {
+                w += 1;
+                continue;
+            }
+            if bnd.min_sortable > hmax_s {
+                break;
+            }
+            let base_doc = (w as u32) * SELECTION_MASK_DOCS;
+            if bnd.min_sortable < hmin_s || bnd.max_sortable > hmax_s {
+                on_crossing_window(base_doc);
+                w += 1;
+                continue;
+            }
+            let lo_ts = (bnd.min_sortable ^ (1_u64 << 63)) as i64;
+            let hi_ts = (bnd.max_sortable ^ (1_u64 << 63)) as i64;
+            let (Some(lo_shifted), Some(hi_shifted)) =
+                (lo_ts.checked_sub(offset_ms), hi_ts.checked_sub(offset_ms))
+            else {
+                on_crossing_window(base_doc);
+                w += 1;
+                continue;
+            };
+            let b_lo = lo_shifted.div_euclid(interval_ms);
+            let b_hi = hi_shifted.div_euclid(interval_ms);
+            if b_lo != b_hi {
+                on_crossing_window(base_doc);
+                w += 1;
+                continue;
+            }
+            // Highest timestamp belonging to bucket `b_lo`, clamped to `hmax`.
+            let bucket_hi_ts = b_lo
+                .checked_add(1)
+                .and_then(|next| next.checked_mul(interval_ms))
+                .and_then(|end| end.checked_add(offset_ms))
+                .and_then(|end| end.checked_sub(1))
+                .map_or(hmax, |hi| hi.min(hmax));
+            let bucket_hi_s = i64_to_sortable_u64(bucket_hi_ts);
+
+            // Exponential search then binary search for the end of this bucket's full windows.
+            let mut step = 1_usize;
+            let mut hi = w + 1;
+            while hi < n && (!bounds[hi].has_present() || bounds[hi].max_sortable <= bucket_hi_s) {
+                hi += step;
+                step <<= 1;
+            }
+            let search_end = hi.min(n);
+            let mut lo = w + 1;
+            let mut r = search_end;
+            while lo < r {
+                let mid = lo + (r - lo) / 2;
+                if !bounds[mid].has_present() || bounds[mid].max_sortable <= bucket_hi_s {
+                    lo = mid + 1;
+                } else {
+                    r = mid;
+                }
+            }
+            let w_end = lo;
+            let count = if !has_any_missing {
+                let start_doc = u64::from(base_doc);
+                let end_doc = u64::from((w_end as u32).saturating_mul(SELECTION_MASK_DOCS))
+                    .min(u64::from(self.doc_count));
+                end_doc.saturating_sub(start_doc)
+            } else {
+                let all_ones = [u64::MAX; SELECTION_MASK_WORDS];
+                let mut acc = 0_u64;
+                for (offset, wb) in bounds[w..w_end].iter().enumerate() {
+                    if !wb.has_present() {
+                        continue;
+                    }
+                    let doc = ((w + offset) as u32) * SELECTION_MASK_DOCS;
+                    if !wb.has_missing() {
+                        acc += u64::from((self.doc_count - doc).min(SELECTION_MASK_DOCS));
+                    } else {
+                        acc += u64::from(self.count_present_1024(doc, &all_ones)?);
+                    }
+                }
+                acc
+            };
+            if count > 0 {
+                on_bucket(b_lo, count);
+            }
+            w = w_end;
+        }
+        Ok(true)
+    }
+
     /// Returns precomputed sortable min/max bounds for the 1024-doc-aligned window starting at
     /// `base_doc`, or `None` if unaligned or unavailable.
     #[must_use]
@@ -723,7 +1428,8 @@ impl<'a> NumericColumnReader<'a> {
             return None;
         }
         let win_idx = (base_doc as usize) / (SELECTION_MASK_DOCS as usize);
-        self.window_bounds.get(win_idx).copied()
+        let (bounds, _) = self.ensure_window_bounds()?;
+        bounds.get(win_idx).copied()
     }
     /// Returns the column's [`FieldId`].
     #[must_use]
@@ -943,6 +1649,113 @@ impl<'a> NumericColumnReader<'a> {
         Ok(active)
     }
 
+    /// Accumulates single-valued `i64`/`DateMillis` counts for the 1024-aligned window at
+    /// `base_doc` directly from `Const` or `TableDict` encodings without materializing per-doc
+    /// values. Returns `Ok(None)` for unaligned windows or `GcdForBp`/`Raw64B` blocks so callers
+    /// can fall back to [`Self::extract_batch_1024_i64`] (reusing the cached block header).
+    pub fn accumulate_terms_batch_1024_i64(
+        &self,
+        base_doc: u32,
+        live_mask: &[u64; SELECTION_MASK_WORDS],
+        mut on_value: impl FnMut(i64, u64),
+    ) -> Result<Option<u32>, DocValuesError> {
+        self.ensure_single_valued()?;
+        self.ensure_i64_or_date()?;
+        if base_doc >= self.doc_count {
+            return Ok(Some(0));
+        }
+        if !(base_doc as usize).is_multiple_of(SELECTION_MASK_DOCS as usize) {
+            return Ok(None);
+        }
+        let block_idx = (base_doc as usize) / DOC_VALUES_BLOCK_DOCS;
+        let sub_batch =
+            ((base_doc as usize) % DOC_VALUES_BLOCK_DOCS) / (SELECTION_MASK_DOCS as usize);
+        let valid_docs = (self.doc_count - base_doc).min(SELECTION_MASK_DOCS);
+        let block = self.open_single_block(block_idx)?;
+        let mut out_presence = [0u64; SELECTION_MASK_WORDS];
+        let active = block.presence.and_with_live_mask_1024(
+            sub_batch,
+            valid_docs,
+            live_mask,
+            self.codec.arch(),
+            &mut out_presence,
+        );
+        if active == 0 {
+            return Ok(Some(0));
+        }
+        match block.header.encoding_kind()? {
+            NumericEncoding::Const => {
+                on_value(block.header.min_val, u64::from(active));
+                Ok(Some(active))
+            }
+            NumericEncoding::TableDict => {
+                let dlen = usize::from(block.header.dict_len);
+                if dlen > 64 {
+                    return Err(DocValuesError::CorruptBlock {
+                        block_idx,
+                        reason: format!("TABLE_DICT dict_len {dlen} exceeds 64"),
+                    });
+                }
+                let dict_bytes =
+                    block
+                        .payload
+                        .get(..dlen * 8)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT dictionary".to_owned(),
+                        })?;
+                let ord_off = table_dict_ordinals_offset(block.header.dict_len);
+                let ord_bytes =
+                    block
+                        .payload
+                        .get(ord_off..)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT ordinal stream".to_owned(),
+                        })?;
+                let base_idx = sub_batch * (SELECTION_MASK_DOCS as usize);
+                let block_valid = (block.header.value_count as usize)
+                    .saturating_sub(base_idx)
+                    .min(SELECTION_MASK_DOCS as usize);
+                let active_chunks = (block.header.value_count as usize).div_ceil(BLOCK_LEN);
+                let mut ord_counts = [0_u64; 64];
+                self.accumulate_table_dict_sub_batch_into(
+                    &block.header,
+                    ord_bytes,
+                    sub_batch,
+                    block_valid,
+                    active_chunks,
+                    &out_presence,
+                    block_idx,
+                    &mut ord_counts,
+                )?;
+                // `decode_and_validate` guarantees `bw <= table_dict_max_bit_width(dict_len) <= 6`,
+                // so every unpacked ordinal is `< 64`; checking the unused tail detects corruption
+                // without a second scan over the ordinals.
+                if let Some((offset, _)) = ord_counts[dlen..]
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &cnt)| cnt != 0)
+                {
+                    return Err(DocValuesError::DictOrdinalOutOfBounds {
+                        block_idx,
+                        ordinal: (dlen + offset) as u32,
+                        dict_len: block.header.dict_len,
+                    });
+                }
+                for (ord, raw) in dict_bytes.as_chunks::<8>().0.iter().enumerate() {
+                    let count = ord_counts[ord];
+                    if count > 0 {
+                        let bytes: [u8; 8] = *raw;
+                        on_value(u64::from_le_bytes(bytes) as i64, count);
+                    }
+                }
+                Ok(Some(active))
+            }
+            NumericEncoding::GcdForBp | NumericEncoding::Raw64B => Ok(None),
+        }
+    }
+
     /// Returns the bucket shared by every value of the 1024-aligned window at `base_doc`, or
     /// `None` when the shortcut does not apply.
     ///
@@ -974,6 +1787,92 @@ impl<'a> NumericColumnReader<'a> {
         Ok((lo_bucket == hi_bucket).then_some(lo_bucket))
     }
 
+    /// Counts live, present documents in the 1024-aligned window at `base_doc` when every value
+    /// falls into one or two adjacent fixed-interval UTC buckets.
+    ///
+    /// For two-bucket windows, splits directly via SIMD range comparison on packed `GCD_FOR_BP`
+    /// quotients without reconstructing `i64` values or executing per-document division.
+    /// Returns `Ok(None)` when bounds are unavailable, `hard_bounds` clips the window, or the
+    /// window spans more than two buckets.
+    pub fn count_one_or_two_buckets_window_i64(
+        &self,
+        base_doc: u32,
+        live_mask: &[u64; SELECTION_MASK_WORDS],
+        interval_ms: i64,
+        offset_ms: i64,
+        hard_bounds: Option<(i64, i64)>,
+    ) -> Result<Option<TwoBucketCounts>, DocValuesError> {
+        self.ensure_single_valued()?;
+        self.ensure_i64_or_date()?;
+        if base_doc >= self.doc_count || interval_ms <= 0 {
+            return Ok(Some(((0, 0), (0, 0))));
+        }
+        let Some(bounds) = self.window_bounds(base_doc) else {
+            return Ok(None);
+        };
+        if !bounds.has_present() {
+            return Ok(Some(((0, 0), (0, 0))));
+        }
+        let lo_ts = (bounds.min_sortable ^ (1_u64 << 63)) as i64;
+        let hi_ts = (bounds.max_sortable ^ (1_u64 << 63)) as i64;
+        if let Some((hmin, hmax)) = hard_bounds
+            && (lo_ts < hmin || hi_ts > hmax)
+        {
+            return Ok(None);
+        }
+        let (Some(lo_shifted), Some(hi_shifted)) =
+            (lo_ts.checked_sub(offset_ms), hi_ts.checked_sub(offset_ms))
+        else {
+            return Ok(None);
+        };
+        let b_lo = lo_shifted.div_euclid(interval_ms);
+        let b_hi = hi_shifted.div_euclid(interval_ms);
+        if b_lo != b_hi && b_hi != b_lo.wrapping_add(1) {
+            return Ok(None);
+        }
+        let block_idx = (base_doc as usize) / DOC_VALUES_BLOCK_DOCS;
+        let sub_batch =
+            ((base_doc as usize) % DOC_VALUES_BLOCK_DOCS) / (SELECTION_MASK_DOCS as usize);
+        let valid_docs = (self.doc_count - base_doc).min(SELECTION_MASK_DOCS);
+        let block = self.open_single_block(block_idx)?;
+        let mut active_mask = [0_u64; SELECTION_MASK_WORDS];
+        let active = block.presence.and_with_live_mask_1024(
+            sub_batch,
+            valid_docs,
+            live_mask,
+            self.codec.arch(),
+            &mut active_mask,
+        );
+        if active == 0 {
+            return Ok(Some(((b_lo, 0), (b_hi, 0))));
+        }
+        if b_lo == b_hi {
+            return Ok(Some(((b_lo, active), (b_hi, 0))));
+        }
+        let Some(split_ts) = b_hi
+            .checked_mul(interval_ms)
+            .and_then(|start| start.checked_add(offset_ms))
+        else {
+            return Ok(None);
+        };
+        let mut ge_mask = [0_u64; SELECTION_MASK_WORDS];
+        let hi_count = self.eval_single_sub_batch_i64(
+            &block.header,
+            block.payload,
+            sub_batch,
+            &active_mask,
+            active,
+            Some(split_ts),
+            None,
+            true,
+            true,
+            &mut ge_mask,
+            block_idx,
+        )?;
+        let lo_count = active.saturating_sub(hi_count);
+        Ok(Some(((b_lo, lo_count), (b_hi, hi_count))))
+    }
+
     /// Counts the documents of the 1024-aligned window at `base_doc` that are selected by
     /// `live_mask` and have a value, without decoding any value.
     pub fn count_present_1024(
@@ -999,6 +1898,47 @@ impl<'a> NumericColumnReader<'a> {
             self.codec.arch(),
             &mut presence,
         ))
+    }
+
+    /// Writes the raw presence mask of the 1024-aligned window at `base_doc` (masked to
+    /// `valid_docs`) into `out_mask` and returns its popcount, or `Ok(None)` if unaligned.
+    pub fn fill_present_words_1024(
+        &self,
+        base_doc: u32,
+        out_mask: &mut [u64; SELECTION_MASK_WORDS],
+    ) -> Result<Option<u32>, DocValuesError> {
+        if base_doc >= self.doc_count
+            || !(base_doc as usize).is_multiple_of(SELECTION_MASK_DOCS as usize)
+        {
+            *out_mask = [0; SELECTION_MASK_WORDS];
+            return Ok(None);
+        }
+        let block_idx = (base_doc as usize) / DOC_VALUES_BLOCK_DOCS;
+        let sub_batch =
+            ((base_doc as usize) % DOC_VALUES_BLOCK_DOCS) / (SELECTION_MASK_DOCS as usize);
+        let valid_docs = (self.doc_count - base_doc).min(SELECTION_MASK_DOCS);
+        let block = self.open_single_block(block_idx)?;
+        match block.presence {
+            PresenceSlice::AllMissing => {
+                *out_mask = [0; SELECTION_MASK_WORDS];
+                Ok(Some(0))
+            }
+            PresenceSlice::AllPresent => {
+                *out_mask = valid_doc_mask_1024(valid_docs);
+                Ok(Some(valid_docs))
+            }
+            PresenceSlice::Bitmap(_) => {
+                let bmp = block.presence.sub_batch_words_1024(sub_batch);
+                let valid = valid_doc_mask_1024(valid_docs);
+                let mut count = 0_u32;
+                for (dst, (&b, &v)) in out_mask.iter_mut().zip(bmp.iter().zip(valid.iter())) {
+                    let w = b & v;
+                    *dst = w;
+                    count += w.count_ones();
+                }
+                Ok(Some(count))
+            }
+        }
     }
 
     /// Extracts up to 1024 single-valued `u64` entries starting at `base_doc`.
@@ -2628,29 +3568,19 @@ impl<'a> NumericColumnReader<'a> {
             NumericEncoding::GcdForBp => {
                 let chunk_idx = local_idx / BLOCK_LEN;
                 let in_chunk = local_idx % BLOCK_LEN;
-                let mut buf = [0u32; BLOCK_LEN];
-                unpack_chunk_128(
-                    payload,
-                    &header.chunk_bit_widths,
-                    chunk_idx,
-                    &self.codec,
-                    &mut buf,
-                )?;
-                reconstruct_i64(header.min_val, header.gcd, buf[in_chunk], block_idx)
+                let q = unpack_chunk_one(payload, &header.chunk_bit_widths, chunk_idx, in_chunk)?;
+                reconstruct_i64(header.min_val, header.gcd, q, block_idx)
             }
             NumericEncoding::TableDict => {
                 let ord_off = table_dict_ordinals_offset(header.dict_len);
                 let chunk_idx = local_idx / BLOCK_LEN;
                 let in_chunk = local_idx % BLOCK_LEN;
-                let mut buf = [0u32; BLOCK_LEN];
-                unpack_chunk_128(
+                let ord = unpack_chunk_one(
                     &payload[ord_off..],
                     &header.chunk_bit_widths,
                     chunk_idx,
-                    &self.codec,
-                    &mut buf,
+                    in_chunk,
                 )?;
-                let ord = buf[in_chunk];
                 if ord >= u32::from(header.dict_len) {
                     return Err(DocValuesError::DictOrdinalOutOfBounds {
                         block_idx,
@@ -2676,29 +3606,19 @@ impl<'a> NumericColumnReader<'a> {
             NumericEncoding::GcdForBp => {
                 let chunk_idx = local_idx / BLOCK_LEN;
                 let in_chunk = local_idx % BLOCK_LEN;
-                let mut buf = [0u32; BLOCK_LEN];
-                unpack_chunk_128(
-                    payload,
-                    &header.chunk_bit_widths,
-                    chunk_idx,
-                    &self.codec,
-                    &mut buf,
-                )?;
-                reconstruct_u64(header.min_val as u64, header.gcd, buf[in_chunk], block_idx)
+                let q = unpack_chunk_one(payload, &header.chunk_bit_widths, chunk_idx, in_chunk)?;
+                reconstruct_u64(header.min_val as u64, header.gcd, q, block_idx)
             }
             NumericEncoding::TableDict => {
                 let ord_off = table_dict_ordinals_offset(header.dict_len);
                 let chunk_idx = local_idx / BLOCK_LEN;
                 let in_chunk = local_idx % BLOCK_LEN;
-                let mut buf = [0u32; BLOCK_LEN];
-                unpack_chunk_128(
+                let ord = unpack_chunk_one(
                     &payload[ord_off..],
                     &header.chunk_bit_widths,
                     chunk_idx,
-                    &self.codec,
-                    &mut buf,
+                    in_chunk,
                 )?;
-                let ord = buf[in_chunk];
                 if ord >= u32::from(header.dict_len) {
                     return Err(DocValuesError::DictOrdinalOutOfBounds {
                         block_idx,
@@ -2729,15 +3649,12 @@ impl<'a> NumericColumnReader<'a> {
                 let ord_off = table_dict_ordinals_offset(header.dict_len);
                 let chunk_idx = local_idx / BLOCK_LEN;
                 let in_chunk = local_idx % BLOCK_LEN;
-                let mut buf = [0u32; BLOCK_LEN];
-                unpack_chunk_128(
+                let ord = unpack_chunk_one(
                     &payload[ord_off..],
                     &header.chunk_bit_widths,
                     chunk_idx,
-                    &self.codec,
-                    &mut buf,
+                    in_chunk,
                 )?;
-                let ord = buf[in_chunk];
                 if ord >= u32::from(header.dict_len) {
                     return Err(DocValuesError::DictOrdinalOutOfBounds {
                         block_idx,
@@ -2770,15 +3687,7 @@ impl<'a> NumericColumnReader<'a> {
             NumericEncoding::GcdForBp => {
                 let chunk_idx = local_idx / BLOCK_LEN;
                 let in_chunk = local_idx % BLOCK_LEN;
-                let mut buf = [0u32; BLOCK_LEN];
-                unpack_chunk_128(
-                    payload,
-                    &header.chunk_bit_widths,
-                    chunk_idx,
-                    &self.codec,
-                    &mut buf,
-                )?;
-                match buf[in_chunk] {
+                match unpack_chunk_one(payload, &header.chunk_bit_widths, chunk_idx, in_chunk)? {
                     0 => Ok(false),
                     1 => Ok(true),
                     other => Err(DocValuesError::InvalidBooleanValue {

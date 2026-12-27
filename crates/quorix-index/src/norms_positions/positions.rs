@@ -17,19 +17,25 @@
 
 use std::error::Error;
 use std::fmt;
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::{align_of, offset_of, size_of};
+use std::path::PathBuf;
 
 use quorix_common::QuorixError;
 use quorix_storage::crc32c;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::postings::{
     BLOCK_LEN, Bp128Codec, Bp128Error, MAX_BIT_WIDTH, MAX_ENCODED_BYTES, VarintError,
     decode_varint_u32, encode_varint_u32, encoded_bytes,
 };
-use crate::qseg::{MAX_QSEG_DOC_COUNT, QsegError, QsegReader, QsegWriter, SectionKind};
+use crate::qseg::{
+    MAX_QSEG_DOC_COUNT, QsegError, QsegReader, QsegWriter, SECTION_COPY_BUF_BYTES, SectionFile,
+    SectionKind, TempFileGuard,
+};
 
-/// 4-byte magic prefix for Zstd-3 wrapped Section 3 (`POSITIONS_OFFSETS`) payload (`QPOZ`).
+/// 4-byte magic prefix for Zstd-1 wrapped Section 3 (`POSITIONS_OFFSETS`) payload (`QPOZ`).
 pub const POSITIONS_ZSTD_MAGIC: [u8; 4] = *b"QPOZ";
 
 /// Wire version for `QPOZ`.
@@ -39,9 +45,9 @@ pub const POSITIONS_ZSTD_VERSION: u16 = 1;
 pub const POSITIONS_ZSTD_HEADER_LEN: usize = 16;
 
 /// Default Zstd compression level for `QPOZ` positions payloads.
-pub const POSITIONS_ZSTD_LEVEL: i32 = 3;
+pub const POSITIONS_ZSTD_LEVEL: i32 = 1;
 
-/// Wraps a raw `QPOS` positions section in `QPOZ` if Zstd-3 saves bytes; otherwise returns `raw`.
+/// Wraps a raw `QPOS` positions section in `QPOZ` if Zstd-1 saves bytes; otherwise returns `raw`.
 pub fn maybe_compress_positions_zstd(raw: Vec<u8>) -> Vec<u8> {
     if raw.len() < 256 {
         return raw;
@@ -66,7 +72,7 @@ pub fn maybe_compress_positions_zstd(raw: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Transparently decodes `QPOZ` (Zstd-3 wrapped `QPOS`) or returns raw `QPOS` bytes borrowed.
+/// Transparently decodes `QPOZ` (Zstd-1 wrapped `QPOS`) or returns raw `QPOS` bytes borrowed.
 pub fn decode_positions_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, PositionsError> {
     if bytes.get(..4) != Some(&POSITIONS_ZSTD_MAGIC[..]) {
         return Ok(std::borrow::Cow::Borrowed(bytes));
@@ -506,6 +512,11 @@ pub enum PositionsError {
     Bp128(Bp128Error),
     /// Underlying varint codec error.
     Varint(VarintError),
+    /// Disk I/O error while streaming Section 3 to a temporary file.
+    Io {
+        /// Underlying OS error description.
+        reason: String,
+    },
 }
 
 impl fmt::Display for PositionsError {
@@ -592,6 +603,7 @@ impl fmt::Display for PositionsError {
             Self::OffsetOverflow => f.write_str("UTF-16 offset delta or span overflowed u32"),
             Self::Bp128(err) => write!(f, "BP128 error: {err}"),
             Self::Varint(err) => write!(f, "varint error: {err}"),
+            Self::Io { reason } => write!(f, "positions I/O error: {reason}"),
         }
     }
 }
@@ -626,6 +638,10 @@ impl From<PositionsError> for QuorixError {
             },
             PositionsError::Bp128(e) => Self::from(e),
             PositionsError::Varint(e) => Self::from(e),
+            PositionsError::Io { reason } => Self::Io {
+                reason,
+                caused_by: None,
+            },
             other => Self::StorageCorruption {
                 reason: other.to_string(),
                 caused_by: None,
@@ -638,9 +654,15 @@ impl From<PositionsError> for QuorixError {
 fn encode_u32_stream(
     codec: &Bp128Codec,
     values: &[u32],
+    base_offset: u64,
     out: &mut Vec<u8>,
 ) -> Result<(u64, u64), PositionsError> {
-    let offset = out.len() as u64;
+    let offset =
+        base_offset
+            .checked_add(out.len() as u64)
+            .ok_or(PositionsError::LayoutOverflow {
+                reason: "positions stream offset overflowed u64",
+            })?;
     let mut packed = [0u8; MAX_ENCODED_BYTES];
 
     let (chunks, remainder) = values.as_chunks::<BLOCK_LEN>();
@@ -653,16 +675,596 @@ fn encode_u32_stream(
         encode_varint_u32(val, out);
     }
 
-    let len = (out.len() as u64) - offset;
+    let len = base_offset
+        .checked_add(out.len() as u64)
+        .and_then(|end| end.checked_sub(offset))
+        .ok_or(PositionsError::LayoutOverflow {
+            reason: "positions stream length overflowed u64",
+        })?;
     Ok((offset, len))
 }
 
+const POS_OFFSET_MEM_CAP_BYTES: usize = 512 * 1024;
+
+struct PositionsSpill {
+    out: BufWriter<File>,
+    guard: TempFileGuard,
+    base_offset: u64,
+    payload_hasher: Xxh3,
+    start_buf: Vec<u8>,
+    len_buf: Vec<u8>,
+    copy_buf: Vec<u8>,
+}
+
+fn sibling_stream_temp_path(main_path: &std::path::Path, suffix: &str) -> PathBuf {
+    let base = main_path.to_string_lossy();
+    let stem = base.strip_suffix(".tmp").unwrap_or(&base);
+    PathBuf::from(format!("{stem}_{suffix}.tmp"))
+}
+
+fn append_offset_block(
+    buf: &mut Vec<u8>,
+    file_opt: &mut Option<(BufWriter<File>, TempFileGuard)>,
+    main_path: &std::path::Path,
+    suffix: &str,
+    bit_width: u8,
+    packed: &[u8],
+) -> Result<(), PositionsError> {
+    let needed = 1usize.saturating_add(packed.len());
+    if file_opt.is_none() && buf.len().saturating_add(needed) > POS_OFFSET_MEM_CAP_BYTES {
+        let guard = TempFileGuard::new(sibling_stream_temp_path(main_path, suffix));
+        let file = File::create(guard.path()).map_err(|err| PositionsError::Io {
+            reason: err.to_string(),
+        })?;
+        let mut out = BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, file);
+        if !buf.is_empty() {
+            out.write_all(buf).map_err(|err| PositionsError::Io {
+                reason: err.to_string(),
+            })?;
+            buf.clear();
+        }
+        *file_opt = Some((out, guard));
+    }
+    if let Some((out, _)) = file_opt.as_mut() {
+        out.write_all(&[bit_width])
+            .map_err(|err| PositionsError::Io {
+                reason: err.to_string(),
+            })?;
+        out.write_all(packed).map_err(|err| PositionsError::Io {
+            reason: err.to_string(),
+        })?;
+    } else {
+        buf.push(bit_width);
+        buf.extend_from_slice(packed);
+    }
+    Ok(())
+}
+
+fn write_and_hash(
+    spill: &mut PositionsSpill,
+    flushed_len: &mut u64,
+    bytes: &[u8],
+) -> Result<(), PositionsError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    spill
+        .out
+        .write_all(bytes)
+        .map_err(|err| PositionsError::Io {
+            reason: err.to_string(),
+        })?;
+    spill.payload_hasher.update(bytes);
+    *flushed_len = flushed_len.saturating_add(bytes.len() as u64);
+    Ok(())
+}
+
+fn flush_offset_stream(
+    out: &mut BufWriter<File>,
+    payload_hasher: &mut Xxh3,
+    flushed_len: &mut u64,
+    buf: &mut Vec<u8>,
+    file_opt: &mut Option<(BufWriter<File>, TempFileGuard)>,
+    copy_buf: &mut [u8],
+    rem: &[u32],
+) -> Result<(u64, u64), PositionsError> {
+    let offset = *flushed_len;
+    if let Some((mut fw, fg)) = file_opt.take() {
+        fw.flush().map_err(|err| PositionsError::Io {
+            reason: err.to_string(),
+        })?;
+        drop(fw);
+        let mut src = File::open(fg.path()).map_err(|err| PositionsError::Io {
+            reason: err.to_string(),
+        })?;
+        loop {
+            let n = src.read(copy_buf).map_err(|err| PositionsError::Io {
+                reason: err.to_string(),
+            })?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&copy_buf[..n])
+                .map_err(|err| PositionsError::Io {
+                    reason: err.to_string(),
+                })?;
+            payload_hasher.update(&copy_buf[..n]);
+            *flushed_len = flushed_len.saturating_add(n as u64);
+        }
+        drop(src);
+        drop(fg);
+    } else if !buf.is_empty() {
+        out.write_all(buf).map_err(|err| PositionsError::Io {
+            reason: err.to_string(),
+        })?;
+        payload_hasher.update(buf);
+        *flushed_len = flushed_len.saturating_add(buf.len() as u64);
+        buf.clear();
+    }
+    if !rem.is_empty() {
+        let mut tail = Vec::with_capacity(rem.len() * 2);
+        for &val in rem {
+            encode_varint_u32(val, &mut tail);
+        }
+        out.write_all(&tail).map_err(|err| PositionsError::Io {
+            reason: err.to_string(),
+        })?;
+        payload_hasher.update(&tail);
+        *flushed_len = flushed_len.saturating_add(tail.len() as u64);
+    }
+    let len = flushed_len
+        .checked_sub(offset)
+        .ok_or(PositionsError::LayoutOverflow {
+            reason: "positions stream length overflowed u64",
+        })?;
+    Ok((offset, len))
+}
+
+/// Streaming single-term encoder for a file-backed [`PositionsSectionWriter`].
+///
+/// Packs `pos_deltas` straight into the section spill file in 128-occurrence BP128 blocks and
+/// buffers `start_deltas`/`span_lens` up to [`POS_OFFSET_MEM_CAP_BYTES`] before spilling to
+/// sibling `.tmp` files, keeping heap usage bounded even for stopword terms with tens of millions
+/// of occurrences.
+pub struct PositionsTermStream<'a> {
+    writer: &'a mut PositionsSectionWriter,
+    index_options: IndexOptions,
+    store_positions: bool,
+    store_offsets: bool,
+    prev_doc_id: Option<u32>,
+    total_term_freq: u64,
+    pos_offset: u64,
+    pos_blk: [u32; BLOCK_LEN],
+    start_blk: [u32; BLOCK_LEN],
+    len_blk: [u32; BLOCK_LEN],
+    blk_len: usize,
+    start_file: Option<(BufWriter<File>, TempFileGuard)>,
+    len_file: Option<(BufWriter<File>, TempFileGuard)>,
+}
+
+impl PositionsTermStream<'_> {
+    /// Appends one live document's occurrences in strictly ascending `doc_id` order.
+    pub fn push_doc(
+        &mut self,
+        doc_id: u32,
+        occurrences: &[PositionOccurrence],
+    ) -> Result<(), PositionsError> {
+        if doc_id > MAX_QSEG_DOC_COUNT {
+            return Err(PositionsError::DocIdOutOfRange { doc_id });
+        }
+        if let Some(prev) = self.prev_doc_id
+            && doc_id <= prev
+        {
+            return Err(PositionsError::NonMonotonicDocId {
+                prev_doc_id: prev,
+                doc_id,
+            });
+        }
+        self.prev_doc_id = Some(doc_id);
+        self.total_term_freq = self
+            .total_term_freq
+            .checked_add(occurrences.len() as u64)
+            .ok_or(PositionsError::LayoutOverflow {
+                reason: "total_term_freq overflowed u64",
+            })?;
+        if !self.store_positions {
+            return Ok(());
+        }
+
+        let spill = self
+            .writer
+            .spill
+            .as_mut()
+            .expect("PositionsTermStream requires a spilled writer");
+        let mut prev_pos = 0u32;
+        let mut prev_start = 0u32;
+        let mut packed = [0u8; MAX_ENCODED_BYTES];
+
+        for occ in occurrences {
+            let pos_delta =
+                occ.position
+                    .checked_sub(prev_pos)
+                    .ok_or(PositionsError::NonMonotonicPosition {
+                        doc_id,
+                        prev_position: prev_pos,
+                        position: occ.position,
+                    })?;
+            prev_pos = occ.position;
+            self.pos_blk[self.blk_len] = pos_delta;
+
+            if self.store_offsets {
+                let (Some(start), Some(end)) = (occ.start_utf16, occ.end_utf16) else {
+                    return Err(PositionsError::InvalidOffsets {
+                        doc_id,
+                        reason: "missing start_utf16 or end_utf16 for IndexOptions::Offsets",
+                    });
+                };
+                let span_len = end
+                    .checked_sub(start)
+                    .ok_or(PositionsError::InvalidOffsets {
+                        doc_id,
+                        reason: "end_utf16 is smaller than start_utf16",
+                    })?;
+                let start_delta =
+                    start
+                        .checked_sub(prev_start)
+                        .ok_or(PositionsError::InvalidOffsets {
+                            doc_id,
+                            reason: "start_utf16 decreased within document",
+                        })?;
+                prev_start = start;
+                self.start_blk[self.blk_len] = start_delta;
+                self.len_blk[self.blk_len] = span_len;
+            }
+
+            self.blk_len += 1;
+            if self.blk_len == BLOCK_LEN {
+                let (pos_bw, pos_written) =
+                    self.writer.codec.pack_raw(&self.pos_blk, &mut packed)?;
+                write_and_hash(spill, &mut self.writer.flushed_len, &[pos_bw])?;
+                write_and_hash(spill, &mut self.writer.flushed_len, &packed[..pos_written])?;
+
+                if self.store_offsets {
+                    let (s_bw, s_written) =
+                        self.writer.codec.pack_raw(&self.start_blk, &mut packed)?;
+                    append_offset_block(
+                        &mut spill.start_buf,
+                        &mut self.start_file,
+                        spill.guard.path(),
+                        "start",
+                        s_bw,
+                        &packed[..s_written],
+                    )?;
+                    let (l_bw, l_written) =
+                        self.writer.codec.pack_raw(&self.len_blk, &mut packed)?;
+                    append_offset_block(
+                        &mut spill.len_buf,
+                        &mut self.len_file,
+                        spill.guard.path(),
+                        "len",
+                        l_bw,
+                        &packed[..l_written],
+                    )?;
+                }
+                self.blk_len = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalizes the term's streams, appends any buffered/spilled offsets, and returns metadata.
+    pub fn finish(mut self) -> Result<TermPositionsMeta, PositionsError> {
+        let next_term_count =
+            self.writer
+                .term_count
+                .checked_add(1)
+                .ok_or(PositionsError::LayoutOverflow {
+                    reason: "term_count overflowed u32",
+                })?;
+        if !self.store_positions || self.total_term_freq == 0 {
+            self.writer.term_count = next_term_count;
+            return Ok(TermPositionsMeta {
+                index_options: self.index_options,
+                total_term_freq: self.total_term_freq,
+                pos_offset: 0,
+                pos_len: 0,
+                start_offsets_offset: 0,
+                start_offsets_len: 0,
+                len_offsets_offset: 0,
+                len_offsets_len: 0,
+            });
+        }
+
+        let spill = self
+            .writer
+            .spill
+            .as_mut()
+            .expect("PositionsTermStream requires a spilled writer");
+        if self.blk_len > 0 {
+            let mut tail = Vec::with_capacity(self.blk_len * 2);
+            for &val in &self.pos_blk[..self.blk_len] {
+                encode_varint_u32(val, &mut tail);
+            }
+            write_and_hash(spill, &mut self.writer.flushed_len, &tail)?;
+        }
+        let pos_len = self.writer.flushed_len.checked_sub(self.pos_offset).ok_or(
+            PositionsError::LayoutOverflow {
+                reason: "positions stream length overflowed u64",
+            },
+        )?;
+
+        let (start_offsets_offset, start_offsets_len, len_offsets_offset, len_offsets_len) =
+            if self.store_offsets {
+                let (s_off, s_len) = flush_offset_stream(
+                    &mut spill.out,
+                    &mut spill.payload_hasher,
+                    &mut self.writer.flushed_len,
+                    &mut spill.start_buf,
+                    &mut self.start_file,
+                    &mut spill.copy_buf,
+                    &self.start_blk[..self.blk_len],
+                )?;
+                let (l_off, l_len) = flush_offset_stream(
+                    &mut spill.out,
+                    &mut spill.payload_hasher,
+                    &mut self.writer.flushed_len,
+                    &mut spill.len_buf,
+                    &mut self.len_file,
+                    &mut spill.copy_buf,
+                    &self.len_blk[..self.blk_len],
+                )?;
+                (s_off, s_len, l_off, l_len)
+            } else {
+                (0, 0, 0, 0)
+            };
+
+        self.writer.term_count = next_term_count;
+        Ok(TermPositionsMeta {
+            index_options: self.index_options,
+            total_term_freq: self.total_term_freq,
+            pos_offset: self.pos_offset,
+            pos_len,
+            start_offsets_offset,
+            start_offsets_len,
+            len_offsets_offset,
+            len_offsets_len,
+        })
+    }
+}
+
+/// Streaming single-term encoder for an in-memory [`PositionsSectionWriter`].
+///
+/// Produces byte-for-byte identical output to [`PositionsSectionWriter::write_term`] without
+/// allocating per-term occurrence lists.
+pub struct PositionsMemTermStream<'a> {
+    writer: &'a mut PositionsSectionWriter,
+    index_options: IndexOptions,
+    store_positions: bool,
+    store_offsets: bool,
+    start_buf_len: usize,
+    pos_offset: u64,
+    prev_doc_id: Option<u32>,
+    cur_doc_id: u32,
+    cur_pos: u32,
+    prev_start: u32,
+    total_term_freq: u64,
+    pos_blk: [u32; BLOCK_LEN],
+    start_blk: [u32; BLOCK_LEN],
+    len_blk: [u32; BLOCK_LEN],
+    blk_len: usize,
+    finished: bool,
+}
+
+impl PositionsMemTermStream<'_> {
+    /// Starts a new document in strictly ascending `doc_id` order and resets position/offset bases.
+    pub fn begin_doc(&mut self, doc_id: u32) -> Result<(), PositionsError> {
+        if doc_id > MAX_QSEG_DOC_COUNT {
+            return Err(PositionsError::DocIdOutOfRange { doc_id });
+        }
+        if let Some(prev) = self.prev_doc_id
+            && doc_id <= prev
+        {
+            return Err(PositionsError::NonMonotonicDocId {
+                prev_doc_id: prev,
+                doc_id,
+            });
+        }
+        self.prev_doc_id = Some(doc_id);
+        self.cur_doc_id = doc_id;
+        self.cur_pos = 0;
+        self.prev_start = 0;
+        Ok(())
+    }
+
+    /// Appends one occurrence using its pre-computed `pos_delta` within the current document.
+    pub fn push_delta(
+        &mut self,
+        pos_delta: u32,
+        offset: Option<(u32, u32)>,
+    ) -> Result<(), PositionsError> {
+        self.total_term_freq =
+            self.total_term_freq
+                .checked_add(1)
+                .ok_or(PositionsError::LayoutOverflow {
+                    reason: "total_term_freq overflowed u64",
+                })?;
+        if !self.store_positions {
+            return Ok(());
+        }
+        self.cur_pos = self
+            .cur_pos
+            .checked_add(pos_delta)
+            .ok_or(PositionsError::PositionOverflow)?;
+        self.pos_blk[self.blk_len] = pos_delta;
+
+        if self.store_offsets {
+            let Some((start, end)) = offset else {
+                return Err(PositionsError::InvalidOffsets {
+                    doc_id: self.cur_doc_id,
+                    reason: "missing start_utf16 or end_utf16 for IndexOptions::Offsets",
+                });
+            };
+            let span_len = end
+                .checked_sub(start)
+                .ok_or(PositionsError::InvalidOffsets {
+                    doc_id: self.cur_doc_id,
+                    reason: "end_utf16 is smaller than start_utf16",
+                })?;
+            let start_delta =
+                start
+                    .checked_sub(self.prev_start)
+                    .ok_or(PositionsError::InvalidOffsets {
+                        doc_id: self.cur_doc_id,
+                        reason: "start_utf16 decreased within document",
+                    })?;
+            self.prev_start = start;
+            self.start_blk[self.blk_len] = start_delta;
+            self.len_blk[self.blk_len] = span_len;
+        }
+
+        self.blk_len += 1;
+        if self.blk_len == BLOCK_LEN {
+            let mut packed = [0u8; MAX_ENCODED_BYTES];
+            let (pos_bw, pos_written) = self.writer.codec.pack_raw(&self.pos_blk, &mut packed)?;
+            self.writer.buf.push(pos_bw);
+            self.writer.buf.extend_from_slice(&packed[..pos_written]);
+
+            if self.store_offsets {
+                let (s_bw, s_written) = self.writer.codec.pack_raw(&self.start_blk, &mut packed)?;
+                self.writer.start_packed.push(s_bw);
+                self.writer
+                    .start_packed
+                    .extend_from_slice(&packed[..s_written]);
+
+                let (l_bw, l_written) = self.writer.codec.pack_raw(&self.len_blk, &mut packed)?;
+                self.writer.len_packed.push(l_bw);
+                self.writer
+                    .len_packed
+                    .extend_from_slice(&packed[..l_written]);
+            }
+            self.blk_len = 0;
+        }
+        Ok(())
+    }
+
+    /// Finalizes the term's position (and optional offset) streams and returns metadata.
+    pub fn finish(mut self) -> Result<TermPositionsMeta, PositionsError> {
+        let next_term_count =
+            self.writer
+                .term_count
+                .checked_add(1)
+                .ok_or(PositionsError::LayoutOverflow {
+                    reason: "term_count overflowed u32",
+                })?;
+        if !self.store_positions || self.total_term_freq == 0 {
+            self.writer.buf.truncate(self.start_buf_len);
+            self.writer.term_count = next_term_count;
+            self.finished = true;
+            return Ok(TermPositionsMeta {
+                index_options: self.index_options,
+                total_term_freq: self.total_term_freq,
+                pos_offset: 0,
+                pos_len: 0,
+                start_offsets_offset: 0,
+                start_offsets_len: 0,
+                len_offsets_offset: 0,
+                len_offsets_len: 0,
+            });
+        }
+
+        let base_offset = self.writer.flushed_len;
+        for &val in &self.pos_blk[..self.blk_len] {
+            encode_varint_u32(val, &mut self.writer.buf);
+        }
+        let pos_len = base_offset
+            .checked_add(self.writer.buf.len() as u64)
+            .and_then(|end| end.checked_sub(self.pos_offset))
+            .ok_or(PositionsError::LayoutOverflow {
+                reason: "positions stream length overflowed u64",
+            })?;
+
+        let (start_offsets_offset, start_offsets_len, len_offsets_offset, len_offsets_len) =
+            if self.store_offsets {
+                let s_off = base_offset
+                    .checked_add(self.writer.buf.len() as u64)
+                    .ok_or(PositionsError::LayoutOverflow {
+                        reason: "start offsets stream offset overflowed u64",
+                    })?;
+                self.writer.buf.extend_from_slice(&self.writer.start_packed);
+                for &val in &self.start_blk[..self.blk_len] {
+                    encode_varint_u32(val, &mut self.writer.buf);
+                }
+                let s_len = base_offset
+                    .checked_add(self.writer.buf.len() as u64)
+                    .and_then(|end| end.checked_sub(s_off))
+                    .ok_or(PositionsError::LayoutOverflow {
+                        reason: "start offsets stream length overflowed u64",
+                    })?;
+
+                let l_off = base_offset
+                    .checked_add(self.writer.buf.len() as u64)
+                    .ok_or(PositionsError::LayoutOverflow {
+                        reason: "len offsets stream offset overflowed u64",
+                    })?;
+                self.writer.buf.extend_from_slice(&self.writer.len_packed);
+                for &val in &self.len_blk[..self.blk_len] {
+                    encode_varint_u32(val, &mut self.writer.buf);
+                }
+                let l_len = base_offset
+                    .checked_add(self.writer.buf.len() as u64)
+                    .and_then(|end| end.checked_sub(l_off))
+                    .ok_or(PositionsError::LayoutOverflow {
+                        reason: "len offsets stream length overflowed u64",
+                    })?;
+                (s_off, s_len, l_off, l_len)
+            } else {
+                (0, 0, 0, 0)
+            };
+
+        self.writer.term_count = next_term_count;
+        self.finished = true;
+        Ok(TermPositionsMeta {
+            index_options: self.index_options,
+            total_term_freq: self.total_term_freq,
+            pos_offset: self.pos_offset,
+            pos_len,
+            start_offsets_offset,
+            start_offsets_len,
+            len_offsets_offset,
+            len_offsets_len,
+        })
+    }
+}
+
+impl Drop for PositionsMemTermStream<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.writer.buf.truncate(self.start_buf_len);
+        }
+    }
+}
+
+impl fmt::Debug for PositionsSpill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PositionsSpill")
+            .field("path", &self.guard.path())
+            .finish()
+    }
+}
+
 /// Builder emitting `.qseg` Section 3 (`POSITIONS_OFFSETS`) v1 payloads.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PositionsSectionWriter {
     buf: Vec<u8>,
+    flushed_len: u64,
+    spill: Option<PositionsSpill>,
     term_count: u32,
     codec: Bp128Codec,
+    pos_deltas: Vec<u32>,
+    start_deltas: Vec<u32>,
+    span_lens: Vec<u32>,
+    start_packed: Vec<u8>,
+    len_packed: Vec<u8>,
 }
 
 impl Default for PositionsSectionWriter {
@@ -683,9 +1285,150 @@ impl PositionsSectionWriter {
     pub fn with_codec(codec: Bp128Codec) -> Self {
         Self {
             buf: vec![0u8; POSITIONS_HEADER_LEN],
+            flushed_len: 0,
+            spill: None,
             term_count: 0,
             codec,
+            pos_deltas: Vec::new(),
+            start_deltas: Vec::new(),
+            span_lens: Vec::new(),
+            start_packed: Vec::new(),
+            len_packed: Vec::new(),
         }
+    }
+
+    /// Creates a file-backed Section 3 writer streaming every term straight to `guard` so heap
+    /// usage stays bounded by the largest single term.
+    pub fn with_spill_file(guard: TempFileGuard) -> Result<Self, PositionsError> {
+        Self::with_spill_file_at_offset(guard, 0)
+    }
+
+    /// Creates a file-backed Section 3 writer streaming every term straight to `guard` starting
+    /// at `base_offset` (e.g. `QSEG_SECTION_ALIGN` inside a `.qseg.tmp` bundle). All emitted
+    /// [`TermPositionsMeta`] offsets stay relative to `base_offset`.
+    pub fn with_spill_file_at_offset(
+        guard: TempFileGuard,
+        base_offset: u64,
+    ) -> Result<Self, PositionsError> {
+        let file = File::create(guard.path()).map_err(|err| PositionsError::Io {
+            reason: err.to_string(),
+        })?;
+        let mut out = BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, file);
+        if base_offset > 0 {
+            out.seek(SeekFrom::Start(base_offset))
+                .map_err(|err| PositionsError::Io {
+                    reason: err.to_string(),
+                })?;
+        }
+        out.write_all(&[0u8; POSITIONS_HEADER_LEN])
+            .map_err(|err| PositionsError::Io {
+                reason: err.to_string(),
+            })?;
+        Ok(Self {
+            buf: Vec::new(),
+            flushed_len: POSITIONS_HEADER_LEN as u64,
+            spill: Some(PositionsSpill {
+                out,
+                guard,
+                base_offset,
+                payload_hasher: Xxh3::new(),
+                start_buf: Vec::new(),
+                len_buf: Vec::new(),
+                copy_buf: vec![0u8; SECTION_COPY_BUF_BYTES],
+            }),
+            term_count: 0,
+            codec: Bp128Codec::new(),
+            pos_deltas: Vec::new(),
+            start_deltas: Vec::new(),
+            span_lens: Vec::new(),
+            start_packed: Vec::new(),
+            len_packed: Vec::new(),
+        })
+    }
+
+    /// Byte offset inside the backing spill file where this section starts (`0` unless created
+    /// with [`Self::with_spill_file_at_offset`]).
+    #[inline]
+    #[must_use]
+    pub fn spill_base_offset(&self) -> u64 {
+        self.spill.as_ref().map_or(0, |s| s.base_offset)
+    }
+
+    /// Returns `true` if this writer streams output to a spill file.
+    #[inline]
+    #[must_use]
+    pub const fn is_spilled(&self) -> bool {
+        self.spill.is_some()
+    }
+
+    /// Starts streaming one term directly to the backing spill file without buffering all
+    /// occurrences in memory.
+    pub fn begin_term(
+        &mut self,
+        index_options: IndexOptions,
+    ) -> Result<PositionsTermStream<'_>, PositionsError> {
+        let Some(spill) = self.spill.as_mut() else {
+            return Err(PositionsError::Io {
+                reason: "begin_term requires a file-backed positions writer".to_owned(),
+            });
+        };
+        spill.start_buf.clear();
+        spill.len_buf.clear();
+        let pos_offset = self.flushed_len;
+        Ok(PositionsTermStream {
+            writer: self,
+            index_options,
+            store_positions: index_options.has_positions(),
+            store_offsets: index_options.has_offsets(),
+            prev_doc_id: None,
+            total_term_freq: 0,
+            pos_offset,
+            pos_blk: [0u32; BLOCK_LEN],
+            start_blk: [0u32; BLOCK_LEN],
+            len_blk: [0u32; BLOCK_LEN],
+            blk_len: 0,
+            start_file: None,
+            len_file: None,
+        })
+    }
+
+    /// Starts streaming one term's delta-encoded occurrences straight into an in-memory Section 3
+    /// writer without buffering all occurrences in a `Vec`.
+    ///
+    /// Packs `pos_deltas` directly into the section buffer and reuses internal scratch buffers
+    /// for offsets (staying empty for [`IndexOptions::Positions`]). Dropping the stream before
+    /// finishing rolls back any bytes written for the incomplete term.
+    pub fn begin_term_mem(
+        &mut self,
+        index_options: IndexOptions,
+    ) -> Result<PositionsMemTermStream<'_>, PositionsError> {
+        if self.spill.is_some() {
+            return Err(PositionsError::Io {
+                reason: "use begin_term for file-backed positions writer".to_owned(),
+            });
+        }
+        let start_buf_len = self.buf.len();
+        let pos_offset = self.flushed_len.saturating_add(start_buf_len as u64);
+        self.start_packed.clear();
+        self.len_packed.clear();
+        Ok(PositionsMemTermStream {
+            writer: self,
+            index_options,
+            store_positions: index_options.has_positions(),
+            store_offsets: index_options.has_offsets(),
+            start_buf_len,
+            pos_offset,
+            prev_doc_id: None,
+            cur_doc_id: 0,
+            cur_pos: 0,
+            prev_start: 0,
+            total_term_freq: 0,
+            pos_blk: [0u32; BLOCK_LEN],
+            start_blk: [0u32; BLOCK_LEN],
+            len_blk: [0u32; BLOCK_LEN],
+            blk_len: 0,
+            finished: false,
+        })
     }
 
     /// Returns the number of terms written so far.
@@ -699,14 +1442,14 @@ impl PositionsSectionWriter {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.buf.len()
+        self.flushed_len.saturating_add(self.buf.len() as u64) as usize
     }
 
     /// Returns `true` if no payload bytes have been written past the 32-byte header.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.buf.len() == POSITIONS_HEADER_LEN
+        self.flushed_len.saturating_add(self.buf.len() as u64) == POSITIONS_HEADER_LEN as u64
     }
 
     /// Encodes one term's occurrences into Section 3 and returns its [`TermPositionsMeta`].
@@ -730,9 +1473,9 @@ impl PositionsSectionWriter {
 
         let mut total_term_freq = 0u64;
         let mut prev_doc_id: Option<u32> = None;
-        let mut pos_deltas = Vec::new();
-        let mut start_deltas = Vec::new();
-        let mut span_lens = Vec::new();
+        self.pos_deltas.clear();
+        self.start_deltas.clear();
+        self.span_lens.clear();
 
         for (doc_id, occurrences) in doc_occurrences {
             if doc_id > MAX_QSEG_DOC_COUNT {
@@ -769,7 +1512,7 @@ impl PositionsSectionWriter {
                     },
                 )?;
                 prev_pos = occ.position;
-                pos_deltas.push(pos_delta);
+                self.pos_deltas.push(pos_delta);
 
                 if store_offsets {
                     let (Some(start), Some(end)) = (occ.start_utf16, occ.end_utf16) else {
@@ -792,8 +1535,8 @@ impl PositionsSectionWriter {
                                 reason: "start_utf16 decreased within document",
                             })?;
                     prev_start = start;
-                    start_deltas.push(start_delta);
-                    span_lens.push(span_len);
+                    self.start_deltas.push(start_delta);
+                    self.span_lens.push(span_len);
                 }
             }
         }
@@ -813,13 +1556,24 @@ impl PositionsSectionWriter {
         }
 
         let start_buf_len = self.buf.len();
+        let base_offset = self.flushed_len;
         let encoded = (|| -> Result<TermPositionsMeta, PositionsError> {
-            let (pos_offset, pos_len) = encode_u32_stream(&self.codec, &pos_deltas, &mut self.buf)?;
+            let (pos_offset, pos_len) =
+                encode_u32_stream(&self.codec, &self.pos_deltas, base_offset, &mut self.buf)?;
             let (start_offsets_offset, start_offsets_len, len_offsets_offset, len_offsets_len) =
                 if store_offsets {
-                    let (s_off, s_len) =
-                        encode_u32_stream(&self.codec, &start_deltas, &mut self.buf)?;
-                    let (l_off, l_len) = encode_u32_stream(&self.codec, &span_lens, &mut self.buf)?;
+                    let (s_off, s_len) = encode_u32_stream(
+                        &self.codec,
+                        &self.start_deltas,
+                        base_offset,
+                        &mut self.buf,
+                    )?;
+                    let (l_off, l_len) = encode_u32_stream(
+                        &self.codec,
+                        &self.span_lens,
+                        base_offset,
+                        &mut self.buf,
+                    )?;
                     (s_off, s_len, l_off, l_len)
                 } else {
                     (0, 0, 0, 0)
@@ -838,6 +1592,19 @@ impl PositionsSectionWriter {
 
         match encoded {
             Ok(meta) => {
+                if let Some(spill) = self.spill.as_mut()
+                    && !self.buf.is_empty()
+                {
+                    if let Err(err) = spill.out.write_all(&self.buf) {
+                        self.buf.truncate(start_buf_len);
+                        return Err(PositionsError::Io {
+                            reason: err.to_string(),
+                        });
+                    }
+                    spill.payload_hasher.update(&self.buf);
+                    self.flushed_len = self.flushed_len.saturating_add(self.buf.len() as u64);
+                    self.buf.clear();
+                }
                 self.term_count = next_term_count;
                 Ok(meta)
             }
@@ -850,19 +1617,70 @@ impl PositionsSectionWriter {
 
     /// Finalizes the header checksums and returns the complete Section 3 payload bytes.
     pub fn finish(mut self) -> Result<Vec<u8>, PositionsError> {
+        debug_assert!(
+            self.spill.is_none(),
+            "use finish_to_section_file for spilled writers"
+        );
         let payload_hash = xxh3_64(&self.buf[POSITIONS_HEADER_LEN..]);
         let header = PositionsHeader::new(self.term_count, payload_hash);
         self.buf[..POSITIONS_HEADER_LEN].copy_from_slice(&header.to_le_bytes());
         Ok(self.buf)
     }
 
-    /// Finalizes Section 3 (wrapped as `QPOZ` Zstd-3 when smaller) and adds it to `qseg`.
+    /// Finalizes a file-backed Section 3 writer, backpatching its 32-byte header at offset 0.
+    pub fn finish_to_section_file(mut self) -> Result<SectionFile, PositionsError> {
+        let mut spill = self.spill.take().ok_or(PositionsError::Io {
+            reason: "positions writer is not file-backed".to_owned(),
+        })?;
+        if !self.buf.is_empty() {
+            spill
+                .out
+                .write_all(&self.buf)
+                .map_err(|err| PositionsError::Io {
+                    reason: err.to_string(),
+                })?;
+            spill.payload_hasher.update(&self.buf);
+            self.flushed_len = self.flushed_len.saturating_add(self.buf.len() as u64);
+            self.buf.clear();
+        }
+        let payload_hash = spill.payload_hasher.digest();
+        let header = PositionsHeader::new(self.term_count, payload_hash);
+        spill
+            .out
+            .seek(SeekFrom::Start(spill.base_offset))
+            .map_err(|err| PositionsError::Io {
+                reason: err.to_string(),
+            })?;
+        spill
+            .out
+            .write_all(&header.to_le_bytes())
+            .map_err(|err| PositionsError::Io {
+                reason: err.to_string(),
+            })?;
+        spill.out.flush().map_err(|err| PositionsError::Io {
+            reason: err.to_string(),
+        })?;
+        Ok(SectionFile::new(spill.guard, self.flushed_len, None))
+    }
+
+    /// Finalizes Section 3 as raw `QPOS` and adds it to `qseg` so readers mmap it directly.
     pub fn finish_into_qseg(self, qseg: &mut QsegWriter) -> Result<(), QsegError> {
+        let base_offset = self.spill_base_offset();
+        if self.spill.is_some() {
+            let file = self.finish_to_section_file().map_err(|err| QsegError::Io {
+                reason: err.to_string(),
+            })?;
+            if base_offset > 0 {
+                qseg.set_direct_prefix(SectionKind::PositionsOffsets, file, base_offset)?;
+            } else {
+                qseg.add_section_file(SectionKind::PositionsOffsets, file)?;
+            }
+            return Ok(());
+        }
         let raw = self.finish().map_err(|err| QsegError::InvalidArgument {
             reason: err.to_string(),
         })?;
-        let payload = maybe_compress_positions_zstd(raw);
-        qseg.add_section(SectionKind::PositionsOffsets, payload)?;
+        qseg.add_section(SectionKind::PositionsOffsets, raw)?;
         Ok(())
     }
 }
@@ -1001,7 +1819,6 @@ impl<'a> PositionsSectionReader<'a> {
             prev_start: 0,
             doc_remaining: 0,
             deferred_offset_skip: 0,
-            window_scratch: Vec::new(),
             window_runs: Vec::new(),
         })
     }
@@ -1235,130 +2052,164 @@ impl<'a> Bp128StreamReader<'a> {
         Ok(())
     }
 
-    /// Unpacks the packed blocks that hold at least one occurrence of `runs` into `scratch` and
-    /// appends every run's running sums (restarting at zero per run) to `out`, back to back.
+    /// Decodes the packed blocks that hold at least one occurrence of `runs` into a stack
+    /// `[u32; BLOCK_LEN]` buffer, appends every run's running sums (restarting at zero per run)
+    /// to `out`, and advances the stream to the end of the `window_total`-occurrence window in
+    /// one pass (zero heap scratch allocations, zero skipped-block unpacking).
     ///
     /// Each run is `(start, len)` in occurrences relative to the stream position, ascending and
-    /// non-overlapping. `scratch[i]` holds the raw delta of absolute occurrence `origin + i`, where
-    /// `origin` is the start of the block containing the current position; entries of blocks
-    /// without a run are left stale and never read. The stream position is not changed.
-    fn gather_runs(
-        &self,
+    /// non-overlapping.
+    fn gather_runs_and_advance(
+        &mut self,
         runs: &[(u64, u32)],
-        scratch: &mut Vec<u32>,
+        window_total: u64,
         out: &mut Vec<u32>,
     ) -> Result<(), PositionsError> {
-        let Some(&(last_start, last_len)) = runs.last() else {
+        let remaining = self.remaining();
+        if window_total > remaining {
+            return Err(PositionsError::SkipOutOfBounds {
+                requested: window_total,
+                remaining,
+            });
+        }
+        if window_total == 0 {
             return Ok(());
-        };
-        let block = BLOCK_LEN as u64;
+        }
+        if runs.is_empty() {
+            return self.skip(window_total);
+        }
+
         let begin = self.consumed;
-        let end_rel = last_start
-            .checked_add(u64::from(last_len))
-            .ok_or(PositionsError::UnexpectedEof)?;
-        if end_rel > self.remaining() {
-            return Err(PositionsError::UnexpectedEof);
-        }
-        let origin = begin - begin % block;
-        let end_abs = begin + end_rel;
-        let span = usize::try_from(end_abs - origin).map_err(|_| PositionsError::UnexpectedEof)?;
-        if scratch.len() < span {
-            scratch.resize(span, 0);
-        }
-
-        // Values of the block holding the current position that are already decoded.
-        if self.buf_idx < self.buf_len {
-            let first = (self.decoded_count - self.buf_len as u64 - origin) as usize;
-            let take = self.buf_len.min(span.saturating_sub(first));
-            scratch[first..first + take].copy_from_slice(&self.buf[..take]);
-        }
-
-        let mut cursor = self.byte_cursor;
-        let mut decoded = self.decoded_count;
-        let mut run = 0_usize;
-        while decoded < end_abs {
-            while run < runs.len() && begin + runs[run].0 + u64::from(runs[run].1) <= decoded {
-                run += 1;
+        let window_end = begin + window_total;
+        let mut total_out = 0_usize;
+        for &(start, len) in runs {
+            let end_rel = start
+                .checked_add(u64::from(len))
+                .ok_or(PositionsError::UnexpectedEof)?;
+            if end_rel > window_total {
+                return Err(PositionsError::UnexpectedEof);
             }
-            let undecoded = self.total_count - decoded;
-            let (chunk_len, full) = if undecoded >= block {
-                (block, true)
-            } else {
-                (undecoded, false)
-            };
-            let needed = run < runs.len() && begin + runs[run].0 < decoded + chunk_len;
-            let at = (decoded - origin) as usize;
-            if full {
-                let &bit_width = self
-                    .data
-                    .get(cursor)
+            total_out = total_out
+                .checked_add(len as usize)
+                .ok_or(PositionsError::UnexpectedEof)?;
+        }
+        out.reserve(total_out);
+
+        let block = BLOCK_LEN as u64;
+        let mut run_idx = 0_usize;
+        let mut cur_sum = 0_u32;
+
+        // 1. Drain any already-buffered values overlapping `[begin..window_end)`.
+        let buffered = (self.buf_len - self.buf_idx) as u64;
+        if buffered > 0 {
+            let take = buffered.min(window_total) as usize;
+            process_run_chunk(
+                begin,
+                runs,
+                begin,
+                &self.buf[self.buf_idx..self.buf_idx + take],
+                &mut run_idx,
+                &mut cur_sum,
+                out,
+            )?;
+            self.buf_idx += take;
+            self.consumed += take as u64;
+        }
+
+        // 2. Consume full 128-occurrence blocks completely contained within the window.
+        let mut stack_buf = [0_u32; BLOCK_LEN];
+        while self.consumed + block <= window_end {
+            debug_assert_eq!(self.buf_idx, self.buf_len);
+            debug_assert_eq!(self.consumed, self.decoded_count);
+            while run_idx < runs.len()
+                && begin + runs[run_idx].0 + u64::from(runs[run_idx].1) <= self.decoded_count
+            {
+                run_idx += 1;
+                cur_sum = 0;
+            }
+            if run_idx >= runs.len() {
+                return self.skip(window_end - self.consumed);
+            }
+            let &bit_width =
+                self.data
+                    .get(self.byte_cursor)
                     .ok_or(PositionsError::TruncatedStream {
                         stream: self.stream_name,
                     })?;
-                if bit_width > MAX_BIT_WIDTH {
-                    return Err(PositionsError::InvalidBitWidth { bit_width });
-                }
-                let payload_start = cursor + 1;
-                let payload_end = payload_start + encoded_bytes(bit_width);
-                if needed {
-                    let slice = self.data.get(payload_start..payload_end).ok_or(
-                        PositionsError::TruncatedStream {
-                            stream: self.stream_name,
-                        },
-                    )?;
-                    if scratch.len() < at + BLOCK_LEN {
-                        scratch.resize(at + BLOCK_LEN, 0);
-                    }
-                    let dst: &mut [u32; BLOCK_LEN] = (&mut scratch[at..at + BLOCK_LEN])
-                        .try_into()
-                        .expect("slice length is BLOCK_LEN");
-                    self.codec.unpack_raw(bit_width, slice, dst)?;
-                } else if payload_end > self.data.len() {
-                    return Err(PositionsError::TruncatedStream {
-                        stream: self.stream_name,
-                    });
-                }
-                cursor = payload_end;
-            } else {
-                // Variable-length tail: it can only be walked by decoding it.
-                let count = chunk_len as usize;
-                if scratch.len() < at + count {
-                    scratch.resize(at + count, 0);
-                }
-                for dst in &mut scratch[at..at + count] {
-                    let slice = self
-                        .data
-                        .get(cursor..)
-                        .filter(|slice| !slice.is_empty())
-                        .ok_or(PositionsError::TruncatedStream {
-                            stream: self.stream_name,
-                        })?;
-                    let (val, used) = decode_varint_u32(slice)?;
-                    cursor += used;
-                    *dst = val;
-                }
+            if bit_width > MAX_BIT_WIDTH {
+                return Err(PositionsError::InvalidBitWidth { bit_width });
             }
-            decoded += chunk_len;
+            let payload_start =
+                self.byte_cursor
+                    .checked_add(1)
+                    .ok_or(PositionsError::TruncatedStream {
+                        stream: self.stream_name,
+                    })?;
+            let block_bytes = encoded_bytes(bit_width);
+            let payload_end =
+                payload_start
+                    .checked_add(block_bytes)
+                    .ok_or(PositionsError::TruncatedStream {
+                        stream: self.stream_name,
+                    })?;
+            let block_start = self.decoded_count;
+            let needed = begin + runs[run_idx].0 < block_start + block;
+            if needed {
+                let slice = self.data.get(payload_start..payload_end).ok_or(
+                    PositionsError::TruncatedStream {
+                        stream: self.stream_name,
+                    },
+                )?;
+                self.codec.unpack_raw(bit_width, slice, &mut stack_buf)?;
+                process_run_chunk(
+                    begin,
+                    runs,
+                    block_start,
+                    &stack_buf,
+                    &mut run_idx,
+                    &mut cur_sum,
+                    out,
+                )?;
+            } else if payload_end > self.data.len() {
+                return Err(PositionsError::TruncatedStream {
+                    stream: self.stream_name,
+                });
+            }
+            self.byte_cursor = payload_end;
+            self.decoded_count += block;
+            self.consumed += block;
+            if needed {
+                self.blocks_decoded += 1;
+            } else {
+                self.blocks_skipped += 1;
+            }
         }
 
-        let total: u64 = runs.iter().map(|&(_, len)| u64::from(len)).sum();
-        out.reserve(total as usize);
-        for &(start, len) in runs {
-            let from = (begin + start - origin) as usize;
-            let deltas = &scratch[from..from + len as usize];
-            match deltas {
-                [] => {}
-                [single] => out.push(*single),
-                _ => {
-                    let mut sum = 0_u32;
-                    for &delta in deltas {
-                        sum = sum
-                            .checked_add(delta)
-                            .ok_or(PositionsError::PositionOverflow)?;
-                        out.push(sum);
-                    }
-                }
-            }
+        // 3. Process the remaining `< block` (or varint tail) via `self.buf` so leftover values
+        //    beyond `window_end` remain buffered for subsequent reads.
+        if self.consumed < window_end {
+            debug_assert_eq!(self.buf_idx, self.buf_len);
+            let take = (window_end - self.consumed) as usize;
+            let chunk_start = self.decoded_count;
+            self.decode_next_chunk()?;
+            debug_assert!(take <= self.buf_len);
+            process_run_chunk(
+                begin,
+                runs,
+                chunk_start,
+                &self.buf[..take],
+                &mut run_idx,
+                &mut cur_sum,
+                out,
+            )?;
+            self.buf_idx = take;
+            self.consumed = window_end;
+        }
+
+        if self.decoded_count == self.total_count && self.byte_cursor != self.data.len() {
+            return Err(PositionsError::CorruptStream {
+                reason: "unexpected trailing bytes in stream",
+            });
         }
         Ok(())
     }
@@ -1381,34 +2232,35 @@ impl<'a> Bp128StreamReader<'a> {
         self.consumed += from_buf;
         count -= from_buf;
 
-        while count >= BLOCK_LEN as u64 {
-            let &bit_width =
-                self.data
-                    .get(self.byte_cursor)
-                    .ok_or(PositionsError::TruncatedStream {
+        if count >= BLOCK_LEN as u64 {
+            let data = self.data;
+            let data_len = data.len();
+            let mut cursor = self.byte_cursor;
+            let mut skipped = 0_u64;
+            while count >= BLOCK_LEN as u64 {
+                let Some(&bit_width) = data.get(cursor) else {
+                    return Err(PositionsError::TruncatedStream {
                         stream: self.stream_name,
-                    })?;
-            if bit_width > MAX_BIT_WIDTH {
-                return Err(PositionsError::InvalidBitWidth { bit_width });
+                    });
+                };
+                if bit_width > MAX_BIT_WIDTH {
+                    return Err(PositionsError::InvalidBitWidth { bit_width });
+                }
+                let block_bytes = (bit_width as usize) << 4;
+                if data_len - cursor <= block_bytes {
+                    return Err(PositionsError::TruncatedStream {
+                        stream: self.stream_name,
+                    });
+                }
+                cursor += 1 + block_bytes;
+                count -= BLOCK_LEN as u64;
+                skipped += 1;
             }
-            let block_bytes = encoded_bytes(bit_width);
-            let next_cursor = self
-                .byte_cursor
-                .checked_add(1)
-                .and_then(|c| c.checked_add(block_bytes))
-                .ok_or(PositionsError::TruncatedStream {
-                    stream: self.stream_name,
-                })?;
-            if next_cursor > self.data.len() {
-                return Err(PositionsError::TruncatedStream {
-                    stream: self.stream_name,
-                });
-            }
-            self.byte_cursor = next_cursor;
-            self.decoded_count += BLOCK_LEN as u64;
-            self.consumed += BLOCK_LEN as u64;
-            count -= BLOCK_LEN as u64;
-            self.blocks_skipped += 1;
+            let skipped_occs = skipped * BLOCK_LEN as u64;
+            self.byte_cursor = cursor;
+            self.decoded_count += skipped_occs;
+            self.consumed += skipped_occs;
+            self.blocks_skipped += skipped;
         }
 
         if count > 0 {
@@ -1427,6 +2279,64 @@ impl<'a> Bp128StreamReader<'a> {
     }
 }
 
+#[inline]
+fn process_run_chunk(
+    begin: u64,
+    runs: &[(u64, u32)],
+    chunk_start: u64,
+    vals: &[u32],
+    run_idx: &mut usize,
+    cur_sum: &mut u32,
+    out: &mut Vec<u32>,
+) -> Result<(), PositionsError> {
+    let chunk_end = chunk_start + vals.len() as u64;
+    while *run_idx < runs.len() {
+        let (r_start, r_len) = runs[*run_idx];
+        let abs_start = begin + r_start;
+        let abs_end = abs_start + u64::from(r_len);
+        if abs_end <= chunk_start {
+            *run_idx += 1;
+            *cur_sum = 0;
+            continue;
+        }
+        if abs_start >= chunk_end {
+            break;
+        }
+        let lo = (abs_start.max(chunk_start) - chunk_start) as usize;
+        let hi = (abs_end.min(chunk_end) - chunk_start) as usize;
+        let mut sum = *cur_sum;
+        let mut ovf = 0_u32;
+        if hi - lo == 1 {
+            let (next, carry) = sum.overflowing_add(vals[lo]);
+            if carry {
+                return Err(PositionsError::PositionOverflow);
+            }
+            out.push(next);
+            sum = next;
+        } else {
+            // `Vec::extend` over `slice::Iter::map` (`TrustedLen`) writes directly into `out`'s
+            // pre-reserved spare capacity without a stack scratch array memset/memmove.
+            out.extend(vals[lo..hi].iter().map(|&d| {
+                let (next, carry) = sum.overflowing_add(d);
+                ovf |= u32::from(carry);
+                sum = next;
+                next
+            }));
+            if ovf != 0 {
+                return Err(PositionsError::PositionOverflow);
+            }
+        }
+        if abs_end <= chunk_end {
+            *run_idx += 1;
+            *cur_sum = 0;
+        } else {
+            *cur_sum = sum;
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Zero-allocation streaming reader decoding one term's positions and optional UTF-16 offsets.
 #[derive(Debug)]
 pub struct PositionsReader<'a> {
@@ -1440,8 +2350,6 @@ pub struct PositionsReader<'a> {
     /// Offset occurrences skipped lazily when reading positions only (`next_position` /
     /// `append_doc_positions`), flushed in bulk on `skip_occurrences` or `next_occurrence`.
     deferred_offset_skip: u64,
-    /// Raw-delta scratch reused by [`Self::append_window_runs`].
-    window_scratch: Vec<u32>,
     /// Run list buffer lent out by [`Self::take_run_buffer`].
     window_runs: Vec<(u64, u32)>,
 }
@@ -1567,11 +2475,15 @@ impl PositionsReader<'_> {
         for &tf in tfs {
             let end = at + tf as usize;
             let mut sum = 0_u32;
+            let mut ovf = 0_u32;
             for slot in &mut out[at..end] {
-                sum = sum
-                    .checked_add(*slot)
-                    .ok_or(PositionsError::PositionOverflow)?;
+                let (next, carry) = sum.overflowing_add(*slot);
+                ovf |= u32::from(carry);
+                sum = next;
                 *slot = sum;
+            }
+            if ovf != 0 {
+                return Err(PositionsError::PositionOverflow);
             }
             at = end;
         }
@@ -1622,8 +2534,8 @@ impl PositionsReader<'_> {
     ///
     /// `runs` are `(start, tf)` pairs in occurrences relative to the window start, ascending and
     /// non-overlapping; `window_total` is the window's occurrence count. The reader must sit on a
-    /// document boundary. Packed blocks without a candidate occurrence are not unpacked, and every
-    /// candidate is addressed directly in one scratch of raw deltas.
+    /// document boundary. Packed blocks without a candidate occurrence are skipped, and needed
+    /// blocks are decoded into a stack buffer with zero scratch heap allocations.
     pub fn append_window_runs(
         &mut self,
         runs: &[(u64, u32)],
@@ -1631,11 +2543,15 @@ impl PositionsReader<'_> {
         out: &mut Vec<u32>,
     ) -> Result<(), PositionsError> {
         debug_assert_eq!(self.doc_remaining, 0);
-        let mut scratch = std::mem::take(&mut self.window_scratch);
-        let result = self.pos_stream.gather_runs(runs, &mut scratch, out);
-        self.window_scratch = scratch;
-        result?;
-        self.finish_window_positions(window_total, window_total)
+        self.pos_stream
+            .gather_runs_and_advance(runs, window_total, out)?;
+        if self.start_stream.is_some() {
+            self.deferred_offset_skip += window_total;
+        }
+        self.prev_pos = 0;
+        self.prev_start = 0;
+        self.doc_remaining = 0;
+        Ok(())
     }
 
     /// Ends a sparse window read: skips the `tail` occurrences after the last decoded document

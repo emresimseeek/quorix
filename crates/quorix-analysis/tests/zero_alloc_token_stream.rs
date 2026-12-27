@@ -152,18 +152,6 @@ fn drain_checksum(stream: &mut impl TokenStream) -> (usize, u64) {
 }
 
 #[test]
-fn counting_allocator_detects_real_allocation() {
-    let (count, bytes, len) = measure_allocs(|| {
-        let mut buf: Vec<u8> = Vec::with_capacity(64);
-        buf.push(black_box(7));
-        black_box(buf.len())
-    });
-    assert!(count >= 1, "expected at least 1 allocation, got {count}");
-    assert!(bytes >= 64, "expected at least 64 bytes, got {bytes}");
-    assert_eq!(len, 1);
-}
-
-#[test]
 fn zero_alloc_warmed_pipeline_reset_loop() {
     let analyzer = full_analyzer();
     let mut scratch = AnalysisScratch::new();

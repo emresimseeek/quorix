@@ -1281,6 +1281,7 @@ impl AsyncSearchService {
 
         let spawn_res = thread::Builder::new()
             .name("quorix-async-search".to_owned())
+            .stack_size(quorix_common::WORKER_THREAD_STACK_SIZE)
             .spawn(move || {
                 // Move TaskGuard into worker so it stays registered until completion/cancel.
                 let _guard = task_guard;

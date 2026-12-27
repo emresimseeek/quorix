@@ -715,15 +715,37 @@ mod tests {
                 assert_eq!(per_hit.finish(), bulk.finish(), "k={k} track={track:?}");
             }
         }
-    }
-
-    #[test]
-    fn collect_window_with_empty_mask_changes_nothing() {
-        let mut c = TopKCollector::new(2, TrackTotalHits::Count(1));
+        let mut empty = TopKCollector::new(2, TrackTotalHits::Count(1));
         let (mask, buf) = window_of(&[]);
-        c.collect_window(0, 0, &mask, &buf);
-        assert_eq!(c.threshold().hits_seen(), 0);
-        assert!(!c.threshold().pruning_active());
+        empty.collect_window(0, 0, &mask, &buf);
+        assert_eq!(empty.threshold().hits_seen(), 0);
+        assert!(!empty.threshold().pruning_active());
+
+        // Varying window densities across segments also stay identical to per-hit collection.
+        let score = |w: usize, lane: usize| ((w * 977 + lane * 131) % 53 % 17) as f32 * 0.25;
+        for k in [1_usize, 5, 40, 300] {
+            for track in [
+                TrackTotalHits::Accurate,
+                TrackTotalHits::Count(60),
+                TrackTotalHits::Count(100_000),
+            ] {
+                let mut windowed = TopKCollector::new(k, track);
+                let mut single = TopKCollector::new(k, track);
+                for (w, n) in [1024_usize, 40, 700, 3, 1024, 200].into_iter().enumerate() {
+                    let (scores, mask) = window(n, |lane| score(w, lane));
+                    windowed.collect_window(w % 2, (w * 1024) as u32, &mask, &scores);
+                    mask.for_each_active(|lane| {
+                        single.collect_hit(
+                            w % 2,
+                            (w * 1024) as u32 + u32::from(lane),
+                            scores[lane as usize],
+                        );
+                    });
+                    assert_eq!(windowed.threshold(), single.threshold(), "k={k} w={w}");
+                }
+                assert_eq!(windowed.finish(), single.finish(), "k={k} track={track:?}");
+            }
+        }
     }
 
     #[test]
@@ -809,39 +831,6 @@ mod tests {
             mask.set(lane);
         }
         (scores, mask)
-    }
-
-    #[test]
-    fn collect_window_matches_per_hit_collection() {
-        // Repeated scores force ties; windows of different density exercise both heap states.
-        let score = |window: usize, lane: usize| {
-            let x = (window * 977 + lane * 131) % 53;
-            (x % 17) as f32 * 0.25
-        };
-        for k in [1_usize, 5, 40, 300] {
-            for track in [
-                TrackTotalHits::Accurate,
-                TrackTotalHits::Count(60),
-                TrackTotalHits::Count(100_000),
-            ] {
-                let mut windowed = TopKCollector::new(k, track);
-                let mut single = TopKCollector::new(k, track);
-                for w in 0..6_usize {
-                    let n = [1024, 40, 700, 3, 1024, 200][w];
-                    let (scores, mask) = window(n, |lane| score(w, lane));
-                    windowed.collect_window(w % 2, (w * 1024) as u32, &mask, &scores);
-                    mask.for_each_active(|lane| {
-                        single.collect_hit(
-                            w % 2,
-                            (w * 1024) as u32 + u32::from(lane),
-                            scores[lane as usize],
-                        );
-                    });
-                    assert_eq!(windowed.threshold(), single.threshold(), "k={k} w={w}");
-                }
-                assert_eq!(windowed.finish(), single.finish(), "k={k} track={track:?}");
-            }
-        }
     }
 
     #[test]

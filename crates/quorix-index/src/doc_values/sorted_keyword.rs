@@ -926,6 +926,12 @@ impl KeywordDictionary {
         self.term_count
     }
 
+    /// Returns the maximum term byte length in the dictionary.
+    #[must_use]
+    pub const fn max_term_len(&self) -> u32 {
+        self.max_term_len
+    }
+
     /// Returns the encoded `QFD1` bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
@@ -1541,7 +1547,7 @@ fn build_sorted_dict_and_remap(
     Ok((dict_bytes, remap, term_count, max_term_len))
 }
 
-fn encode_ordinal_block(
+pub(crate) fn encode_ordinal_block(
     ords: &[u32],
     presence: PresenceKind,
     bitmap: &PresenceBitmap,
@@ -1848,7 +1854,7 @@ pub(crate) fn encode_sorted_keyword_dense_column<T: AsRef<[u8]>>(
 
 /// Encodes the top-level blocks of a multi-valued keyword column from per-doc value counts and
 /// the flattened final ordinals of every value in document order.
-fn encode_multi_ordinal_blocks(
+pub(crate) fn encode_multi_ordinal_blocks(
     counts_per_doc: &[u32],
     all_ords: &[u32],
     codec: &Bp128Codec,

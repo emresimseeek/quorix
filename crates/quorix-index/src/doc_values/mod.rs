@@ -38,7 +38,7 @@ pub use numeric::{
 pub use presence::{PresenceBitmap, PresenceKind, PresenceSlice, valid_doc_mask_1024};
 pub use reader::{
     DocValuesIter, DocValuesSectionReader, NumericColumnReader, NumericWindowBounds,
-    decode_doc_values_bytes,
+    TwoBucketCounts, WindowRangeRelation, decode_doc_values_bytes,
 };
 pub use sorted_keyword::{
     FRONT_CODE_BLOCK_SIZE, FRONT_CODED_DICT_FORMAT_VERSION, FRONT_CODED_DICT_HEADER_LEN,

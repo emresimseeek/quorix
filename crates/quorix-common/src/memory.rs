@@ -737,12 +737,29 @@ impl Drop for TlsCache {
 /// Default of `search.max_buckets`.
 const DEFAULT_BUCKET_LIMIT: u64 = 65_535;
 
+/// Callback invoked on breaker pressure to evict cache memory before returning a 429 error.
+pub type BreakerReclaimer = Arc<dyn Fn(u64) -> u64 + Send + Sync>;
+
+struct ReclaimerEntry {
+    kind: BreakerKind,
+    reclaim: BreakerReclaimer,
+}
+
+impl std::fmt::Debug for ReclaimerEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReclaimerEntry")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct RegistryInner {
     id: u64,
     batch_size_bytes: u64,
     breakers: [BreakerCounter; BREAKER_COUNT],
     slots: Mutex<Vec<Weak<ThreadCreditSlot>>>,
+    reclaimers: Mutex<Vec<ReclaimerEntry>>,
     /// `search.max_buckets` as the aggregations of the running searches see it.
     bucket_limit: AtomicU64,
 }
@@ -1038,6 +1055,41 @@ impl RegistryInner {
         }
     }
 
+    fn run_reclaimers(&self, tripped: BreakerKind, bytes_needed: u64) {
+        let callbacks: Vec<BreakerReclaimer> = {
+            let guard = self
+                .reclaimers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard
+                .iter()
+                .filter(|entry| tripped.is_parent() || entry.kind == tripped)
+                .map(|entry| Arc::clone(&entry.reclaim))
+                .collect()
+        };
+        let mut remaining = bytes_needed;
+        for cb in callbacks {
+            if remaining == 0 {
+                break;
+            }
+            remaining = remaining.saturating_sub(cb(remaining));
+        }
+    }
+
+    fn try_reserve_no_reclaim(&self, kind: BreakerKind, bytes: u64) -> QuorixResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        match self.try_reserve_global(kind, bytes) {
+            Ok(()) => Ok(()),
+            Err(trip) => {
+                self.reclaim_credits_for_kind(trip.tripped);
+                self.try_reserve_global(kind, bytes)
+                    .map_err(TripInfo::into_error)
+            }
+        }
+    }
+
     fn reserve_bytes(self: &Arc<Self>, kind: BreakerKind, bytes: u64) -> QuorixResult<()> {
         if bytes == 0 {
             return Ok(());
@@ -1068,13 +1120,25 @@ impl RegistryInner {
             return Ok(());
         }
 
-        // Exact global attempt, followed by one reclaim-and-retry pass on trip so unused credits
-        // parked on other threads never cause false 429s.
+        // Exact global attempt, reclaim unused thread credits, then ask caches to evict once
+        // before returning a 429 error.
         let trip = match self.try_reserve_global(kind, bytes) {
             Ok(()) => return Ok(()),
             Err(trip) => trip,
         };
 
+        self.reclaim_credits_for_kind(trip.tripped);
+
+        let trip = match self.try_reserve_global(kind, bytes) {
+            Ok(()) => return Ok(()),
+            Err(trip) => trip,
+        };
+
+        let shortfall = trip
+            .bytes_wanted
+            .saturating_sub(trip.bytes_limit)
+            .max(bytes);
+        self.run_reclaimers(trip.tripped, shortfall);
         self.reclaim_credits_for_kind(trip.tripped);
 
         match self.try_reserve_global(kind, bytes) {
@@ -1181,6 +1245,7 @@ impl CircuitBreakerRegistry {
                 batch_size_bytes,
                 breakers,
                 slots: Mutex::new(Vec::new()),
+                reclaimers: Mutex::new(Vec::new()),
                 bucket_limit: AtomicU64::new(DEFAULT_BUCKET_LIMIT),
             }),
         }
@@ -1197,6 +1262,31 @@ impl CircuitBreakerRegistry {
             kind,
             bytes,
         })
+    }
+
+    /// Reserves `bytes` without running cache reclaim callbacks (used by caches themselves so
+    /// inserting an entry cannot recurse or deadlock under the cache lock).
+    pub fn try_reserve_no_reclaim(
+        &self,
+        kind: BreakerKind,
+        bytes: u64,
+    ) -> QuorixResult<MemoryReservation> {
+        self.inner.try_reserve_no_reclaim(kind, bytes)?;
+        Ok(MemoryReservation {
+            registry: Arc::clone(&self.inner),
+            kind,
+            bytes,
+        })
+    }
+
+    /// Registers a cache eviction callback invoked when `kind` (or [`BreakerKind::Parent`]) is
+    /// about to trip. Callbacks must never call [`Self::reserve`] on the same registry.
+    pub fn register_reclaimer(&self, kind: BreakerKind, reclaim: BreakerReclaimer) {
+        self.inner
+            .reclaimers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ReclaimerEntry { kind, reclaim });
     }
 
     /// Sets the number of buckets one aggregation may create (`search.max_buckets`).

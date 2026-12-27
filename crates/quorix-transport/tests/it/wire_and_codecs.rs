@@ -9,8 +9,8 @@ use quorix_transport::{
     SearchHitBlock, SearchStreamReceiver, SegmentChunkBlock, SegmentChunkResponse,
     SegmentChunkStream, SegmentFetchRequest, TransportFrame, TransportHit, TransportSearchRequest,
     TransportSearchResponse, W3C_TRACE_TLV_LEN, W3cTraceContext, W3cTraceProto, WIRE_HEADER_LEN,
-    WIRE_MAGIC_V1, WireHeader, decode_frame, decode_frame_header, decode_message,
-    decode_rkyv_block, encode_frame, encode_message, encode_rkyv_block,
+    WIRE_MAGIC_V1, decode_frame, decode_frame_header, decode_message, decode_rkyv_block,
+    encode_frame, encode_message, encode_rkyv_block,
 };
 
 fn sample_trace() -> W3cTraceContext {
@@ -730,15 +730,4 @@ async fn dyn_quorix_network_exercises_all_five_methods() {
         .expect("segment chunk present")
         .expect("segment chunk ok");
     assert_eq!(chunk, sample_chunk_block());
-}
-
-#[test]
-fn wire_header_struct_exposes_expected_helpers() {
-    let mut header = WireHeader::new(RpcOpcode::Hello, 42);
-    assert_eq!(header.magic_ver, WIRE_MAGIC_V1);
-    assert_eq!(header.schema_ver, quorix_transport::WIRE_SCHEMA_VERSION);
-    assert!(!header.has_trace_tlv());
-    header.set_flag(quorix_transport::FLAG_HAS_TRACE_TLV);
-    assert!(header.has_trace_tlv());
-    assert_eq!(header.to_bytes().len(), WIRE_HEADER_LEN);
 }

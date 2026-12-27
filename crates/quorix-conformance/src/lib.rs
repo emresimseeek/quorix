@@ -208,13 +208,3 @@ pub const UPSTREAM_CRATES: &[&str] = &[
     quorix_http::CRATE_NAME,
     quorix_cli::CRATE_NAME,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-conformance");
-    }
-}

@@ -141,10 +141,6 @@ mod tests {
             .map(|&(_, s)| s)
             .collect();
         assert_eq!(ones, vec![0, 2]);
-    }
-
-    #[test]
-    fn empty_heap_has_no_top() {
         let heap = KWayHeap::with_capacity(0);
         assert!(heap.top().is_none());
         assert_eq!(heap.len(), 0);

@@ -30,6 +30,57 @@ pub const MAX_BIT_WIDTH: u8 = 32;
 /// Maximum encoded byte length of a single 128-doc block (`32 * 16`).
 pub const MAX_ENCODED_BYTES: usize = 512;
 
+/// Extracts element `idx` (`0..128`) directly from a packed `SIMD-BP128` block without unpacking
+/// the remaining 127 values.
+#[inline]
+pub fn unpack_one(bit_width: u8, input: &[u8], idx: usize) -> Result<u32, Bp128Error> {
+    debug_assert!(idx < BLOCK_LEN);
+    if bit_width > MAX_BIT_WIDTH {
+        return Err(Bp128Error::InvalidBitWidth(bit_width));
+    }
+    let needed = encoded_bytes(bit_width);
+    if input.len() < needed {
+        return Err(Bp128Error::BufferTooSmall {
+            expected: needed,
+            actual: input.len(),
+        });
+    }
+    if bit_width == 0 {
+        return Ok(0);
+    }
+    let k = idx >> 2;
+    let lane = idx & 3;
+    if bit_width == MAX_BIT_WIDTH {
+        let off = (k << 4) + (lane << 2);
+        return Ok(u32::from_le_bytes([
+            input[off],
+            input[off + 1],
+            input[off + 2],
+            input[off + 3],
+        ]));
+    }
+    let bw = usize::from(bit_width);
+    let bit_pos = k * bw;
+    let w = bit_pos >> 5;
+    let o = (bit_pos & 31) as u32;
+    let off = (w << 4) + (lane << 2);
+    let lo = u32::from_le_bytes([input[off], input[off + 1], input[off + 2], input[off + 3]]) >> o;
+    let mask = (1_u32 << bit_width) - 1;
+    let val = if o + u32::from(bit_width) > 32 {
+        let next_off = ((w + 1) << 4) + (lane << 2);
+        let hi = u32::from_le_bytes([
+            input[next_off],
+            input[next_off + 1],
+            input[next_off + 2],
+            input[next_off + 3],
+        ]) << (32 - o);
+        (lo | hi) & mask
+    } else {
+        lo & mask
+    };
+    Ok(val)
+}
+
 /// Returns the encoded byte length for a 128-doc block of the given `bit_width` (`0..=32`).
 ///
 /// # Panics
@@ -1616,5 +1667,34 @@ mod tests {
         #[cfg(miri)]
         assert!(matches!(codec.arch(), Arch::Scalar));
         assert!(matches!(miri_arch.arch(), Arch::Scalar));
+    }
+
+    #[test]
+    fn unpack_one_matches_full_block_for_every_width_and_index() {
+        let codec = Bp128Codec::new();
+        let mut buf = [0_u8; MAX_ENCODED_BYTES];
+        let mut unpacked = [0_u32; BLOCK_LEN];
+        for bw in 0..=MAX_BIT_WIDTH {
+            let mask = if bw == 32 {
+                u32::MAX
+            } else {
+                (1_u32 << bw) - 1
+            };
+            let values: [u32; BLOCK_LEN] =
+                std::array::from_fn(|i| (i as u32).wrapping_mul(2_654_435_761) & mask);
+            let written = codec
+                .pack_raw_with_width(&values, bw, &mut buf)
+                .expect("pack_raw_with_width");
+            codec
+                .unpack_raw(bw, &buf[..written], &mut unpacked)
+                .expect("unpack_raw");
+            for (idx, &expected) in unpacked.iter().enumerate() {
+                assert_eq!(
+                    unpack_one(bw, &buf[..written], idx).expect("unpack_one"),
+                    expected,
+                    "mismatch for bw={bw}, idx={idx}"
+                );
+            }
+        }
     }
 }

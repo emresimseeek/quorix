@@ -602,7 +602,10 @@ impl DocSource for DocPositions<'_> {
             Some(readers) => readers,
             slot => {
                 let Leaf { field, metas } = &self.leaves[leaf];
-                let view = field.and_then(|f| self.segment.positions_offsets(f, self.sec));
+                let view = match field {
+                    Some(f) => self.segment.try_positions_offsets(*f, self.sec)?,
+                    None => None,
+                };
                 let readers = match view {
                     Some(view) => metas
                         .iter()

@@ -124,10 +124,10 @@ impl SemanticHighlightOptions {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BoundaryScanner {
-    /// Sentence boundaries via `icu_segmenter::SentenceSegmenter` (OpenSearch default).
+    /// Sentence boundaries via ICU4J 2.4 `SentenceBreakRules` (OpenSearch default).
     #[default]
     Sentence,
-    /// Word boundaries via `icu_segmenter::WordSegmenter`.
+    /// Word boundaries via ICU4J 2.4 `WordBreakRules`.
     Word,
     /// Character / code-point boundaries (never splits UTF-8 or UTF-16 surrogate pairs).
     Chars,
@@ -911,7 +911,10 @@ impl<'a> HighlightParser<'a> {
                 "phrase_limit" => req.fvh.phrase_limit = Some(self.parse_i64()?),
                 "options" => req.options = self.parse_semantic_options()?,
                 other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
-                other => return Err(self.err(format!("unknown field [{other}]"))),
+                other => {
+                    let hint = quorix_common::suggest::did_you_mean(other, HIGHLIGHT_ROOT_FIELDS);
+                    return Err(self.err(format!("[highlight] unknown field [{other}]{hint}")));
+                }
             }
             match self.skip_ws() {
                 Some(b',') => self.pos += 1,
@@ -996,7 +999,6 @@ impl<'a> HighlightParser<'a> {
                 }
                 "order" => cfg.order = Some(HighlightOrder::parse(&self.parse_string()?)?),
                 "fragmenter" => cfg.fragmenter = Some(Fragmenter::parse(&self.parse_string()?)?),
-                "analyzer" => cfg.analyzer = Some(self.parse_string()?),
                 "matched_fields" => cfg.matched_fields = Some(self.parse_string_array()?),
                 "max_analyzer_offset" => {
                     let (offset, invalid) = self.parse_analyzer_offset()?;
@@ -1009,7 +1011,12 @@ impl<'a> HighlightParser<'a> {
                 "phrase_limit" => cfg.fvh.phrase_limit = Some(self.parse_i64()?),
                 "options" => cfg.options = self.parse_semantic_options()?,
                 other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
-                other => return Err(self.err(format!("unknown field [{other}]"))),
+                other => {
+                    let hint = quorix_common::suggest::did_you_mean(other, HIGHLIGHT_FIELD_FIELDS);
+                    return Err(
+                        self.err(format!("[highlight_field] unknown field [{other}]{hint}"))
+                    );
+                }
             }
             match self.skip_ws() {
                 Some(b',') => self.pos += 1,
@@ -1022,6 +1029,57 @@ impl<'a> HighlightParser<'a> {
         }
     }
 }
+
+/// Accepted top-level `highlight` fields used for unknown-field suggestions.
+const HIGHLIGHT_ROOT_FIELDS: &[&str] = &[
+    "type",
+    "pre_tags",
+    "post_tags",
+    "tags_schema",
+    "fragment_size",
+    "number_of_fragments",
+    "no_match_size",
+    "require_field_match",
+    "highlight_query",
+    "boundary_scanner",
+    "order",
+    "fragmenter",
+    "max_analyzer_offset",
+    "fields",
+    "encoder",
+    "boundary_chars",
+    "boundary_max_scan",
+    "phrase_limit",
+    "options",
+    "highlight_filter",
+    "boundary_scanner_locale",
+    "force_source",
+];
+
+/// Accepted `highlight_field` fields used for unknown-field suggestions.
+const HIGHLIGHT_FIELD_FIELDS: &[&str] = &[
+    "type",
+    "pre_tags",
+    "post_tags",
+    "fragment_size",
+    "number_of_fragments",
+    "no_match_size",
+    "require_field_match",
+    "highlight_query",
+    "boundary_scanner",
+    "order",
+    "fragmenter",
+    "matched_fields",
+    "max_analyzer_offset",
+    "fragment_offset",
+    "boundary_chars",
+    "boundary_max_scan",
+    "phrase_limit",
+    "options",
+    "highlight_filter",
+    "boundary_scanner_locale",
+    "force_source",
+];
 
 /// Options OpenSearch accepts that have no effect here.
 const IGNORED_OPTIONS: &[&str] = &[

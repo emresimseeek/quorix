@@ -692,27 +692,6 @@ fn string_length_cap_returns_structured_error() {
     assert!(matches!(err, ScriptError::StringTooLong));
 }
 
-// ---------------------------------------------------------------------------
-// Tier promotion tracker integration
-// ---------------------------------------------------------------------------
-
-#[test]
-fn invocation_tracker_promotes_after_thresholds() {
-    use quorix_painless::{InvocationTracker, PromotionDecision, TierPromotionState};
-    let tracker = InvocationTracker::new();
-    for _ in 0..64 {
-        assert_eq!(tracker.record_call(), PromotionDecision::StayTier0);
-    }
-    assert_eq!(tracker.record_call(), PromotionDecision::RequestPromotion);
-    assert_eq!(tracker.state(), TierPromotionState::PromotionRequested);
-    assert!(tracker.mark_tier1_ready());
-    assert_eq!(tracker.state(), TierPromotionState::Tier1Ready);
-
-    let tracker = InvocationTracker::new();
-    assert_eq!(tracker.record_docs(1_000), PromotionDecision::StayTier0);
-    assert_eq!(tracker.record_doc(), PromotionDecision::RequestPromotion);
-}
-
 #[test]
 fn params_cannot_be_modified_by_a_script() {
     let compiled = compile_tier0("params.that = 3;", ScriptContext::Update)

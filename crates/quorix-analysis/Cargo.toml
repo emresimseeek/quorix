@@ -20,6 +20,7 @@ icu_properties = "2.4.0"
 icu_segmenter.workspace = true
 quorix-common.workspace = true
 fancy-regex.workspace = true
+flate2 = "1.1.11"
 regex.workspace = true
 rust-stemmers = "1.2.0"
 serde.workspace = true

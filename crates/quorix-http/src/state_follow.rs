@@ -697,6 +697,13 @@ impl SingleNodeEngine {
                         .write()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&name);
+                    let mut req_cache = self
+                        .request_cache
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for key in &dropped_keys {
+                        req_cache.evict_index(key.uuid);
+                    }
                 }
             }
         }

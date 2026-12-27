@@ -16,6 +16,8 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::mem::{align_of, offset_of, size_of};
 
 use quorix_analysis::TokenStream;
@@ -24,7 +26,10 @@ use quorix_storage::crc32c;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::dwpt::norms::{BYTE4_TO_INT_LUT, int_to_byte4};
-use crate::qseg::{MAX_QSEG_DOC_COUNT, QsegError, QsegReader, QsegWriter, SectionKind};
+use crate::qseg::{
+    MAX_QSEG_DOC_COUNT, QsegError, QsegReader, QsegWriter, SECTION_COPY_BUF_BYTES, SectionFile,
+    SectionKind, TempFileGuard,
+};
 
 /// Required cache-line alignment in bytes for each field's norm array relative to Section 8 start.
 pub const NORMS_ALIGN_BYTES: usize = 64;
@@ -714,14 +719,152 @@ impl NormsWriter {
         self.encode()
     }
 
-    /// Encodes Section 8 (`NORMS`) v1 (wrapped as `QNRZ` Zstd-3 when smaller) and adds it to `qseg`.
+    /// Encodes Section 8 (`NORMS`) v1 as raw `QNRM` and adds it to `qseg` so readers mmap it
+    /// directly without unpacking a sidecar.
     pub fn finish_into_qseg(self, qseg: &mut QsegWriter) -> Result<(), QsegError> {
         let raw = self.finish().map_err(|err| QsegError::InvalidArgument {
             reason: err.to_string(),
         })?;
-        let payload = crate::dwpt::flush::maybe_compress_norms_zstd(raw);
-        qseg.add_section(SectionKind::Norms, payload)?;
+        qseg.add_section(SectionKind::Norms, raw)?;
         Ok(())
+    }
+}
+
+/// Streaming Section 8 (`NORMS`) v1 writer that writes each field's norm array straight to a
+/// temporary `*.tmp` file and backpatches the header and directory at `finish`.
+pub struct NormsFileWriter {
+    doc_count: u32,
+    expected_fields: u32,
+    out: BufWriter<File>,
+    guard: TempFileGuard,
+    entries: Vec<NormsFieldEntry>,
+    cursor: u64,
+}
+
+impl NormsFileWriter {
+    /// Opens a file-backed `QNRM` writer reserving directory space for `field_count` fields.
+    pub fn create(
+        doc_count: u32,
+        field_count: u32,
+        guard: TempFileGuard,
+    ) -> Result<Self, QuorixError> {
+        if doc_count > MAX_QSEG_DOC_COUNT {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("NORMS doc_count {doc_count} exceeds {MAX_QSEG_DOC_COUNT}"),
+            });
+        }
+        let dir_bytes = (field_count as u64)
+            .checked_mul(NORMS_FIELD_ENTRY_LEN as u64)
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: "NORMS directory byte length overflow".to_owned(),
+            })?;
+        let header_and_dir = (NORMS_V1_HEADER_LEN as u64)
+            .checked_add(dir_bytes)
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: "NORMS directory end offset overflow".to_owned(),
+            })?;
+        let file = File::create(guard.path()).map_err(|err| QuorixError::Io {
+            reason: err.to_string(),
+            caused_by: None,
+        })?;
+        let mut out = BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, file);
+        out.write_all(&vec![0u8; header_and_dir as usize])
+            .map_err(|err| QuorixError::Io {
+                reason: err.to_string(),
+                caused_by: None,
+            })?;
+        Ok(Self {
+            doc_count,
+            expected_fields: field_count,
+            out,
+            guard,
+            entries: Vec::with_capacity(field_count as usize),
+            cursor: header_and_dir,
+        })
+    }
+
+    /// Writes one field's `doc_count` norm bytes aligned to 64 bytes (fields must be ascending).
+    pub fn write_field(&mut self, field_id: FieldId, norms: &[u8]) -> Result<(), QuorixError> {
+        if norms.len() != self.doc_count as usize {
+            return Err(NormsError::NormsLengthMismatch {
+                field_id,
+                expected: self.doc_count as usize,
+                actual: norms.len(),
+            }
+            .into());
+        }
+        let align = NORMS_ALIGN_BYTES as u64;
+        let aligned = self.cursor.checked_next_multiple_of(align).ok_or_else(|| {
+            QuorixError::IllegalArgument {
+                reason: "NORMS field alignment overflow".to_owned(),
+            }
+        })?;
+        let pad = (aligned - self.cursor) as usize;
+        if pad > 0 {
+            let z = [0u8; NORMS_ALIGN_BYTES];
+            self.out
+                .write_all(&z[..pad])
+                .map_err(|err| QuorixError::Io {
+                    reason: err.to_string(),
+                    caused_by: None,
+                })?;
+        }
+        self.out.write_all(norms).map_err(|err| QuorixError::Io {
+            reason: err.to_string(),
+            caused_by: None,
+        })?;
+        let len = u32::try_from(norms.len()).map_err(|_| QuorixError::IllegalArgument {
+            reason: "NORMS field length exceeds u32::MAX".to_owned(),
+        })?;
+        self.entries.push(NormsFieldEntry {
+            field_id: field_id.as_u32(),
+            reserved: 0,
+            offset: aligned,
+            len,
+            reserved2: 0,
+            field_xxh3_64: xxh3_64(norms),
+        });
+        self.cursor = aligned.saturating_add(u64::from(len));
+        Ok(())
+    }
+
+    /// Backpatches the `QNRM` header and sorted directory and returns the temporary [`SectionFile`].
+    pub fn finish(mut self) -> Result<SectionFile, QuorixError> {
+        let field_count = self.entries.len() as u32;
+        if field_count != self.expected_fields {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "NORMS file writer expected {} fields, got {field_count}",
+                    self.expected_fields
+                ),
+            });
+        }
+        let header = NormsHeader::new(self.doc_count, field_count)?;
+        self.out
+            .seek(SeekFrom::Start(0))
+            .map_err(|err| QuorixError::Io {
+                reason: err.to_string(),
+                caused_by: None,
+            })?;
+        self.out
+            .write_all(&header.to_le_bytes())
+            .map_err(|err| QuorixError::Io {
+                reason: err.to_string(),
+                caused_by: None,
+            })?;
+        for entry in &self.entries {
+            self.out
+                .write_all(&entry.to_le_bytes())
+                .map_err(|err| QuorixError::Io {
+                    reason: err.to_string(),
+                    caused_by: None,
+                })?;
+        }
+        self.out.flush().map_err(|err| QuorixError::Io {
+            reason: err.to_string(),
+            caused_by: None,
+        })?;
+        Ok(SectionFile::new(self.guard, self.cursor, None))
     }
 }
 

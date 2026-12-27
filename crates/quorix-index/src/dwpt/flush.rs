@@ -179,7 +179,10 @@ pub struct FlushedSegmentInfo {
 /// Sink turning a sealed [`DwptBuffer`] into an immutable segment artifact.
 pub trait DwptFlushSink: Send + Sync {
     /// Persists or encodes `dwpt` into an immutable segment and returns its summary metadata.
-    fn flush_dwpt(&self, dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo>;
+    ///
+    /// Borrowing `dwpt` leaves the sealed buffer intact so the pool can keep and retry it if the
+    /// flush fails.
+    fn flush_dwpt(&self, dwpt: &DwptBuffer) -> QuorixResult<FlushedSegmentInfo>;
 
     /// Called once the documents of the segment `segment_ulid` returned by [`Self::flush_dwpt`]
     /// have their locations attached to the version map. Until then a sink must not hand the
@@ -247,7 +250,7 @@ pub fn encode_norms_section(dwpt: &DwptBuffer) -> QuorixResult<Vec<u8>> {
     }
 
     debug_assert_eq!(out.len(), total_len);
-    Ok(maybe_compress_norms_zstd(out))
+    Ok(out)
 }
 
 /// Zero-copy reader over Section 8 (`NORMS`) encoded by [`encode_norms_section`].
@@ -1244,16 +1247,30 @@ impl QsegFlushSink {
     /// using pooled [`AlignedBuf`](quorix_storage::AlignedBuf) chunks and `fsync()`.
     pub async fn flush_dwpt_to_storage<S: StorageIo>(
         &self,
-        dwpt: DwptBuffer,
+        dwpt: &DwptBuffer,
         io: &S,
         buf_pool: &Arc<AlignedBufPool>,
         dir: &Path,
     ) -> QuorixResult<FlushedSegmentInfo> {
         let bytes_flushed = dwpt.estimated_bytes();
         let segment_ulid = dwpt.segment_ulid();
-        let path = dir.join(qseg_filename(segment_ulid));
-        let (writer, field_infos, bm25_stats, min_max_stats) = build_qseg_writer(&dwpt)?;
-        let summary = writer.write_to_storage(io, buf_pool, &path).await?;
+        let name = qseg_filename(segment_ulid);
+        let path = dir.join(&name);
+        let tmp_path = dir.join(format!("{name}.tmp"));
+        let (writer, field_infos, bm25_stats, min_max_stats) = build_qseg_writer(dwpt)?;
+        let summary = match writer.write_to_storage(io, buf_pool, &tmp_path).await {
+            Ok(summary) => summary,
+            Err(err) => {
+                let _ = io.remove_file(&tmp_path).await;
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = io.atomic_rename(&tmp_path, &path).await {
+            let _ = io.remove_file(&tmp_path).await;
+            return Err(err);
+        }
+        io.fsync_dir(dir).await?;
+        quorix_common::memory_trim::collect_now();
         Ok(FlushedSegmentInfo {
             segment_ulid: summary.segment_ulid,
             doc_count: summary.doc_count,
@@ -1270,9 +1287,9 @@ impl QsegFlushSink {
 }
 
 impl DwptFlushSink for QsegFlushSink {
-    fn flush_dwpt(&self, dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
+    fn flush_dwpt(&self, dwpt: &DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
         let bytes_flushed = dwpt.estimated_bytes();
-        let (writer, field_infos, bm25_stats, min_max_stats) = build_qseg_writer(&dwpt)?;
+        let (writer, field_infos, bm25_stats, min_max_stats) = build_qseg_writer(dwpt)?;
         let (bytes, summary) = writer.into_bytes()?;
         let shared: Arc<[u8]> = Arc::from(bytes);
         {
@@ -1358,7 +1375,7 @@ mod tests {
         .expect("doc 1");
 
         let sink = QsegFlushSink::in_memory();
-        let info = sink.flush_dwpt(dwpt).expect("flush");
+        let info = sink.flush_dwpt(&dwpt).expect("flush");
         assert_eq!(info.doc_count, 2);
         assert_eq!(sink.flushed_count(), 1);
         assert!(info.path.is_none());

@@ -39,8 +39,7 @@ use crate::json_out::{
     write_arena_value, write_bool, write_json_str, write_key, write_quorix_error, write_u64,
 };
 use crate::sax::{
-    ArenaValue, BulkOp, DocArenaPool, SourceCodecPath, parse_bulk_ndjson_stream_with_item_errors,
-    parse_document_dedup,
+    ArenaValue, BulkOp, DocArenaPool, parse_bulk_ndjson_framed, parse_document_dedup,
 };
 use crate::search_dsl::{
     ParsedSearch, TopHitKey, TopHitsExtras, apply_typed_keys_to_aggregations,
@@ -1845,6 +1844,15 @@ pub(crate) fn apply_index_limits(
                 reason: format!("the value [{value}] of max_analyzer_offset is invalid"),
             });
         }
+        if highlight.fields.keys().any(|field| {
+            let cfg = highlight.resolve_for_field(field);
+            cfg.highlight_type == quorix_query::HighlightType::Unified
+                && cfg.boundary_scanner == quorix_query::BoundaryScanner::Chars
+        }) {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Invalid boundary scanner type: chars".to_owned(),
+            });
+        }
     }
     if let Some(fields) = engine.index_default_fields(indices) {
         crate::search_limits::fill_default_fields(&mut request.query, &fields);
@@ -2285,12 +2293,13 @@ impl SearchRun<'_> {
                     sec,
                 )
                 .map_err(|err| self.fetch_failed(err))?;
-                compute_highlights(
+                crate::highlight_hits::compute_highlights_in_scope(
                     engine,
                     highlight,
                     &request.query,
                     &result.response.hits,
                     &derived_sources,
+                    Some(scope),
                     sec,
                 )
                 .map_err(|err| self.fetch_failed(err))?
@@ -2891,6 +2900,9 @@ pub(crate) fn run_scroll(
     } else {
         let mut request = cursor.request;
         request.search_after = cursor.last_sort_values.clone();
+        if cursor.total_hits.is_some() {
+            request.track_total_hits = quorix_query::TrackTotalHits::Count(0);
+        }
         let (scope, sec) = engine.scope_for_user(Arc::clone(&state.scope), sec)?;
         let run = SearchRun {
             engine,
@@ -3790,6 +3802,22 @@ fn run_search_as_with_filters(
         None => None,
     };
 
+    let result_bytes: u64 = result
+        .response
+        .hits
+        .iter()
+        .map(|h| {
+            h.source
+                .as_ref()
+                .map_or(0u64, |b| b.len() as u64)
+                .saturating_add(h.full_source.as_ref().map_or(0u64, |b| b.len() as u64))
+                .saturating_add(256)
+        })
+        .fold(0u64, u64::saturating_add)
+        .saturating_mul(2);
+    let _response_res = engine
+        .breaker_registry()
+        .reserve(quorix_common::BreakerKind::Request, result_bytes)?;
     let response_start = out.len();
     write_search_response(
         out,
@@ -3801,6 +3829,7 @@ fn run_search_as_with_filters(
             .map(|id| ("_scroll_id", id))
             .or_else(|| pit_id(&request)),
     );
+    drop(_response_res);
     if let Some(key) = request_cache_key
         && result.failures.is_empty()
         && !result.response.timed_out
@@ -3996,41 +4025,35 @@ fn parse_update_body(body: &[u8]) -> QuorixResult<(UpdateRequest, Option<SourceF
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-enum BulkSourceLoc {
-    Payload { start: usize, end: usize },
-    Extra { start: usize, end: usize },
+struct BulkSourceRange {
+    start: usize,
+    end: usize,
 }
 
-impl BulkSourceLoc {
-    fn get<'a>(self, payload: &'a Bytes, extra: &'a Bytes) -> &'a [u8] {
-        match self {
-            Self::Payload { start, end } => &payload[start..end],
-            Self::Extra { start, end } => &extra[start..end],
-        }
+impl BulkSourceRange {
+    fn get(self, payload: &Bytes) -> &[u8] {
+        &payload[self.start..self.end]
     }
 
-    fn slice(self, payload: &Bytes, extra: &Bytes) -> Bytes {
-        match self {
-            Self::Payload { start, end } => payload.slice(start..end),
-            Self::Extra { start, end } => extra.slice(start..end),
-        }
+    fn slice(self, payload: &Bytes) -> Bytes {
+        payload.slice(self.start..self.end)
     }
 }
 
-struct OwnedBulkItem {
+struct OwnedBulkItem<'a> {
     op: BulkOp,
-    index: Option<String>,
-    id: Option<String>,
-    routing: Option<String>,
+    index: Option<std::borrow::Cow<'a, str>>,
+    id: Option<std::borrow::Cow<'a, str>>,
+    routing: Option<std::borrow::Cow<'a, str>>,
     if_seq_no: Option<i64>,
     if_primary_term: Option<u64>,
     version: Option<u64>,
-    version_type: Option<String>,
+    version_type: Option<std::borrow::Cow<'a, str>>,
     retry_on_conflict: Option<u32>,
-    pipeline: Option<String>,
+    pipeline: Option<std::borrow::Cow<'a, str>>,
     require_alias: Option<bool>,
-    source_filter: Option<String>,
-    source_loc: BulkSourceLoc,
+    source_filter: Option<std::borrow::Cow<'a, str>>,
+    source_loc: BulkSourceRange,
     parse_error: Option<String>,
 }
 
@@ -4125,7 +4148,7 @@ fn collect_named_query_clauses(val: &serde_json::Value, out: &mut Vec<(String, Q
     }
 }
 
-fn bulk_item_concurrency(item: &OwnedBulkItem) -> QuorixResult<ConcurrencyCheck> {
+fn bulk_item_concurrency(item: &OwnedBulkItem<'_>) -> QuorixResult<ConcurrencyCheck> {
     match (item.if_seq_no, item.if_primary_term) {
         (Some(seq), Some(term)) => {
             return Ok(ConcurrencyCheck::IfSeqNoAndTerm {
@@ -4230,6 +4253,7 @@ fn with_shard_answers(
     let mut out = Vec::with_capacity(results.len() + marks.len() * 48);
     let mut cursor = 0usize;
     let mut failed = false;
+    let mut last_copies: Option<(&str, u64)> = None;
     let write_err = |out: &mut Vec<u8>, mark: &ItemMark, err: &QuorixError| {
         out.push(b'{');
         write_key(out, mark.action);
@@ -4270,24 +4294,42 @@ fn with_shard_answers(
                 write_err(&mut out, mark, err);
             }
             Some(Ok(ack)) => {
+                let copy_count = if let Some((cached, count)) = last_copies
+                    && cached == mark.index.as_str()
+                {
+                    count
+                } else {
+                    let count = copies_of(state, &mark.index);
+                    last_copies = Some((mark.index.as_str(), count));
+                    count
+                };
                 out.extend_from_slice(&results[cursor..mark.shards_at]);
                 write_shards(
                     &mut out,
                     &mark.index,
                     mark.key.map_or(0, |k| k.shard),
                     ack,
-                    copies_of(state, &mark.index),
+                    copy_count,
                 );
                 out.extend_from_slice(&results[mark.shards_at..mark.end]);
             }
             None => {
+                let copy_count = if let Some((cached, count)) = last_copies
+                    && cached == mark.index.as_str()
+                {
+                    count
+                } else {
+                    let count = copies_of(state, &mark.index);
+                    last_copies = Some((mark.index.as_str(), count));
+                    count
+                };
                 out.extend_from_slice(&results[cursor..mark.shards_at]);
                 write_shards(
                     &mut out,
                     &mark.index,
                     mark.key.map_or(0, |k| k.shard),
                     &mark.ack,
-                    copies_of(state, &mark.index),
+                    copy_count,
                 );
                 out.extend_from_slice(&results[mark.shards_at..mark.end]);
             }
@@ -4339,108 +4381,84 @@ fn execute_bulk(
     generated_ids: &BTreeSet<usize>,
 ) -> QuorixResult<Vec<u8>> {
     let started = Instant::now();
-    // Pass 1: zero-DOM NDJSON framing + last-key-wins dedup. Malformed framing fails the whole
-    // request before any side effect (matching OpenSearch's up-front bulk parse). Raw UTF-8
-    // documents keep a zero-copy range into `payload`; only re-encoded docs use `extra_sources`.
+    // Validate UTF-8 once for the whole payload and frame NDJSON action lines; document bodies
+    // are parsed once in Pass 2 (or on demand for update/pipeline/invalid-action/missing-index
+    // items) so valid bulk documents avoid a second UTF-8 scan and second SAX parse.
+    let payload_str = std::str::from_utf8(payload).map_err(|err| {
+        crate::sax::parser::parsing_error(
+            payload,
+            err.valid_up_to(),
+            format!("invalid UTF-8: {err}"),
+        )
+    })?;
     let mut pool = DocArenaPool::new();
-    let mut extra_sources: Vec<u8> = Vec::new();
-    let items: std::cell::RefCell<Vec<OwnedBulkItem>> = std::cell::RefCell::new(Vec::new());
-    let payload_len = payload.len();
-    parse_bulk_ndjson_stream_with_item_errors(
-        payload,
-        &mut pool,
-        |meta, doc| {
-            let source_loc = match doc {
-                None => BulkSourceLoc::Payload { start: 0, end: 0 },
-                Some(doc) => match &doc.codec_path {
-                    SourceCodecPath::RawUtf8ZeroReencode { .. } => {
-                        let start = doc.source_range.start.min(payload_len);
-                        let end = doc.source_range.end.min(payload_len).max(start);
-                        BulkSourceLoc::Payload { start, end }
-                    }
-                    SourceCodecPath::ReencodeRequired { .. } => {
-                        let start = extra_sources.len();
-                        crate::json_out::write_dedup_object(&mut extra_sources, &doc.root);
-                        BulkSourceLoc::Extra {
-                            start,
-                            end: extra_sources.len(),
-                        }
-                    }
-                },
-            };
-            items.borrow_mut().push(OwnedBulkItem {
-                op: item_op(meta),
-                require_alias: meta.require_alias,
-                source_filter: meta.source.as_ref().map(|c| c.to_string()),
-                index: meta.index.as_ref().map(|c| {
-                    let name = c.to_string();
-                    // A name that cannot be resolved fails later as an invalid index name.
-                    if name.contains('<') {
-                        crate::index_date_math::resolve_text(&name).unwrap_or(name)
-                    } else {
-                        name
-                    }
-                }),
-                id: meta.id.as_ref().map(|c| c.to_string()),
-                routing: meta.routing.as_ref().map(|c| c.to_string()),
-                if_seq_no: meta.if_seq_no,
-                if_primary_term: meta.if_primary_term,
-                version: meta.version,
-                version_type: meta.version_type.as_ref().map(|c| c.to_string()),
-                retry_on_conflict: meta.retry_on_conflict,
-                pipeline: meta.pipeline.as_ref().map(|c| c.to_string()),
-                source_loc,
-                parse_error: None,
-            });
-            Ok(())
-        },
-        |meta, err| {
-            let reason = match err {
-                QuorixError::Parsing { reason, .. } => reason
-                    .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
-                    .unwrap_or(&reason)
-                    .to_owned(),
-                other => other.to_string(),
-            };
-            items.borrow_mut().push(OwnedBulkItem {
-                op: item_op(meta),
-                require_alias: meta.require_alias,
-                source_filter: meta.source.as_ref().map(|c| c.to_string()),
-                index: meta.index.as_ref().map(|c| {
-                    let name = c.to_string();
-                    // A name that cannot be resolved fails later as an invalid index name.
-                    if name.contains('<') {
-                        crate::index_date_math::resolve_text(&name).unwrap_or(name)
-                    } else {
-                        name
-                    }
-                }),
-                id: meta.id.as_ref().map(|c| c.to_string()),
-                routing: meta.routing.as_ref().map(|c| c.to_string()),
-                if_seq_no: meta.if_seq_no,
-                if_primary_term: meta.if_primary_term,
-                version: meta.version,
-                version_type: meta.version_type.as_ref().map(|c| c.to_string()),
-                retry_on_conflict: meta.retry_on_conflict,
-                pipeline: meta.pipeline.as_ref().map(|c| c.to_string()),
-                source_loc: BulkSourceLoc::Payload { start: 0, end: 0 },
-                parse_error: Some(reason),
-            });
-            Ok(())
-        },
-    )?;
-    let mut items = items.into_inner();
+    let mut items: Vec<OwnedBulkItem<'_>> = Vec::new();
+    parse_bulk_ndjson_framed(payload_str, |meta, doc_range| {
+        let source_loc = match doc_range {
+            None => BulkSourceRange { start: 0, end: 0 },
+            Some(range) => BulkSourceRange {
+                start: range.start,
+                end: range.end,
+            },
+        };
+        items.push(OwnedBulkItem {
+            op: item_op(meta),
+            require_alias: meta.require_alias,
+            source_filter: meta.source.clone(),
+            index: meta.index.as_ref().map(|c| {
+                // A name that cannot be resolved fails later as an invalid index name.
+                if c.contains('<') {
+                    let name = c.as_ref();
+                    std::borrow::Cow::Owned(
+                        crate::index_date_math::resolve_text(name)
+                            .unwrap_or_else(|_| name.to_owned()),
+                    )
+                } else {
+                    c.clone()
+                }
+            }),
+            id: meta.id.clone(),
+            routing: meta.routing.clone(),
+            if_seq_no: meta.if_seq_no,
+            if_primary_term: meta.if_primary_term,
+            version: meta.version,
+            version_type: meta.version_type.clone(),
+            retry_on_conflict: meta.retry_on_conflict,
+            pipeline: meta.pipeline.clone(),
+            source_loc,
+            parse_error: None,
+        });
+        Ok(())
+    })?;
     if let Some(routing) = default_routing {
         // The `routing` of the URL is the default of every item that names none.
         for item in items.iter_mut().filter(|item| item.routing.is_none()) {
-            item.routing = Some(routing.to_owned());
+            item.routing = Some(std::borrow::Cow::Borrowed(routing));
         }
     }
-    let extra_sources = Bytes::from(extra_sources);
     if items.is_empty() {
         return Err(QuorixError::ActionRequestValidation {
             reason: "Validation Failed: 1: no requests added;".to_owned(),
         });
+    }
+    // Preserve `validate_bulk_items` parity: malformed doc JSON suppresses action-line errors.
+    for item in &mut items {
+        let needs_check = item.index.as_deref().or(default_index).is_none()
+            || (matches!(item.op, BulkOp::Update | BulkOp::Delete) && item.id.is_none())
+            || item.id.as_deref().is_some_and(|id| id.len() > 512);
+        if needs_check && item.op.requires_source_line() {
+            let src = item.source_loc.get(payload);
+            if let Err(err) = parse_document_dedup(src, &mut pool) {
+                let reason = match err {
+                    QuorixError::Parsing { reason, .. } => reason
+                        .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+                        .unwrap_or(&reason)
+                        .to_owned(),
+                    other => other.to_string(),
+                };
+                item.parse_error = Some(reason);
+            }
+        }
     }
 
     crate::doc_checks::validate_bulk_items(items.iter().map(|item| {
@@ -4522,11 +4540,11 @@ fn execute_bulk(
                 for &idx in &idxs {
                     let item = &items[idx];
                     let index = item.index.as_deref().or(default_index).unwrap_or("");
-                    let src = item.source_loc.get(payload, &extra_sources);
+                    let src = item.source_loc.get(payload);
                     match crate::ingest::IngestDoc::from_json_source(
                         index.to_owned(),
-                        item.id.clone(),
-                        item.routing.clone(),
+                        item.id.as_deref().map(str::to_owned),
+                        item.routing.as_deref().map(str::to_owned),
                         src,
                     ) {
                         Ok(d) => {
@@ -4673,7 +4691,10 @@ fn execute_bulk(
                 let target_opt = raw_targets
                     .entry(index)
                     .or_insert_with(|| engine.prepare_bulk_targets(index).ok().flatten());
-                if target_opt.is_some() && bulk_item_concurrency(item).is_ok() {
+                if let Some(targets) = target_opt
+                    && (item.op == BulkOp::Create || targets[0].data_stream.is_none())
+                    && bulk_item_concurrency(item).is_ok()
+                {
                     candidate[idx] = true;
                     continue;
                 }
@@ -4789,7 +4810,8 @@ fn execute_bulk(
                     continue;
                 };
                 inputs.push(crate::engine::BulkIndexInput {
-                    source: item.source_loc.slice(payload, &extra_sources),
+                    source: item.source_loc.slice(payload),
+                    source_str: Some(&payload_str[item.source_loc.start..item.source_loc.end]),
                     id: item.id.as_deref().map(std::borrow::Cow::Borrowed),
                     auto_id: auto_ids.get(idx).copied().flatten(),
                     generated_id: generated_ids.contains(&idx),
@@ -4797,7 +4819,7 @@ fn execute_bulk(
                     if_seq_no: item.if_seq_no,
                     if_primary_term: item.if_primary_term,
                     version: item.version,
-                    version_type: item.version_type.clone(),
+                    version_type: item.version_type.as_deref().map(str::to_owned),
                     concurrency,
                 });
             }
@@ -4866,7 +4888,7 @@ fn execute_bulk(
         if i > 0 {
             results.push(b',');
         }
-        let source = item.source_loc.get(payload, &extra_sources);
+        let source = item.source_loc.get(payload);
         let action = item.op.as_str();
         let index = item.index.as_deref().or(default_index);
         let item_start = results.len();
@@ -4963,7 +4985,7 @@ fn execute_bulk(
                                     if_seq_no: item.if_seq_no,
                                     if_primary_term: item.if_primary_term,
                                     version: item.version,
-                                    version_type: item.version_type.clone(),
+                                    version_type: item.version_type.as_deref().map(str::to_owned),
                                     refresh: RefreshPolicy::None,
                                     routing: eff_routing,
                                     pipeline: Some("_none".to_owned()),
@@ -5028,19 +5050,24 @@ fn execute_bulk(
                                 None
                             };
                         if let Some(err) = missing_err {
-                            Err(err)
+                            if let Err(parse_err) = parse_document_dedup(source, &mut pool) {
+                                Err(parse_err)
+                            } else {
+                                Err(err)
+                            }
                         } else {
                             let opts = WriteOptions {
                                 create_only: item.op == BulkOp::Create,
                                 if_seq_no: item.if_seq_no,
                                 if_primary_term: item.if_primary_term,
                                 version: item.version,
-                                version_type: item.version_type.clone(),
+                                version_type: item.version_type.as_deref().map(str::to_owned),
                                 refresh: RefreshPolicy::None,
-                                routing: item.routing.clone(),
+                                routing: item.routing.as_deref().map(str::to_owned),
                                 pipeline: item
                                     .pipeline
-                                    .clone()
+                                    .as_deref()
+                                    .map(str::to_owned)
                                     .or_else(|| default_pipeline.map(str::to_owned)),
                                 pipeline_done,
                                 allow_resize_copy,
@@ -5188,6 +5215,33 @@ fn execute_bulk(
             }
             Err(err) => {
                 errors = true;
+                if let QuorixError::Parsing { reason, .. } = &err
+                    && let Some(stripped) =
+                        reason.strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+                {
+                    let err_index = index.unwrap_or("");
+                    results.push(b'{');
+                    write_key(&mut results, "_index");
+                    write_json_str(&mut results, err_index);
+                    results.push(b',');
+                    write_key(&mut results, "_id");
+                    let auto_id =
+                        if item.id.is_none() && matches!(item.op, BulkOp::Index | BulkOp::Create) {
+                            Some(engine.next_auto_id(index))
+                        } else {
+                            None
+                        };
+                    match item.id.as_deref().or(auto_id.as_deref()) {
+                        Some(id) => write_json_str(&mut results, id),
+                        None => results.extend_from_slice(b"null"),
+                    }
+                    results.extend_from_slice(
+                        b",\"status\":400,\"error\":{\"type\":\"mapper_parsing_exception\",\"reason\":\"failed to parse\",\"caused_by\":{\"type\":\"json_parse_exception\",\"reason\":",
+                    );
+                    write_json_str(&mut results, stripped);
+                    results.extend_from_slice(b"}}}}");
+                    continue;
+                }
                 let err_index = index.map_or_else(String::new, |raw| {
                     let state = engine.metadata_store().current_state();
                     state

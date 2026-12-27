@@ -8,6 +8,11 @@ use super::error::{Span, SqlError};
 use super::lexer::{Lexer, NumberLiteral, Token, TokenKind};
 
 const MAX_DEPTH: usize = 64;
+/// Height of an expression tree. A chain such as `a AND b AND c` grows by one level per operator
+/// without nesting in the text, and DataFusion goes down one level of the stack for each of them.
+const MAX_HEIGHT: usize = 512;
+/// `UNION` clauses in a row; each of them is a level of the plan.
+const MAX_UNIONS: usize = 256;
 
 /// Stateful SQL parser backed directly by [`Lexer`] so table-name positions
 /// can scan unquoted hyphenated and wildcard index patterns safely.
@@ -15,6 +20,7 @@ pub struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token,
     depth: usize,
+    last_height: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -26,7 +32,35 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             depth: 0,
+            last_height: 0,
         })
+    }
+
+    fn record_height(&mut self, height: usize) -> Result<(), SqlError> {
+        self.check_height(height)?;
+        self.last_height = height;
+        Ok(())
+    }
+
+    fn enter_depth(&mut self) -> Result<(), SqlError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(SqlError::syntax_at(
+                format!("Query nesting depth exceeded maximum of {MAX_DEPTH}"),
+                self.current.span,
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn check_height(&self, height: usize) -> Result<usize, SqlError> {
+        if height > MAX_HEIGHT {
+            return Err(SqlError::syntax_at(
+                format!("Query expression exceeded maximum of {MAX_HEIGHT} chained operators"),
+                self.current.span,
+            ));
+        }
+        Ok(height)
     }
 
     fn with_depth<T>(
@@ -214,15 +248,17 @@ impl<'a> Parser<'a> {
 
     fn parse_query_stmt_inner(&mut self) -> Result<Statement, SqlError> {
         let mut left = self.parse_select_stmt()?;
+        let mut unions = 0usize;
 
         while self.is_kw("UNION") {
-            self.advance()?;
-            let op = if self.eat_kw("ALL")? {
-                SetOperator::UnionAll
-            } else {
-                let _ = self.eat_kw("DISTINCT")?;
-                SetOperator::Union
-            };
+            unions += 1;
+            if unions > MAX_UNIONS {
+                return Err(SqlError::syntax_at(
+                    format!("Query exceeded maximum of {MAX_UNIONS} UNION clauses"),
+                    self.current.span,
+                ));
+            }
+            let op = self.parse_union_op()?;
             let right = self.parse_select_stmt()?;
             left = Statement::SetOp {
                 op,
@@ -232,6 +268,16 @@ impl<'a> Parser<'a> {
         }
 
         Ok(left)
+    }
+
+    fn parse_union_op(&mut self) -> Result<SetOperator, SqlError> {
+        self.advance()?;
+        if self.eat_kw("ALL")? {
+            Ok(SetOperator::UnionAll)
+        } else {
+            let _ = self.eat_kw("DISTINCT")?;
+            Ok(SetOperator::Union)
+        }
     }
 
     fn parse_select_stmt(&mut self) -> Result<Statement, SqlError> {
@@ -592,97 +638,24 @@ impl<'a> Parser<'a> {
     // ---- Pratt expression parser ----
 
     fn parse_expr(&mut self, min_bp: u8) -> Result<Expr, SqlError> {
-        self.with_depth(|this| this.parse_expr_inner(min_bp))
+        self.enter_depth()?;
+        let res = self.parse_expr_inner(min_bp);
+        self.depth -= 1;
+        res
     }
 
     fn parse_expr_inner(&mut self, min_bp: u8) -> Result<Expr, SqlError> {
         let mut lhs = self.parse_prefix_expr()?;
+        let mut lhs_h = self.last_height;
 
         loop {
-            // Postfix / special SQL predicate operators.
-            if self.is_kw("IS") && min_bp <= 30 {
-                self.advance()?;
-                let negated = self.eat_kw("NOT")?;
-                self.expect_kw("NULL")?;
-                lhs = Expr::IsNull {
-                    expr: Box::new(lhs),
-                    negated,
-                };
-                continue;
-            }
-
-            if self.is_kw("NOT") && min_bp <= 30 {
-                let saved = self.current.span;
-                self.advance()?;
-                if self.is_kw("IN") {
-                    self.advance()?;
-                    lhs = self.parse_in_rhs(lhs, true)?;
+            if min_bp <= 30 {
+                let (next_lhs, next_h, matched) = self.parse_sql_postfix(lhs, lhs_h)?;
+                lhs = next_lhs;
+                lhs_h = next_h;
+                if matched {
                     continue;
                 }
-                if self.is_kw("BETWEEN") {
-                    self.advance()?;
-                    lhs = self.parse_between_rhs(lhs, true)?;
-                    continue;
-                }
-                if self.is_kw("LIKE") {
-                    self.advance()?;
-                    let pattern = self.parse_expr(31)?;
-                    lhs = Expr::Like {
-                        expr: Box::new(lhs),
-                        pattern: Box::new(pattern),
-                        negated: true,
-                        case_insensitive: false,
-                    };
-                    continue;
-                }
-                if self.is_kw("ILIKE") {
-                    self.advance()?;
-                    let pattern = self.parse_expr(31)?;
-                    lhs = Expr::Like {
-                        expr: Box::new(lhs),
-                        pattern: Box::new(pattern),
-                        negated: true,
-                        case_insensitive: true,
-                    };
-                    continue;
-                }
-                self.rewind_to(saved)?;
-            }
-
-            if self.is_kw("IN") && min_bp <= 30 {
-                self.advance()?;
-                lhs = self.parse_in_rhs(lhs, false)?;
-                continue;
-            }
-
-            if self.is_kw("BETWEEN") && min_bp <= 30 {
-                self.advance()?;
-                lhs = self.parse_between_rhs(lhs, false)?;
-                continue;
-            }
-
-            if self.is_kw("LIKE") && min_bp <= 30 {
-                self.advance()?;
-                let pattern = self.parse_expr(31)?;
-                lhs = Expr::Like {
-                    expr: Box::new(lhs),
-                    pattern: Box::new(pattern),
-                    negated: false,
-                    case_insensitive: false,
-                };
-                continue;
-            }
-
-            if self.is_kw("ILIKE") && min_bp <= 30 {
-                self.advance()?;
-                let pattern = self.parse_expr(31)?;
-                lhs = Expr::Like {
-                    expr: Box::new(lhs),
-                    pattern: Box::new(pattern),
-                    negated: false,
-                    case_insensitive: true,
-                };
-                continue;
             }
 
             let Some((op, l_bp, r_bp)) = self.current_infix_op() else {
@@ -693,6 +666,8 @@ impl<'a> Parser<'a> {
             }
             self.advance()?;
             let rhs = self.parse_expr(r_bp)?;
+            lhs_h = lhs_h.max(self.last_height).saturating_add(1);
+            self.record_height(lhs_h)?;
             lhs = Expr::BinaryOp {
                 op,
                 left: Box::new(lhs),
@@ -700,7 +675,64 @@ impl<'a> Parser<'a> {
             };
         }
 
+        self.last_height = lhs_h;
         Ok(lhs)
+    }
+
+    #[inline(never)]
+    fn parse_sql_postfix(
+        &mut self,
+        lhs: Expr,
+        lhs_h: usize,
+    ) -> Result<(Expr, usize, bool), SqlError> {
+        if self.is_kw("IS") {
+            self.advance()?;
+            let negated = self.eat_kw("NOT")?;
+            self.expect_kw("NULL")?;
+            let h = lhs_h.saturating_add(1);
+            self.record_height(h)?;
+            return Ok((
+                Expr::IsNull {
+                    expr: Box::new(lhs),
+                    negated,
+                },
+                h,
+                true,
+            ));
+        }
+        let saved = self.current.span;
+        let negated = self.eat_kw("NOT")?;
+        if self.is_kw("IN") {
+            self.advance()?;
+            let expr = self.parse_in_rhs(lhs, lhs_h, negated)?;
+            return Ok((expr, self.last_height, true));
+        }
+        if self.is_kw("BETWEEN") {
+            self.advance()?;
+            let expr = self.parse_between_rhs(lhs, lhs_h, negated)?;
+            return Ok((expr, self.last_height, true));
+        }
+        if self.is_kw("LIKE") || self.is_kw("ILIKE") {
+            let case_insensitive = self.is_kw("ILIKE");
+            self.advance()?;
+            let pattern = self.parse_expr(31)?;
+            let h = lhs_h.max(self.last_height).saturating_add(1);
+            self.record_height(h)?;
+            return Ok((
+                Expr::Like {
+                    expr: Box::new(lhs),
+                    pattern: Box::new(pattern),
+                    negated,
+                    case_insensitive,
+                },
+                h,
+                true,
+            ));
+        }
+        if negated {
+            self.rewind_to(saved)?;
+        }
+        Ok((lhs, lhs_h, false))
     }
 
     fn current_infix_op(&self) -> Option<(BinaryOp, u8, u8)> {
@@ -726,11 +758,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_in_rhs(&mut self, lhs: Expr, negated: bool) -> Result<Expr, SqlError> {
+    fn parse_in_rhs(&mut self, lhs: Expr, lhs_h: usize, negated: bool) -> Result<Expr, SqlError> {
         self.expect(&TokenKind::LParen)?;
         if self.is_kw("SELECT") {
             let query = self.parse_query_stmt()?;
             self.expect(&TokenKind::RParen)?;
+            self.record_height(lhs_h.saturating_add(1))?;
             return Ok(Expr::InSubquery {
                 expr: Box::new(lhs),
                 query: Box::new(query),
@@ -739,8 +772,10 @@ impl<'a> Parser<'a> {
         }
 
         let mut list = Vec::new();
+        let mut max_h = lhs_h;
         loop {
             list.push(self.parse_expr(0)?);
+            max_h = max_h.max(self.last_height);
             if self.current.kind == TokenKind::Comma {
                 self.advance()?;
             } else {
@@ -748,6 +783,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokenKind::RParen)?;
+        self.record_height(max_h.saturating_add(1))?;
         Ok(Expr::InList {
             expr: Box::new(lhs),
             list,
@@ -755,11 +791,19 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_between_rhs(&mut self, lhs: Expr, negated: bool) -> Result<Expr, SqlError> {
+    fn parse_between_rhs(
+        &mut self,
+        lhs: Expr,
+        lhs_h: usize,
+        negated: bool,
+    ) -> Result<Expr, SqlError> {
         // Bind tighter than AND so `BETWEEN a AND b` parses `low` without consuming `AND`.
         let low = self.parse_expr(31)?;
+        let low_h = self.last_height;
         self.expect_kw("AND")?;
         let high = self.parse_expr(31)?;
+        let h = lhs_h.max(low_h).max(self.last_height).saturating_add(1);
+        self.record_height(h)?;
         Ok(Expr::Between {
             expr: Box::new(lhs),
             low: Box::new(low),
@@ -774,12 +818,14 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::LParen)?;
                 let query = self.parse_query_stmt()?;
                 self.expect(&TokenKind::RParen)?;
+                self.record_height(1)?;
                 return Ok(Expr::Exists {
                     query: Box::new(query),
                     negated: true,
                 });
             }
             let inner = self.parse_expr(25)?;
+            self.record_height(self.last_height.saturating_add(1))?;
             return Ok(Expr::UnaryOp {
                 op: UnaryOp::Not,
                 expr: Box::new(inner),
@@ -790,6 +836,7 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::LParen)?;
             let query = self.parse_query_stmt()?;
             self.expect(&TokenKind::RParen)?;
+            self.record_height(1)?;
             return Ok(Expr::Exists {
                 query: Box::new(query),
                 negated: false,
@@ -799,6 +846,7 @@ impl<'a> Parser<'a> {
         if self.current.kind == TokenKind::Minus {
             self.advance()?;
             let inner = self.parse_expr(70)?;
+            self.record_height(self.last_height.saturating_add(1))?;
             return Ok(Expr::UnaryOp {
                 op: UnaryOp::Neg,
                 expr: Box::new(inner),
@@ -808,6 +856,7 @@ impl<'a> Parser<'a> {
         if self.current.kind == TokenKind::Plus {
             self.advance()?;
             let inner = self.parse_expr(70)?;
+            self.record_height(self.last_height.saturating_add(1))?;
             return Ok(Expr::UnaryOp {
                 op: UnaryOp::Pos,
                 expr: Box::new(inner),
@@ -827,6 +876,7 @@ impl<'a> Parser<'a> {
             if self.is_kw("SELECT") {
                 let query = self.parse_query_stmt()?;
                 self.expect(&TokenKind::RParen)?;
+                self.record_height(1)?;
                 return Ok(Expr::Subquery(Box::new(query)));
             }
             let inner = self.parse_expr(0)?;
@@ -837,9 +887,11 @@ impl<'a> Parser<'a> {
         if self.current.kind == TokenKind::LBracket {
             self.advance()?;
             let mut items = Vec::new();
+            let mut max_h = 0usize;
             if self.current.kind != TokenKind::RBracket {
                 loop {
                     items.push(self.parse_expr(0)?);
+                    max_h = max_h.max(self.last_height);
                     if self.current.kind == TokenKind::Comma {
                         self.advance()?;
                     } else {
@@ -848,10 +900,12 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(&TokenKind::RBracket)?;
+            self.record_height(max_h.saturating_add(1))?;
             return Ok(Expr::Array(items));
         }
 
         let span = self.current.span;
+        self.last_height = 1;
         match self.current.kind.clone() {
             TokenKind::StringLit(s) => {
                 self.advance()?;
@@ -891,8 +945,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_case_expr(&mut self) -> Result<Expr, SqlError> {
+        let mut max_h = 0usize;
         let operand = if !self.is_kw("WHEN") {
-            Some(Box::new(self.parse_expr(0)?))
+            let op = self.parse_expr(0)?;
+            max_h = max_h.max(self.last_height);
+            Some(Box::new(op))
         } else {
             None
         };
@@ -900,8 +957,10 @@ impl<'a> Parser<'a> {
         let mut when_then = Vec::new();
         while self.eat_kw("WHEN")? {
             let cond = self.parse_expr(0)?;
+            max_h = max_h.max(self.last_height);
             self.expect_kw("THEN")?;
             let result = self.parse_expr(0)?;
+            max_h = max_h.max(self.last_height);
             when_then.push((cond, result));
         }
 
@@ -913,12 +972,15 @@ impl<'a> Parser<'a> {
         }
 
         let else_expr = if self.eat_kw("ELSE")? {
-            Some(Box::new(self.parse_expr(0)?))
+            let el = self.parse_expr(0)?;
+            max_h = max_h.max(self.last_height);
+            Some(Box::new(el))
         } else {
             None
         };
 
         self.expect_kw("END")?;
+        self.record_height(max_h.saturating_add(1))?;
         Ok(Expr::Case {
             operand,
             when_then,
@@ -929,9 +991,11 @@ impl<'a> Parser<'a> {
     fn parse_cast_expr(&mut self) -> Result<Expr, SqlError> {
         self.expect(&TokenKind::LParen)?;
         let expr = self.parse_expr(0)?;
+        let expr_h = self.last_height;
         self.expect_kw("AS")?;
         let type_name = self.consume_ident_text()?;
         self.expect(&TokenKind::RParen)?;
+        self.record_height(expr_h.saturating_add(1))?;
         Ok(Expr::Cast {
             expr: Box::new(expr),
             data_type: DataType::from_name(&type_name),
@@ -946,6 +1010,7 @@ impl<'a> Parser<'a> {
             self.advance()?;
             if self.current.kind == TokenKind::RParen {
                 self.advance()?;
+                self.record_height(1)?;
                 return Ok(Expr::FunctionCall {
                     name: first,
                     distinct: false,
@@ -958,6 +1023,7 @@ impl<'a> Parser<'a> {
             if self.current.kind == TokenKind::Star {
                 self.advance()?;
                 self.expect(&TokenKind::RParen)?;
+                self.record_height(1)?;
                 return Ok(Expr::FunctionCall {
                     name: first,
                     distinct: false,
@@ -969,9 +1035,10 @@ impl<'a> Parser<'a> {
 
             let distinct = self.eat_kw("DISTINCT")?;
             let mut args = Vec::new();
+            let mut max_h = 0usize;
             loop {
-                let arg = self.parse_function_arg()?;
-                args.push(arg);
+                args.push(self.parse_function_arg()?);
+                max_h = max_h.max(self.last_height);
                 if self.current.kind == TokenKind::Comma {
                     self.advance()?;
                 } else {
@@ -979,6 +1046,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(&TokenKind::RParen)?;
+            self.record_height(max_h.saturating_add(1))?;
             return Ok(Expr::FunctionCall {
                 name: first,
                 distinct,
@@ -995,6 +1063,7 @@ impl<'a> Parser<'a> {
             let part = self.consume_ident_text()?;
             parts.push(part);
         }
+        self.last_height = 1;
         Ok(Expr::Identifier(parts.join(".")))
     }
 
@@ -1006,6 +1075,7 @@ impl<'a> Parser<'a> {
             if self.current.kind == TokenKind::Eq {
                 self.advance()?;
                 let value = self.parse_expr(0)?;
+                self.record_height(self.last_height.saturating_add(1))?;
                 return Ok(Expr::NamedArg {
                     name: opt_name,
                     value: Box::new(value),

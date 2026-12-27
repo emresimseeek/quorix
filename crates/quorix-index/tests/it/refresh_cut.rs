@@ -29,7 +29,7 @@ struct HookSink {
 }
 
 impl DwptFlushSink for HookSink {
-    fn flush_dwpt(&self, dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
+    fn flush_dwpt(&self, dwpt: &DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
         let hook = self
             .hook
             .lock()
@@ -306,7 +306,7 @@ fn segment_sealed_after_the_cut_is_registered_by_the_next_refresh() {
 fn failed_refresh_releases_the_barrier() {
     struct Failing;
     impl DwptFlushSink for Failing {
-        fn flush_dwpt(&self, _dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
+        fn flush_dwpt(&self, _dwpt: &DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
             Err(quorix_common::QuorixError::Internal {
                 reason: "injected flush failure".to_owned(),
                 caused_by: None,
@@ -406,4 +406,197 @@ fn overwrites_racing_refreshes_keep_the_visible_count() {
 #[test]
 fn overwrites_racing_refreshes_and_auto_flushes_keep_the_visible_count() {
     overwrites_racing_refreshes(7);
+}
+
+#[test]
+fn refresh_to_storage_failure_keeps_buffer_and_removes_partial_file() {
+    use quorix_storage::{
+        AlignedBufPool, SimFaultKind, SimFaultOp, SimFaultRule, SimStorageIo, StorageIo,
+    };
+    use std::path::Path;
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on_sim<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("SimStorageIo future unexpectedly returned Pending"),
+        }
+    }
+
+    let (pool, _) = make_pool(1, u32::MAX >> 1, 64 * 1024 * 1024);
+    let doc_a = put(&pool, "a");
+    let doc_b = put(&pool, "b");
+    let io = SimStorageIo::new();
+    let buf_pool = AlignedBufPool::with_capacity(8);
+    let dir = Path::new("/shard/r2s");
+    io.create_dir_all(dir).expect("mkdir");
+
+    io.inject_fault(SimFaultRule::one_shot(
+        SimFaultOp::WriteAt,
+        SimFaultKind::NoSpace,
+    ));
+    assert!(block_on_sim(pool.refresh_to_storage(&io, &buf_pool, dir)).is_err());
+    assert!(
+        block_on_sim(io.read_dir(dir)).expect("readdir").is_empty(),
+        "failed refresh_to_storage must remove its temporary .qseg.tmp file"
+    );
+    assert!(pool.has_unflushed_documents());
+    assert_eq!(pool.settled_seq_no(), -1);
+    assert_eq!(
+        pool.read_unflushed_source("a", doc_a.seq_no).as_deref(),
+        Some(br#"{"n":1}"#.as_slice())
+    );
+    assert_eq!(
+        pool.read_unflushed_source("b", doc_b.seq_no).as_deref(),
+        Some(br#"{"n":1}"#.as_slice())
+    );
+
+    io.clear_faults();
+    let flushed = block_on_sim(pool.refresh_to_storage(&io, &buf_pool, dir)).expect("retry");
+    assert_eq!(flushed.len(), 1);
+    let files = block_on_sim(io.read_dir(dir)).expect("readdir");
+    assert_eq!(files.len(), 1);
+    assert!(files[0].to_string_lossy().ends_with(".qseg"));
+    assert!(!pool.has_unflushed_documents());
+    assert_eq!(pool.settled_seq_no(), doc_b.seq_no.as_i64());
+}
+
+#[test]
+fn dropping_refresh_to_storage_mid_await_restores_every_remaining_buffer() {
+    use quorix_storage::{AlignedBufPool, OpenFlags, SimStorageIo, StorageIo};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    struct PendingFirstOpenIo {
+        inner: SimStorageIo,
+        pend_once: AtomicBool,
+    }
+
+    impl StorageIo for PendingFirstOpenIo {
+        type File = <SimStorageIo as StorageIo>::File;
+
+        async fn open_direct(
+            &self,
+            path: &Path,
+            flags: OpenFlags,
+        ) -> quorix_common::QuorixResult<Self::File> {
+            self.inner.open_direct(path, flags).await
+        }
+
+        async fn open_buffered(
+            &self,
+            path: &Path,
+            flags: OpenFlags,
+        ) -> quorix_common::QuorixResult<Self::File> {
+            if self.pend_once.swap(false, Ordering::AcqRel) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.open_buffered(path, flags).await
+        }
+
+        async fn mmap_read_only(
+            &self,
+            path: &Path,
+        ) -> quorix_common::QuorixResult<quorix_storage::MmapSlice> {
+            self.inner.mmap_read_only(path).await
+        }
+
+        async fn preallocate_zeroed(
+            &self,
+            file: &Self::File,
+            len: u64,
+        ) -> quorix_common::QuorixResult<()> {
+            self.inner.preallocate_zeroed(file, len).await
+        }
+
+        async fn fsync_dir(&self, dir: &Path) -> quorix_common::QuorixResult<()> {
+            self.inner.fsync_dir(dir).await
+        }
+
+        async fn atomic_rename(&self, from: &Path, to: &Path) -> quorix_common::QuorixResult<()> {
+            self.inner.atomic_rename(from, to).await
+        }
+
+        async fn read_dir(&self, dir: &Path) -> quorix_common::QuorixResult<Vec<PathBuf>> {
+            self.inner.read_dir(dir).await
+        }
+
+        async fn remove_file(&self, path: &Path) -> quorix_common::QuorixResult<()> {
+            self.inner.remove_file(path).await
+        }
+    }
+
+    fn block_on_sim<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("SimStorageIo future unexpectedly returned Pending"),
+        }
+    }
+
+    // Use 2 active DWPT slots and place one doc in each slot concurrently via scoped threads.
+    let (pool, _) = make_pool(2, u32::MAX >> 1, 64 * 1024 * 1024);
+    let _a = put(&pool, "a");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        let b1 = std::sync::Arc::clone(&barrier);
+        let p1 = std::sync::Arc::clone(&pool);
+        let h1 = scope.spawn(move || {
+            let _w = p1.begin_write();
+            b1.wait();
+            put(&p1, "b")
+        });
+        let b2 = std::sync::Arc::clone(&barrier);
+        let p2 = std::sync::Arc::clone(&pool);
+        let h2 = scope.spawn(move || {
+            let _w = p2.begin_write();
+            b2.wait();
+            put(&p2, "c")
+        });
+        h1.join().expect("h1");
+        h2.join().expect("h2");
+    });
+    // Ensure we actually created 2 non-empty buffers so dropping mid-await exercises the second.
+    let non_empty_slots = pool
+        .active_dwpt_bytes()
+        .into_iter()
+        .filter(|b| *b > 0)
+        .count();
+    assert!(
+        non_empty_slots >= 2,
+        "expected 2 non-empty slots, got {non_empty_slots}"
+    );
+
+    let io = PendingFirstOpenIo {
+        inner: SimStorageIo::new(),
+        pend_once: AtomicBool::new(true),
+    };
+    let buf_pool = AlignedBufPool::with_capacity(8);
+    let dir = Path::new("/shard/drop");
+    io.inner.create_dir_all(dir).expect("mkdir");
+
+    {
+        let mut fut = std::pin::pin!(pool.refresh_to_storage(&io, &buf_pool, dir));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+            "first open_buffered must pause mid-await"
+        );
+        // Dropping `fut` here must restore BOTH buffers via their InFlightFlushGuards.
+    }
+
+    assert_eq!(pool.unflushed_docs_and_bytes().0, 3);
+    assert_eq!(pool.flushing_bytes(), 0);
+    assert!(pool.active_buffered_bytes() > 0);
+    let flushed = block_on_sim(pool.refresh_to_storage(&io, &buf_pool, dir)).expect("retry");
+    assert_eq!(flushed.len(), non_empty_slots);
+    assert!(!pool.has_unflushed_documents());
+    assert_eq!(pool.unflushed_docs_and_bytes().0, 0);
 }

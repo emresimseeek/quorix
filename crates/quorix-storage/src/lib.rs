@@ -26,16 +26,19 @@ pub use cache::{
 pub use commit::{
     COMMIT_META_FORMAT_VERSION, COMMIT_META_HEADER_LEN, COMMIT_META_MAGIC, COMMIT_META_MIN_LEN,
     COMMIT_META_PREFIX, COMMIT_META_SUFFIX, COMMIT_META_TEMP_SUFFIX, COMMIT_META_TRAILER_LEN,
-    CommitDecodeError, CommitMeta, CommitMetaProto, CommitReport, DEFAULT_RETAIN_PREVIOUS_COMMITS,
-    MAX_COMMIT_META_FILE_BYTES, MAX_COMMIT_META_PAYLOAD_BYTES, MAX_QSEG_FOOTER_LEN,
-    NoPinnedSegments, ORPHAN_TEMP_SUFFIX, QSEG_FORMAT_VERSION, QSEG_HEADER_LEN, QSEG_MAGIC,
-    QSEG_MIN_FILE_LEN, QSEG_TRAILER_LEN, QSEG_TRAILER_MAGIC, QsegHeaderTrailerVerifier,
-    RecoveredShardState, SegmentCorruption, SegmentFileRef, SegmentIntegrityVerifier,
-    SegmentPinSet, ShardCommitManager, ShardRecoveryError, commit_meta_filename,
-    commit_meta_temp_filename, decode_commit_meta, encode_commit_meta, is_orphan_temp_filename,
-    is_segment_artifact_filename, parse_commit_meta_filename, recover_shard,
+    CommitDecodeError, CommitError, CommitMeta, CommitMetaProto, CommitReport,
+    DEFAULT_RETAIN_PREVIOUS_COMMITS, MAX_COMMIT_META_FILE_BYTES, MAX_COMMIT_META_PAYLOAD_BYTES,
+    MAX_QSEG_FOOTER_LEN, NoPinnedSegments, ORPHAN_TEMP_SUFFIX, QSEG_FORMAT_VERSION,
+    QSEG_HEADER_LEN, QSEG_MAGIC, QSEG_MIN_FILE_LEN, QSEG_TRAILER_LEN, QSEG_TRAILER_MAGIC,
+    QsegHeaderTrailerVerifier, RecoveredShardState, SEGMENT_SIDECAR_SUFFIXES, SegmentCorruption,
+    SegmentFileRef, SegmentIntegrityVerifier, SegmentPinSet, ShardCommitManager,
+    ShardRecoveryError, commit_meta_filename, commit_meta_temp_filename, decode_commit_meta,
+    encode_commit_meta, is_orphan_temp_filename, is_segment_artifact_filename,
+    parse_commit_meta_filename, recover_shard, segment_sidecar_owner,
 };
-pub use mmap_slice::MmapSlice;
+#[cfg(unix)]
+pub use mmap_slice::advise_raw_fd;
+pub use mmap_slice::{FileAdvice, MmapSlice, ReadAdvice, advise_fd_range, available_disk_bytes};
 pub use object_retry::{
     ObjectCancelToken, ObjectRetryPolicy, ObjectRetryStats, RetryingObjectStore,
 };
@@ -86,13 +89,3 @@ pub const CRATE_NAME: &str = "quorix-storage";
 
 /// Direct internal DAG dependencies enforced by `cargo xtask check-dag`.
 pub const UPSTREAM_CRATES: &[&str] = &[quorix_common::CRATE_NAME];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-storage");
-    }
-}

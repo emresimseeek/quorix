@@ -547,10 +547,6 @@ mod tests {
         assert_eq!(out.must[0], Query::MatchAll(MatchAllQuery { boost: 2.0 }));
         assert_eq!(out.must[1], term("k", "x", 1.0));
         assert_eq!(out.must_not[0], Query::MatchNone(MatchNoneQuery));
-    }
-
-    #[test]
-    fn a_query_without_the_field_is_not_touched() {
         assert!(run(&term("k", "a", 1.0)).is_none());
     }
 }

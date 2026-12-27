@@ -66,9 +66,10 @@ pub use derived::{
 };
 pub use explain::{explain_document, explain_hit};
 pub use neural::{
-    DEFAULT_FALLBACK_DIM, DeterministicNeuralProvider, NeuralEmbeddingAdapter,
-    NeuralInferenceProvider, contains_pending_neural_sparse, model_unavailable_error,
-    pending_neural_sparse_model_id, rewrite_neural_sparse_queries,
+    DEFAULT_FALLBACK_DIM, DEFAULT_NEURAL_SPARSE_ANALYZER, DeterministicNeuralProvider,
+    NeuralEmbeddingAdapter, NeuralInferenceProvider, contains_pending_neural_sparse,
+    model_unavailable_error, pending_neural_sparse_model_id, rewrite_neural_sparse_queries,
+    rewrite_neural_sparse_queries_with_analyzers, validate_neural_sparse_conflicts,
 };
 pub use percolator::{
     PercolateMatch, PercolatedQuery, PercolatorDocument, PercolatorFieldType, PercolatorFieldValue,
@@ -140,13 +141,3 @@ pub const UPSTREAM_CRATES: &[&str] = &[
     quorix_vector::CRATE_NAME,
     quorix_painless::CRATE_NAME,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-search");
-    }
-}

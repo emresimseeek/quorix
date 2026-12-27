@@ -56,6 +56,8 @@ const SEED_MIN_WINDOWS: usize = 16;
 
 /// Upper limit on the bytes of per-window clause bounds kept by the process-wide cache.
 const BOUNDS_CACHE_BYTES: usize = 16 << 20;
+/// Lower limit on the bytes of per-window clause bounds kept by the process-wide cache.
+const BOUNDS_CACHE_MIN_BYTES: usize = 2 << 20;
 
 /// Longest per-window bound table (in windows) that is cached.
 const BOUNDS_CACHE_MAX_WINDOWS: usize = 1 << 16;
@@ -88,12 +90,24 @@ impl ClauseBoundsKey {
     }
 }
 
-/// Process-wide cache of per-window clause bounds, emptied whenever it would outgrow
-/// [`BOUNDS_CACHE_BYTES`].
-#[derive(Default)]
+/// Process-wide cache of per-window clause bounds, emptied whenever it would outgrow its
+/// budget (scaled to node memory, between [`BOUNDS_CACHE_MIN_BYTES`] and [`BOUNDS_CACHE_BYTES`]).
 struct BoundsCache {
     entries: HashMap<ClauseBoundsKey, Arc<[f32]>>,
     bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for BoundsCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            max_bytes: (quorix_common::detect_memory_limit_bytes() / 128)
+                .clamp(BOUNDS_CACHE_MIN_BYTES as u64, BOUNDS_CACHE_BYTES as u64)
+                as usize,
+        }
+    }
 }
 
 fn bounds_cache() -> &'static Mutex<BoundsCache> {
@@ -104,7 +118,10 @@ fn bounds_cache() -> &'static Mutex<BoundsCache> {
 impl BoundsCache {
     fn insert(&mut self, key: ClauseBoundsKey, table: Arc<[f32]>) {
         let size = table.len() * size_of::<f32>() + key.field.len() + key.term.len();
-        if self.bytes + size > BOUNDS_CACHE_BYTES {
+        if size > self.max_bytes {
+            return;
+        }
+        if self.bytes + size > self.max_bytes {
             self.entries.clear();
             self.bytes = 0;
         }

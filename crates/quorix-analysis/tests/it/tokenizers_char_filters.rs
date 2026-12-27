@@ -178,15 +178,11 @@ fn registry_thai_and_icu_tokenizers_with_cjk_thai_latin_emoji() {
     assert!(icu_tokens.iter().any(|t| t.token == "Hello"));
     assert!(icu_tokens.iter().any(|t| t.token == "2026"));
     assert!(icu_tokens.iter().any(|t| t.token == "😀"));
+    assert!(icu_tokens.iter().any(|t| t.token_type == "<IDEOGRAPHIC>"));
     assert!(
         icu_tokens
             .iter()
-            .any(|t| t.token_type == "<IDEOGRAPHIC>" || t.token_type == "<KATAKANA>")
-    );
-    assert!(
-        icu_tokens
-            .iter()
-            .any(|t| t.token_type == "<SOUTHEAST_ASIAN>")
+            .any(|t| t.token == "สวัสดี" && t.token_type == "<ALPHANUM>")
     );
 
     // Every emitted token offset must be strictly monotonic-safe and valid within input UTF-16 len.

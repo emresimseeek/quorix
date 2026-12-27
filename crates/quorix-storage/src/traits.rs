@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use quorix_common::QuorixResult;
 
 use crate::aligned_buf::AlignedBuf;
-use crate::mmap_slice::MmapSlice;
+use crate::mmap_slice::{FileAdvice, MmapSlice};
 
 /// Write durability mode passed to [`RandomReadWrite::write_at`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -191,6 +191,12 @@ pub trait RandomReadWrite: Send + Sync + 'static {
 
     /// Queries the current logical byte length of the file.
     async fn len(&self) -> QuorixResult<u64>;
+
+    /// Hints to the OS how upcoming buffered reads in `[offset, offset + len)` will be accessed
+    /// (`len == 0` means to EOF). No-op for direct I/O and simulation backends.
+    fn advise_read(&self, _advice: FileAdvice, _offset: u64, _len: u64) -> QuorixResult<()> {
+        Ok(())
+    }
 }
 
 /// Abstract storage backend (`io_uring`, Linux blocking fallback, macOS `F_NOCACHE`, or `SimStorageIo`).

@@ -60,6 +60,9 @@ pub(crate) struct StatsData {
     pub request_cache_hits: u64,
     pub request_cache_misses: u64,
     pub request_cache_bytes: u64,
+    /// Node-wide/process-wide filter cache snapshot; populated once per response section so
+    /// summing shard rows never multiplies cache totals by shard count.
+    pub query_cache: quorix_query::QueryCacheStatsSnapshot,
     pub segments_count: u64,
     pub translog_ops: u64,
     pub translog_bytes: u64,
@@ -547,16 +550,21 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
         );
     }
     if opts.want("query_cache") {
+        let qc = data.query_cache;
         put(
             "query_cache",
             Obj::new(h)
-                .size("memory_size", "memory_size_in_bytes", 0)
-                .u("total_count", 0)
-                .u("hit_count", 0)
-                .u("miss_count", 0)
-                .u("cache_size", 0)
-                .u("cache_count", 0)
-                .u("evictions", 0)
+                .size(
+                    "memory_size",
+                    "memory_size_in_bytes",
+                    qc.memory_size_in_bytes,
+                )
+                .u("total_count", qc.total_count())
+                .u("hit_count", qc.hit_count)
+                .u("miss_count", qc.miss_count)
+                .u("cache_size", qc.cache_size)
+                .u("cache_count", qc.cache_count)
+                .u("evictions", qc.evictions)
                 .done(),
         );
     }

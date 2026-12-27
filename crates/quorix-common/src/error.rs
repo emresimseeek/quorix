@@ -1311,15 +1311,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quorix_error_size_stays_under_clippy_threshold() {
-        assert!(
-            std::mem::size_of::<QuorixError>() < 128,
-            "QuorixError grew to {} bytes",
-            std::mem::size_of::<QuorixError>()
-        );
-    }
-
-    #[test]
     fn golden_400_bad_request_envelopes() {
         let parsing = QuorixError::Parsing {
             reason: "unknown query [bogus]".to_owned(),

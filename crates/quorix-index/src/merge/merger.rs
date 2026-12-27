@@ -6,34 +6,36 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use quorix_common::{
-    BitsetView, BoundedCpuPool, BoxFuture, CoarseMap, FieldId, FixedBitset, PoolKind, QuorixError,
-    QuorixResult, SegmentUlid, ThreadPoolRegistry,
+    BitsetView, BoundedCpuPool, BoxFuture, BreakerKind, CoarseMap, FieldId, FixedBitset, PoolKind,
+    QuorixError, QuorixResult, SegmentUlid, ThreadPoolRegistry,
 };
 use quorix_storage::{
-    AlignedBufPool, CommitMeta, CommitReport, QsegHeaderTrailerVerifier, SegmentCorruption,
-    SegmentFileRef, SegmentIntegrityVerifier, SegmentPinSet, ShardCommitManager, StorageIo,
-    WalSegmentPool, is_orphan_temp_filename, is_segment_artifact_filename,
+    AlignedBufPool, CommitMeta, CommitReport, MmapSlice, QsegHeaderTrailerVerifier,
+    SegmentCorruption, SegmentFileRef, SegmentIntegrityVerifier, SegmentPinSet, ShardCommitManager,
+    StorageIo, WalSegmentPool, is_orphan_temp_filename, is_segment_artifact_filename,
+    segment_sidecar_owner,
 };
 use tokio::sync::oneshot;
 
 use crate::bkd::{
-    BKD_INNER_HEADER_LEN, BKD_INNER_NODE_LEN, BKD_KEY_BYTES_1D, BKD_LEAF_ALIGN,
-    BKD_LEAF_HEADER_LEN, BkdError, BkdFieldBuilder, BkdKeyKind, BkdLeafHeader, BkdNdFieldBuilder,
-    BkdNdKeyKind, BkdSectionReader, BkdSectionWriter, decode_date_millis_key, decode_f64_key,
-    decode_i64_key, decode_u64_key,
+    BKD_FIELD_DIR_ENTRY_LEN, BKD_INNER_HEADER_LEN, BKD_INNER_NODE_LEN, BKD_KEY_BYTES_1D,
+    BKD_LEAF_ALIGN, BKD_LEAF_HEADER_LEN, BKD_SECTION_HEADER_LEN, BkdError, BkdFieldBuilder,
+    BkdFieldDirEntry, BkdKeyKind, BkdLeafHeader, BkdNdFieldBuilder, BkdNdKeyKind, BkdSectionHeader,
+    BkdSectionReader, BkdSectionWriter, DEFAULT_MAX_POINTS_IN_LEAF, decode_date_millis_key,
+    decode_f64_key, decode_i64_key, decode_u64_key, encode_sorted_points_file,
 };
 use crate::block_join::{BlockJoinReader, BlockJoinWriter};
 use crate::doc_values::{
     ColumnKind, DocValuesSectionReader, DocValuesSectionWriter, SortedKeywordColumnReader,
-    decode_doc_values_bytes,
 };
-use crate::dwpt::flush::decode_norms_bytes;
 use crate::dwpt::{
     BYTE4_TO_INT_LUT, NORMS_DIR_ENTRY_LEN as DWPT_NORMS_DIR_ENTRY_LEN,
     NORMS_HEADER_LEN as DWPT_NORMS_HEADER_LEN, NormsSectionReader as DwptNormsSectionReader,
@@ -45,6 +47,7 @@ use crate::dwpt::{
 };
 use crate::id_index::{
     DEFAULT_BLOOM_BITS_PER_KEY, IdEntry, IdPrimaryIndexIter, IdPrimaryIndexReader, SortedIdTable,
+    encode_id_winners_to_section_file, encode_id_winners_to_section_file_with_remaps,
 };
 use crate::index_sort::{
     IndexSortSpec, SortKeyValue, SortedMergeUnit, compare_sort_key_slices, kway_merge_sorted_units,
@@ -55,8 +58,8 @@ use crate::merge::kway::KWayHeap;
 use crate::merge::live_docs::{DelError, LiveDocs};
 use crate::merge::policy::{MergeCandidate, SegmentMergeInfo, TieredMergePolicy};
 use crate::norms_positions::{
-    IndexOptions, NormsReader, NormsWriter, PositionOccurrence, PositionsSectionReader,
-    PositionsSectionWriter, decode_positions_bytes,
+    IndexOptions, NormsFileWriter, NormsReader, NormsWriter, PositionOccurrence,
+    PositionsSectionReader, PositionsSectionWriter,
 };
 use crate::postings::{
     BLOCK_LEN, Bp128Codec, DenseBitsetConfig, NO_MORE_DOCS, PostingInput, PostingsSectionReader,
@@ -64,7 +67,8 @@ use crate::postings::{
 };
 use crate::qseg::{
     CODEC_FLAG_SORTED, FieldBm25Stats, FieldInfoEntry, FieldInfosProto, FieldMinMaxStats,
-    MAX_QSEG_DOC_COUNT, QsegReader, QsegWriter, SectionKind, qseg_filename,
+    MAX_QSEG_DOC_COUNT, QsegReader, QsegWriter, SECTION_COPY_BUF_BYTES, SectionFile, SectionKind,
+    TempFileGuard, qseg_filename, temp_section_path,
 };
 use crate::star_tree::{StarTreeBuilder, StarTreeConfig, StarTreeDimValue, StarTreeDimensionKind};
 use crate::stored_fields::format::{
@@ -108,6 +112,15 @@ pub struct CompactionOptions {
     /// Flag that cancels the compaction when set: the merge stops between terms, blocks and
     /// columns with [`QuorixError::TaskCancelled`] and produces no output. `None` never cancels.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Optional circuit breaker registry accounting any legacy-section heap fallback used when
+    /// a read-only mapped sidecar cannot be written, plus merge scratch memory reservations.
+    pub breakers: Option<quorix_common::CircuitBreakerRegistry>,
+    /// Directory where compaction may stage temporary `*.tmp` section files so large merges do
+    /// not buffer the output segment or section writers in RAM.
+    pub spill_dir: Option<PathBuf>,
+    /// Writes `ID_PRIMARY_INDEX` in `QIDIDX02` format version 4 with an inline
+    /// `doc_id -> entry_idx` table (disabled while older nodes lack `compat_110`).
+    pub id_doc_table: bool,
 }
 
 impl Default for CompactionOptions {
@@ -120,16 +133,20 @@ impl Default for CompactionOptions {
             star_tree_config: None,
             merge_parallelism: BACKGROUND_MERGE_PARALLELISM,
             cancel: None,
+            breakers: None,
+            spill_dir: None,
+            id_doc_table: true,
         }
     }
 }
 
 impl CompactionOptions {
     /// Returns compaction options tuned for explicit `_forcemerge` operations:
-    /// shared-dictionary Zstd level 6 with 8 KiB target blocks and a freshly trained dictionary
-    /// to minimize on-disk stored-fields size while keeping point-lookup decompression bounded.
+    /// shared-dictionary Zstd level 3 with 80 KiB target blocks, adopting a dominant source
+    /// dictionary and copying its blocks verbatim when a sample check shows they are already
+    /// close in size to level 3.
     ///
-    /// Background merges use [`Self::default`] (shared-dictionary Zstd level 3, 8 KiB blocks,
+    /// Background merges use [`Self::default`] (shared-dictionary Zstd level 1, 80 KiB blocks,
     /// one thread, dictionary of a dominant source reused) so routine merge CPU stays low.
     ///
     /// The merge may use every core available to the process (`available_parallelism`, which
@@ -148,6 +165,20 @@ impl CompactionOptions {
     #[must_use]
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// Returns these options configured to stream temporary section `*.tmp` files into `dir`.
+    #[must_use]
+    pub fn with_spill_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.spill_dir = Some(dir.into());
+        self
+    }
+
+    /// Returns these options with the circuit breaker registry attached.
+    #[must_use]
+    pub fn with_breakers(mut self, breakers: quorix_common::CircuitBreakerRegistry) -> Self {
+        self.breakers = Some(breakers);
         self
     }
 
@@ -430,7 +461,8 @@ pub fn compact_segments(
             })?;
     }
 
-    let deduped_inputs = dedup_live_docs_across_inputs(inputs, options)?;
+    let (deduped_inputs, pre_merged_ids) =
+        dedup_live_docs_across_inputs(inputs, output_ulid, options, !any_block_join)?;
     let inputs = deduped_inputs.as_deref().unwrap_or(inputs);
 
     let mut total_live_u64: u64 = 0;
@@ -541,6 +573,7 @@ pub fn compact_segments(
         per_seg_remaps,
         merged_block_join,
         None,
+        pre_merged_ids,
     )
 }
 
@@ -629,7 +662,8 @@ pub fn compact_segments_sorted(
             })?;
     }
 
-    let deduped_inputs = dedup_live_docs_across_inputs(inputs, options)?;
+    let (deduped_inputs, pre_merged_ids) =
+        dedup_live_docs_across_inputs(inputs, output_ulid, options, !any_block_join)?;
     let inputs = deduped_inputs.as_deref().unwrap_or(inputs);
 
     let mut streams: Vec<Vec<SortedMergeUnit>> = Vec::with_capacity(inputs.len());
@@ -770,6 +804,7 @@ pub fn compact_segments_sorted(
         per_seg_remaps,
         merged_block_join,
         Some(sort_spec),
+        pre_merged_ids,
     )
 }
 
@@ -871,6 +906,8 @@ fn run_section_jobs<'a>(budget: &ThreadBudget, jobs: Vec<Box<dyn FnOnce() + Send
             scope.spawn(move || {
                 let _permit = permit;
                 work();
+                // Return pages allocated by this short-lived section thread before it exits.
+                quorix_common::memory_trim::collect_now();
             });
         }
         work();
@@ -956,10 +993,25 @@ fn merge_min_max_stats(
     }
 }
 
+/// Merged per-field norm arrays held either in memory or backed by the spilled `QNRM` mmap.
+enum MergedNorms {
+    Memory(BTreeMap<u32, Vec<u8>>),
+    Mapped(MmapSlice),
+}
+
+impl MergedNorms {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Memory(map) => map.is_empty(),
+            Self::Mapped(mmap) => mmap.is_empty(),
+        }
+    }
+}
+
 /// Output of the norms + inverted-index chain.
 struct InvertedOutput {
     writer: QsegWriter,
-    norms_by_field: BTreeMap<u32, Vec<u8>>,
+    norms: MergedNorms,
     bm25_stats: Option<Vec<FieldBm25Stats>>,
     norms_elapsed: Duration,
 }
@@ -1002,6 +1054,7 @@ fn compact_segments_with_remaps(
     per_seg_remaps: Vec<Vec<u32>>,
     merged_block_join: Option<Vec<Vec<u32>>>,
     sort_spec: Option<&IndexSortSpec>,
+    pre_merged_ids: Option<PreMergedIds>,
 ) -> QuorixResult<CompactionResult> {
     let started = Instant::now();
     let input_doc_count_u32 = u32::try_from(input_doc_count).unwrap_or(u32::MAX);
@@ -1021,6 +1074,44 @@ fn compact_segments_with_remaps(
             reclaimed_deletes,
         });
     }
+
+    let _merge_scratch_reservation = match (options.breakers.as_ref(), options.spill_dir.as_ref()) {
+        (Some(breakers), Some(_)) => {
+            // Reserve remap tables plus fixed streaming batch/dict buffers (Bloom reserves itself).
+            let remap_bytes = input_doc_count.saturating_mul(8);
+            let stream_overhead = u64::from(live_doc_count)
+                .saturating_mul(16)
+                .min(16 * 1024 * 1024);
+            Some(breakers.reserve(
+                BreakerKind::Fielddata,
+                remap_bytes.saturating_add(stream_overhead),
+            )?)
+        }
+        _ => None,
+    };
+
+    let seq_inputs_owned: Vec<MergeSegmentInput>;
+    let inputs = if inputs
+        .iter()
+        .any(|inp| inp.qseg.is_mmap() && inp.qseg.source_path().is_some())
+    {
+        seq_inputs_owned = inputs
+            .iter()
+            .map(|inp| {
+                let qseg = match inp.qseg.open_sequential_view()? {
+                    Some(view) => Arc::new(view),
+                    None => Arc::clone(&inp.qseg),
+                };
+                Ok(MergeSegmentInput {
+                    qseg,
+                    live_docs: inp.live_docs.clone(),
+                })
+            })
+            .collect::<QuorixResult<Vec<_>>>()?;
+        seq_inputs_owned.as_slice()
+    } else {
+        inputs
+    };
 
     let mut qseg_writer = QsegWriter::new(output_ulid, live_doc_count)?;
     if let Some(spec) = sort_spec
@@ -1049,10 +1140,12 @@ fn compact_segments_with_remaps(
     let mut bkd_slot: Option<QuorixResult<(BkdOutput, Duration)>> = None;
     let mut stored_slot: Option<QuorixResult<(StoredOutput, Duration)>> = None;
     let mut ids_slot: Option<QuorixResult<(IdsOutput, Duration)>> = None;
+    let mut pre_merged_ids = pre_merged_ids;
     {
         let (failed, budget_ref, field_infos) = (&failed, &*budget, &merged_field_infos);
         let dropped_hidden_ref = &dropped_hidden_fields;
         let legacy_shape_fields = collect_legacy_shape_fields(inputs)?;
+        let pre_ids_taken = pre_merged_ids.take();
         let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
             Box::new(|| {
                 run_section(failed, &mut stored_slot, || {
@@ -1074,11 +1167,13 @@ fn compact_segments_with_remaps(
                     options.check_cancelled()?;
                     let mut writer = QsegWriter::new(output_ulid, live_doc_count)?;
                     let norms_started = Instant::now();
-                    let norms_by_field = merge_norms_section(
+                    let norms = merge_norms_section(
                         inputs,
                         per_seg_remaps,
                         live_doc_count,
                         dropped_hidden_ref,
+                        output_ulid,
+                        options,
                         &mut writer,
                     )?;
                     let norms_elapsed = norms_started.elapsed();
@@ -1086,14 +1181,16 @@ fn compact_segments_with_remaps(
                         inputs,
                         per_seg_remaps,
                         live_doc_count,
-                        &norms_by_field,
+                        &norms,
+                        field_infos.as_ref(),
                         dropped_hidden_ref,
+                        output_ulid,
                         options,
                         &mut writer,
                     )?;
                     Ok(InvertedOutput {
                         writer,
-                        norms_by_field,
+                        norms,
                         bm25_stats,
                         norms_elapsed,
                     })
@@ -1112,6 +1209,7 @@ fn compact_segments_with_remaps(
                         &legacy_shape_fields,
                         field_infos.as_mut(),
                         &mut min_max,
+                        output_ulid,
                         options,
                         &mut writer,
                     )?;
@@ -1138,7 +1236,14 @@ fn compact_segments_with_remaps(
                 run_section(failed, &mut ids_slot, || {
                     options.check_cancelled()?;
                     let mut writer = QsegWriter::new(output_ulid, live_doc_count)?;
-                    merge_id_primary_index(inputs, per_seg_remaps, options, &mut writer)?;
+                    merge_id_primary_index(
+                        inputs,
+                        per_seg_remaps,
+                        output_ulid,
+                        options,
+                        pre_ids_taken,
+                        &mut writer,
+                    )?;
                     Ok(IdsOutput { writer })
                 });
             }),
@@ -1153,6 +1258,7 @@ fn compact_segments_with_remaps(
                         live_doc_count,
                         budget_ref,
                         &mut min_max,
+                        output_ulid,
                         options,
                         &mut writer,
                     )?;
@@ -1198,7 +1304,7 @@ fn compact_segments_with_remaps(
 
     let InvertedOutput {
         writer: inverted_writer,
-        norms_by_field: merged_norms_by_field,
+        norms: merged_norms,
         bm25_stats: term_dict_bm25_stats,
         norms_elapsed,
     } = inverted;
@@ -1258,8 +1364,14 @@ fn compact_segments_with_remaps(
     let bm25_stats = if let Some(stats) = term_dict_bm25_stats {
         stats
     } else {
-        compute_fallback_bm25_stats(inputs, &merged_norms_by_field, reclaimed_deletes == 0)
+        compute_fallback_bm25_stats(
+            inputs,
+            &merged_norms,
+            live_doc_count,
+            reclaimed_deletes == 0,
+        )
     };
+    drop(merged_norms);
     qseg_writer.set_field_stats(bm25_stats);
 
     // Footer min/max stats: exact live values from DV/BKD, falling back to input footer stats.
@@ -1290,6 +1402,7 @@ fn compact_segments_with_remaps(
         );
     }
 
+    quorix_common::memory_trim::collect_now();
     Ok(CompactionResult::Merged {
         writer: qseg_writer,
         remap,
@@ -1499,9 +1612,11 @@ fn merge_norms_section(
     per_seg_remaps: &[Vec<u32>],
     live_doc_count: u32,
     dropped_fields: &BTreeSet<u32>,
+    output_ulid: SegmentUlid,
+    options: &CompactionOptions,
     qseg_writer: &mut QsegWriter,
-) -> QuorixResult<BTreeMap<u32, Vec<u8>>> {
-    let mut raw_payloads: Vec<Option<std::borrow::Cow<'_, [u8]>>> =
+) -> QuorixResult<MergedNorms> {
+    let mut raw_payloads: Vec<Option<crate::sidecar::SectionBytes<'_>>> =
         Vec::with_capacity(inputs.len());
     for input in inputs {
         if input.qseg.section_entry(SectionKind::Norms).is_none() {
@@ -1509,7 +1624,12 @@ fn merge_norms_section(
             continue;
         }
         let payload = input.qseg.verify_section(SectionKind::Norms)?;
-        raw_payloads.push(Some(decode_norms_bytes(payload)?));
+        raw_payloads.push(Some(crate::sidecar::open_section_for_merge(
+            &input.qseg,
+            SectionKind::Norms,
+            payload,
+            None,
+        )?));
     }
 
     let mut readers: Vec<Option<CompatNorms<'_>>> = Vec::with_capacity(inputs.len());
@@ -1517,7 +1637,10 @@ fn merge_norms_section(
     let mut all_fields = BTreeSet::new();
 
     for (input, payload_opt) in inputs.iter().zip(raw_payloads.iter()) {
-        let Some(payload) = payload_opt.as_deref() else {
+        let Some(payload) = payload_opt
+            .as_ref()
+            .map(crate::sidecar::SectionBytes::as_bytes)
+        else {
             readers.push(None);
             continue;
         };
@@ -1532,7 +1655,37 @@ fn merge_norms_section(
     }
 
     if !any_present {
-        return Ok(BTreeMap::new());
+        return Ok(MergedNorms::Memory(BTreeMap::new()));
+    }
+
+    if let Some(dir) = options.spill_dir.as_deref() {
+        let guard = TempFileGuard::new(temp_section_path(dir, output_ulid, "norms"));
+        let mut norms_writer =
+            NormsFileWriter::create(live_doc_count, all_fields.len() as u32, guard)?;
+        let mut merged = vec![0u8; live_doc_count as usize];
+        for field_id in all_fields {
+            merged.fill(0u8);
+            for (seg_idx, compat_opt) in readers.iter().enumerate() {
+                let Some(compat) = compat_opt else {
+                    continue;
+                };
+                let Some(src_norms) = compat.norms_for_field(FieldId::new(field_id)) else {
+                    continue;
+                };
+                let remap = &per_seg_remaps[seg_idx];
+                for (old_doc, &new_doc) in remap.iter().enumerate() {
+                    if new_doc != DELETED_DOC_ID {
+                        merged[new_doc as usize] = src_norms[old_doc];
+                    }
+                }
+            }
+            norms_writer.write_field(FieldId::new(field_id), &merged)?;
+        }
+        drop(merged);
+        let section_file = norms_writer.finish()?;
+        let mmap = MmapSlice::map_read_only(section_file.path())?;
+        qseg_writer.add_section_file(SectionKind::Norms, section_file)?;
+        return Ok(MergedNorms::Mapped(mmap));
     }
 
     let mut norms_writer = NormsWriter::new(live_doc_count)?;
@@ -1559,7 +1712,7 @@ fn merge_norms_section(
     }
 
     norms_writer.finish_into_qseg(qseg_writer)?;
-    Ok(merged_norms_by_field)
+    Ok(MergedNorms::Memory(merged_norms_by_field))
 }
 
 /// Current term of one input in the term merge; `meta` is `None` once the input is exhausted.
@@ -1584,17 +1737,335 @@ fn advance_term_head(iter: &mut TermDictIter<'_>, head: &mut TermHead) -> Quorix
 
 /// Terms merged between two looks at the cancel flag.
 const CANCEL_CHECK_TERMS: usize = 256;
+/// In-memory buffer limit for one term's reordered positions before spilling a sorted run (`4 MiB`).
+const SORTED_POS_RUN_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum open spilled position run files during a k-way merge.
+const SORTED_POS_MAX_OPEN_RUNS: usize = 32;
+/// Buffer size for reading and writing spilled sorted position runs (`64 KiB`).
+const SORTED_POS_IO_BUF_BYTES: usize = 64 * 1024;
 
+#[inline]
+fn pos_occ_run_bytes(occs_len: usize) -> usize {
+    occs_len
+        .saturating_mul(std::mem::size_of::<PositionOccurrence>())
+        .saturating_add(std::mem::size_of::<(u32, usize, usize)>())
+}
+
+fn write_pos_run_doc(
+    out: &mut BufWriter<File>,
+    index_options: IndexOptions,
+    doc_id: u32,
+    occs: &[PositionOccurrence],
+) -> QuorixResult<()> {
+    let count = u32::try_from(occs.len()).map_err(|_| QuorixError::Internal {
+        reason: "document occurrence count exceeds u32::MAX".to_owned(),
+        caused_by: None,
+    })?;
+    out.write_all(&doc_id.to_le_bytes())?;
+    out.write_all(&count.to_le_bytes())?;
+    if index_options == IndexOptions::Offsets {
+        for occ in occs {
+            let (Some(start), Some(end)) = (occ.start_utf16, occ.end_utf16) else {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "missing UTF-16 offset for doc {doc_id} in offsets position run"
+                    ),
+                    caused_by: None,
+                });
+            };
+            out.write_all(&occ.position.to_le_bytes())?;
+            out.write_all(&start.to_le_bytes())?;
+            out.write_all(&end.to_le_bytes())?;
+        }
+    } else {
+        for occ in occs {
+            out.write_all(&occ.position.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_pos_run_head(reader: &mut BufReader<File>) -> QuorixResult<Option<(u32, u32)>> {
+    let mut head = [0u8; 8];
+    match reader.read(&mut head[..1]) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {
+            reader
+                .read_exact(&mut head[1..])
+                .map_err(|err| QuorixError::StorageCorruption {
+                    reason: format!("truncated sorted position run header: {err}"),
+                    caused_by: None,
+                })?
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let doc_id = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    let count = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    Ok(Some((doc_id, count)))
+}
+
+fn read_pos_run_occs(
+    reader: &mut BufReader<File>,
+    index_options: IndexOptions,
+    count: u32,
+    out: &mut Vec<PositionOccurrence>,
+) -> QuorixResult<()> {
+    out.clear();
+    out.reserve(count as usize);
+    if index_options == IndexOptions::Offsets {
+        let mut rec = [0u8; 12];
+        for _ in 0..count {
+            reader
+                .read_exact(&mut rec)
+                .map_err(|err| QuorixError::StorageCorruption {
+                    reason: format!("truncated offset record in sorted position run: {err}"),
+                    caused_by: None,
+                })?;
+            let pos = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            let start = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+            let end = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+            out.push(PositionOccurrence::with_offsets(pos, start, end));
+        }
+    } else {
+        let mut rec = [0u8; 4];
+        for _ in 0..count {
+            reader
+                .read_exact(&mut rec)
+                .map_err(|err| QuorixError::StorageCorruption {
+                    reason: format!("truncated position record in sorted position run: {err}"),
+                    caused_by: None,
+                })?;
+            let pos = u32::from_le_bytes(rec);
+            out.push(PositionOccurrence::position_only(pos));
+        }
+    }
+    Ok(())
+}
+
+fn merge_pos_run_files(
+    guards: &[TempFileGuard],
+    index_options: IndexOptions,
+    occ_scratch: &mut Vec<PositionOccurrence>,
+    mut emit: impl FnMut(u32, &[PositionOccurrence]) -> QuorixResult<()>,
+) -> QuorixResult<()> {
+    let mut readers: Vec<BufReader<File>> = Vec::with_capacity(guards.len());
+    let mut heads: Vec<Option<(u32, u32)>> = Vec::with_capacity(guards.len());
+    let mut heap = KWayHeap::with_capacity(guards.len());
+    for (idx, guard) in guards.iter().enumerate() {
+        let file = File::open(guard.path())?;
+        let mut reader = BufReader::with_capacity(SORTED_POS_IO_BUF_BYTES, file);
+        let head = read_pos_run_head(&mut reader)?;
+        if head.is_some() {
+            heads.push(head);
+            heap.push(idx, &|a, b| heads[a].unwrap().0.cmp(&heads[b].unwrap().0));
+        } else {
+            heads.push(None);
+        }
+        readers.push(reader);
+    }
+    while let Some(src) = heap.top() {
+        let (doc_id, count) = heads[src].expect("heap holds active run");
+        read_pos_run_occs(&mut readers[src], index_options, count, occ_scratch)?;
+        emit(doc_id, occ_scratch)?;
+        let next = read_pos_run_head(&mut readers[src])?;
+        heads[src] = next;
+        if next.is_some() {
+            heap.top_changed(&|a, b| heads[a].unwrap().0.cmp(&heads[b].unwrap().0));
+        } else {
+            heap.pop_top(&|a, b| heads[a].unwrap().0.cmp(&heads[b].unwrap().0));
+        }
+    }
+    Ok(())
+}
+
+/// Bounded buffer sorting one term's reordered occurrences into disk runs merged by `doc_id`.
+struct SortedPosRuns {
+    spill_dir: Option<PathBuf>,
+    output_ulid: SegmentUlid,
+    run_byte_limit: usize,
+    max_open_runs: usize,
+    run_seq: usize,
+    index_options: IndexOptions,
+    occs: Vec<PositionOccurrence>,
+    spans: Vec<(u32, usize, usize)>,
+    buffered_bytes: usize,
+    spilled: Vec<TempFileGuard>,
+}
+
+impl SortedPosRuns {
+    fn new(
+        spill_dir: Option<PathBuf>,
+        output_ulid: SegmentUlid,
+        run_byte_limit: usize,
+        max_open_runs: usize,
+    ) -> Self {
+        Self {
+            spill_dir,
+            output_ulid,
+            run_byte_limit,
+            max_open_runs: max_open_runs.max(2),
+            run_seq: 0,
+            index_options: IndexOptions::Docs,
+            occs: Vec::new(),
+            spans: Vec::new(),
+            buffered_bytes: 0,
+            spilled: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, index_options: IndexOptions) {
+        self.index_options = index_options;
+        self.occs.clear();
+        self.spans.clear();
+        self.buffered_bytes = 0;
+        self.spilled.clear();
+    }
+
+    fn next_run_guard(&mut self, dir: &Path) -> TempFileGuard {
+        let seq = self.run_seq;
+        self.run_seq = self.run_seq.wrapping_add(1);
+        TempFileGuard::new(temp_section_path(
+            dir,
+            self.output_ulid,
+            &format!("posr{seq}"),
+        ))
+    }
+
+    fn push_doc(
+        &mut self,
+        doc_id: u32,
+        doc_occs: &[PositionOccurrence],
+        merge_scratch: &mut Vec<PositionOccurrence>,
+    ) -> QuorixResult<()> {
+        let entry_bytes = pos_occ_run_bytes(doc_occs.len());
+        if self.spill_dir.is_some()
+            && !self.spans.is_empty()
+            && self.buffered_bytes.saturating_add(entry_bytes) > self.run_byte_limit
+        {
+            self.spill_current_run()?;
+            if self.spilled.len() >= self.max_open_runs {
+                self.compact_oldest_runs(merge_scratch)?;
+            }
+        }
+        let start = self.occs.len();
+        if self.index_options == IndexOptions::Offsets {
+            self.occs.extend_from_slice(doc_occs);
+        } else {
+            self.occs.extend(
+                doc_occs
+                    .iter()
+                    .map(|o| PositionOccurrence::position_only(o.position)),
+            );
+        }
+        self.spans.push((doc_id, start, self.occs.len()));
+        self.buffered_bytes = self.buffered_bytes.saturating_add(entry_bytes);
+        Ok(())
+    }
+
+    fn spill_current_run(&mut self) -> QuorixResult<()> {
+        let Some(dir) = self.spill_dir.clone() else {
+            return Ok(());
+        };
+        if self.spans.is_empty() {
+            return Ok(());
+        }
+        self.spans.sort_unstable_by_key(|&(doc_id, _, _)| doc_id);
+        let guard = self.next_run_guard(&dir);
+        let file = File::create(guard.path())?;
+        let mut out = BufWriter::with_capacity(SORTED_POS_IO_BUF_BYTES, file);
+        for &(doc_id, start, end) in &self.spans {
+            write_pos_run_doc(&mut out, self.index_options, doc_id, &self.occs[start..end])?;
+        }
+        out.flush()?;
+        self.spilled.push(guard);
+        self.occs.clear();
+        self.spans.clear();
+        self.buffered_bytes = 0;
+        Ok(())
+    }
+
+    fn compact_oldest_runs(
+        &mut self,
+        merge_scratch: &mut Vec<PositionOccurrence>,
+    ) -> QuorixResult<()> {
+        let Some(dir) = self.spill_dir.clone() else {
+            return Ok(());
+        };
+        let take = (self.max_open_runs / 2).min(self.spilled.len());
+        let batch: Vec<TempFileGuard> = self.spilled.drain(..take).collect();
+        let out_guard = self.next_run_guard(&dir);
+        let file = File::create(out_guard.path())?;
+        let mut out = BufWriter::with_capacity(SORTED_POS_IO_BUF_BYTES, file);
+        let index_options = self.index_options;
+        merge_pos_run_files(&batch, index_options, merge_scratch, |doc_id, occs| {
+            write_pos_run_doc(&mut out, index_options, doc_id, occs)
+        })?;
+        out.flush()?;
+        // Dropping `batch` removes the merged source run files immediately.
+        drop(batch);
+        self.spilled.push(out_guard);
+        Ok(())
+    }
+
+    fn write_into(
+        &mut self,
+        positions_writer: &mut PositionsSectionWriter,
+        merge_scratch: &mut Vec<PositionOccurrence>,
+    ) -> QuorixResult<crate::norms_positions::TermPositionsMeta> {
+        if !positions_writer.is_spilled() {
+            self.spans.sort_unstable_by_key(|&(doc_id, _, _)| doc_id);
+            let meta = positions_writer.write_term(
+                self.index_options,
+                self.spans
+                    .iter()
+                    .map(|&(doc_id, start, end)| (doc_id, &self.occs[start..end])),
+            )?;
+            self.reset(self.index_options);
+            return Ok(meta);
+        }
+        let mut ps = positions_writer.begin_term(self.index_options)?;
+        if self.spilled.is_empty() {
+            self.spans.sort_unstable_by_key(|&(doc_id, _, _)| doc_id);
+            for &(doc_id, start, end) in &self.spans {
+                ps.push_doc(doc_id, &self.occs[start..end])?;
+            }
+        } else {
+            self.spill_current_run()?;
+            if self.spilled.len() > self.max_open_runs {
+                while self.spilled.len() > self.max_open_runs {
+                    self.compact_oldest_runs(merge_scratch)?;
+                }
+            }
+            let index_options = self.index_options;
+            merge_pos_run_files(
+                &self.spilled,
+                index_options,
+                merge_scratch,
+                |doc_id, occs| {
+                    ps.push_doc(doc_id, occs)?;
+                    Ok(())
+                },
+            )?;
+        }
+        let meta = ps.finish()?;
+        self.reset(self.index_options);
+        Ok(meta)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn merge_inverted_sections(
     inputs: &[MergeSegmentInput],
     per_seg_remaps: &[Vec<u32>],
     live_doc_count: u32,
-    merged_norms_by_field: &BTreeMap<u32, Vec<u8>>,
+    merged_norms: &MergedNorms,
+    merged_field_infos: Option<&FieldInfosProto>,
     dropped_fields: &BTreeSet<u32>,
+    output_ulid: SegmentUlid,
     options: &CompactionOptions,
     qseg_writer: &mut QsegWriter,
 ) -> QuorixResult<Option<Vec<FieldBm25Stats>>> {
-    let mut pos_payloads: Vec<Option<std::borrow::Cow<'_, [u8]>>> =
+    let mut pos_payloads: Vec<Option<crate::sidecar::SectionBytes<'_>>> =
         Vec::with_capacity(inputs.len());
     for input in inputs {
         if input
@@ -1603,7 +2074,12 @@ fn merge_inverted_sections(
             .is_some()
         {
             let pos_bytes = input.qseg.verify_section(SectionKind::PositionsOffsets)?;
-            pos_payloads.push(Some(decode_positions_bytes(pos_bytes)?));
+            pos_payloads.push(Some(crate::sidecar::open_section_for_merge(
+                &input.qseg,
+                SectionKind::PositionsOffsets,
+                pos_bytes,
+                options.breakers.as_ref(),
+            )?));
         } else {
             pos_payloads.push(None);
         }
@@ -1637,7 +2113,10 @@ fn merge_inverted_sections(
         let postings_bytes = input.qseg.verify_section(SectionKind::Postings)?;
         let postings_reader = PostingsSectionReader::new(postings_bytes);
 
-        let pos_reader = if let Some(pos_bytes) = pos_payload_opt.as_deref() {
+        let pos_reader = if let Some(pos_bytes) = pos_payload_opt
+            .as_ref()
+            .map(crate::sidecar::SectionBytes::as_bytes)
+        {
             any_positions_section = true;
             Some(PositionsSectionReader::open(pos_bytes)?)
         } else {
@@ -1653,14 +2132,51 @@ fn merge_inverted_sections(
         return Ok(None);
     }
 
-    let mut term_dict_writer = TermDictSectionWriter::with_config(options.term_dict_config)?;
-    let mut postings_writer = PostingsSectionWriter::new();
-    let mut positions_writer = PositionsSectionWriter::new();
+    let (mut term_dict_writer, mut postings_writer, mut positions_writer) =
+        if let Some(dir) = options.spill_dir.as_deref() {
+            // Stream positions straight into `seg_<ulid>.qseg.tmp` at offset 4096 when any input
+            // carries positions so the largest section is written once instead of twice.
+            let pos_writer = if any_positions_section {
+                PositionsSectionWriter::with_spill_file_at_offset(
+                    TempFileGuard::new(dir.join(format!("{}.tmp", qseg_filename(output_ulid)))),
+                    crate::qseg::QSEG_SECTION_ALIGN as u64,
+                )?
+            } else {
+                PositionsSectionWriter::new()
+            };
+            (
+                TermDictSectionWriter::with_spill_dir(options.term_dict_config, dir, output_ulid)?,
+                PostingsSectionWriter::with_spill_file(TempFileGuard::new(temp_section_path(
+                    dir,
+                    output_ulid,
+                    "postings",
+                )))?,
+                pos_writer,
+            )
+        } else {
+            (
+                TermDictSectionWriter::with_config(options.term_dict_config)?,
+                PostingsSectionWriter::new(),
+                PositionsSectionWriter::new(),
+            )
+        };
+    let mapped_norms = match merged_norms {
+        MergedNorms::Memory(_) => None,
+        MergedNorms::Mapped(mmap) if !mmap.is_empty() => {
+            Some(CompatNorms::open(mmap.as_slice(), live_doc_count)?)
+        }
+        MergedNorms::Mapped(_) => None,
+    };
 
     let mut merged_postings: Vec<PostingInput> = Vec::new();
     let mut occ_scratch: Vec<PositionOccurrence> = Vec::new();
-    let mut flat_occs: Vec<PositionOccurrence> = Vec::new();
-    let mut doc_occ_spans: Vec<(u32, usize, usize)> = Vec::new();
+    let mut merge_occ_scratch: Vec<PositionOccurrence> = Vec::new();
+    let mut sorted_runs = SortedPosRuns::new(
+        options.spill_dir.clone(),
+        output_ulid,
+        SORTED_POS_RUN_BYTES,
+        SORTED_POS_MAX_OPEN_RUNS,
+    );
     let mut popped: Vec<(usize, TermMeta)> = Vec::new();
 
     // An input without deleted documents maps old doc `d` to `base + d`: no per-posting lookup.
@@ -1716,9 +2232,16 @@ fn merge_inverted_sections(
             }
         }
 
-        let field_norms: &[u8] = merged_norms_by_field
-            .get(&field_id)
-            .map_or(&[][..], Vec::as_slice);
+        let field_norms: &[u8] = match merged_norms {
+            MergedNorms::Memory(map) => map.get(&field_id).map_or(&[][..], Vec::as_slice),
+            MergedNorms::Mapped(_) => mapped_norms
+                .as_ref()
+                .and_then(|c| c.norms_for_field(FieldId::new(field_id)))
+                .unwrap_or(&[][..]),
+        };
+        let (field_has_positions, field_has_offsets) = merged_field_infos
+            .and_then(|infos| infos.fields.iter().find(|f| f.field_id == field_id))
+            .map_or((true, true), |f| (f.has_positions, f.has_offsets));
         let mut field_docs_seen = FixedBitset::new_empty(live_doc_count);
         // The field's document count is only known after its last term; it is set before finish.
         let mut field_writer = term_dict_writer.begin_field(field_id, 0)?;
@@ -1756,8 +2279,11 @@ fn merge_inverted_sections(
             }
 
             let has_freqs = popped.iter().any(|(_, m)| m.has_freqs());
-            let all_have_positions = popped.iter().all(|(_, m)| m.has_positions());
-            let all_have_offsets = popped.iter().all(|(_, m)| m.has_offsets());
+            let all_have_positions =
+                field_has_positions && popped.iter().all(|(_, m)| m.has_positions());
+            let all_have_offsets = all_have_positions
+                && field_has_offsets
+                && popped.iter().all(|(_, m)| m.has_offsets());
             let index_options = if all_have_offsets {
                 IndexOptions::Offsets
             } else if all_have_positions {
@@ -1768,9 +2294,20 @@ fn merge_inverted_sections(
                 IndexOptions::Docs
             };
 
+            let stream_positions =
+                index_options.has_positions() && !reordered && positions_writer.is_spilled();
+            if stream_positions {
+                // DocOrder::Concat assigns consecutive new doc ids in ascending input order.
+                popped.sort_unstable_by_key(|&(seg_idx, _)| seg_idx);
+            }
+            let mut pos_stream = if stream_positions {
+                Some(positions_writer.begin_term(index_options)?)
+            } else {
+                None
+            };
+
             merged_postings.clear();
-            flat_occs.clear();
-            doc_occ_spans.clear();
+            sorted_runs.reset(index_options);
 
             for &(seg_idx, term_meta) in &popped {
                 let postings_reader = postings_readers[seg_idx]
@@ -1819,17 +2356,15 @@ fn merge_inverted_sections(
                     if let Some(pr) = pos_reader.as_mut() {
                         if index_options.has_positions() {
                             pr.collect_doc_occurrences(freq, &mut occ_scratch)?;
-                            let start = flat_occs.len();
-                            if index_options == IndexOptions::Offsets {
-                                flat_occs.extend_from_slice(&occ_scratch);
+                            if let Some(ps) = pos_stream.as_mut() {
+                                ps.push_doc(new_doc, &occ_scratch)?;
                             } else {
-                                flat_occs.extend(
-                                    occ_scratch
-                                        .iter()
-                                        .map(|occ| PositionOccurrence::position_only(occ.position)),
-                                );
+                                sorted_runs.push_doc(
+                                    new_doc,
+                                    &occ_scratch,
+                                    &mut merge_occ_scratch,
+                                )?;
                             }
-                            doc_occ_spans.push((new_doc, start, flat_occs.len()));
                         } else {
                             pr.skip_occurrences(u64::from(freq))?;
                         }
@@ -1841,12 +2376,12 @@ fn merge_inverted_sections(
             }
 
             if merged_postings.is_empty() {
+                drop(pos_stream);
                 continue;
             }
 
             if reordered {
                 merged_postings.sort_unstable_by_key(|posting| posting.doc_id);
-                doc_occ_spans.sort_unstable_by_key(|&(doc_id, _, _)| doc_id);
             }
 
             let posting_meta = postings_writer.write_term_auto(
@@ -1858,12 +2393,11 @@ fn merge_inverted_sections(
             let mut merged_meta = TermMeta::from(&posting_meta);
 
             if index_options.has_positions() {
-                let pos_meta = positions_writer.write_term(
-                    index_options,
-                    doc_occ_spans
-                        .iter()
-                        .map(|&(doc_id, start, end)| (doc_id, &flat_occs[start..end])),
-                )?;
+                let pos_meta = if let Some(ps) = pos_stream {
+                    ps.finish()?
+                } else {
+                    sorted_runs.write_into(&mut positions_writer, &mut merge_occ_scratch)?
+                };
                 merged_meta = merged_meta.with_positions_meta(&pos_meta)?;
             }
 
@@ -1880,8 +2414,8 @@ fn merge_inverted_sections(
     }
 
     let term_dict_summary = term_dict_writer.finish_into_qseg(qseg_writer)?;
-    qseg_writer.add_section(SectionKind::Postings, postings_writer.finish())?;
-    if any_positions_section || !positions_writer.is_empty() {
+    postings_writer.finish_into_qseg(qseg_writer)?;
+    if !positions_writer.is_empty() {
         positions_writer.finish_into_qseg(qseg_writer)?;
     }
 
@@ -1899,10 +2433,10 @@ fn collect_legacy_shape_fields(
 ) -> QuorixResult<std::collections::BTreeSet<u32>> {
     let mut fields = std::collections::BTreeSet::new();
     for input in inputs {
-        if input.qseg.section_entry(SectionKind::BkdPoints).is_none() {
+        // Section checksum is verified concurrently by `merge_bkd_section` before any output commits.
+        let Some(payload) = input.qseg.section_bytes(SectionKind::BkdPoints) else {
             continue;
-        }
-        let payload = input.qseg.verify_section(SectionKind::BkdPoints)?;
+        };
         let reader = BkdSectionReader::open(payload)?;
         for entry in reader.field_entries() {
             if matches!(
@@ -1924,24 +2458,34 @@ fn merge_doc_values_section(
     skip_fields: &std::collections::BTreeSet<u32>,
     mut merged_field_infos: Option<&mut FieldInfosProto>,
     merged_min_max: &mut BTreeMap<u32, FieldMinMaxStats>,
+    output_ulid: SegmentUlid,
     options: &CompactionOptions,
     qseg_writer: &mut QsegWriter,
 ) -> QuorixResult<()> {
-    let mut dv_payloads: Vec<Option<std::borrow::Cow<'_, [u8]>>> = Vec::with_capacity(inputs.len());
+    let mut dv_payloads: Vec<Option<crate::sidecar::SectionBytes<'_>>> =
+        Vec::with_capacity(inputs.len());
     for input in inputs {
         if input.qseg.section_entry(SectionKind::DocValues).is_none() {
             dv_payloads.push(None);
             continue;
         }
         let payload = input.qseg.verify_section(SectionKind::DocValues)?;
-        dv_payloads.push(Some(decode_doc_values_bytes(payload)?));
+        dv_payloads.push(Some(crate::sidecar::open_section_for_merge(
+            &input.qseg,
+            SectionKind::DocValues,
+            payload,
+            options.breakers.as_ref(),
+        )?));
     }
 
     let mut readers: Vec<Option<DocValuesSectionReader<'_>>> = Vec::with_capacity(inputs.len());
     let mut plans: BTreeMap<u32, DvFieldMergePlan> = BTreeMap::new();
 
     for (input, payload_opt) in inputs.iter().zip(dv_payloads.iter()) {
-        let Some(payload) = payload_opt.as_deref() else {
+        let Some(payload) = payload_opt
+            .as_ref()
+            .map(crate::sidecar::SectionBytes::as_bytes)
+        else {
             readers.push(None);
             continue;
         };
@@ -1992,7 +2536,16 @@ fn merge_doc_values_section(
         return Ok(());
     }
 
-    let mut dv_writer = DocValuesSectionWriter::new(live_doc_count)?;
+    let spill_ctx = options.spill_dir.as_deref().map(|d| (d, output_ulid));
+    let mut dv_writer = match spill_ctx {
+        Some((dir, ulid)) => DocValuesSectionWriter::with_spill_file(
+            live_doc_count,
+            plans.len() as u32,
+            TempFileGuard::new(temp_section_path(dir, ulid, "doc_values")),
+        )?,
+        None => DocValuesSectionWriter::new(live_doc_count)?,
+    };
+    let spilled = dv_writer.is_spilled();
     let order = DocOrder::build(per_seg_remaps, live_doc_count)?;
     let column_inputs = ColumnInputs {
         readers: &readers,
@@ -2013,8 +2566,18 @@ fn merge_doc_values_section(
         let multi = plan.multi_valued;
         match plan.column_kind {
             ColumnKind::NumericI64 | ColumnKind::DateMillis => {
-                let out = merge_numeric_column::<i64>(&dv_writer, &column_inputs, field_id, multi)?;
-                dv_writer.add_streamed_column(field_id, plan.column_kind, multi, out.stream)?;
+                let out =
+                    merge_numeric_column::<i64>(&mut dv_writer, &column_inputs, field_id, multi)?;
+                if spilled {
+                    dv_writer.finish_spilled_numeric_column(
+                        field_id,
+                        plan.column_kind,
+                        multi,
+                        out.stream,
+                    )?;
+                } else {
+                    dv_writer.add_streamed_column(field_id, plan.column_kind, multi, out.stream)?;
+                }
                 if out.doc_count > 0 {
                     record_i64_min_max(
                         merged_min_max,
@@ -2026,8 +2589,18 @@ fn merge_doc_values_section(
                 }
             }
             ColumnKind::NumericU64 => {
-                let out = merge_numeric_column::<u64>(&dv_writer, &column_inputs, field_id, multi)?;
-                dv_writer.add_streamed_column(field_id, plan.column_kind, multi, out.stream)?;
+                let out =
+                    merge_numeric_column::<u64>(&mut dv_writer, &column_inputs, field_id, multi)?;
+                if spilled {
+                    dv_writer.finish_spilled_numeric_column(
+                        field_id,
+                        plan.column_kind,
+                        multi,
+                        out.stream,
+                    )?;
+                } else {
+                    dv_writer.add_streamed_column(field_id, plan.column_kind, multi, out.stream)?;
+                }
                 if out.doc_count > 0 {
                     record_u64_min_max(
                         merged_min_max,
@@ -2039,8 +2612,18 @@ fn merge_doc_values_section(
                 }
             }
             ColumnKind::NumericF64 => {
-                let out = merge_numeric_column::<f64>(&dv_writer, &column_inputs, field_id, multi)?;
-                dv_writer.add_streamed_column(field_id, plan.column_kind, multi, out.stream)?;
+                let out =
+                    merge_numeric_column::<f64>(&mut dv_writer, &column_inputs, field_id, multi)?;
+                if spilled {
+                    dv_writer.finish_spilled_numeric_column(
+                        field_id,
+                        plan.column_kind,
+                        multi,
+                        out.stream,
+                    )?;
+                } else {
+                    dv_writer.add_streamed_column(field_id, plan.column_kind, multi, out.stream)?;
+                }
                 if out.doc_count > 0 {
                     record_f64_min_max(
                         merged_min_max,
@@ -2053,11 +2636,26 @@ fn merge_doc_values_section(
             }
             ColumnKind::Boolean => {
                 let out =
-                    merge_numeric_column::<bool>(&dv_writer, &column_inputs, field_id, multi)?;
-                dv_writer.add_streamed_column(field_id, plan.column_kind, multi, out.stream)?;
+                    merge_numeric_column::<bool>(&mut dv_writer, &column_inputs, field_id, multi)?;
+                if spilled {
+                    dv_writer.finish_spilled_numeric_column(
+                        field_id,
+                        plan.column_kind,
+                        multi,
+                        out.stream,
+                    )?;
+                } else {
+                    dv_writer.add_streamed_column(field_id, plan.column_kind, multi, out.stream)?;
+                }
             }
             ColumnKind::SortedKeyword => {
-                let out = merge_keyword_column(&mut dv_writer, &column_inputs, field_id, multi)?;
+                let out = merge_keyword_column(
+                    &mut dv_writer,
+                    &column_inputs,
+                    field_id,
+                    multi,
+                    spill_ctx,
+                )?;
                 if out.doc_count > 0 {
                     let (min_b, max_b) = out.range.unzip();
                     record_bytes_min_max(merged_min_max, field_id_raw, min_b, max_b, out.doc_count);
@@ -2079,12 +2677,14 @@ struct MergedBkdField {
     live_doc_count: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_bkd_section(
     inputs: &[MergeSegmentInput],
     per_seg_remaps: &[Vec<u32>],
     live_doc_count: u32,
     budget: &ThreadBudget,
     merged_min_max: &mut BTreeMap<u32, FieldMinMaxStats>,
+    output_ulid: SegmentUlid,
     options: &CompactionOptions,
     qseg_writer: &mut QsegWriter,
 ) -> QuorixResult<()> {
@@ -2142,6 +2742,190 @@ fn merge_bkd_section(
     }
 
     if field_kinds.is_empty() && nd_kinds.is_empty() {
+        return Ok(());
+    }
+
+    if let Some(dir) = options.spill_dir.as_deref() {
+        let codec = Bp128Codec::new();
+        let mut nd_builders = Vec::new();
+        for (&field_id, &kind) in &nd_kinds {
+            let builder = merge_bkd_nd_field(field_id, kind, inputs, &readers, per_seg_remaps)?;
+            if !builder.is_empty() {
+                nd_builders.push(builder);
+            }
+        }
+        let total_fields = field_kinds.len() + nd_builders.len();
+        let sec_guard = TempFileGuard::new(temp_section_path(dir, output_ulid, "bkd"));
+        let io_err = |err: std::io::Error| QuorixError::Io {
+            reason: err.to_string(),
+            caused_by: None,
+        };
+        let mut sec_out = BufWriter::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::create(sec_guard.path()).map_err(io_err)?,
+        );
+        let dir_offset = BKD_SECTION_HEADER_LEN as u64;
+        let header_and_dir_len = BKD_SECTION_HEADER_LEN + total_fields * BKD_FIELD_DIR_ENTRY_LEN;
+        sec_out
+            .write_all(&vec![0u8; header_and_dir_len])
+            .map_err(io_err)?;
+        let mut cursor = header_and_dir_len as u64;
+        let mut entries: Vec<BkdFieldDirEntry> = Vec::with_capacity(total_fields);
+        let mut copy_buf = vec![0u8; SECTION_COPY_BUF_BYTES];
+
+        let mut all_ids: Vec<(u32, Option<BkdKeyKind>, Option<usize>)> =
+            Vec::with_capacity(total_fields);
+        for (&fid, &kind) in &field_kinds {
+            all_ids.push((fid, Some(kind), None));
+        }
+        for (idx, builder) in nd_builders.iter().enumerate() {
+            all_ids.push((builder.field_id().as_u32(), None, Some(idx)));
+        }
+        all_ids.sort_by_key(|&(fid, _, _)| fid);
+        let mut nd_slots: Vec<Option<BkdNdFieldBuilder>> =
+            nd_builders.into_iter().map(Some).collect();
+
+        let one_d_fields: Vec<(u32, BkdKeyKind)> =
+            field_kinds.iter().map(|(&f, &k)| (f, k)).collect();
+        let spilled_1d = budget.map_ordered(&one_d_fields, |&(fid, key_kind)| {
+            options.check_cancelled()?;
+            merge_bkd_field_spilled(
+                fid,
+                key_kind,
+                &readers,
+                &section_bytes_per_seg,
+                per_seg_remaps,
+                live_doc_count,
+                &codec,
+                dir,
+                output_ulid,
+            )
+            .map(|res| (fid, key_kind, res))
+        })?;
+        let mut spilled_slots: BTreeMap<u32, (BkdKeyKind, SpilledBkdField)> = spilled_1d
+            .into_iter()
+            .map(|(fid, kind, res)| (fid, (kind, res)))
+            .collect();
+
+        for (fid, kind_opt, nd_idx_opt) in all_ids {
+            options.check_cancelled()?;
+            if let Some(_key_kind) = kind_opt {
+                let (
+                    key_kind,
+                    SpilledBkdField {
+                        mut entry,
+                        inner_buf,
+                        leaves_guard,
+                        leaves_len,
+                        key_range,
+                        doc_cnt,
+                    },
+                ) = spilled_slots
+                    .remove(&fid)
+                    .expect("spilled 1D field present");
+                if let Some((lo, hi)) = key_range {
+                    match key_kind {
+                        BkdKeyKind::I64 => record_i64_min_max(
+                            merged_min_max,
+                            fid,
+                            Some(decode_i64_key(lo)),
+                            Some(decode_i64_key(hi)),
+                            doc_cnt,
+                        ),
+                        BkdKeyKind::DateMillis => record_i64_min_max(
+                            merged_min_max,
+                            fid,
+                            Some(decode_date_millis_key(lo)),
+                            Some(decode_date_millis_key(hi)),
+                            doc_cnt,
+                        ),
+                        BkdKeyKind::U64 => record_u64_min_max(
+                            merged_min_max,
+                            fid,
+                            Some(decode_u64_key(lo)),
+                            Some(decode_u64_key(hi)),
+                            doc_cnt,
+                        ),
+                        BkdKeyKind::F64 => record_f64_min_max(
+                            merged_min_max,
+                            fid,
+                            Some(decode_f64_key(lo)),
+                            Some(decode_f64_key(hi)),
+                            doc_cnt,
+                        ),
+                    }
+                }
+                if entry.point_count > 0 {
+                    let aligned_inner = cursor.next_multiple_of(BKD_LEAF_ALIGN as u64);
+                    let pad = (aligned_inner - cursor) as usize;
+                    if pad > 0 {
+                        sec_out.write_all(&vec![0u8; pad]).map_err(io_err)?;
+                        cursor = aligned_inner;
+                    }
+                    entry.inner_offset = cursor;
+                    sec_out.write_all(&inner_buf).map_err(io_err)?;
+                    cursor += inner_buf.len() as u64;
+                    drop(inner_buf);
+
+                    let aligned_leaves = cursor.next_multiple_of(BKD_LEAF_ALIGN as u64);
+                    let pad = (aligned_leaves - cursor) as usize;
+                    if pad > 0 {
+                        sec_out.write_all(&vec![0u8; pad]).map_err(io_err)?;
+                        cursor = aligned_leaves;
+                    }
+                    entry.leaves_offset = cursor;
+                    let mut src = File::open(leaves_guard.path()).map_err(io_err)?;
+                    let mut copied = 0u64;
+                    loop {
+                        let n = src.read(&mut copy_buf).map_err(io_err)?;
+                        if n == 0 {
+                            break;
+                        }
+                        sec_out.write_all(&copy_buf[..n]).map_err(io_err)?;
+                        copied += n as u64;
+                    }
+                    if copied != leaves_len {
+                        return Err(QuorixError::Io {
+                            reason: format!(
+                                "BKD leaves spill changed size: expected {leaves_len}, read {copied}"
+                            ),
+                            caused_by: None,
+                        });
+                    }
+                    cursor += copied;
+                }
+                drop(leaves_guard);
+                entries.push(entry);
+            } else if let Some(idx) = nd_idx_opt {
+                let builder = nd_slots[idx].take().expect("nd builder present");
+                let mut tmp = vec![0u8; 0];
+                let mut entry = crate::bkd::nd::encode_nd_field(&codec, builder, &mut tmp)?;
+                let aligned_inner = cursor.next_multiple_of(BKD_LEAF_ALIGN as u64);
+                let pad = (aligned_inner - cursor) as usize;
+                if pad > 0 {
+                    sec_out.write_all(&vec![0u8; pad]).map_err(io_err)?;
+                    cursor = aligned_inner;
+                }
+                // `encode_nd_field` laid out inner and leaves relative to `tmp[0]`.
+                entry.inner_offset += cursor;
+                entry.leaves_offset += cursor;
+                sec_out.write_all(&tmp).map_err(io_err)?;
+                cursor += tmp.len() as u64;
+                entries.push(entry);
+            }
+        }
+        let header = BkdSectionHeader::new(total_fields as u32, dir_offset);
+        sec_out.seek(SeekFrom::Start(0)).map_err(io_err)?;
+        sec_out.write_all(&header.to_le_bytes()).map_err(io_err)?;
+        for entry in &entries {
+            sec_out.write_all(&entry.to_le_bytes()).map_err(io_err)?;
+        }
+        sec_out.flush().map_err(io_err)?;
+        drop(sec_out);
+        qseg_writer.add_section_file(
+            SectionKind::BkdPoints,
+            SectionFile::new(sec_guard, cursor, None),
+        )?;
         return Ok(());
     }
 
@@ -2257,8 +3041,14 @@ fn merge_bkd_nd_field(
                 });
             }
             let dv_raw = input.qseg.verify_section(SectionKind::DocValues)?;
-            let dv_bytes = decode_doc_values_bytes(dv_raw)?;
-            let dv_reader = DocValuesSectionReader::open(&dv_bytes)?;
+            let dv_backing = crate::sidecar::open_section_for_merge(
+                &input.qseg,
+                SectionKind::DocValues,
+                dv_raw,
+                None,
+            )?;
+            let dv_bytes = dv_backing.as_bytes();
+            let dv_reader = DocValuesSectionReader::open(dv_bytes)?;
             let Some(entry) = dv_reader
                 .directory()
                 .iter()
@@ -2544,6 +3334,291 @@ fn merge_bkd_field(
         key_range,
         live_doc_count: u64::from(distinct_docs),
     })
+}
+
+const BKD_SORT_CHUNK_POINTS: usize = 262_144;
+
+struct SpilledBkdField {
+    entry: BkdFieldDirEntry,
+    inner_buf: Vec<u8>,
+    leaves_guard: TempFileGuard,
+    leaves_len: u64,
+    key_range: Option<([u8; BKD_KEY_BYTES_1D], [u8; BKD_KEY_BYTES_1D])>,
+    doc_cnt: u64,
+}
+
+/// Streams one 1D BKD field through temporary `*.tmp` files (external chunked sort if unsorted)
+/// so memory stays bounded by a few MiB even for tens of millions of points.
+#[allow(clippy::too_many_arguments)]
+fn merge_bkd_field_spilled(
+    field_id_raw: u32,
+    key_kind: BkdKeyKind,
+    readers: &[Option<BkdSectionReader<'_>>],
+    section_bytes_per_seg: &[Option<&[u8]>],
+    per_seg_remaps: &[Vec<u32>],
+    live_doc_count: u32,
+    codec: &Bp128Codec,
+    dir: &Path,
+    output_ulid: SegmentUlid,
+) -> QuorixResult<SpilledBkdField> {
+    let io_err = |err: std::io::Error| QuorixError::Io {
+        reason: err.to_string(),
+        caused_by: None,
+    };
+    let mut docs_buf: Vec<u32> = Vec::new();
+    let field_id = FieldId::new(field_id_raw);
+    let mut live_doc_seen = FixedBitset::new_empty(live_doc_count);
+
+    let mut streams: Vec<BkdLeafStream<'_>> = Vec::new();
+    for (seg_idx, reader_opt) in readers.iter().enumerate() {
+        let Some(reader) = reader_opt else {
+            continue;
+        };
+        let Some(entry) = reader
+            .field_entries()
+            .iter()
+            .find(|e| e.field_id == field_id_raw)
+            .copied()
+        else {
+            continue;
+        };
+        let _validated = reader.field_unverified(field_id)?;
+        if entry.point_count == 0 {
+            continue;
+        }
+        let section_bytes = section_bytes_per_seg[seg_idx].expect("BKD section bytes present");
+        let inner_start = entry.inner_offset as usize;
+        let inner_end = inner_start + entry.inner_len as usize;
+        let leaves_start = entry.leaves_offset as usize;
+        let leaves_end = leaves_start + entry.leaves_len as usize;
+        let inner_bytes = &section_bytes[inner_start..inner_end];
+        let leaves_bytes = &section_bytes[leaves_start..leaves_end];
+        let leaf_count = u32::from_le_bytes([
+            inner_bytes[0],
+            inner_bytes[1],
+            inner_bytes[2],
+            inner_bytes[3],
+        ]) as usize;
+        streams.push(BkdLeafStream {
+            inner_bytes,
+            leaves_bytes,
+            table_base: BKD_INNER_HEADER_LEN + (leaf_count - 1) * BKD_INNER_NODE_LEN,
+            leaf_count,
+            next_leaf: 0,
+            remap: &per_seg_remaps[seg_idx],
+            points: Vec::new(),
+            pos: 0,
+        });
+    }
+
+    let stream_cmp = |streams: &[BkdLeafStream<'_>], a: usize, b: usize| {
+        streams[a].head().cmp(&streams[b].head())
+    };
+    let mut heap = KWayHeap::with_capacity(streams.len());
+    for source in 0..streams.len() {
+        if streams[source].load_next_leaf(codec, &mut docs_buf)? {
+            heap.push(source, &|a, b| stream_cmp(&streams, a, b));
+        }
+    }
+
+    let pts_guard = TempFileGuard::new(temp_section_path(
+        dir,
+        output_ulid,
+        &format!("bkd_pts_{field_id_raw}"),
+    ));
+    let mut pts_out = BufWriter::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::create(pts_guard.path()).map_err(io_err)?,
+    );
+    let mut point_count = 0usize;
+    let mut sorted = true;
+    let mut prev: Option<(u64, u32)> = None;
+    let mut min_key: Option<u64> = None;
+    let mut max_key: Option<u64> = None;
+
+    while let Some(source) = heap.top() {
+        let point = streams[source].head();
+        if prev.is_some_and(|p| p > point) {
+            sorted = false;
+        }
+        prev = Some(point);
+        min_key = Some(min_key.map_or(point.0, |m| m.min(point.0)));
+        max_key = Some(max_key.map_or(point.0, |m| m.max(point.0)));
+        let mut raw = [0u8; 12];
+        raw[0..8].copy_from_slice(&point.0.to_le_bytes());
+        raw[8..12].copy_from_slice(&point.1.to_le_bytes());
+        pts_out.write_all(&raw).map_err(io_err)?;
+        point_count += 1;
+        live_doc_seen.set(point.1);
+
+        let stream = &mut streams[source];
+        stream.pos += 1;
+        if stream.pos < stream.points.len() || stream.load_next_leaf(codec, &mut docs_buf)? {
+            heap.top_changed(&|a, b| stream_cmp(&streams, a, b));
+        } else {
+            heap.pop_top(&|a, b| stream_cmp(&streams, a, b));
+        }
+    }
+    pts_out.flush().map_err(io_err)?;
+    drop(pts_out);
+    drop(streams);
+
+    let sorted_pts_guard = if sorted || point_count <= 1 {
+        pts_guard
+    } else {
+        external_sort_bkd_points(pts_guard, point_count, dir, output_ulid, field_id_raw)?
+    };
+
+    let key_range = min_key
+        .zip(max_key)
+        .map(|(lo, hi)| (lo.to_be_bytes(), hi.to_be_bytes()));
+    let min_packed = key_range.map_or([0u8; BKD_KEY_BYTES_1D], |(lo, _)| lo);
+    let max_packed = key_range.map_or([0u8; BKD_KEY_BYTES_1D], |(_, hi)| hi);
+    let distinct_docs = u64::from(live_doc_seen.count_ones());
+    drop(live_doc_seen);
+
+    let leaves_guard = TempFileGuard::new(temp_section_path(
+        dir,
+        output_ulid,
+        &format!("bkd_leaves_{field_id_raw}"),
+    ));
+    let (entry, inner_buf, leaves_guard, leaves_len) = encode_sorted_points_file(
+        codec,
+        field_id,
+        key_kind,
+        DEFAULT_MAX_POINTS_IN_LEAF,
+        sorted_pts_guard.path(),
+        point_count,
+        min_packed,
+        max_packed,
+        distinct_docs,
+        leaves_guard,
+    )?;
+    drop(sorted_pts_guard);
+    Ok(SpilledBkdField {
+        entry,
+        inner_buf,
+        leaves_guard,
+        leaves_len,
+        key_range,
+        doc_cnt: distinct_docs,
+    })
+}
+
+fn external_sort_bkd_points(
+    unsorted: TempFileGuard,
+    point_count: usize,
+    dir: &Path,
+    output_ulid: SegmentUlid,
+    field_id_raw: u32,
+) -> QuorixResult<TempFileGuard> {
+    let io_err = |err: std::io::Error| QuorixError::Io {
+        reason: err.to_string(),
+        caused_by: None,
+    };
+    let mut reader = BufReader::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::open(unsorted.path()).map_err(io_err)?,
+    );
+    let mut chunk: Vec<(u64, u32)> = Vec::with_capacity(point_count.min(BKD_SORT_CHUNK_POINTS));
+    let mut runs: Vec<TempFileGuard> = Vec::new();
+    let mut raw = [0u8; 12];
+    let mut rem = point_count;
+    while rem > 0 {
+        let take = rem.min(BKD_SORT_CHUNK_POINTS);
+        chunk.clear();
+        for _ in 0..take {
+            reader.read_exact(&mut raw).map_err(io_err)?;
+            chunk.push((
+                u64::from_le_bytes(raw[0..8].try_into().expect("8B")),
+                u32::from_le_bytes(raw[8..12].try_into().expect("4B")),
+            ));
+        }
+        chunk.sort_unstable();
+        let run_guard = TempFileGuard::new(temp_section_path(
+            dir,
+            output_ulid,
+            &format!("bkd_run_{field_id_raw}_{}", runs.len()),
+        ));
+        let mut run_out = BufWriter::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::create(run_guard.path()).map_err(io_err)?,
+        );
+        for &(k, d) in &chunk {
+            let mut rec = [0u8; 12];
+            rec[0..8].copy_from_slice(&k.to_le_bytes());
+            rec[8..12].copy_from_slice(&d.to_le_bytes());
+            run_out.write_all(&rec).map_err(io_err)?;
+        }
+        run_out.flush().map_err(io_err)?;
+        drop(run_out);
+        runs.push(run_guard);
+        rem -= take;
+    }
+    drop(reader);
+    drop(unsorted);
+    drop(chunk);
+
+    if runs.len() == 1 {
+        return Ok(runs.pop().expect("single run"));
+    }
+
+    let sorted_guard = TempFileGuard::new(temp_section_path(
+        dir,
+        output_ulid,
+        &format!("bkd_pts_s_{field_id_raw}"),
+    ));
+    let mut run_readers: Vec<BufReader<File>> = runs
+        .iter()
+        .map(|g| {
+            Ok(BufReader::with_capacity(
+                64 * 1024,
+                File::open(g.path()).map_err(io_err)?,
+            ))
+        })
+        .collect::<QuorixResult<_>>()?;
+    let read_opt = |r: &mut BufReader<File>| -> QuorixResult<Option<(u64, u32)>> {
+        let mut b = [0u8; 12];
+        match r.read_exact(&mut b) {
+            Ok(()) => Ok(Some((
+                u64::from_le_bytes(b[0..8].try_into().expect("8B")),
+                u32::from_le_bytes(b[8..12].try_into().expect("4B")),
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(io_err(e)),
+        }
+    };
+    let mut heads: Vec<Option<(u64, u32)>> = Vec::with_capacity(run_readers.len());
+    let mut heap = KWayHeap::with_capacity(run_readers.len());
+    for (idx, r) in run_readers.iter_mut().enumerate() {
+        let h = read_opt(r)?;
+        heads.push(h);
+        if h.is_some() {
+            heap.push(idx, &|a, b| heads[a].cmp(&heads[b]));
+        }
+    }
+    let mut out = BufWriter::with_capacity(
+        SECTION_COPY_BUF_BYTES,
+        File::create(sorted_guard.path()).map_err(io_err)?,
+    );
+    while let Some(idx) = heap.top() {
+        let (k, d) = heads[idx].expect("heap head present");
+        let mut rec = [0u8; 12];
+        rec[0..8].copy_from_slice(&k.to_le_bytes());
+        rec[8..12].copy_from_slice(&d.to_le_bytes());
+        out.write_all(&rec).map_err(io_err)?;
+        let next = read_opt(&mut run_readers[idx])?;
+        heads[idx] = next;
+        if next.is_some() {
+            heap.top_changed(&|a, b| heads[a].cmp(&heads[b]));
+        } else {
+            heap.pop_top(&|a, b| heads[a].cmp(&heads[b]));
+        }
+    }
+    out.flush().map_err(io_err)?;
+    drop(run_readers);
+    drop(runs);
+    Ok(sorted_guard)
 }
 
 fn decode_bkd_leaf_docs(
@@ -2884,6 +3959,88 @@ fn sample_qstf_source(
     Ok(())
 }
 
+/// Checks whether copying compatible live blocks compressed with `dict` stays within 3% of
+/// recompressing them at `config.zstd_level`. Background merges (`level <= 1`) always reuse.
+fn should_reuse_source_dict_for_level(
+    dict: &[u8],
+    config: &StoredFieldsConfig,
+    sources: &[StoredSource<'_>],
+    per_seg_remaps: &[Vec<u32>],
+    total_weight: u64,
+    options: &CompactionOptions,
+) -> QuorixResult<bool> {
+    const PROBE_MAX_BLOCKS: usize = 16;
+    const PROBE_MAX_RAW_BYTES: usize = 1024 * 1024;
+
+    if config.zstd_level <= 1 {
+        return Ok(true);
+    }
+    let undersized_bytes = config.target_block_bytes / 2;
+    let mut eligible: Vec<(usize, usize)> = Vec::new();
+    let mut copyable_raw: u128 = 0;
+    for (seg_idx, source) in sources.iter().enumerate() {
+        let StoredSource::Qstf(view, _) = source else {
+            continue;
+        };
+        if view.codec != StoredCompressionCodec::ZstdDict || view.dict_bytes != Some(dict) {
+            continue;
+        }
+        let remap = &per_seg_remaps[seg_idx];
+        for (block_idx, entry) in view.entries.iter().enumerate() {
+            let start = entry.first_doc_id as usize;
+            let docs = &remap[start..start + entry.doc_count as usize];
+            if entry.uncompressed_len as usize >= undersized_bytes
+                && docs.iter().all(|&d| d != DELETED_DOC_ID)
+            {
+                eligible.push((seg_idx, block_idx));
+                copyable_raw += u128::from(entry.uncompressed_len);
+            }
+        }
+    }
+    // Avoid probing when most bytes would have to be decoded and recompressed anyway.
+    if eligible.is_empty() || copyable_raw * 10 < u128::from(total_weight) * 7 {
+        return Ok(false);
+    }
+    let mut compressor =
+        zstd::bulk::Compressor::with_dictionary(config.zstd_level, dict).map_err(|err| {
+            QuorixError::Internal {
+                reason: format!("failed to initialize QSTF probe compressor: {err}"),
+                caused_by: None,
+            }
+        })?;
+    let mut zstd_dec = None;
+    let mut lz4 = Lz4Scratch::take();
+    let step_count = eligible.len().min(PROBE_MAX_BLOCKS);
+    let mut existing_comp = 0u64;
+    let mut recompressed_comp = 0u64;
+    let mut sampled_raw = 0usize;
+    let mut comp_buf = Vec::new();
+    for k in 0..step_count {
+        options.check_cancelled()?;
+        let (seg_idx, block_idx) = eligible[k * eligible.len() / step_count];
+        let StoredSource::Qstf(view, payload) = &sources[seg_idx] else {
+            continue;
+        };
+        let entry = &view.entries[block_idx];
+        let raw = decompress_qstf_block_owned(view, payload, block_idx, &mut zstd_dec, &mut lz4)?;
+        comp_buf.clear();
+        comp_buf.reserve(zstd::zstd_safe::compress_bound(raw.len()));
+        compressor
+            .compress_to_buffer(&raw, &mut comp_buf)
+            .map_err(|err| QuorixError::Internal {
+                reason: format!("failed to probe QSTF block compression: {err}"),
+                caused_by: None,
+            })?;
+        existing_comp = existing_comp.saturating_add(u64::from(entry.compressed_len));
+        recompressed_comp = recompressed_comp.saturating_add(comp_buf.len() as u64);
+        sampled_raw = sampled_raw.saturating_add(raw.len());
+        if k + 1 >= 4 && sampled_raw >= PROBE_MAX_RAW_BYTES {
+            break;
+        }
+    }
+    Ok(u128::from(existing_comp) * 100 <= u128::from(recompressed_comp) * 103)
+}
+
 /// Trains a dictionary on samples spread evenly over the canonical sources (each contributing
 /// in proportion to its live raw bytes), or `None` when there is nothing to sample or the
 /// trainer rejects the samples.
@@ -3005,14 +4162,32 @@ fn merge_stored_fields_section(
         config = StoredFieldsConfig::lz4_dict()
             .with_max_uncompressed_block_bytes(config.max_uncompressed_block_bytes);
     }
-    let mut writer = StoredFieldsWriter::new(config)?;
+    let mut writer = match options.spill_dir.as_deref() {
+        Some(dir) => StoredFieldsWriter::with_spill_dir(config, dir, qseg_writer.segment_ulid())?,
+        None => StoredFieldsWriter::new(config)?,
+    };
     writer.set_thread_budget(Arc::clone(budget));
     let output_dict: Option<std::borrow::Cow<'_, [u8]>> =
         if config.compression == StoredCompressionCodec::ZstdDict {
-            let reused = config
+            let candidate = config
                 .zstd_dict_reuse_source
                 .then(|| shared_source_dictionary(&sources, &weights, total_weight))
                 .flatten();
+            let reused = match candidate {
+                Some(dict)
+                    if should_reuse_source_dict_for_level(
+                        dict,
+                        &config,
+                        &sources,
+                        per_seg_remaps,
+                        total_weight,
+                        options,
+                    )? =>
+                {
+                    Some(dict)
+                }
+                _ => None,
+            };
             let dict = match reused {
                 Some(dict) => Some(std::borrow::Cow::Borrowed(dict)),
                 None if total_weight >= config.zstd_dict_min_raw_bytes as u64 => {
@@ -3644,16 +4819,25 @@ fn id_head_bytes<'h>(heads: &'h [IdHead<'_>], source: usize) -> &'h [u8] {
     heads[source].map_or(&[][..], |(id, _)| id.as_bytes())
 }
 
+struct PreMergedIds {
+    guard: TempFileGuard,
+    winner_count: usize,
+    winner_id_bytes: u64,
+}
+
 /// Drops older live copies of any `_id` that appears live in more than one input segment,
 /// using the exact winner ordering of [`merge_id_primary_index`], so a merge never leaves
 /// nameless orphan documents behind without an `ID_PRIMARY_INDEX` entry. Returns `None` when
-/// no duplicate exists.
+/// no duplicate exists. When `capture_winners` is true and `options.spill_dir` is set, also
+/// streams the sorted winners so [`merge_id_primary_index`] skips a second checksum + Zstd pass.
 fn dedup_live_docs_across_inputs(
     inputs: &[MergeSegmentInput],
+    output_ulid: SegmentUlid,
     options: &CompactionOptions,
-) -> QuorixResult<Option<Vec<MergeSegmentInput>>> {
+    capture_winners: bool,
+) -> QuorixResult<(Option<Vec<MergeSegmentInput>>, Option<PreMergedIds>)> {
     if inputs.len() <= 1 {
-        return Ok(None);
+        return Ok((None, None));
     }
     let with_ids = inputs
         .iter()
@@ -3665,7 +4849,7 @@ fn dedup_live_docs_across_inputs(
         })
         .count();
     if with_ids < 2 {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     let mut readers: Vec<Option<IdPrimaryIndexReader<'_>>> = Vec::with_capacity(inputs.len());
@@ -3698,6 +4882,23 @@ fn dedup_live_docs_across_inputs(
             });
         }
     }
+
+    let io_err = |err: std::io::Error| QuorixError::Io {
+        reason: err.to_string(),
+        caused_by: None,
+    };
+    let mut winners_spill = if capture_winners && let Some(dir) = options.spill_dir.as_deref() {
+        let guard = TempFileGuard::new(temp_section_path(dir, output_ulid, "id_raw_winners"));
+        let out = BufWriter::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::create(guard.path()).map_err(io_err)?,
+        );
+        Some((out, guard))
+    } else {
+        None
+    };
+    let mut winner_count = 0usize;
+    let mut winner_id_bytes = 0u64;
 
     let mut adjusted: Option<Vec<MergeSegmentInput>> = None;
     let mut group: Vec<(usize, IdEntry)> = Vec::new();
@@ -3738,33 +4939,87 @@ fn dedup_live_docs_across_inputs(
                 }
             }
         }
-        if group.len() <= 1 {
+        if group.is_empty() {
             continue;
         }
-        let Some(best_idx) = group
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (source, e))| (e.seq_no, e.version, *source, e.doc_id))
-            .map(|(idx, _)| idx)
-        else {
-            continue;
-        };
-        let cloned = adjusted.get_or_insert_with(|| inputs.to_vec());
-        for (idx, &(source, entry)) in group.iter().enumerate() {
-            if idx != best_idx {
-                let _ = cloned[source].live_docs.delete(entry.doc_id)?;
+        let best_idx = if group.len() == 1 {
+            0
+        } else {
+            let Some(best_idx) = group
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, (source, e))| (e.seq_no, e.version, *source, e.doc_id))
+                .map(|(idx, _)| idx)
+            else {
+                continue;
+            };
+            let cloned = adjusted.get_or_insert_with(|| inputs.to_vec());
+            for (idx, &(source, entry)) in group.iter().enumerate() {
+                if idx != best_idx {
+                    let _ = cloned[source].live_docs.delete(entry.doc_id)?;
+                }
             }
+            best_idx
+        };
+        if let Some((out, _)) = winners_spill.as_mut() {
+            let (source, entry) = group[best_idx];
+            let id_len = u32::try_from(id.len()).map_err(|_| QuorixError::IllegalArgument {
+                reason: "_id length exceeds u32::MAX".to_owned(),
+            })?;
+            let source_u32 = u32::try_from(source).map_err(|_| QuorixError::IllegalArgument {
+                reason: "merge source index exceeds u32::MAX".to_owned(),
+            })?;
+            let mut meta = [0u8; 32];
+            meta[0..4].copy_from_slice(&source_u32.to_le_bytes());
+            meta[4..8].copy_from_slice(&entry.doc_id.to_le_bytes());
+            meta[8..16].copy_from_slice(&entry.version.to_le_bytes());
+            meta[16..24].copy_from_slice(&entry.seq_no.as_i64().to_le_bytes());
+            meta[24..32].copy_from_slice(&entry.primary_term.as_u64().to_le_bytes());
+            out.write_all(&id_len.to_le_bytes()).map_err(io_err)?;
+            out.write_all(id.as_bytes()).map_err(io_err)?;
+            out.write_all(&meta).map_err(io_err)?;
+            winner_count += 1;
+            winner_id_bytes = winner_id_bytes.saturating_add(u64::from(id_len));
         }
     }
-    Ok(adjusted)
+    let pre_merged = if let Some((mut out, guard)) = winners_spill {
+        out.flush().map_err(io_err)?;
+        drop(out);
+        Some(PreMergedIds {
+            guard,
+            winner_count,
+            winner_id_bytes,
+        })
+    } else {
+        None
+    };
+    Ok((adjusted, pre_merged))
 }
 
 fn merge_id_primary_index(
     inputs: &[MergeSegmentInput],
     per_seg_remaps: &[Vec<u32>],
+    output_ulid: SegmentUlid,
     options: &CompactionOptions,
+    pre_merged: Option<PreMergedIds>,
     qseg_writer: &mut QsegWriter,
 ) -> QuorixResult<()> {
+    if let (Some(pre), Some(dir)) = (pre_merged, options.spill_dir.as_deref()) {
+        let section_file = encode_id_winners_to_section_file_with_remaps(
+            pre.guard.path(),
+            pre.winner_count,
+            pre.winner_id_bytes,
+            options.id_bloom_bits_per_key,
+            dir,
+            output_ulid,
+            options.breakers.as_ref(),
+            options.id_doc_table,
+            per_seg_remaps,
+        )?;
+        drop(pre);
+        qseg_writer.add_section_file(SectionKind::IdPrimaryIndex, section_file)?;
+        return Ok(());
+    }
     let any_present = inputs.iter().any(|input| {
         input
             .qseg
@@ -3811,6 +5066,120 @@ fn merge_id_primary_index(
                 id_head_bytes(&heads, a).cmp(id_head_bytes(&heads, b))
             });
         }
+    }
+
+    if let Some(dir) = options.spill_dir.as_deref() {
+        let io_err = |err: std::io::Error| QuorixError::Io {
+            reason: err.to_string(),
+            caused_by: None,
+        };
+        let winners_guard = TempFileGuard::new(temp_section_path(dir, output_ulid, "id_winners"));
+        let mut winners_out = BufWriter::with_capacity(
+            SECTION_COPY_BUF_BYTES,
+            File::create(winners_guard.path()).map_err(io_err)?,
+        );
+        let mut winner_count = 0usize;
+        let mut winner_id_bytes = 0u64;
+        let mut group: Vec<(usize, IdEntry)> = Vec::new();
+        while let Some(first) = heap.top() {
+            if winner_count.is_multiple_of(CANCEL_CHECK_TERMS) {
+                options.check_cancelled()?;
+            }
+            let Some((id, _)) = heads[first] else {
+                return Err(QuorixError::Internal {
+                    reason: "ID_PRIMARY_INDEX merge heap holds an exhausted input".to_owned(),
+                    caused_by: None,
+                });
+            };
+            group.clear();
+            while let Some(source) = heap.top() {
+                let Some((head_id, entry)) = heads[source] else {
+                    break;
+                };
+                if head_id != id {
+                    break;
+                }
+                let new_doc = *per_seg_remaps[source]
+                    .get(entry.doc_id as usize)
+                    .ok_or_else(|| QuorixError::StorageCorruption {
+                        reason: format!(
+                            "ID_PRIMARY_INDEX doc_id {} out of range for segment {}",
+                            entry.doc_id,
+                            inputs[source].qseg.segment_ulid()
+                        ),
+                        caused_by: None,
+                    })?;
+                if new_doc != DELETED_DOC_ID {
+                    group.push((
+                        source,
+                        IdEntry {
+                            doc_id: new_doc,
+                            ..entry
+                        },
+                    ));
+                }
+                let next = iters[source].as_mut().and_then(Iterator::next);
+                match next {
+                    Some(item) => {
+                        heads[source] = Some(item?);
+                        heap.top_changed(&|a, b| {
+                            id_head_bytes(&heads, a).cmp(id_head_bytes(&heads, b))
+                        });
+                    }
+                    None => {
+                        heads[source] = None;
+                        heap.pop_top(&|a, b| {
+                            id_head_bytes(&heads, a).cmp(id_head_bytes(&heads, b))
+                        });
+                    }
+                }
+            }
+            let Some(best) = group
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, (source, e))| (e.seq_no, e.version, *source, e.doc_id))
+                .map(|(idx, _)| idx)
+            else {
+                continue;
+            };
+            let entry = group[best].1;
+            let id_len = u32::try_from(id.len()).map_err(|_| QuorixError::IllegalArgument {
+                reason: "_id length exceeds u32::MAX".to_owned(),
+            })?;
+            winners_out
+                .write_all(&id_len.to_le_bytes())
+                .map_err(io_err)?;
+            winners_out.write_all(id.as_bytes()).map_err(io_err)?;
+            winners_out
+                .write_all(&entry.doc_id.to_le_bytes())
+                .map_err(io_err)?;
+            winners_out
+                .write_all(&entry.version.to_le_bytes())
+                .map_err(io_err)?;
+            winners_out
+                .write_all(&entry.seq_no.as_i64().to_le_bytes())
+                .map_err(io_err)?;
+            winners_out
+                .write_all(&entry.primary_term.as_u64().to_le_bytes())
+                .map_err(io_err)?;
+            winner_count += 1;
+            winner_id_bytes = winner_id_bytes.saturating_add(u64::from(id_len));
+        }
+        winners_out.flush().map_err(io_err)?;
+        drop(winners_out);
+        let section_file = encode_id_winners_to_section_file(
+            winners_guard.path(),
+            winner_count,
+            winner_id_bytes,
+            options.id_bloom_bits_per_key,
+            dir,
+            output_ulid,
+            options.breakers.as_ref(),
+            options.id_doc_table,
+        )?;
+        drop(winners_guard);
+        qseg_writer.add_section_file(SectionKind::IdPrimaryIndex, section_file)?;
+        return Ok(());
     }
 
     let mut winners = SortedIdTable::with_capacity(entry_bound, id_bytes_bound);
@@ -3879,13 +5248,18 @@ fn merge_id_primary_index(
         winners.push(id, group[best].1)?;
     }
 
-    winners.write_to_qseg(options.id_bloom_bits_per_key, qseg_writer)?;
+    winners.write_to_qseg_with_doc_table(
+        options.id_bloom_bits_per_key,
+        qseg_writer,
+        options.id_doc_table,
+    )?;
     Ok(())
 }
 
 fn compute_fallback_bm25_stats(
     inputs: &[MergeSegmentInput],
-    merged_norms_by_field: &BTreeMap<u32, Vec<u8>>,
+    merged_norms: &MergedNorms,
+    live_doc_count: u32,
     no_deletes: bool,
 ) -> Vec<FieldBm25Stats> {
     let mut summed: BTreeMap<u32, FieldBm25Stats> = BTreeMap::new();
@@ -3905,8 +5279,8 @@ fn compute_fallback_bm25_stats(
         }
     }
 
-    if !no_deletes {
-        for (&field_id, norms) in merged_norms_by_field {
+    if !no_deletes && !merged_norms.is_empty() {
+        let mut accumulate = |field_id: u32, norms: &[u8]| {
             let mut doc_count = 0u64;
             let mut sum_ttf = 0u64;
             for &norm in norms {
@@ -3925,6 +5299,22 @@ fn compute_fallback_bm25_stats(
             entry.doc_count = doc_count;
             entry.sum_total_term_freq = sum_ttf;
             entry.sum_doc_freq = entry.sum_doc_freq.min(sum_ttf);
+        };
+        match merged_norms {
+            MergedNorms::Memory(map) => {
+                for (&field_id, norms) in map {
+                    accumulate(field_id, norms);
+                }
+            }
+            MergedNorms::Mapped(mmap) => {
+                if let Ok(compat) = CompatNorms::open(mmap.as_slice(), live_doc_count) {
+                    for field_id in compat.field_ids() {
+                        if let Some(norms) = compat.norms_for_field(FieldId::new(field_id)) {
+                            accumulate(field_id, norms);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5109,10 +6499,17 @@ pub async fn cleanup_orphaned_merge_artifacts<S: StorageIo>(
             report.removed_files.push(path);
             continue;
         }
-        if !is_segment_artifact_filename(name) || referenced.contains(name) {
+        let owner = if is_segment_artifact_filename(name) {
+            name
+        } else if let Some(owner) = segment_sidecar_owner(name) {
+            owner
+        } else {
+            continue;
+        };
+        if referenced.contains(owner) {
             continue;
         }
-        if pins.is_pinned(name) {
+        if pins.is_pinned(owner) {
             report.skipped_pinned_files.push(path);
         } else {
             io.remove_file(&path).await?;
@@ -5292,27 +6689,70 @@ mod tests {
     }
 
     #[test]
-    fn section_timings_display_lists_every_section() {
-        let timings = MergeSectionTimings {
-            parallelism: 4,
-            stored_fields: Duration::from_millis(1500),
-            ..MergeSectionTimings::default()
-        };
-        let text = timings.to_string();
-        assert!(text.contains("parallelism=4"));
-        assert!(text.contains("stored_fields_ms=1500.0"));
-        for key in [
-            "norms_ms",
-            "inverted_ms",
-            "doc_values_ms",
-            "bkd_ms",
-            "block_join_ms",
-            "id_index_ms",
-            "star_tree_ms",
-            "sections_wall_ms",
-            "total_ms",
-        ] {
-            assert!(text.contains(key), "missing {key} in {text}");
+    fn sorted_pos_runs_spills_compacts_and_matches_in_memory() {
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("quorix-sorted-pos-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let tmp = DirGuard(dir);
+        for opts in [IndexOptions::Positions, IndexOptions::Offsets] {
+            let ulid = SegmentUlid::from_bytes([0x44; 16]);
+            let mut runs = SortedPosRuns::new(Some(tmp.0.clone()), ulid, 64, 4);
+            runs.reset(opts);
+            let mut scratch = Vec::new();
+            let mut expected: Vec<(u32, Vec<PositionOccurrence>)> = Vec::new();
+
+            // Interleaved descending/ascending doc IDs forcing spills and compaction.
+            let docs: Vec<u32> = (0..40u32).map(|i| (i * 17) % 40).collect();
+            for &doc_id in &docs {
+                let occs: Vec<PositionOccurrence> = (0..3u32)
+                    .map(|k| {
+                        if opts == IndexOptions::Offsets {
+                            PositionOccurrence::with_offsets(k * 2, k * 5, k * 5 + 3)
+                        } else {
+                            PositionOccurrence::position_only(k * 2)
+                        }
+                    })
+                    .collect();
+                runs.push_doc(doc_id, &occs, &mut scratch).expect("push");
+                expected.push((doc_id, occs));
+            }
+            assert!(
+                !runs.spilled.is_empty(),
+                "small run limit must trigger spill"
+            );
+            assert!(
+                runs.spilled.len() <= 4,
+                "open spilled runs {} exceeded max_open_runs",
+                runs.spilled.len()
+            );
+
+            let out_guard = TempFileGuard::new(temp_section_path(&tmp.0, ulid, "pos_out"));
+            let mut spilled_writer = PositionsSectionWriter::with_spill_file(out_guard).unwrap();
+            let meta = runs
+                .write_into(&mut spilled_writer, &mut scratch)
+                .expect("write spilled");
+            assert!(runs.spilled.is_empty(), "run guards must be released");
+            let sec_file = spilled_writer
+                .finish_to_section_file()
+                .expect("finish file");
+            let spilled_bytes = std::fs::read(sec_file.path()).expect("read spilled");
+
+            expected.sort_unstable_by_key(|(doc_id, _)| *doc_id);
+            let mut mem_writer = PositionsSectionWriter::new();
+            let mem_meta = mem_writer
+                .write_term(opts, expected.iter().map(|(d, o)| (*d, o.as_slice())))
+                .expect("write mem");
+            let mem_bytes = mem_writer.finish().expect("finish mem");
+
+            assert_eq!(meta, mem_meta);
+            assert_eq!(spilled_bytes, mem_bytes);
         }
     }
 }

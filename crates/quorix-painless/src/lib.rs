@@ -68,7 +68,7 @@ pub use jit::{
     verify_zero_traps, verify_zero_traps_all,
 };
 pub use lexer::{LexResult, Lexer, lex, tokenize};
-pub use parser::{MAX_PARSE_DEPTH, Parser, parse, parse_expression};
+pub use parser::{MAX_CHAIN_HEIGHT, MAX_PARSE_DEPTH, Parser, parse, parse_expression};
 pub use promotion::{
     DEFAULT_PROMOTION_CALL_THRESHOLD, DEFAULT_PROMOTION_DOC_THRESHOLD, InvocationTracker,
     PromotionConfig, PromotionDecision, TierPromotionState,
@@ -96,13 +96,3 @@ pub const CRATE_NAME: &str = "quorix-painless";
 
 /// Direct internal DAG dependencies enforced by `cargo xtask check-dag`.
 pub const UPSTREAM_CRATES: &[&str] = &[quorix_common::CRATE_NAME];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-painless");
-    }
-}

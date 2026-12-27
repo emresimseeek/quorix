@@ -1201,6 +1201,11 @@ pub enum TermDictError {
     },
     /// Underlying varint decoding error.
     Varint(VarintError),
+    /// Disk I/O error while streaming Section 1 to temporary files.
+    Io {
+        /// Underlying OS error description.
+        reason: String,
+    },
 }
 
 impl fmt::Display for TermDictError {
@@ -1278,6 +1283,7 @@ impl fmt::Display for TermDictError {
                 write!(f, "truncated term dict suffix block: {reason}")
             }
             Self::Varint(err) => write!(f, "varint error: {err}"),
+            Self::Io { reason } => write!(f, "term dict I/O error: {reason}"),
         }
     }
 }
@@ -1304,6 +1310,10 @@ impl From<TermDictError> for QuorixError {
                 reason: err.to_string(),
             },
             TermDictError::Varint(e) => Self::from(e),
+            TermDictError::Io { reason } => Self::Io {
+                reason,
+                caused_by: None,
+            },
             other => Self::StorageCorruption {
                 reason: other.to_string(),
                 caused_by: None,

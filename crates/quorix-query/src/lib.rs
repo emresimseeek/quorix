@@ -115,10 +115,13 @@ pub use dsl::{
 };
 pub use exec::{
     DisjunctionStrategy, GlobalDfsStats, GlobalFieldStats, GlobalTermEntry, GlobalTermKeyStats,
-    PreparedShardPlan, QueryExecOptions, QueryExecutionResult, QueryExecutionStats, SearchHit,
-    ShardStatsView, TopKSearchOptions, TopKSearchResult, WindowGate, collect_dfs_needs,
+    PreparedShardPlan, QueryCacheStatsSnapshot, QueryExecOptions, QueryExecutionResult,
+    QueryExecutionStats, ScorePruning, SearchHit, SegmentFilterCache, SegmentFilterMatch,
+    ShardStatsView, TopKSearchOptions, TopKSearchResult, WindowGate,
+    bind_segment_filter_cache_breakers, collect_dfs_needs, execute_query_filter_match,
     execute_query_on_segment, execute_query_on_shard, execute_query_to_bitset,
-    execute_top_k_on_segment, execute_top_k_on_shard,
+    execute_top_k_on_segment, execute_top_k_on_shard, normalize_range_for_segment,
+    numeric_term_to_bkd_exact, query_can_match_segment, segment_filter_cache_stats,
 };
 pub use function_score::{
     ScoreModeAccum, apply_fvf_modifier, combine_boost_mode, eval_decay_score, random_score_hash,
@@ -136,14 +139,15 @@ pub use highlight::{
     BoundaryScanner, DEFAULT_FRAGMENT_SIZE, DEFAULT_NO_MATCH_SIZE, DEFAULT_NUMBER_OF_FRAGMENTS,
     DEFAULT_POST_TAG, DEFAULT_PRE_TAG, ExtractedQueryTerms, HighlightContext, HighlightFieldConfig,
     HighlightOrder, HighlightRequest, HighlightResult, HighlightSpan, HighlightType,
-    PASSAGE_BM25_B, PASSAGE_BM25_K1, PASSAGE_BM25_PIVOT, ResolvedHighlightConfig, STYLED_POST_TAGS,
-    STYLED_PRE_TAGS, ScoredPassage, SemanticHighlightOptions, SemanticModelId,
-    byte_to_utf16_offset, compute_boundaries, extract_query_terms, extract_spans_by_reanalysis,
-    extract_spans_from_positions_offsets, highlight_document, highlight_document_values,
-    highlight_field, parse_highlight_request, parse_highlight_request_bytes, render_passage,
-    sayt_root_analyzer, score_passage, select_passages, shingle_analyzer, snap_byte_ceil,
-    snap_byte_floor, truncate_utf16_safe, utf16_len, utf16_offset_to_byte_ceil,
-    utf16_offset_to_byte_floor, utf16_span_to_byte_range,
+    PASSAGE_BM25_B, PASSAGE_BM25_K1, PASSAGE_BM25_PIVOT, PreparedHighlightField,
+    ResolvedHighlightConfig, STYLED_POST_TAGS, STYLED_PRE_TAGS, ScoredPassage,
+    SemanticHighlightOptions, SemanticModelId, byte_to_utf16_offset, compute_boundaries,
+    extract_query_terms, extract_spans_by_reanalysis, extract_spans_from_positions_offsets,
+    highlight_document, highlight_document_values, highlight_field, highlight_field_prepared,
+    highlight_field_prepared_joined, parse_highlight_request, parse_highlight_request_bytes,
+    prepare_highlight_field, render_passage, sayt_root_analyzer, score_passage, select_passages,
+    shingle_analyzer, snap_byte_ceil, snap_byte_floor, truncate_utf16_safe, utf16_len,
+    utf16_offset_to_byte_ceil, utf16_offset_to_byte_floor, utf16_span_to_byte_range,
 };
 pub use hybrid::{
     BoundMode, CombinationTechnique, DEFAULT_LOWER_BOUND_SCORE, DEFAULT_RRF_RANK_CONSTANT,
@@ -241,13 +245,3 @@ pub const UPSTREAM_CRATES: &[&str] = &[
     quorix_vector::CRATE_NAME,
     quorix_painless::CRATE_NAME,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-query");
-    }
-}

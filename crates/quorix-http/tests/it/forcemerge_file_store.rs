@@ -415,3 +415,128 @@ fn forcemerge_expunging_deletes_rewrites_only_segments_with_deletes() {
     );
     assert_eq!(total_hits(&engine, "ex", r#"{"match_all":{}}"#), 80);
 }
+
+#[test]
+fn compat_110_gate_writes_v3_in_mixed_cluster_and_v4_once_upgraded() {
+    use quorix_common::{
+        COMPAT_110_ATTR, ClusterNode, ClusterStateDelta, HISTORY_PLACEMENT_VERSION, NodeId,
+    };
+    use quorix_index::id_index::IdPrimaryIndexReader;
+    use quorix_index::id_index::section::{
+        ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION, ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION,
+    };
+
+    let (engine, persistence) = start("compat110");
+    let id_version = |path: &std::path::Path| -> u16 {
+        let qseg = QsegReader::open_path_mmap(path).expect("mmap qseg");
+        IdPrimaryIndexReader::from_qseg(&qseg)
+            .expect("id reader")
+            .header()
+            .format_version
+    };
+    let latest_segment = |seen: &std::collections::HashSet<PathBuf>| -> PathBuf {
+        let all: Vec<PathBuf> = persistence
+            .files_with_suffix(".qseg")
+            .into_iter()
+            .filter(|p| !seen.contains(p))
+            .collect();
+        assert_eq!(all.len(), 1, "expected 1 new segment, found {all:?}");
+        all.into_iter().next().expect("seg")
+    };
+    let mk_node = |id: &str, attrs: std::collections::BTreeMap<String, String>| ClusterNode {
+        id: NodeId::new(id).expect("id"),
+        raft_id: 2,
+        name: id.to_owned(),
+        control_addr: "127.0.0.1:9301".to_owned(),
+        data_addr: "127.0.0.1:9300".to_owned(),
+        http_addr: "127.0.0.1:9200".to_owned(),
+        roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+        version: "3.10.1".to_owned(),
+        attributes: attrs,
+        present: true,
+        placement_version: HISTORY_PLACEMENT_VERSION,
+        process_id: String::new(),
+    };
+
+    engine
+        .create_index(
+            "g",
+            br#"{"mappings":{"properties":{"msg":{"type":"text"},"n":{"type":"long"}}}}"#,
+        )
+        .expect("create");
+    let write_batch = |tag: &str| {
+        for i in 0..10u32 {
+            let source = format!(r#"{{"msg":"hello {tag} {i}","n":{i}}}"#);
+            engine
+                .index_doc(
+                    "g",
+                    Some(&format!("{tag}-{i}")),
+                    source.as_bytes(),
+                    &WriteOptions::default(),
+                )
+                .expect("index");
+        }
+        engine.refresh_index("g").expect("refresh");
+    };
+
+    // 1. Single node (no older nodes known): flush writes v4 immediately.
+    let mut seen = std::collections::HashSet::new();
+    write_batch("single");
+    let s1 = latest_segment(&seen);
+    assert_eq!(
+        id_version(&s1),
+        ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION
+    );
+    seen.insert(s1);
+
+    // 2. Join a 1.0.9 node lacking `compat_110`: flush and force-merge write v3.
+    engine
+        .metadata_store()
+        .apply_delta_sync(ClusterStateDelta::NodeJoined {
+            node: mk_node("node-109", std::collections::BTreeMap::new()),
+        })
+        .expect("join 1.0.9");
+    write_batch("mixed");
+    let s2 = latest_segment(&seen);
+    assert_eq!(id_version(&s2), ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION);
+    seen.insert(s2);
+
+    engine
+        .forcemerge_indices(&["g".to_owned()], Some(1), false, true)
+        .expect("forcemerge mixed");
+    let mixed_segs = persistence.files_with_suffix(".qseg");
+    assert_eq!(mixed_segs.len(), 1);
+    assert_eq!(
+        id_version(&mixed_segs[0]),
+        ID_PRIMARY_INDEX_V2_SIZED_FORMAT_VERSION
+    );
+    seen = mixed_segs.into_iter().collect();
+
+    // 3. Upgrade `node-109` in place so it advertises `compat_110=true`: flush and merge write v4.
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert(COMPAT_110_ATTR.to_owned(), "true".to_owned());
+    engine
+        .metadata_store()
+        .apply_delta_sync(ClusterStateDelta::NodeJoined {
+            node: mk_node("node-109", attrs),
+        })
+        .expect("upgrade node-109 to 1.1.0");
+    write_batch("upgraded");
+    let s3 = latest_segment(&seen);
+    assert_eq!(
+        id_version(&s3),
+        ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION
+    );
+
+    engine
+        .forcemerge_indices(&["g".to_owned()], Some(1), false, true)
+        .expect("forcemerge upgraded");
+    let final_segs = persistence.files_with_suffix(".qseg");
+    assert_eq!(final_segs.len(), 1);
+    assert_eq!(
+        id_version(&final_segs[0]),
+        ID_PRIMARY_INDEX_V2_DOC_TABLE_FORMAT_VERSION
+    );
+    assert!(persistence.files_with_suffix(".idtab").is_empty());
+    assert_eq!(total_hits(&engine, "g", r#"{"match_all":{}}"#), 30);
+}

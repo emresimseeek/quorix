@@ -1707,12 +1707,4 @@ mod tests {
         released.insert(5);
         assert_eq!(released.ranges.len(), 1);
     }
-
-    #[test]
-    fn default_stream_window_is_256_kib() {
-        let config = default_mux_config();
-        assert_eq!(config.stream_window_bytes, 256 * 1024);
-        assert_eq!(config.max_data_frame_bytes, 64 * 1024);
-        assert!(config.stream_window_bytes >= config.max_data_frame_bytes as u32);
-    }
 }

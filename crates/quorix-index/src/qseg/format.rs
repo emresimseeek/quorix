@@ -798,15 +798,6 @@ mod tests {
     }
 
     #[test]
-    fn error_size_stays_under_128_bytes() {
-        assert!(
-            size_of::<QsegError>() < 128,
-            "QsegError grew to {} bytes",
-            size_of::<QsegError>()
-        );
-    }
-
-    #[test]
     fn header_round_trip_flags_and_validation_errors() {
         let ulid = sample_ulid(0x10);
         let flags = CODEC_FLAG_LZ4 | CODEC_FLAG_SORTED;

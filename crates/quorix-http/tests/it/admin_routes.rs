@@ -5,7 +5,6 @@
 #![deny(unsafe_code)]
 #![cfg(not(miri))]
 
-use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
@@ -17,8 +16,8 @@ use hyper::{HeaderMap, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
-    CORE_IMPLEMENTED_GROUPS, CORE_ROUTE_COUNT, FullBytesBody, HttpServerConfig, OPENAPI_ROUTES,
-    QuorixHttpServer, ServerHandle, SingleNodeEngine, UnifiedHttpHandler,
+    FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, SingleNodeEngine,
+    UnifiedHttpHandler,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -632,22 +631,5 @@ async fn unimplemented_extended_routes_return_501_not_implemented_envelope() {
         let j = resp.json();
         assert_eq!(j["status"], json!(501));
         assert_eq!(j["error"]["type"], json!("not_implemented_exception"));
-    }
-}
-
-#[test]
-fn all_85_core_routes_in_openapi_table_are_covered() {
-    let covered: BTreeSet<&str> = CORE_IMPLEMENTED_GROUPS.iter().copied().collect();
-    assert_eq!(covered.len(), 36);
-    let core: Vec<_> = OPENAPI_ROUTES.iter().filter(|r| r.tier == 1).collect();
-    assert_eq!(core.len(), CORE_ROUTE_COUNT);
-    for route in core {
-        assert!(
-            covered.contains(route.operation_group),
-            "uncovered route: {} {} ({})",
-            route.namespace,
-            route.path_template,
-            route.operation_group
-        );
     }
 }

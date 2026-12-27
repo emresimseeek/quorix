@@ -942,6 +942,7 @@ pub fn text_field_options(field: &FieldMapping) -> TextFieldOptions {
         norms: full || params.norms_enabled(field.field_type),
         freqs: full || level >= IndexOptionsLevel::Freqs,
         positions: full || level >= IndexOptionsLevel::Positions,
+        offsets: !full && level >= IndexOptionsLevel::Offsets,
         position_increment_gap: u32::try_from(params.position_increment_gap).ok(),
         similarity: similarity_text,
         discount_overlaps: similarity.is_none_or(|spec| spec.discount_overlaps),
@@ -1522,25 +1523,6 @@ mod tests {
     }
 
     #[test]
-    fn model_segment_strings_round_trip() {
-        for model in [
-            SimModel::Dfi(Independence::Saturated),
-            SimModel::LmDirichlet(2000.0_f32.to_bits()),
-            SimModel::LmJelinekMercer(0.1_f32.to_bits()),
-        ] {
-            let spec = SimilaritySpec {
-                kind: SimilarityKind::Model,
-                model: Some(model),
-                ..SimilaritySpec::BM25
-            };
-            assert_eq!(
-                SimilaritySpec::from_segment_string(&spec.to_segment_string()),
-                spec
-            );
-        }
-    }
-
-    #[test]
     fn segment_string_round_trips() {
         for spec in [
             SimilaritySpec::BM25,
@@ -1557,7 +1539,17 @@ mod tests {
             },
             SimilaritySpec {
                 kind: SimilarityKind::Model,
+                model: Some(SimModel::Dfi(Independence::Saturated)),
+                ..SimilaritySpec::BM25
+            },
+            SimilaritySpec {
+                kind: SimilarityKind::Model,
                 model: Some(SimModel::LmDirichlet(2000.0_f32.to_bits())),
+                ..SimilaritySpec::BM25
+            },
+            SimilaritySpec {
+                kind: SimilarityKind::Model,
+                model: Some(SimModel::LmJelinekMercer(0.1_f32.to_bits())),
                 ..SimilaritySpec::BM25
             },
         ] {

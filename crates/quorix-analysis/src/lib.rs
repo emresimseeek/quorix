@@ -5,15 +5,19 @@
 pub mod analyze_api;
 pub mod char_filters;
 pub mod extra_tokenizers;
+mod fast_ascii;
 pub mod filters;
 pub mod language_analyzers;
 pub mod pipeline;
 pub mod registry;
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+mod simd_ascii;
 pub mod standard_tokenizer;
 pub mod token;
 pub mod tokenizers;
 mod uax29_tables;
 pub mod utf16;
+pub mod wordpiece;
 
 pub use analyze_api::{
     AnalyzeDetail, AnalyzeRequest, AnalyzeResponse, AnalyzeText, AnalyzeToken, AnalyzerDetail,
@@ -77,19 +81,95 @@ pub use tokenizers::{
     is_lucene_whitespace,
 };
 pub use utf16::{CharFilterOffsetEntry, OffsetCorrector, Utf16OffsetTracker, utf8_to_utf16_len};
+pub use wordpiece::{WordPieceModel, WordPieceTokenizer};
+
+/// Unicode `General_Category` value for a scalar character, backed by ICU properties data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnicodeCategory {
+    /// `Lu`
+    UppercaseLetter,
+    /// `Ll`
+    LowercaseLetter,
+    /// `Lt`
+    TitlecaseLetter,
+    /// `Lm`
+    ModifierLetter,
+    /// `Lo`
+    OtherLetter,
+    /// `Mn`
+    NonspacingMark,
+    /// `Mc`
+    SpacingMark,
+    /// `Me`
+    EnclosingMark,
+    /// `Nd`
+    DecimalNumber,
+    /// `Nl`
+    LetterNumber,
+    /// `No`
+    OtherNumber,
+    /// `Zs`
+    SpaceSeparator,
+    /// `Zl`
+    LineSeparator,
+    /// `Zp`
+    ParagraphSeparator,
+    /// `Cc`
+    Control,
+    /// `Cf`
+    Format,
+    /// `Pc`
+    ConnectorPunctuation,
+    /// `Pd`
+    DashPunctuation,
+    /// `Ps`
+    OpenPunctuation,
+    /// `Pe`
+    ClosePunctuation,
+    /// `Pi`
+    InitialPunctuation,
+    /// `Pf`
+    FinalPunctuation,
+    /// `Sc`
+    CurrencySymbol,
+    /// Any other category (`Po`, `Sm`, `Sk`, `So`, `Co`, `Cn`, etc.).
+    Other,
+}
+
+/// Returns the Unicode `General_Category` of `ch`.
+#[must_use]
+pub fn unicode_category(ch: char) -> UnicodeCategory {
+    use icu_properties::props::GeneralCategory as G;
+    match icu_properties::CodePointMapData::<G>::new().get(ch) {
+        G::UppercaseLetter => UnicodeCategory::UppercaseLetter,
+        G::LowercaseLetter => UnicodeCategory::LowercaseLetter,
+        G::TitlecaseLetter => UnicodeCategory::TitlecaseLetter,
+        G::ModifierLetter => UnicodeCategory::ModifierLetter,
+        G::OtherLetter => UnicodeCategory::OtherLetter,
+        G::NonspacingMark => UnicodeCategory::NonspacingMark,
+        G::SpacingMark => UnicodeCategory::SpacingMark,
+        G::EnclosingMark => UnicodeCategory::EnclosingMark,
+        G::DecimalNumber => UnicodeCategory::DecimalNumber,
+        G::LetterNumber => UnicodeCategory::LetterNumber,
+        G::OtherNumber => UnicodeCategory::OtherNumber,
+        G::SpaceSeparator => UnicodeCategory::SpaceSeparator,
+        G::LineSeparator => UnicodeCategory::LineSeparator,
+        G::ParagraphSeparator => UnicodeCategory::ParagraphSeparator,
+        G::Control => UnicodeCategory::Control,
+        G::Format => UnicodeCategory::Format,
+        G::ConnectorPunctuation => UnicodeCategory::ConnectorPunctuation,
+        G::DashPunctuation => UnicodeCategory::DashPunctuation,
+        G::OpenPunctuation => UnicodeCategory::OpenPunctuation,
+        G::ClosePunctuation => UnicodeCategory::ClosePunctuation,
+        G::InitialPunctuation => UnicodeCategory::InitialPunctuation,
+        G::FinalPunctuation => UnicodeCategory::FinalPunctuation,
+        G::CurrencySymbol => UnicodeCategory::CurrencySymbol,
+        _ => UnicodeCategory::Other,
+    }
+}
 
 /// Canonical crate identifier for diagnostics and workspace checks.
 pub const CRATE_NAME: &str = "quorix-analysis";
 
 /// Direct internal DAG dependencies enforced by `cargo xtask check-dag`.
 pub const UPSTREAM_CRATES: &[&str] = &[quorix_common::CRATE_NAME];
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, "quorix-analysis");
-    }
-}

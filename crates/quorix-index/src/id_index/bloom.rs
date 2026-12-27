@@ -1,9 +1,9 @@
 //! Cache-line-aligned 512-bit SIMD Split-Block Bloom Filter.
 //!
 //! Uses 64-byte (`8 × u64`) cache-line-aligned blocks with 8-lane branchless multiplicative
-//! hashing (`SBBF_SALT` from Putze–Sanders–Singler / Apache Parquet SBBF). At exact `10`
-//! bits/key this achieves a ~`1.05%` theoretical false-positive rate (versus ~`1.265%` for
-//! 256-bit `8 × u32` blocks) while keeping every probe inside a single 64-byte cache line.
+//! hashing (`SBBF_SALT` from Putze–Sanders–Singler / Apache Parquet SBBF). At exact `16`
+//! bits/key (`2.0` bytes/key) this achieves a ~`0.09%` theoretical false-positive rate (versus
+//! ~`1.05%` at `10` bits/key) while keeping every probe inside a single 64-byte cache line.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`) structured to auto-vectorize cleanly on
 //! NEON and AVX2.
@@ -14,8 +14,8 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::id_index::IdIndexError;
 
-/// Default Bloom filter sizing in bits per key.
-pub const DEFAULT_BLOOM_BITS_PER_KEY: u8 = 10;
+/// Default Bloom filter sizing in bits per key (`2.0` bytes/key, ~`0.09%` theoretical FPR).
+pub const DEFAULT_BLOOM_BITS_PER_KEY: u8 = 16;
 
 /// Byte size of a single cache-line-aligned Split-Block Bloom block (`64` bytes).
 pub const BLOOM_BLOCK_BYTES: usize = 64;
@@ -192,7 +192,7 @@ pub struct SplitBlockBloomBuilder {
 }
 
 impl SplitBlockBloomBuilder {
-    /// Creates a builder sized for `num_keys` using [`DEFAULT_BLOOM_BITS_PER_KEY`] (`10`).
+    /// Creates a builder sized for `num_keys` using [`DEFAULT_BLOOM_BITS_PER_KEY`] (`16`).
     #[must_use]
     pub fn new(num_keys: usize) -> Self {
         Self::with_expected_keys(num_keys, DEFAULT_BLOOM_BITS_PER_KEY)
@@ -304,6 +304,14 @@ impl SplitBlockBloomBuilder {
         }
     }
 
+    /// Streams the Little-Endian block array directly to `out` without allocating a copy.
+    pub fn write_blocks_to<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
+        for block in &self.blocks {
+            out.write_all(&block.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Returns the Little-Endian serialized block array as an owned `Vec<u8>`.
     #[must_use]
     pub fn to_block_bytes(&self) -> Vec<u8> {
@@ -399,6 +407,14 @@ impl SplitBlockBloomFilter {
         for block in &self.blocks {
             out.extend_from_slice(&block.to_le_bytes());
         }
+    }
+
+    /// Streams the Little-Endian block array directly to `out` without allocating a copy.
+    pub fn write_blocks_to<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
+        for block in &self.blocks {
+            out.write_all(&block.to_le_bytes())?;
+        }
+        Ok(())
     }
 
     /// Returns the Little-Endian serialized block array as an owned `Vec<u8>`.
@@ -555,7 +571,7 @@ mod tests {
         assert!(builder.is_empty());
         assert_eq!(builder.block_count(), 0);
         assert_eq!(builder.byte_len(), 0);
-        assert_eq!(builder.bits_per_key(), 10);
+        assert_eq!(builder.bits_per_key(), DEFAULT_BLOOM_BITS_PER_KEY);
         assert!(!builder.might_contain("doc-1"));
 
         let filter = builder.build();

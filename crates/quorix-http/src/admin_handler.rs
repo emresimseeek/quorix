@@ -1718,6 +1718,8 @@ impl<F> AdminHttpHandler<F> {
                     }
                     total_data.add(data);
                 }
+                primary_data.query_cache = engine.query_cache_stats();
+                total_data.query_cache = primary_data.query_cache;
                 out.push((
                     name,
                     meta.uuid.to_hyphenated_string(),
@@ -1763,11 +1765,13 @@ impl<F> AdminHttpHandler<F> {
                     (size.docs, size.deleted, size.store);
             }
         }
+        let qc = self.engine.query_cache_stats();
         let sum = |rows: &[(String, String, StatsData)]| {
             let mut all = StatsData {
                 max_seq_no: -1,
                 local_checkpoint: -1,
                 global_checkpoint: -1,
+                query_cache: qc,
                 ..StatsData::default()
             };
             for (_, _, d) in rows {
@@ -2138,7 +2142,10 @@ impl<F> AdminHttpHandler<F> {
             .iter()
             .filter_map(|index| view.state.index_by_uuid(&index.uuid).cloned())
             .collect();
-        let mut local_stats = crate::stats_model::StatsData::default();
+        let mut local_stats = crate::stats_model::StatsData {
+            query_cache: self.engine.query_cache_stats(),
+            ..crate::stats_model::StatsData::default()
+        };
         for name in self.engine.list_index_names() {
             if let Ok(data) = self.engine.stats_data(&name, true) {
                 local_stats.add(&data);
@@ -2586,6 +2593,7 @@ impl<F> AdminHttpHandler<F> {
             max_seq_no: -1,
             local_checkpoint: -1,
             global_checkpoint: -1,
+            query_cache: self.engine.query_cache_stats(),
             ..crate::stats_model::StatsData::default()
         };
         for (_, d) in &per_index {

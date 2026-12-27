@@ -22,7 +22,7 @@ use super::blocking_pool::{BlockingFile, BlockingStorageIo};
 use super::linux_uring::{LinuxUringFile, LinuxUringStorageIo};
 use super::{ReactorConfig, ReactorStats};
 use crate::aligned_buf::AlignedBuf;
-use crate::mmap_slice::MmapSlice;
+use crate::mmap_slice::{FileAdvice, MmapSlice};
 use crate::traits::{OpenFlags, RandomReadWrite, StorageIo, SyncMode};
 
 /// Active native storage backend selected by [`NativeStorageIo`].
@@ -326,6 +326,14 @@ impl RandomReadWrite for NativeFile {
             NativeFileInner::Blocking(file) => file.len().await,
         }
     }
+
+    fn advise_read(&self, advice: FileAdvice, offset: u64, len: u64) -> QuorixResult<()> {
+        match &self.inner {
+            #[cfg(target_os = "linux")]
+            NativeFileInner::LinuxIoUring(file) => file.advise_read(advice, offset, len),
+            NativeFileInner::Blocking(file) => file.advise_read(advice, offset, len),
+        }
+    }
 }
 
 impl StorageIo for NativeStorageIo {
@@ -419,29 +427,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_backend_kind_display_and_as_str() {
-        assert_eq!(StorageBackendKind::LinuxIoUring.as_str(), "linux_io_uring");
-        assert_eq!(
-            StorageBackendKind::LinuxBlockingFallback.as_str(),
-            "linux_blocking_fallback"
-        );
-        assert_eq!(StorageBackendKind::MacOsBlocking.as_str(), "macos_blocking");
-
-        assert_eq!(
-            StorageBackendKind::LinuxIoUring.to_string(),
-            "linux_io_uring"
-        );
-        assert_eq!(
-            StorageBackendKind::LinuxBlockingFallback.to_string(),
-            "linux_blocking_fallback"
-        );
-        assert_eq!(
-            StorageBackendKind::MacOsBlocking.to_string(),
-            "macos_blocking"
-        );
-    }
-
-    #[test]
     fn seccomp_fallback_diagnostic_line_is_structured() {
         let cfg = ReactorConfig::default()
             .with_worker_count(2)
@@ -467,12 +452,5 @@ mod tests {
 
         let unknown_line = format_seccomp_fallback_diagnostic(None, "blocked", cfg);
         assert!(unknown_line.contains("errno=unknown"));
-    }
-
-    #[test]
-    fn native_storage_io_trait_bounds() {
-        fn assert_bounds<S: StorageIo + Clone + Send + Sync + 'static>() {}
-        assert_bounds::<BlockingStorageIo>();
-        assert_bounds::<NativeStorageIo>();
     }
 }

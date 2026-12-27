@@ -715,3 +715,99 @@ fn security_context_enforces_index_and_fls_filtering() {
     assert_eq!(arr[0]["docs.count"], json!("5"));
     assert!(arr[0].get("uuid").is_none(), "FLS must strip uuid column");
 }
+
+#[tokio::test]
+async fn stats_query_cache_reports_real_filter_cache_counters() {
+    let node = Node::start().await;
+    let create = node
+        .send(
+            Method::PUT,
+            "/qc-idx",
+            Some(r#"{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"tag":{"type":"keyword"}}}}"#),
+            None,
+        )
+        .await;
+    assert_eq!(create.status, StatusCode::OK, "{}", create.text());
+
+    for i in 0..8 {
+        let tag = if i % 2 == 0 { "even" } else { "odd" };
+        let doc = format!(r#"{{"tag":"{tag}"}}"#);
+        let r = node
+            .send(Method::PUT, &format!("/qc-idx/_doc/{i}"), Some(&doc), None)
+            .await;
+        assert!(r.status.is_success(), "{}", r.text());
+    }
+    let rf = node
+        .send(Method::POST, "/qc-idx/_refresh", None, None)
+        .await;
+    assert_eq!(rf.status, StatusCode::OK, "{}", rf.text());
+
+    let before = node
+        .send(Method::GET, "/qc-idx/_stats/query_cache", None, None)
+        .await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.text());
+    let b_qc = &before.json()["indices"]["qc-idx"]["total"]["query_cache"];
+    let b_hits = b_qc["hit_count"].as_u64().unwrap();
+    let b_misses = b_qc["miss_count"].as_u64().unwrap();
+    let b_cache_count = b_qc["cache_count"].as_u64().unwrap();
+
+    // Two identical filter queries (bypassing request cache): first populates the filter cache, second hits it.
+    let q = r#"{"size":0,"query":{"bool":{"filter":[{"term":{"tag":"even"}}]}}}"#;
+    for _ in 0..2 {
+        let s = node
+            .send(
+                Method::POST,
+                "/qc-idx/_search?request_cache=false",
+                Some(q),
+                None,
+            )
+            .await;
+        assert_eq!(s.status, StatusCode::OK, "{}", s.text());
+        assert_eq!(s.json()["hits"]["total"]["value"], json!(4));
+    }
+
+    let after = node
+        .send(Method::GET, "/qc-idx/_stats/query_cache", None, None)
+        .await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.text());
+    let a_json = after.json();
+    let a_qc = &a_json["indices"]["qc-idx"]["total"]["query_cache"];
+    let a_hits = a_qc["hit_count"].as_u64().unwrap();
+    let a_misses = a_qc["miss_count"].as_u64().unwrap();
+    let a_total = a_qc["total_count"].as_u64().unwrap();
+    let a_cache_size = a_qc["cache_size"].as_u64().unwrap();
+    let a_cache_count = a_qc["cache_count"].as_u64().unwrap();
+    let a_mem = a_qc["memory_size_in_bytes"].as_u64().unwrap();
+    assert_eq!(a_total, a_hits + a_misses);
+    assert!(a_misses > b_misses, "expected miss delta: {a_qc}");
+    assert!(a_hits > b_hits, "expected hit delta: {a_qc}");
+    assert!(
+        a_cache_count > b_cache_count,
+        "expected insert delta: {a_qc}"
+    );
+    assert!(a_cache_size >= 1, "expected cached entry: {a_qc}");
+    assert!(a_mem > 0, "expected nonzero cache bytes: {a_qc}");
+
+    let nodes = node
+        .send(Method::GET, "/_nodes/stats/indices/query_cache", None, None)
+        .await;
+    assert_eq!(nodes.status, StatusCode::OK, "{}", nodes.text());
+    let n_json = nodes.json();
+    let n_qc = n_json["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()["indices"]["query_cache"]
+        .clone();
+    assert_eq!(n_qc["total_count"], json!(a_total));
+    assert_eq!(n_qc["hit_count"], json!(a_hits));
+    assert_eq!(n_qc["miss_count"], json!(a_misses));
+    assert_eq!(n_qc["cache_size"], json!(a_cache_size));
+
+    let cluster = node.send(Method::GET, "/_cluster/stats", None, None).await;
+    assert_eq!(cluster.status, StatusCode::OK, "{}", cluster.text());
+    let c_qc = &cluster.json()["indices"]["query_cache"];
+    assert_eq!(c_qc["total_count"], json!(a_total));
+    assert_eq!(c_qc["memory_size_in_bytes"], json!(a_mem));
+}

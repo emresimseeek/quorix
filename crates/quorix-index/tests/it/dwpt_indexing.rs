@@ -35,7 +35,7 @@ fn memory_cap_auto_flush_bounds_ram_and_produces_readable_qsegs() {
     const BUFFER_BYTES: usize = 64 * 1024;
 
     #[cfg(not(miri))]
-    const DOC_COUNT: usize = 700;
+    const DOC_COUNT: usize = 800;
     #[cfg(miri)]
     const DOC_COUNT: usize = 160;
 

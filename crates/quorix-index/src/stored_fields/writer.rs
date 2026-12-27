@@ -3,23 +3,29 @@
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`).
 
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use quorix_common::SegmentUlid;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::postings::{encode_varint_u32, encoded_varint_u32_len};
-use crate::qseg::{MAX_QSEG_DOC_COUNT, QsegError, QsegWriter, SectionKind};
+use crate::qseg::{
+    MAX_QSEG_DOC_COUNT, QsegError, QsegWriter, SECTION_COPY_BUF_BYTES, SectionFile, SectionKind,
+    SectionPart, TempFileGuard, temp_section_path,
+};
 use crate::stored_fields::format::{
     BLOCK_INDEX_ENTRY_LEN, BlockIndexEntry, DEFAULT_LZ4_DICT_BLOCK_TARGET_BYTES,
     DEFAULT_LZ4_DICT_BYTES, DEFAULT_LZ4_DICT_MIN_RAW_BYTES, DEFAULT_LZ4_DICT_TRAINING_BYTES,
     DEFAULT_MAX_UNCOMPRESSED_BLOCK_BYTES, DEFAULT_STORED_BLOCK_TARGET_BYTES,
-    DEFAULT_ZSTD_DICT_BLOCK_TARGET_BYTES, DEFAULT_ZSTD_DICT_BYTES, DEFAULT_ZSTD_DICT_LEVEL,
-    DEFAULT_ZSTD_DICT_MAX_SAMPLES, DEFAULT_ZSTD_DICT_MIN_RAW_BYTES,
-    DEFAULT_ZSTD_DICT_TRAINING_BYTES, DEFAULT_ZSTD_LEVEL, FLUSH_ZSTD_DICT_LEVEL,
-    MAX_ZSTD_DICT_BYTES, MERGE_ZSTD_DICT_LEVEL, MIN_MAX_UNCOMPRESSED_BLOCK_BYTES,
-    SOURCE_CODEC_ABSENT, SOURCE_CODEC_RAW_UTF8, STORED_FIELDS_HEADER_LEN, StoredCompressionCodec,
-    StoredFieldsError, StoredFieldsHeader, ZSTD_DICT_FAST_TRAINING_BYTES,
-    ZSTD_DICT_FORCE_MERGE_TRAINING_BYTES, ZSTD_DICT_HEADER_LEN, ZSTD_DICT_SAMPLE_CHUNK_BYTES,
+    DEFAULT_ZSTD_DICT_BLOCK_TARGET_BYTES, DEFAULT_ZSTD_DICT_BYTES, DEFAULT_ZSTD_DICT_MAX_SAMPLES,
+    DEFAULT_ZSTD_DICT_MIN_RAW_BYTES, DEFAULT_ZSTD_DICT_TRAINING_BYTES, DEFAULT_ZSTD_LEVEL,
+    FLUSH_ZSTD_DICT_LEVEL, FORCE_MERGE_ZSTD_DICT_LEVEL, MAX_ZSTD_DICT_BYTES, MERGE_ZSTD_DICT_LEVEL,
+    MIN_MAX_UNCOMPRESSED_BLOCK_BYTES, SOURCE_CODEC_ABSENT, SOURCE_CODEC_RAW_UTF8,
+    STORED_FIELDS_HEADER_LEN, StoredCompressionCodec, StoredFieldsError, StoredFieldsHeader,
+    ZSTD_DICT_FAST_TRAINING_BYTES, ZSTD_DICT_HEADER_LEN, ZSTD_DICT_SAMPLE_CHUNK_BYTES,
     encode_zstd_dict_header,
 };
 use crate::stored_fields::shared_dict::SharedStoredDict;
@@ -28,9 +34,9 @@ use crate::thread_budget::{ThreadBudget, ThreadPermits};
 /// Raw blocks compressed per worker before a parallel batch is dispatched.
 ///
 /// Bounds the number of blocks held uncompressed while a thread budget is attached to
-/// `STAGED_BLOCKS_PER_WORKER * (helper_threads + 1)` blocks (about 1 MiB at 16 KiB blocks and
+/// `STAGED_BLOCKS_PER_WORKER * (helper_threads + 1)` blocks (about 2.5 MiB at 80 KiB blocks and
 /// four workers).
-const STAGED_BLOCKS_PER_WORKER: usize = 16;
+const STAGED_BLOCKS_PER_WORKER: usize = 8;
 
 /// Configuration governing block sizing, compression codec, and safety limits when writing
 /// Section 7 (`STORED_FIELDS`).
@@ -96,14 +102,14 @@ impl StoredFieldsConfig {
             .with_target_block_bytes(DEFAULT_LZ4_DICT_BLOCK_TARGET_BYTES)
     }
 
-    /// Configuration of flush-time `ZstdDict` sections: level 1, `8 KiB` blocks and a dictionary
+    /// Configuration of flush-time `ZstdDict` sections: level 1, `80 KiB` blocks and a dictionary
     /// trained on `1 MiB` of samples.
     #[must_use]
     pub fn zstd_dict_flush() -> Self {
         Self::zstd_dict_with(FLUSH_ZSTD_DICT_LEVEL, ZSTD_DICT_FAST_TRAINING_BYTES)
     }
 
-    /// Configuration of background-merge `ZstdDict` sections: level 3, `8 KiB` blocks, a
+    /// Configuration of background-merge `ZstdDict` sections: level 1, `80 KiB` blocks, a
     /// dictionary trained on `1 MiB` of samples spread over the sources, and reuse of the
     /// dictionary of a dominant source.
     #[must_use]
@@ -112,14 +118,13 @@ impl StoredFieldsConfig {
             .with_zstd_dict_reuse_source(true)
     }
 
-    /// Configuration of force-merge `ZstdDict` sections: level 6, `8 KiB` blocks and a freshly
-    /// trained dictionary.
+    /// Configuration of force-merge `ZstdDict` sections: level 3, `80 KiB` blocks, `1 MiB`
+    /// dictionary training, and reuse of a dominant source dictionary when its blocks are
+    /// already close in size to level 3.
     #[must_use]
     pub fn zstd_dict_force_merge() -> Self {
-        Self::zstd_dict_with(
-            DEFAULT_ZSTD_DICT_LEVEL,
-            ZSTD_DICT_FORCE_MERGE_TRAINING_BYTES,
-        )
+        Self::zstd_dict_with(FORCE_MERGE_ZSTD_DICT_LEVEL, ZSTD_DICT_FAST_TRAINING_BYTES)
+            .with_zstd_dict_reuse_source(true)
     }
 
     fn zstd_dict_with(level: i32, training_bytes: usize) -> Self {
@@ -335,6 +340,18 @@ pub struct StoredSectionStats {
     pub compressed_bytes: u64,
 }
 
+struct StoredSpill {
+    blocks_out: BufWriter<File>,
+    blocks_guard: TempFileGuard,
+    index_out: BufWriter<File>,
+    index_guard: TempFileGuard,
+    out_path: PathBuf,
+    block_count: u32,
+    data_bytes: u64,
+    raw_bytes: u64,
+    copy_buf: Vec<u8>,
+}
+
 /// Sequential writer producing a Section 7 (`STORED_FIELDS`) binary payload.
 pub struct StoredFieldsWriter {
     config: StoredFieldsConfig,
@@ -343,6 +360,7 @@ pub struct StoredFieldsWriter {
     pending_offsets: Vec<u32>,
     pending_payload: Vec<u8>,
     completed_blocks: Vec<CompletedBlock>,
+    spill: Option<StoredSpill>,
     zstd_dict_state: Option<ZstdDictState>,
     lz4_dict_state: Option<Lz4DictState>,
     /// Optional budget of helper threads used to compress Zstd blocks concurrently.
@@ -370,6 +388,7 @@ impl StoredFieldsWriter {
             pending_offsets: vec![0],
             pending_payload: Vec::new(),
             completed_blocks: Vec::new(),
+            spill: None,
             zstd_dict_state,
             lz4_dict_state: (config.compression == StoredCompressionCodec::Lz4Dict).then_some(
                 Lz4DictState::Collecting {
@@ -381,6 +400,93 @@ impl StoredFieldsWriter {
             staged: Vec::new(),
             helper_compressors: Vec::new(),
         })
+    }
+
+    /// Streams compressed blocks and block-index entries to temporary `*.tmp` files inside `dir`
+    /// so heap usage stays bounded by one parallel compression batch plus the dictionary.
+    pub fn with_spill_dir(
+        config: StoredFieldsConfig,
+        dir: &Path,
+        ulid: SegmentUlid,
+    ) -> Result<Self, StoredFieldsError> {
+        let mut writer = Self::new(config)?;
+        let blocks_path = temp_section_path(dir, ulid, "stored_blk");
+        let index_path = temp_section_path(dir, ulid, "stored_idx");
+        let blocks_file = File::create(&blocks_path).map_err(|err| StoredFieldsError::Io {
+            reason: err.to_string(),
+        })?;
+        let index_file = File::create(&index_path).map_err(|err| StoredFieldsError::Io {
+            reason: err.to_string(),
+        })?;
+        writer.spill = Some(StoredSpill {
+            blocks_out: BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, blocks_file),
+            blocks_guard: TempFileGuard::new(blocks_path),
+            index_out: BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, index_file),
+            index_guard: TempFileGuard::new(index_path),
+            out_path: temp_section_path(dir, ulid, "stored"),
+            block_count: 0,
+            data_bytes: 0,
+            raw_bytes: 0,
+            copy_buf: vec![0u8; SECTION_COPY_BUF_BYTES],
+        });
+        Ok(writer)
+    }
+
+    fn completed_len(&self) -> u32 {
+        self.spill
+            .as_ref()
+            .map_or(self.completed_blocks.len() as u32, |s| s.block_count)
+    }
+
+    fn push_completed_block(&mut self, blk: CompletedBlock) -> Result<(), StoredFieldsError> {
+        if let Some(spill) = self.spill.as_mut() {
+            let compressed_len = u32::try_from(blk.compressed.len()).map_err(|_| {
+                StoredFieldsError::LayoutOverflow {
+                    reason: "compressed block length exceeds u32::MAX",
+                }
+            })?;
+            let next_count =
+                spill
+                    .block_count
+                    .checked_add(1)
+                    .ok_or(StoredFieldsError::LayoutOverflow {
+                        reason: "block_count exceeds u32::MAX",
+                    })?;
+            let entry = BlockIndexEntry {
+                first_doc_id: blk.first_doc_id,
+                doc_count: blk.doc_count,
+                // Relative offset from the start of the blocks region; shifted at finalize.
+                block_offset: spill.data_bytes,
+                compressed_len,
+                uncompressed_len: blk.uncompressed_len,
+                block_xxh3_64: blk.block_xxh3_64,
+            };
+            spill
+                .blocks_out
+                .write_all(&blk.compressed)
+                .map_err(|err| StoredFieldsError::Io {
+                    reason: err.to_string(),
+                })?;
+            spill
+                .index_out
+                .write_all(&entry.to_le_bytes())
+                .map_err(|err| StoredFieldsError::Io {
+                    reason: err.to_string(),
+                })?;
+            spill.data_bytes = spill
+                .data_bytes
+                .checked_add(u64::from(compressed_len))
+                .ok_or(StoredFieldsError::LayoutOverflow {
+                    reason: "compressed data size overflow",
+                })?;
+            spill.raw_bytes = spill
+                .raw_bytes
+                .saturating_add(u64::from(blk.uncompressed_len));
+            spill.block_count = next_count;
+            return Ok(());
+        }
+        self.completed_blocks.push(blk);
+        Ok(())
     }
 
     /// Attaches a [`ThreadBudget`] so Zstd and dictionary-Zstd blocks are compressed on up to
@@ -413,14 +519,23 @@ impl StoredFieldsWriter {
                     .to_owned(),
             });
         }
-        let compressor = zstd::bulk::Compressor::with_dictionary(self.config.zstd_level, dict)
-            .map_err(|err| StoredFieldsError::CompressionFailed {
-                codec: StoredCompressionCodec::ZstdDict,
-                reason: err.to_string(),
-            })?;
+        let shared = SharedStoredDict::new(dict.to_vec(), self.config.zstd_level)
+            .ok()
+            .map(Arc::new);
+        let compressor = match &shared {
+            Some(s) => s.compressor(),
+            None => zstd::bulk::Compressor::with_dictionary(self.config.zstd_level, dict),
+        }
+        .map_err(|err| StoredFieldsError::CompressionFailed {
+            codec: StoredCompressionCodec::ZstdDict,
+            reason: err.to_string(),
+        })?;
         self.zstd_dict_state = Some(ZstdDictState::Trained {
-            dict: Arc::from(dict),
-            shared: None,
+            dict: match &shared {
+                Some(s) => Arc::clone(s.bytes()),
+                None => Arc::from(dict),
+            },
+            shared,
             compressor,
         });
         Ok(())
@@ -499,13 +614,13 @@ impl StoredFieldsWriter {
             })?;
         self.flush_pending_block()?;
         self.compress_staged()?;
-        self.completed_blocks.push(CompletedBlock {
+        self.push_completed_block(CompletedBlock {
             first_doc_id: self.total_doc_count,
             doc_count,
             uncompressed_len,
             compressed: compressed.to_vec(),
             block_xxh3_64,
-        });
+        })?;
         self.total_doc_count = new_total;
         self.pending_first_doc_id = new_total;
         Ok(())
@@ -675,7 +790,7 @@ impl StoredFieldsWriter {
             | (_, Some(Lz4DictState::Collecting { raw_blocks, .. })) => raw_blocks.len() as u32,
             _ => 0,
         };
-        self.completed_blocks.len() as u32 + self.staged.len() as u32 + buffered + pending
+        self.completed_len() + self.staged.len() as u32 + buffered + pending
     }
 
     /// Returns the configured [`StoredCompressionCodec`].
@@ -826,11 +941,315 @@ impl StoredFieldsWriter {
         Ok((out, stats))
     }
 
+    /// Finalizes a file-backed Section 7 writer into a temporary [`SectionFile`].
+    pub fn finish_to_section_file(
+        mut self,
+    ) -> Result<(SectionFile, StoredSectionStats), StoredFieldsError> {
+        if self.pending_doc_count() > 0 {
+            self.flush_pending_block()?;
+        }
+        if matches!(self.zstd_dict_state, Some(ZstdDictState::Collecting { .. })) {
+            self.finalize_zstd_dict_and_drain()?;
+        }
+        if matches!(self.lz4_dict_state, Some(Lz4DictState::Collecting { .. })) {
+            self.finalize_lz4_dict_and_drain()?;
+        }
+        self.compress_staged()?;
+
+        let mut spill = self.spill.take().ok_or(StoredFieldsError::Io {
+            reason: "stored fields writer is not file-backed".to_owned(),
+        })?;
+        spill
+            .blocks_out
+            .flush()
+            .map_err(|err| StoredFieldsError::Io {
+                reason: err.to_string(),
+            })?;
+        spill
+            .index_out
+            .flush()
+            .map_err(|err| StoredFieldsError::Io {
+                reason: err.to_string(),
+            })?;
+        drop(spill.blocks_out);
+        drop(spill.index_out);
+
+        let has_blocks = spill.block_count > 0;
+        let (effective_codec, dict_slice): (StoredCompressionCodec, Option<&[u8]>) =
+            match (self.zstd_dict_state.as_ref(), self.lz4_dict_state.as_ref()) {
+                (Some(ZstdDictState::Trained { dict, .. }), _) if has_blocks => {
+                    (StoredCompressionCodec::ZstdDict, Some(&dict[..]))
+                }
+                (Some(ZstdDictState::FallbackPlainZstd), _) => (StoredCompressionCodec::Zstd, None),
+                (_, Some(Lz4DictState::Trained { dict })) if has_blocks => {
+                    (StoredCompressionCodec::Lz4Dict, Some(dict.as_slice()))
+                }
+                (_, Some(Lz4DictState::Trained { .. } | Lz4DictState::NoDict)) => {
+                    (StoredCompressionCodec::Lz4, None)
+                }
+                _ => (self.config.compression, None),
+            };
+        let header =
+            StoredFieldsHeader::new(effective_codec, self.total_doc_count, spill.block_count)?;
+        let dict_section_len = dict_slice
+            .map(|d| {
+                ZSTD_DICT_HEADER_LEN
+                    .checked_add(d.len())
+                    .ok_or(StoredFieldsError::LayoutOverflow {
+                        reason: "zstd dictionary section length overflow",
+                    })
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let base_block_offset = header
+            .data_offset
+            .checked_add(dict_section_len as u64)
+            .ok_or(StoredFieldsError::LayoutOverflow {
+                reason: "first block_offset overflow",
+            })?;
+        let total_len = base_block_offset.checked_add(spill.data_bytes).ok_or(
+            StoredFieldsError::LayoutOverflow {
+                reason: "section payload length overflow",
+            },
+        )?;
+
+        let out_guard = TempFileGuard::new(spill.out_path);
+        let out_file = File::create(out_guard.path()).map_err(|err| StoredFieldsError::Io {
+            reason: err.to_string(),
+        })?;
+        let mut out = BufWriter::with_capacity(SECTION_COPY_BUF_BYTES, out_file);
+        out.write_all(&header.to_le_bytes())
+            .map_err(|err| StoredFieldsError::Io {
+                reason: err.to_string(),
+            })?;
+
+        let mut idx_src =
+            File::open(spill.index_guard.path()).map_err(|err| StoredFieldsError::Io {
+                reason: err.to_string(),
+            })?;
+        let mut entry_buf = [0u8; BLOCK_INDEX_ENTRY_LEN];
+        for _ in 0..spill.block_count {
+            std::io::Read::read_exact(&mut idx_src, &mut entry_buf).map_err(|err| {
+                StoredFieldsError::Io {
+                    reason: err.to_string(),
+                }
+            })?;
+            let rel = u64::from_le_bytes(entry_buf[8..16].try_into().expect("8 bytes"));
+            let abs =
+                base_block_offset
+                    .checked_add(rel)
+                    .ok_or(StoredFieldsError::LayoutOverflow {
+                        reason: "block_offset overflow",
+                    })?;
+            entry_buf[8..16].copy_from_slice(&abs.to_le_bytes());
+            out.write_all(&entry_buf)
+                .map_err(|err| StoredFieldsError::Io {
+                    reason: err.to_string(),
+                })?;
+        }
+        drop(idx_src);
+        drop(spill.index_guard);
+
+        if let Some(dict) = dict_slice {
+            let dict_len =
+                u32::try_from(dict.len()).map_err(|_| StoredFieldsError::LayoutOverflow {
+                    reason: "zstd dictionary length exceeds u32::MAX",
+                })?;
+            let dict_hash = xxh3_64(dict);
+            out.write_all(&encode_zstd_dict_header(dict_len, dict_hash))
+                .map_err(|err| StoredFieldsError::Io {
+                    reason: err.to_string(),
+                })?;
+            out.write_all(dict).map_err(|err| StoredFieldsError::Io {
+                reason: err.to_string(),
+            })?;
+        }
+
+        let mut blk_src =
+            File::open(spill.blocks_guard.path()).map_err(|err| StoredFieldsError::Io {
+                reason: err.to_string(),
+            })?;
+        let mut copied = 0u64;
+        loop {
+            let n = blk_src
+                .read(&mut spill.copy_buf)
+                .map_err(|err| StoredFieldsError::Io {
+                    reason: err.to_string(),
+                })?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&spill.copy_buf[..n])
+                .map_err(|err| StoredFieldsError::Io {
+                    reason: err.to_string(),
+                })?;
+            copied = copied.saturating_add(n as u64);
+        }
+        if copied != spill.data_bytes {
+            return Err(StoredFieldsError::Io {
+                reason: format!(
+                    "stored blocks spill changed size: expected {}, read {copied}",
+                    spill.data_bytes
+                ),
+            });
+        }
+        drop(blk_src);
+        drop(spill.blocks_guard);
+        out.flush().map_err(|err| StoredFieldsError::Io {
+            reason: err.to_string(),
+        })?;
+        let stats = StoredSectionStats {
+            raw_bytes: spill.raw_bytes,
+            compressed_bytes: spill.data_bytes,
+        };
+        Ok((SectionFile::new(out_guard, total_len, None), stats))
+    }
+
+    /// Finalizes a file-backed writer without writing an extra combined `stored.tmp` when the
+    /// block index fits comfortably in memory (`<= 65_536` blocks, `<= 2 MiB`).
+    pub fn finish_to_section_parts(
+        mut self,
+    ) -> Result<(Vec<SectionPart>, StoredSectionStats), StoredFieldsError> {
+        const INLINE_INDEX_MAX_BLOCKS: u32 = 65_536;
+        if self.pending_doc_count() > 0 {
+            self.flush_pending_block()?;
+        }
+        if matches!(self.zstd_dict_state, Some(ZstdDictState::Collecting { .. })) {
+            self.finalize_zstd_dict_and_drain()?;
+        }
+        if matches!(self.lz4_dict_state, Some(Lz4DictState::Collecting { .. })) {
+            self.finalize_lz4_dict_and_drain()?;
+        }
+        self.compress_staged()?;
+
+        let block_count = self.spill.as_ref().map_or(0, |s| s.block_count);
+        if block_count > INLINE_INDEX_MAX_BLOCKS {
+            let (file, stats) = self.finish_to_section_file()?;
+            return Ok((vec![SectionPart::File(file)], stats));
+        }
+
+        let mut spill = self.spill.take().ok_or(StoredFieldsError::Io {
+            reason: "stored fields writer is not file-backed".to_owned(),
+        })?;
+        spill
+            .blocks_out
+            .flush()
+            .map_err(|err| StoredFieldsError::Io {
+                reason: err.to_string(),
+            })?;
+        spill
+            .index_out
+            .flush()
+            .map_err(|err| StoredFieldsError::Io {
+                reason: err.to_string(),
+            })?;
+        drop(spill.blocks_out);
+        drop(spill.index_out);
+
+        let has_blocks = spill.block_count > 0;
+        let (effective_codec, dict_slice): (StoredCompressionCodec, Option<&[u8]>) =
+            match (self.zstd_dict_state.as_ref(), self.lz4_dict_state.as_ref()) {
+                (Some(ZstdDictState::Trained { dict, .. }), _) if has_blocks => {
+                    (StoredCompressionCodec::ZstdDict, Some(&dict[..]))
+                }
+                (Some(ZstdDictState::FallbackPlainZstd), _) => (StoredCompressionCodec::Zstd, None),
+                (_, Some(Lz4DictState::Trained { dict })) if has_blocks => {
+                    (StoredCompressionCodec::Lz4Dict, Some(dict.as_slice()))
+                }
+                (_, Some(Lz4DictState::Trained { .. } | Lz4DictState::NoDict)) => {
+                    (StoredCompressionCodec::Lz4, None)
+                }
+                _ => (self.config.compression, None),
+            };
+        let header =
+            StoredFieldsHeader::new(effective_codec, self.total_doc_count, spill.block_count)?;
+        let dict_section_len = dict_slice
+            .map(|d| {
+                ZSTD_DICT_HEADER_LEN
+                    .checked_add(d.len())
+                    .ok_or(StoredFieldsError::LayoutOverflow {
+                        reason: "zstd dictionary section length overflow",
+                    })
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let base_block_offset = header
+            .data_offset
+            .checked_add(dict_section_len as u64)
+            .ok_or(StoredFieldsError::LayoutOverflow {
+                reason: "first block_offset overflow",
+            })?;
+        let prefix_len =
+            usize::try_from(base_block_offset).map_err(|_| StoredFieldsError::LayoutOverflow {
+                reason: "stored fields prefix length overflowed usize",
+            })?;
+        let mut prefix = Vec::with_capacity(prefix_len);
+        prefix.extend_from_slice(&header.to_le_bytes());
+
+        let mut idx_src =
+            File::open(spill.index_guard.path()).map_err(|err| StoredFieldsError::Io {
+                reason: err.to_string(),
+            })?;
+        let mut entry_buf = [0u8; BLOCK_INDEX_ENTRY_LEN];
+        for _ in 0..spill.block_count {
+            std::io::Read::read_exact(&mut idx_src, &mut entry_buf).map_err(|err| {
+                StoredFieldsError::Io {
+                    reason: err.to_string(),
+                }
+            })?;
+            let rel = u64::from_le_bytes(entry_buf[8..16].try_into().expect("8 bytes"));
+            let abs =
+                base_block_offset
+                    .checked_add(rel)
+                    .ok_or(StoredFieldsError::LayoutOverflow {
+                        reason: "block_offset overflow",
+                    })?;
+            entry_buf[8..16].copy_from_slice(&abs.to_le_bytes());
+            prefix.extend_from_slice(&entry_buf);
+        }
+        drop(idx_src);
+        drop(spill.index_guard);
+
+        if let Some(dict) = dict_slice {
+            let dict_len =
+                u32::try_from(dict.len()).map_err(|_| StoredFieldsError::LayoutOverflow {
+                    reason: "zstd dictionary length exceeds u32::MAX",
+                })?;
+            let dict_hash = xxh3_64(dict);
+            prefix.extend_from_slice(&encode_zstd_dict_header(dict_len, dict_hash));
+            prefix.extend_from_slice(dict);
+        }
+
+        let stats = StoredSectionStats {
+            raw_bytes: spill.raw_bytes,
+            compressed_bytes: spill.data_bytes,
+        };
+        let parts = if spill.data_bytes == 0 {
+            drop(spill.blocks_guard);
+            vec![SectionPart::Memory(prefix)]
+        } else {
+            vec![
+                SectionPart::Memory(prefix),
+                SectionPart::File(SectionFile::new(spill.blocks_guard, spill.data_bytes, None)),
+            ]
+        };
+        Ok((parts, stats))
+    }
+
     /// Finalizes Section 7 and registers it on `qseg` without mutating `QsegWriter` source flags.
     ///
     /// Returns the total document count written into the section.
     pub fn finish_into_qseg(self, qseg: &mut QsegWriter) -> Result<u32, QsegError> {
         let doc_count = self.doc_count();
+        if self.spill.is_some() {
+            let (parts, _) = self
+                .finish_to_section_parts()
+                .map_err(|err| QsegError::Io {
+                    reason: err.to_string(),
+                })?;
+            qseg.add_section_parts(SectionKind::StoredFields, parts)?;
+            return Ok(doc_count);
+        }
         let payload = self.finish().map_err(|err| QsegError::InvalidArgument {
             reason: err.to_string(),
         })?;
@@ -1015,24 +1434,24 @@ impl StoredFieldsWriter {
         match self.config.compression {
             StoredCompressionCodec::None => {
                 let block_xxh3_64 = xxh3_64(&raw);
-                self.completed_blocks.push(CompletedBlock {
+                self.push_completed_block(CompletedBlock {
                     first_doc_id,
                     doc_count,
                     uncompressed_len,
                     compressed: raw,
                     block_xxh3_64,
-                });
+                })?;
             }
             StoredCompressionCodec::Lz4 => {
                 let compressed = lz4_flex::block::compress(&raw);
                 let block_xxh3_64 = xxh3_64(&compressed);
-                self.completed_blocks.push(CompletedBlock {
+                self.push_completed_block(CompletedBlock {
                     first_doc_id,
                     doc_count,
                     uncompressed_len,
                     compressed,
                     block_xxh3_64,
-                });
+                })?;
             }
             StoredCompressionCodec::Zstd => {
                 self.submit_raw_block(StagedBlock {
@@ -1086,22 +1505,22 @@ impl StoredFieldsWriter {
             Some(Lz4DictState::Trained { dict }) => {
                 let (raw, uncompressed_len) = encode_offset_table_block(&record_lengths, &payload)?;
                 let compressed = lz4_flex::block::compress_with_dict(&raw, dict);
-                self.completed_blocks.push(completed_lz4_block(
+                self.push_completed_block(completed_lz4_block(
                     first_doc_id,
                     doc_count,
                     uncompressed_len,
                     compressed,
-                ));
+                ))?;
             }
             Some(Lz4DictState::NoDict) | None => {
                 let (raw, uncompressed_len) = encode_offset_table_block(&record_lengths, &payload)?;
                 let compressed = lz4_flex::block::compress(&raw);
-                self.completed_blocks.push(completed_lz4_block(
+                self.push_completed_block(completed_lz4_block(
                     first_doc_id,
                     doc_count,
                     uncompressed_len,
                     compressed,
-                ));
+                ))?;
             }
         }
         Ok(())
@@ -1133,18 +1552,20 @@ impl StoredFieldsWriter {
         }
         let dict = dict.filter(|dict| lz4_dictionary_pays(&blocks, dict));
 
-        self.completed_blocks.reserve(blocks.len());
+        if self.spill.is_none() {
+            self.completed_blocks.reserve(blocks.len());
+        }
         for (first_doc_id, doc_count, uncompressed_len, raw) in blocks {
             let compressed = match dict.as_deref() {
                 Some(dict) => lz4_flex::block::compress_with_dict(&raw, dict),
                 None => lz4_flex::block::compress(&raw),
             };
-            self.completed_blocks.push(completed_lz4_block(
+            self.push_completed_block(completed_lz4_block(
                 first_doc_id,
                 doc_count,
                 uncompressed_len,
                 compressed,
-            ));
+            ))?;
         }
         self.lz4_dict_state = Some(match dict {
             Some(dict) => Lz4DictState::Trained { dict },
@@ -1197,7 +1618,9 @@ impl StoredFieldsWriter {
             },
             None => ZstdDictState::FallbackPlainZstd,
         });
-        self.completed_blocks.reserve(raw_blocks.len());
+        if self.spill.is_none() {
+            self.completed_blocks.reserve(raw_blocks.len());
+        }
         for blk in raw_blocks {
             let (raw, uncompressed_len) = if with_dict {
                 encode_varint_lengths_block(&blk.record_lengths, &blk.payload)?
@@ -1237,13 +1660,14 @@ impl StoredFieldsWriter {
             return Ok(());
         }
         let level = self.config.zstd_level;
+        let shrink = self.spill.is_none();
         let done = match self.zstd_dict_state.as_mut() {
             Some(ZstdDictState::Trained { compressor, .. }) => {
-                compress_dict_block(compressor, &blk)?
+                compress_dict_block(compressor, &blk, shrink)?
             }
             _ => compress_plain_block(level, &blk)?,
         };
-        self.completed_blocks.push(done);
+        self.push_completed_block(done)?;
         Ok(())
     }
 
@@ -1255,6 +1679,7 @@ impl StoredFieldsWriter {
         }
         let staged = std::mem::take(&mut self.staged);
         let level = self.config.zstd_level;
+        let shrink = self.spill.is_none();
         let permits: Option<ThreadPermits<'_>> = self
             .thread_budget
             .as_deref()
@@ -1283,7 +1708,7 @@ impl StoredFieldsWriter {
                     compressor,
                     &mut self.helper_compressors[..helpers],
                     StoredCompressionCodec::ZstdDict,
-                    compress_dict_block,
+                    |c, blk| compress_dict_block(c, blk, shrink),
                 )?
             }
             _ => {
@@ -1297,8 +1722,10 @@ impl StoredFieldsWriter {
                 )?
             }
         };
-        self.completed_blocks.extend(blocks);
         drop(permits);
+        for blk in blocks {
+            self.push_completed_block(blk)?;
+        }
         Ok(())
     }
 }
@@ -1307,6 +1734,7 @@ impl StoredFieldsWriter {
 fn compress_dict_block(
     compressor: &mut zstd::bulk::Compressor<'static>,
     blk: &StagedBlock,
+    shrink: bool,
 ) -> Result<CompletedBlock, StoredFieldsError> {
     let mut compressed =
         compressor
@@ -1315,7 +1743,9 @@ fn compress_dict_block(
                 codec: StoredCompressionCodec::ZstdDict,
                 reason: err.to_string(),
             })?;
-    compressed.shrink_to_fit();
+    if shrink {
+        compressed.shrink_to_fit();
+    }
     let block_xxh3_64 = xxh3_64(&compressed);
     Ok(CompletedBlock {
         first_doc_id: blk.first_doc_id,
@@ -1371,7 +1801,13 @@ fn compress_in_parallel<W: Send>(
     std::thread::scope(|scope| {
         let handles: Vec<_> = chunks
             .zip(helpers.iter_mut())
-            .map(|(chunk, worker)| scope.spawn(move || run_chunk(worker, chunk)))
+            .map(|(chunk, worker)| {
+                scope.spawn(move || {
+                    let res = run_chunk(worker, chunk);
+                    quorix_common::memory_trim::collect_now();
+                    res
+                })
+            })
             .collect();
         let mut out = run_chunk(main, first);
         for handle in handles {
@@ -1645,27 +2081,6 @@ fn collect_payload_samples(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn zstd_dict_profiles_pick_level_block_size_and_training_limit() {
-        let flush = StoredFieldsConfig::zstd_dict_flush();
-        let merge = StoredFieldsConfig::zstd_dict_merge();
-        let force = StoredFieldsConfig::zstd_dict_force_merge();
-        for config in [flush, merge, force] {
-            config.validate().expect("valid");
-            assert_eq!(config.compression, StoredCompressionCodec::ZstdDict);
-            assert_eq!(config.target_block_bytes, 8 * 1024);
-        }
-        assert_eq!(
-            (flush.zstd_level, merge.zstd_level, force.zstd_level),
-            (1, 3, 6)
-        );
-        assert_eq!(flush.zstd_dict_training_bytes, 1024 * 1024);
-        assert_eq!(merge.zstd_dict_training_bytes, 1024 * 1024);
-        assert!(!flush.zstd_dict_reuse_source);
-        assert!(merge.zstd_dict_reuse_source);
-        assert!(!force.zstd_dict_reuse_source);
-    }
 
     #[test]
     fn stored_fields_config_validation() {

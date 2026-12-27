@@ -29,7 +29,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 pub use super::UringInitError;
 use super::{InFlightSlab, ReactorConfig, ReactorStats, io_error_to_quorix, io_error_with_context};
 use crate::aligned_buf::{AlignedBuf, PAGE_SIZE};
-use crate::mmap_slice::MmapSlice;
+use crate::mmap_slice::{FileAdvice, MmapSlice, advise_raw_fd};
 use crate::traits::{OpenFlags, RandomReadWrite, StorageIo, SyncMode};
 
 /// Reserved `user_data` value for `eventfd` wakeup polling (unreachable by `InFlightSlab`).
@@ -388,6 +388,14 @@ impl RandomReadWrite for LinuxUringFile {
                 caused_by: None,
             })?
             .map_err(|err| io_error_with_context("fstat", err))
+    }
+
+    fn advise_read(&self, advice: FileAdvice, offset: u64, len: u64) -> QuorixResult<()> {
+        if self.direct_io {
+            return Ok(());
+        }
+        advise_raw_fd(self.fd.as_raw_fd(), advice, offset, len)
+            .map_err(|err| io_error_with_context("advise_read", err))
     }
 }
 

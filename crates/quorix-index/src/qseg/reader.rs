@@ -5,11 +5,12 @@
 //! section payloads or the full file. Individual sections and the full-file `XXH3-128` digest
 //! can be verified on demand or via streaming async scrubbing.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use quorix_common::SegmentUlid;
-use quorix_storage::{AlignedBufPool, MmapSlice, RandomReadWrite, StorageIo};
+use quorix_storage::{AlignedBufPool, MmapSlice, RandomReadWrite, ReadAdvice, StorageIo};
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::qseg::format::{
@@ -27,10 +28,21 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 #[derive(Debug)]
 pub struct QsegReader {
     slice: MmapSlice,
+    source_path: Option<PathBuf>,
     header: SegmentHeader,
     trailer: SegmentTrailer,
     footer: SegmentFooterProto,
     section_index: [Option<usize>; SectionKind::COUNT],
+    random_advised: AtomicBool,
+    evict_on_drop: AtomicBool,
+}
+
+impl Drop for QsegReader {
+    fn drop(&mut self) {
+        if *self.evict_on_drop.get_mut() {
+            let _ = self.slice.drop_file_cache();
+        }
+    }
 }
 
 impl QsegReader {
@@ -141,10 +153,13 @@ impl QsegReader {
 
         Ok(Self {
             slice,
+            source_path: None,
             header,
             trailer,
             footer,
             section_index,
+            random_advised: AtomicBool::new(false),
+            evict_on_drop: AtomicBool::new(false),
         })
     }
 
@@ -164,7 +179,69 @@ impl QsegReader {
     /// [`Self::open_slice`]. Synchronous counterpart of [`Self::open_from_storage`].
     pub fn open_path_mmap(path: &Path) -> Result<Self, QsegError> {
         let slice = MmapSlice::map_read_only(path).map_err(QsegError::from_io_error)?;
-        Self::open_slice(slice)
+        let mut reader = Self::open_slice(slice)?;
+        if reader.slice.is_mmap() {
+            reader.source_path = Some(path.to_path_buf());
+        }
+        Ok(reader)
+    }
+
+    /// Maps the file at `path` read-only with an initial OS [`ReadAdvice`] applied across the
+    /// whole mapping before pages are faulted in.
+    pub fn open_path_mmap_with_advice(path: &Path, advice: ReadAdvice) -> Result<Self, QsegError> {
+        let slice =
+            MmapSlice::map_read_only_with_advice(path, advice).map_err(QsegError::from_io_error)?;
+        let mut reader = Self::open_slice(slice)?;
+        if reader.slice.is_mmap() {
+            reader.source_path = Some(path.to_path_buf());
+            if advice == ReadAdvice::Random {
+                reader.random_advised.store(true, Ordering::Release);
+            }
+        }
+        Ok(reader)
+    }
+
+    /// Opens an independent read-only mapping advised for sequential scans (used by merges and
+    /// full-file checksum verification so live search mappings keep their random-access flags).
+    /// Returns `Ok(None)` for heap-backed/in-memory readers.
+    pub fn open_sequential_view(&self) -> Result<Option<Self>, QsegError> {
+        if !self.slice.is_mmap() {
+            return Ok(None);
+        }
+        let Some(path) = self.source_path() else {
+            return Ok(None);
+        };
+        Self::open_path_mmap_with_advice(path, ReadAdvice::Sequential).map(Some)
+    }
+
+    /// Marks this segment so clean page-cache pages of its backing file are dropped when the
+    /// final `Arc<QsegReader>` reference is released (used when retiring segments after a merge).
+    pub fn mark_evict_on_drop(&self) {
+        self.evict_on_drop.store(true, Ordering::Release);
+    }
+
+    /// Applies page-access advice suitable for query execution across this `.qseg` mapping.
+    ///
+    /// Scattered sections (`Postings`, `PositionsOffsets`, `TermDictFst`, `IdPrimaryIndex`,
+    /// `Norms`, and any mmap'd stored fields) get `Random` to suppress speculative readahead.
+    /// `DocValues` and `BkdPoints` stay `Normal` so cold full-column scans get OS readahead
+    /// instead of serial 4 KiB page faults. Because adjacent sections with identical advice share
+    /// a VMA, this adds only 3-5 VMAs per `.qseg` (plus `.idtab`: ~4k-6k VMAs at 1,000 segments,
+    /// well below the default `vm.max_map_count = 65,530`).
+    pub fn advise_for_search(&self) {
+        if !self.slice.is_mmap() {
+            return;
+        }
+        let _ = self.slice.advise(ReadAdvice::Random);
+        self.random_advised.store(true, Ordering::Release);
+        for kind in [SectionKind::DocValues, SectionKind::BkdPoints] {
+            if let Some(entry) = self.section_entry(kind)
+                && let (Ok(offset), Ok(len)) =
+                    (usize::try_from(entry.offset), usize::try_from(entry.len))
+            {
+                let _ = self.slice.advise_range(ReadAdvice::Normal, offset, len);
+            }
+        }
     }
 
     /// Maps `path` read-only via `io` and opens it with [`Self::open_slice`].
@@ -173,7 +250,17 @@ impl QsegReader {
             .mmap_read_only(path)
             .await
             .map_err(QsegError::from_io_error)?;
-        Self::open_slice(slice)
+        let mut reader = Self::open_slice(slice)?;
+        if reader.slice.is_mmap() {
+            reader.source_path = Some(path.to_path_buf());
+        }
+        Ok(reader)
+    }
+
+    /// Returns the filesystem path of the mapped `.qseg` file, or `None` for in-memory readers.
+    #[must_use]
+    pub fn source_path(&self) -> Option<&Path> {
+        self.source_path.as_deref()
     }
 
     /// Returns the validated 64-byte [`SegmentHeader`].
@@ -264,6 +351,11 @@ impl QsegReader {
 
     /// Recomputes and verifies the full-file `XXH3-128` digest over `0..EOF - 16`.
     pub fn verify_full_file_xxh3_128(&self) -> Result<u128, QsegError> {
+        if self.random_advised.load(Ordering::Acquire)
+            && let Ok(Some(seq)) = self.open_sequential_view()
+        {
+            return seq.verify_full_file_xxh3_128();
+        }
         let bytes = self.slice.as_slice();
         let hash_end = bytes.len() - TRAILER_FILE_HASH_LEN;
         let mut hasher = Xxh3::new();

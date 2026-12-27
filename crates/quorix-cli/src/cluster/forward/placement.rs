@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use quorix_common::{
-    ClusterNode, ClusterState, IndexMetadata, IndexUuid, NodeId, QuorixError, QuorixResult,
-    SecurityContext, wildcard_match,
+    ClusterState, IndexMetadata, IndexUuid, NodeId, QuorixError, QuorixResult, SecurityContext,
+};
+pub use quorix_http::{
+    SearchPreference, only_nodes_error, parse_preference_checked, preference_hash, resolve_node_ids,
 };
 use quorix_index::{TargetOptions, resolve_targets};
 
@@ -328,110 +330,161 @@ pub fn filters_for_indices(
         .collect()
 }
 
-/// Parsed `preference` parameter controlling copy selection.
+/// Outcome of choosing one node for a read under a [`SearchPreference`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SearchPreference {
-    /// Own node first, then rotated cluster order.
-    Default,
-    /// Prefer the local node, falling back to other usable nodes.
-    Local,
-    /// Restrict execution to the local node only.
-    OnlyLocal,
-    /// Restrict execution to nodes matching any selector (`id`, `name`, or `attr:value`).
-    OnlyNodes(Vec<String>),
-    /// Prefer nodes matching any selector, falling back to other usable nodes.
-    PreferNodes(Vec<String>),
-    /// Prefer primary copies, falling back to any in-sync copy.
-    PrimaryFirst,
-    /// Restrict execution to primary copies.
-    Primary,
-    /// Prefer non-primary copies, falling back to any in-sync copy.
-    ReplicaFirst,
-    /// Restrict execution to non-primary copies.
-    Replica,
-    /// Rotate across cluster order without favoring `me`.
-    Randomize,
-    /// Custom string: always pick the same copy for the same `(text, index, shard)`.
-    Custom(String),
+pub enum ReadChoice {
+    /// One node can answer every target.
+    One(NodeId),
+    /// Targets span multiple nodes; fan out per index/unit.
+    Spread,
+    /// No eligible copy satisfies the preference (HTTP status, error type, reason).
+    Failed(u16, &'static str, String),
 }
 
-/// Splits an optional `preference` query value into optional `_shards:` list and copy policy.
-#[must_use]
-pub fn parse_preference(raw: Option<&str>) -> (Option<BTreeSet<u32>>, SearchPreference) {
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (None, SearchPreference::Default);
-    };
-    let (shards, rest) = if let Some(after) = raw.strip_prefix("_shards:") {
-        let (list, inner) = match after.split_once('|') {
-            Some((l, r)) => (l, r.trim()),
-            None => (after, ""),
-        };
-        let parsed: BTreeSet<u32> = list
-            .split(',')
-            .filter_map(|p| p.trim().parse::<u32>().ok())
-            .collect();
-        (Some(parsed), inner)
-    } else {
-        (None, raw)
-    };
-    let policy = match rest {
-        "" => SearchPreference::Default,
-        "_local" => SearchPreference::Local,
-        "_only_local" => SearchPreference::OnlyLocal,
-        "_primary" => SearchPreference::Primary,
-        "_primary_first" => SearchPreference::PrimaryFirst,
-        "_replica" => SearchPreference::Replica,
-        "_replica_first" => SearchPreference::ReplicaFirst,
-        "_randomize" => SearchPreference::Randomize,
-        other if other.starts_with("_only_nodes:") => {
-            SearchPreference::OnlyNodes(split_selectors(&other["_only_nodes:".len()..]))
-        }
-        other if other.starts_with("_prefer_nodes:") => {
-            SearchPreference::PreferNodes(split_selectors(&other["_prefer_nodes:".len()..]))
-        }
-        custom => SearchPreference::Custom(custom.to_owned()),
-    };
-    (shards, policy)
-}
-
-fn split_selectors(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Returns `true` when `node` matches any `_only_nodes:` / `_prefer_nodes:` selector.
-#[must_use]
-pub fn node_matches_selectors(node: &ClusterNode, selectors: &[String]) -> bool {
-    selectors.iter().any(|sel| {
-        if let Some((key, pat)) = sel.split_once(':') {
-            match key {
-                "_id" => wildcard_match(pat, node.id.as_str()),
-                "_name" => wildcard_match(pat, &node.name),
-                _ => node
-                    .attributes
-                    .get(key)
-                    .is_some_and(|val| wildcard_match(pat, val)),
-            }
-        } else {
-            wildcard_match(sel, node.id.as_str()) || wildcard_match(sel, &node.name)
-        }
-    })
-}
-
-fn fnv1a_64(parts: &[&[u8]]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for part in parts {
-        for &byte in *part {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+/// Builds a selector predicate backed by `state`'s node list, `me`, and `manager`.
+pub fn selector_predicate<'a>(
+    state: &'a ClusterState,
+    me: &'a NodeId,
+    manager: Option<&'a NodeId>,
+) -> impl Fn(&NodeId, &[String]) -> bool + 'a {
+    move |node, selectors| {
+        resolve_node_ids(
+            state.nodes.values().map(std::sync::Arc::as_ref),
+            Some(me),
+            manager,
+            selectors,
+        )
+        .contains(node)
     }
-    hash
+}
+
+/// Chooses one node for `targets` under `preference`, honoring `local_fresh` for `me` so a
+/// node without a lease never forwards `_only_local` or serves a stale `_only_local` read.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn pick_read_node(
+    state: &ClusterState,
+    me: &NodeId,
+    manager: Option<&NodeId>,
+    targets: &[UnitTarget],
+    rotate: usize,
+    preference: &SearchPreference,
+    local_fresh: bool,
+    usable_peer: impl Fn(&NodeId) -> bool,
+    excluded: &[NodeId],
+) -> ReadChoice {
+    if matches!(preference, SearchPreference::OnlyLocal) {
+        if !local_fresh {
+            return ReadChoice::Failed(
+                503,
+                "no_shard_available_action_exception",
+                "no local shard available: node has not caught up or its raft lease has expired"
+                    .to_owned(),
+            );
+        }
+        if excluded.contains(me) {
+            return ReadChoice::Failed(
+                503,
+                "no_shard_available_action_exception",
+                "no node holds an in-sync copy".to_owned(),
+            );
+        }
+        if targets.is_empty() {
+            return ReadChoice::One(me.clone());
+        }
+        let empty = BTreeMap::new();
+        let (parts, missing) = assign_unit_parts(
+            targets,
+            &empty,
+            me,
+            &state.data_order,
+            rotate,
+            preference,
+            |n| n == me && local_fresh && !excluded.contains(n),
+            |_, _| false,
+        );
+        return if parts.is_empty() {
+            ReadChoice::Failed(
+                503,
+                "no_shard_available_action_exception",
+                "no node holds an in-sync copy".to_owned(),
+            )
+        } else if missing.is_empty() && parts.len() == 1 {
+            ReadChoice::One(parts[0].node.clone())
+        } else {
+            ReadChoice::Spread
+        };
+    }
+    if targets.is_empty() {
+        return ReadChoice::One(me.clone());
+    }
+    if matches!(preference, SearchPreference::SearchReplica) {
+        return ReadChoice::Failed(
+            503,
+            "no_shard_available_action_exception",
+            "no node holds an in-sync copy".to_owned(),
+        );
+    }
+    let usable = |n: &NodeId| {
+        if excluded.contains(n) {
+            return false;
+        }
+        if n == me { local_fresh } else { usable_peer(n) }
+    };
+    if matches!(preference, SearchPreference::Default) {
+        let copies: Vec<IndexCopies> = targets
+            .iter()
+            .map(|t| IndexCopies {
+                name: t.index.clone(),
+                primary: t.primary.clone(),
+                in_sync: t.in_sync.clone(),
+                recovering: if t.unplaced {
+                    Vec::new()
+                } else if t.in_sync.is_empty() && t.primary.is_none() {
+                    // Preserve `is_unplaced() == false` for placed units with no copies.
+                    vec![me.clone()]
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect();
+        return match read_node(me, &copies, &state.data_order, rotate, usable, excluded) {
+            Some(node) => ReadChoice::One(node),
+            None => ReadChoice::Spread,
+        };
+    }
+    let empty = BTreeMap::new();
+    let (parts, missing) = assign_unit_parts(
+        targets,
+        &empty,
+        me,
+        &state.data_order,
+        rotate,
+        preference,
+        usable,
+        selector_predicate(state, me, manager),
+    );
+    if let SearchPreference::OnlyNodes(selectors) = preference
+        && !missing.is_empty()
+    {
+        return ReadChoice::Failed(
+            400,
+            "illegal_argument_exception",
+            only_nodes_error(selectors, &missing[0].0, missing[0].1),
+        );
+    }
+    if parts.is_empty() {
+        return ReadChoice::Failed(
+            503,
+            "no_shard_available_action_exception",
+            "no node holds an in-sync copy".to_owned(),
+        );
+    }
+    if missing.is_empty() && parts.len() == 1 {
+        ReadChoice::One(parts[0].node.clone())
+    } else {
+        ReadChoice::Spread
+    }
 }
 
 fn build_unit_targets(
@@ -526,15 +579,6 @@ where
     let len = order.len();
     match preference {
         SearchPreference::OnlyLocal => base_candidates.push(me.clone()),
-        SearchPreference::Randomize => {
-            for offset in 0..len {
-                let node = &order[(rotate + offset) % len];
-                base_candidates.push(node.clone());
-            }
-            if !base_candidates.contains(me) {
-                base_candidates.push(me.clone());
-            }
-        }
         _ => {
             base_candidates.push(me.clone());
             for offset in 0..len {
@@ -579,13 +623,7 @@ where
                 continue;
             }
             choices.sort_by_key(|node| {
-                let shard_bytes = target.shard.to_le_bytes();
-                let hash = fnv1a_64(&[
-                    text.as_bytes(),
-                    target.index.as_bytes(),
-                    &shard_bytes,
-                    node.as_str().as_bytes(),
-                ]);
+                let hash = preference_hash(text, &target.index, target.shard, node);
                 (hash, node.as_str())
             });
             by_node.entry(choices[0].clone()).or_default().push(target);
@@ -605,7 +643,13 @@ where
         target.serves_in_sync(node) && (target.unplaced || target.primary.as_ref() == Some(node))
     };
     let replica_ok = |node: &NodeId, target: &UnitTarget| {
-        target.serves_in_sync(node) && target.primary.as_ref() != Some(node)
+        target.serves_in_sync(node)
+            && !target.unplaced
+            && target.primary.is_some()
+            && target.primary.as_ref() != Some(node)
+    };
+    let replica_first_any_ok = |node: &NodeId, target: &UnitTarget| {
+        target.serves_in_sync(node) && (target.unplaced || target.primary.is_some())
     };
     let any_ok = |node: &NodeId, target: &UnitTarget| target.serves_in_sync(node);
 
@@ -658,13 +702,15 @@ where
         SearchPreference::ReplicaFirst => {
             let all: Vec<&NodeId> = allowed_candidates.iter().collect();
             run_pass(&all, &replica_ok);
-            run_pass(&all, &any_ok);
+            run_pass(&all, &replica_first_any_ok);
+        }
+        SearchPreference::SearchReplica => {
+            // No search-only replicas are allocated yet; every target stays missing (503).
         }
         SearchPreference::Default
         | SearchPreference::Local
         | SearchPreference::OnlyLocal
-        | SearchPreference::OnlyNodes(_)
-        | SearchPreference::Randomize => {
+        | SearchPreference::OnlyNodes(_) => {
             let all: Vec<&NodeId> = allowed_candidates.iter().collect();
             run_pass(&all, &any_ok);
         }
@@ -750,29 +796,6 @@ pub fn copies_for_all_units(state: &ClusterState, copies: &[IndexCopies]) -> Vec
         }
     }
     out
-}
-
-/// Node that answers a read of one specific unit of `meta`: `me` if in sync for that unit, else
-/// the first present node in `order` (starting at `rotate`) that holds an in-sync copy of it.
-#[must_use]
-pub fn read_node_for_unit(
-    me: &NodeId,
-    state: &ClusterState,
-    meta: &IndexMetadata,
-    unit: u32,
-    rotate: usize,
-    usable: impl Fn(&NodeId) -> bool,
-    excluded: &[NodeId],
-) -> Option<NodeId> {
-    let copies = unit_copies_of(meta, unit);
-    read_node(
-        me,
-        std::slice::from_ref(&copies),
-        &state.data_order,
-        rotate,
-        usable,
-        excluded,
-    )
 }
 
 /// Plan for a broadcast shard maintenance action (`_refresh`, `_flush`, `_forcemerge`,
@@ -1193,10 +1216,104 @@ mod tests {
                 node: n("n2"),
             }
         );
+        let unit1_copies = unit_copies_of(&meta, 1);
+        let unit1_target = UnitTarget {
+            index: "events".to_owned(),
+            shard: 1,
+            split: true,
+            primary: unit1_copies.primary,
+            in_sync: unit1_copies.in_sync,
+            unplaced: false,
+        };
         assert_eq!(
-            read_node_for_unit(&n("n1"), &state, &meta, 1, 0, |_| true, &[]),
-            Some(n("n2"))
+            pick_read_node(
+                &state,
+                &n("n1"),
+                None,
+                std::slice::from_ref(&unit1_target),
+                0,
+                &SearchPreference::Default,
+                true,
+                |_| true,
+                &[],
+            ),
+            ReadChoice::One(n("n2"))
         );
+        assert!(matches!(
+            pick_read_node(
+                &state,
+                &n("n2"),
+                None,
+                std::slice::from_ref(&unit1_target),
+                0,
+                &SearchPreference::OnlyLocal,
+                false,
+                |_| true,
+                &[],
+            ),
+            ReadChoice::Failed(503, "no_shard_available_action_exception", _)
+        ));
+        assert!(matches!(
+            pick_read_node(
+                &state,
+                &n("n2"),
+                None,
+                std::slice::from_ref(&unit1_target),
+                0,
+                &SearchPreference::SearchReplica,
+                true,
+                |_| true,
+                &[],
+            ),
+            ReadChoice::Failed(503, "no_shard_available_action_exception", _)
+        ));
+        assert!(matches!(
+            pick_read_node(
+                &state,
+                &n("n2"),
+                None,
+                std::slice::from_ref(&unit1_target),
+                0,
+                &SearchPreference::OnlyNodes(vec!["missing".to_owned()]),
+                true,
+                |_| true,
+                &[],
+            ),
+            ReadChoice::Failed(400, "illegal_argument_exception", ref msg)
+                if msg == "no data nodes with criteria [missing] found for shard: [events][1]"
+        ));
+        let no_primary = UnitTarget {
+            primary: None,
+            ..unit1_target
+        };
+        assert!(matches!(
+            pick_read_node(
+                &state,
+                &n("n1"),
+                None,
+                std::slice::from_ref(&no_primary),
+                0,
+                &SearchPreference::Replica,
+                true,
+                |_| true,
+                &[],
+            ),
+            ReadChoice::Failed(503, "no_shard_available_action_exception", _)
+        ));
+        assert!(matches!(
+            pick_read_node(
+                &state,
+                &n("n1"),
+                None,
+                std::slice::from_ref(&no_primary),
+                0,
+                &SearchPreference::ReplicaFirst,
+                true,
+                |_| true,
+                &[],
+            ),
+            ReadChoice::Failed(503, "no_shard_available_action_exception", _)
+        ));
         assert_eq!(
             copy_holders_for_state(&state, Some("events"), &[n("n1"), n("n2"), n("n3")], |_| {
                 true
@@ -1367,8 +1484,8 @@ mod tests {
         x
     }
 
-    fn cluster_node(id: &str, zone: &str) -> ClusterNode {
-        ClusterNode {
+    fn cluster_node(id: &str, zone: &str) -> quorix_common::ClusterNode {
+        quorix_common::ClusterNode {
             id: n(id),
             raft_id: 1,
             name: id.to_owned(),
@@ -1501,12 +1618,10 @@ mod tests {
             },
         ];
         let match_fn = |id: &NodeId, sel: &[String]| {
-            nodes
-                .get(id)
-                .is_some_and(|node| node_matches_selectors(node, sel))
+            resolve_node_ids(nodes.values(), Some(&n("n1")), Some(&n("n1")), sel).contains(id)
         };
 
-        let (shards, inner) = parse_preference(Some("_shards:0,2|_local"));
+        let (shards, inner) = parse_preference_checked(Some("_shards:0,2|_local")).unwrap();
         assert_eq!(shards, Some(BTreeSet::from([0, 2])));
         assert_eq!(inner, SearchPreference::Local);
 
@@ -1539,7 +1654,7 @@ mod tests {
         assert_eq!(parts.len(), 1);
         assert!(parts[0].node == n("n2") || parts[0].node == n("n3"));
 
-        let (_, custom) = parse_preference(Some("session-42"));
+        let (_, custom) = parse_preference_checked(Some("session-42")).unwrap();
         let (first, _) = assign_unit_parts(
             &targets,
             &empty_filters,
@@ -1573,11 +1688,13 @@ mod tests {
         let whole_uuid = IndexUuid::from_bytes([20; 16]);
         let split_uuid = IndexUuid::from_bytes([21; 16]);
         let unassigned_uuid = IndexUuid::from_bytes([22; 16]);
+        let multi_uuid = IndexUuid::from_bytes([23; 16]);
         let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
         for (name, uuid, shards, replicas) in [
             ("whole", whole_uuid, 1, 2),
             ("split", split_uuid, 2, 1),
             ("unassigned", unassigned_uuid, 1, 1),
+            ("multi", multi_uuid, 2, 1),
         ] {
             state = state
                 .apply_delta_pure(ClusterStateDelta::CreateIndex {
@@ -1672,6 +1789,37 @@ mod tests {
         assert!(
             started_copy_holders_for_state(&state, Some("unassigned"), &all, |_| true).is_empty()
         );
+
+        // Multi: 2 shards without shard_allocations, primary n1 (relocating to n3) + replica n2.
+        let mut multi_meta = (**state.index_by_uuid(&multi_uuid).unwrap()).clone();
+        multi_meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: Some(n("n1")),
+            in_sync: vec![n("n1"), n("n2"), n("n3")],
+            recovering: Vec::new(),
+            moves: vec![CopyMove {
+                from: n("n1"),
+                to: n("n3"),
+            }],
+            ..IndexAllocation::default()
+        };
+        Arc::make_mut(&mut state.indices).insert(multi_uuid, Arc::new(multi_meta));
+
+        let multi_plan = broadcast_plan_for_state(&state, Some("multi"), &all, false, |_| true);
+        assert_eq!(multi_plan.holders, [n("n1"), n("n2")].into_iter().collect());
+        assert_eq!(multi_plan.configured_total, 4);
+        assert_eq!(
+            multi_plan.expected_by_node.get(&n("n1")),
+            Some(&vec![("multi".to_owned(), 0), ("multi".to_owned(), 1)])
+        );
+        assert_eq!(
+            multi_plan.expected_by_node.get(&n("n2")),
+            Some(&vec![("multi".to_owned(), 0), ("multi".to_owned(), 1)])
+        );
+        assert!(!multi_plan.expected_by_node.contains_key(&n("n3")));
+        let multi_primary = broadcast_plan_for_state(&state, Some("multi"), &all, true, |_| true);
+        assert_eq!(multi_primary.holders, [n("n1")].into_iter().collect());
+        assert_eq!(multi_primary.configured_total, 2);
     }
 
     #[test]
@@ -1697,108 +1845,6 @@ mod tests {
         assert_eq!(plan.holders, [n("n1"), n("n2")].into_iter().collect());
         assert_eq!(plan.configured_total, 2);
         assert!(plan.expected_by_node.is_empty());
-    }
-
-    #[test]
-    fn broadcast_plan_skips_recovering_counts_unassigned_and_handles_multi_shard() {
-        use quorix_common::{
-            ClusterStateDelta, CopyMove, IndexAllocation, IndexMapping, IndexSettings, IndexUuid,
-        };
-        use std::sync::Arc;
-
-        let whole_uuid = IndexUuid::from_bytes([20; 16]);
-        let multi_uuid = IndexUuid::from_bytes([21; 16]);
-        let unassigned_uuid = IndexUuid::from_bytes([22; 16]);
-        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
-        for (name, uuid, shards, replicas) in [
-            ("whole", whole_uuid, 1, 2),
-            ("multi", multi_uuid, 2, 1),
-            ("unassigned", unassigned_uuid, 1, 1),
-        ] {
-            state = state
-                .apply_delta_pure(ClusterStateDelta::CreateIndex {
-                    name: name.to_owned(),
-                    uuid,
-                    settings: IndexSettings::new(shards, replicas),
-                    mapping: IndexMapping::default(),
-                    shards: Vec::new(),
-                    primary_terms: Vec::new(),
-                })
-                .unwrap()
-                .next_state;
-        }
-        let all = vec![n("n1"), n("n2"), n("n3")];
-
-        // Whole: primary n1 (started), replica n2 (recovering), slot 3 unassigned -> 3 configured.
-        let mut whole_meta = (**state.index_by_uuid(&whole_uuid).unwrap()).clone();
-        whole_meta.allocation = IndexAllocation {
-            primary_term: 1,
-            primary: Some(n("n1")),
-            in_sync: vec![n("n1")],
-            recovering: vec![n("n2")],
-            ..IndexAllocation::default()
-        };
-        Arc::make_mut(&mut state.indices).insert(whole_uuid, Arc::new(whole_meta));
-
-        // Multi: 2 shards, primary n1 (relocating to n3) + replica n2 (started); n3 is successor.
-        let mut multi_meta = (**state.index_by_uuid(&multi_uuid).unwrap()).clone();
-        multi_meta.allocation = IndexAllocation {
-            primary_term: 1,
-            primary: Some(n("n1")),
-            in_sync: vec![n("n1"), n("n2"), n("n3")],
-            recovering: Vec::new(),
-            moves: vec![CopyMove {
-                from: n("n1"),
-                to: n("n3"),
-            }],
-            ..IndexAllocation::default()
-        };
-        Arc::make_mut(&mut state.indices).insert(multi_uuid, Arc::new(multi_meta));
-
-        // Unassigned: primary absent (down node still listed in in_sync).
-        let mut un_meta = (**state.index_by_uuid(&unassigned_uuid).unwrap()).clone();
-        un_meta.allocation = IndexAllocation {
-            primary_term: 1,
-            primary: None,
-            in_sync: vec![n("n3")],
-            recovering: Vec::new(),
-            ..IndexAllocation::default()
-        };
-        Arc::make_mut(&mut state.indices).insert(unassigned_uuid, Arc::new(un_meta));
-
-        let whole_plan = broadcast_plan_for_state(&state, Some("whole"), &all, false, |_| true);
-        assert_eq!(whole_plan.holders, [n("n1")].into_iter().collect());
-        assert_eq!(whole_plan.configured_total, 3);
-        assert_eq!(
-            whole_plan.expected_by_node.get(&n("n1")),
-            Some(&vec![("whole".to_owned(), 0)])
-        );
-        assert!(!whole_plan.expected_by_node.contains_key(&n("n2")));
-
-        let multi_plan = broadcast_plan_for_state(&state, Some("multi"), &all, false, |_| true);
-        assert_eq!(multi_plan.holders, [n("n1"), n("n2")].into_iter().collect());
-        assert_eq!(multi_plan.configured_total, 4);
-        assert_eq!(
-            multi_plan.expected_by_node.get(&n("n1")),
-            Some(&vec![("multi".to_owned(), 0), ("multi".to_owned(), 1)])
-        );
-        assert_eq!(
-            multi_plan.expected_by_node.get(&n("n2")),
-            Some(&vec![("multi".to_owned(), 0), ("multi".to_owned(), 1)])
-        );
-        assert!(!multi_plan.expected_by_node.contains_key(&n("n3")));
-
-        let primary_only = broadcast_plan_for_state(&state, Some("multi"), &all, true, |_| true);
-        assert_eq!(primary_only.holders, [n("n1")].into_iter().collect());
-        assert_eq!(primary_only.configured_total, 2);
-
-        let unassigned_plan =
-            broadcast_plan_for_state(&state, Some("unassigned"), &all, false, |_| true);
-        assert!(unassigned_plan.holders.is_empty());
-        assert_eq!(unassigned_plan.configured_total, 2);
-        assert!(
-            started_copy_holders_for_state(&state, Some("unassigned"), &all, |_| true).is_empty()
-        );
     }
 
     #[test]

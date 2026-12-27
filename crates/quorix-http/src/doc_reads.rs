@@ -33,6 +33,7 @@ impl ReadParams {
             ),
         };
         check_version_type(params.get("version_type").map(String::as_str))?;
+        crate::routing_ops::parse_preference_checked(params.get("preference").map(String::as_str))?;
         Ok(Self {
             routing: params.get("routing").cloned(),
             version,
@@ -389,6 +390,7 @@ fn parse_mget(
         return Err(parsing("unexpected token, expected [START_OBJECT]"));
     };
     let default_routing = params.get("routing");
+    crate::routing_ops::parse_preference_checked(params.get("preference").map(String::as_str))?;
     let default_stored = stored_field_names(params);
     let mut items: Vec<MgetItem> = Vec::new();
     for (key, value) in &root {

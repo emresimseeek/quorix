@@ -123,6 +123,7 @@ mod tests {
                 .iter()
                 .all(|frame| !frame.is_empty() && frame.len() <= 3)
         );
+        assert!(split_frames(&[], 1000).is_empty());
     }
 
     #[test]
@@ -133,10 +134,5 @@ mod tests {
             frames.iter().map(Vec::len).collect::<Vec<_>>(),
             vec![1, 1, 1]
         );
-    }
-
-    #[test]
-    fn no_operations_give_no_frames() {
-        assert!(split_frames(&[], 1000).is_empty());
     }
 }

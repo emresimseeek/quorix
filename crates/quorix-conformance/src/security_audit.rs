@@ -47,6 +47,7 @@ pub const FUZZ_PAINLESS_MAX_CALL_DEPTH: u32 = 32;
 /// allocator arenas, `AlignedBuf`, `io_uring`/blocking I/O, read-only `MmapSlice`,
 /// Cranelift `CodeSlab`/JIT execution context, and SIMD vector kernels.
 pub const APPROVED_UNSAFE_ALLOWLIST: &[&str] = &[
+    "crates/quorix-analysis/src/simd_ascii.rs",
     "crates/quorix-common/src/arena.rs",
     "crates/quorix-painless/src/jit/codeslab.rs",
     "crates/quorix-painless/src/jit/exec.rs",

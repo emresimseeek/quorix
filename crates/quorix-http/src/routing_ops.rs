@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use quorix_common::{
-    AliasDefinition, ClusterState, IndexMetadata, QuorixError, QuorixResult, ShardMath,
-    wildcard_match,
+    AliasDefinition, ClusterNode, ClusterState, IndexMetadata, NodeId, QuorixError, QuorixResult,
+    ShardMath, wildcard_match,
 };
 use quorix_index::ResolvedTarget;
 use serde_json::{Value, json};
@@ -494,44 +494,295 @@ fn names_search_routing(state: &ClusterState, expr: Option<&str>) -> bool {
         })
 }
 
-/// The shards that `preference=_shards:..` allows; `None` for any other preference.
-pub(crate) fn preference_shards(preference: Option<&str>) -> QuorixResult<Option<BTreeSet<u32>>> {
-    let Some(pref) = preference else {
-        return Ok(None);
+/// Parsed `preference` parameter controlling copy selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchPreference {
+    /// Own node first, then rotated cluster order.
+    Default,
+    /// Prefer the local node, falling back to other usable nodes.
+    Local,
+    /// Restrict execution to the local node only.
+    OnlyLocal,
+    /// Restrict execution to nodes matching the selectors.
+    OnlyNodes(Vec<String>),
+    /// Prefer nodes matching the selectors, falling back to other usable nodes.
+    PreferNodes(Vec<String>),
+    /// Prefer primary copies, falling back to any in-sync copy.
+    PrimaryFirst,
+    /// Restrict execution to primary copies.
+    Primary,
+    /// Prefer non-primary copies, falling back to the primary copy.
+    ReplicaFirst,
+    /// Restrict execution to non-primary copies.
+    Replica,
+    /// Restrict execution to search-only replica copies.
+    SearchReplica,
+    /// Custom string: always pick the same copy for the same `(text, index, shard)`.
+    Custom(String),
+}
+
+fn split_selectors(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn parse_inner_preference(raw: &str) -> QuorixResult<SearchPreference> {
+    match raw {
+        "_local" => Ok(SearchPreference::Local),
+        "_only_local" | "_onlyLocal" => Ok(SearchPreference::OnlyLocal),
+        "_primary" => Ok(SearchPreference::Primary),
+        "_primary_first" | "_primaryFirst" => Ok(SearchPreference::PrimaryFirst),
+        "_replica" => Ok(SearchPreference::Replica),
+        "_replica_first" | "_replicaFirst" => Ok(SearchPreference::ReplicaFirst),
+        "_search_replica" => Ok(SearchPreference::SearchReplica),
+        other if other.starts_with("_only_nodes:") => Ok(SearchPreference::OnlyNodes(
+            split_selectors(&other["_only_nodes:".len()..]),
+        )),
+        other if other.starts_with("_prefer_nodes:") => Ok(SearchPreference::PreferNodes(
+            split_selectors(&other["_prefer_nodes:".len()..]),
+        )),
+        "_shards" => Err(QuorixError::IllegalArgument {
+            reason: "unknown preference [SHARDS]".to_owned(),
+        }),
+        other if other.starts_with("_shards:") => Err(QuorixError::IllegalArgument {
+            reason: "unknown preference [SHARDS]".to_owned(),
+        }),
+        other => {
+            let pref_type = other.split(':').next().unwrap_or(other);
+            Err(QuorixError::IllegalArgument {
+                reason: format!("no Preference for [{pref_type}]"),
+            })
+        }
+    }
+}
+
+/// Parses and validates an optional `preference` query value into an optional `_shards:` list
+/// and copy-selection policy, matching OpenSearch 3.10.1 `Preference.parse` and
+/// `OperationRouting.preferenceActiveShardIterator`.
+pub fn parse_preference_checked(
+    raw: Option<&str>,
+) -> QuorixResult<(Option<BTreeSet<u32>>, SearchPreference)> {
+    let Some(pref) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, SearchPreference::Default));
     };
-    if let Some(rest) = pref.strip_prefix("_shards:") {
-        let list = rest.split('|').next().unwrap_or("");
+    if let Some(after) = pref.strip_prefix("_shards:") {
+        let (list, inner) = match after.split_once('|') {
+            Some((l, r)) => (l, r.trim()),
+            None => (after, ""),
+        };
         let mut shards = BTreeSet::new();
-        for raw in list.split(',').filter(|part| !part.is_empty()) {
-            let shard = raw
+        for part in list.split(',').filter(|part| !part.is_empty()) {
+            let shard = part
                 .trim()
                 .parse::<u32>()
                 .map_err(|_| QuorixError::IllegalArgument {
-                    reason: format!("For input string: \"{raw}\""),
+                    reason: format!("For input string: \"{part}\""),
                 })?;
             shards.insert(shard);
         }
-        return Ok(Some(shards));
+        let policy = if inner.is_empty() {
+            SearchPreference::Default
+        } else {
+            parse_inner_preference(inner)?
+        };
+        return Ok((Some(shards), policy));
     }
-    if pref.starts_with('_')
-        && !matches!(
-            pref,
-            "_local"
-                | "_only_local"
-                | "_randomize"
-                | "_primary"
-                | "_primary_first"
-                | "_replica"
-                | "_replica_first"
-        )
-        && !pref.starts_with("_only_nodes:")
-        && !pref.starts_with("_prefer_nodes:")
+    if pref.starts_with('_') {
+        let policy = parse_inner_preference(pref)?;
+        return Ok((None, policy));
+    }
+    Ok((None, SearchPreference::Custom(pref.to_owned())))
+}
+
+/// The shards that `preference=_shards:..` allows; `None` for any other preference.
+pub(crate) fn preference_shards(preference: Option<&str>) -> QuorixResult<Option<BTreeSet<u32>>> {
+    parse_preference_checked(preference).map(|(shards, _)| shards)
+}
+
+fn addr_host(addr: &str) -> &str {
+    if let Some(rest) = addr.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
     {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("unknown preference [{pref}]"),
-        });
+        return host;
     }
-    Ok(None)
+    addr.rsplit_once(':').map_or(addr, |(host, _)| host)
+}
+
+fn is_coordinating_only(node: &ClusterNode) -> bool {
+    node.roles.iter().any(|r| r == "coordinating_only")
+        || !node
+            .roles
+            .iter()
+            .any(|r| matches!(r.as_str(), "data" | "cluster_manager" | "master" | "ingest"))
+}
+
+fn parse_selector_bool(raw: &str) -> bool {
+    !raw.eq_ignore_ascii_case("false")
+}
+
+/// Resolves `_only_nodes:` / `_prefer_nodes:` selectors in sequence against `nodes`, following
+/// OpenSearch 3.10.1 `DiscoveryNodes.resolveNodes` (plus `_id:` and `_name:` wildcards).
+#[must_use]
+pub fn resolve_node_ids<'a>(
+    nodes: impl IntoIterator<Item = &'a ClusterNode> + Clone,
+    me: Option<&NodeId>,
+    manager: Option<&NodeId>,
+    selectors: &[String],
+) -> BTreeSet<NodeId> {
+    let mut selected = BTreeSet::new();
+    for sel in selectors {
+        if sel == "_local" {
+            if let Some(local) = me {
+                selected.insert(local.clone());
+            }
+            continue;
+        }
+        if matches!(sel.as_str(), "_master" | "_cluster_manager") {
+            if let Some(mgr) = manager {
+                selected.insert(mgr.clone());
+            }
+            continue;
+        }
+        if nodes.clone().into_iter().any(|n| n.id.as_str() == sel) {
+            for node in nodes.clone() {
+                if node.id.as_str() == sel {
+                    selected.insert(node.id.clone());
+                }
+            }
+            continue;
+        }
+        for node in nodes.clone() {
+            if sel == "_all"
+                || wildcard_match(sel, &node.name)
+                || wildcard_match(sel, addr_host(&node.data_addr))
+                || wildcard_match(sel, addr_host(&node.control_addr))
+                || wildcard_match(sel, addr_host(&node.http_addr))
+            {
+                selected.insert(node.id.clone());
+            }
+        }
+        if let Some((key, pat)) = sel.split_once(':') {
+            match key {
+                "_id" => {
+                    for node in nodes.clone() {
+                        if wildcard_match(pat, node.id.as_str()) {
+                            selected.insert(node.id.clone());
+                        }
+                    }
+                }
+                "_name" => {
+                    for node in nodes.clone() {
+                        if wildcard_match(pat, &node.name) {
+                            selected.insert(node.id.clone());
+                        }
+                    }
+                }
+                "data" | "ingest" => {
+                    let include = parse_selector_bool(pat);
+                    for node in nodes.clone() {
+                        if node.roles.iter().any(|r| r == key) {
+                            if include {
+                                selected.insert(node.id.clone());
+                            } else {
+                                selected.remove(&node.id);
+                            }
+                        }
+                    }
+                }
+                "cluster_manager" | "master" => {
+                    let include = parse_selector_bool(pat);
+                    for node in nodes.clone() {
+                        if node
+                            .roles
+                            .iter()
+                            .any(|r| matches!(r.as_str(), "cluster_manager" | "master"))
+                        {
+                            if include {
+                                selected.insert(node.id.clone());
+                            } else {
+                                selected.remove(&node.id);
+                            }
+                        }
+                    }
+                }
+                "coordinating_only" => {
+                    let include = parse_selector_bool(pat);
+                    for node in nodes.clone() {
+                        if is_coordinating_only(node) {
+                            if include {
+                                selected.insert(node.id.clone());
+                            } else {
+                                selected.remove(&node.id);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let include = parse_selector_bool(pat);
+                    for node in nodes.clone() {
+                        if node
+                            .roles
+                            .iter()
+                            .any(|r| r == key && !matches!(r.as_str(), "data" | "ingest"))
+                        {
+                            if include {
+                                selected.insert(node.id.clone());
+                            } else {
+                                selected.remove(&node.id);
+                            }
+                        }
+                        if node
+                            .attributes
+                            .iter()
+                            .any(|(ak, av)| wildcard_match(key, ak) && wildcard_match(pat, av))
+                        {
+                            selected.insert(node.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    selected
+}
+
+/// Error message matching OpenSearch 3.10.1 when `_only_nodes:` selects no usable copy.
+#[must_use]
+pub fn only_nodes_error(selectors: &[String], index: &str, shard: u32) -> String {
+    let noun = if selectors.len() == 1 {
+        "criteria"
+    } else {
+        "criterion"
+    };
+    format!(
+        "no data nodes with {noun} [{}] found for shard: [{index}][{shard}]",
+        selectors.join(",")
+    )
+}
+
+/// Deterministic 64-bit hash used for custom `preference` strings.
+#[must_use]
+pub fn preference_hash(text: &str, index: &str, shard: u32, node: &NodeId) -> u64 {
+    let shard_bytes = shard.to_le_bytes();
+    let parts = [
+        text.as_bytes(),
+        index.as_bytes(),
+        &shard_bytes,
+        node.as_str().as_bytes(),
+    ];
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for part in parts {
+        for &byte in part {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 /// The hidden filter that limits a search of `meta` to `selected` shards.
@@ -669,5 +920,90 @@ mod tests {
             .unwrap();
         assert_eq!(shards.into_iter().collect::<Vec<_>>(), vec![0, 2]);
         assert!(preference_shards(Some("_shards:x")).is_err());
+    }
+
+    #[test]
+    fn preference_parsing_matches_opensearch_rules() {
+        assert_eq!(
+            parse_preference_checked(Some("_onlyLocal")).unwrap(),
+            (None, SearchPreference::OnlyLocal)
+        );
+        assert_eq!(
+            parse_preference_checked(Some("_primaryFirst")).unwrap(),
+            (None, SearchPreference::PrimaryFirst)
+        );
+        assert_eq!(
+            parse_preference_checked(Some("_replicaFirst")).unwrap(),
+            (None, SearchPreference::ReplicaFirst)
+        );
+        assert_eq!(
+            parse_preference_checked(Some("_search_replica")).unwrap(),
+            (None, SearchPreference::SearchReplica)
+        );
+        assert_eq!(
+            parse_preference_checked(Some("_shards:1|")).unwrap(),
+            (Some(BTreeSet::from([1])), SearchPreference::Default)
+        );
+        assert_eq!(
+            parse_preference_checked(Some("session-42")).unwrap(),
+            (None, SearchPreference::Custom("session-42".to_owned()))
+        );
+        for bad in [
+            "_randomize",
+            "_bogus",
+            "_shards",
+            "_shards:0|session-42",
+            "_shards:0|_shards:1",
+            "_shards:0|_bogus",
+            "_only_nodes",
+            "_prefer_nodes",
+        ] {
+            let err = parse_preference_checked(Some(bad)).unwrap_err();
+            assert_eq!(err.status_code(), 400, "{bad}: {err}");
+        }
+        assert_eq!(
+            parse_preference_checked(Some("_bogus:1"))
+                .unwrap_err()
+                .formatted_reason(),
+            "no Preference for [_bogus]"
+        );
+        assert_eq!(
+            parse_preference_checked(Some("_shards:0|_shards:1"))
+                .unwrap_err()
+                .formatted_reason(),
+            "unknown preference [SHARDS]"
+        );
+    }
+
+    #[test]
+    fn node_selectors_apply_roles_and_attributes_in_order() {
+        let make = |id: &str, name: &str, roles: &[&str], zone: &str| ClusterNode {
+            id: NodeId::new(id).unwrap(),
+            raft_id: 1,
+            name: name.to_owned(),
+            control_addr: "127.0.0.1:9300".to_owned(),
+            data_addr: "127.0.0.1:9400".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            version: "1.0.9".to_owned(),
+            attributes: BTreeMap::from([("zone".to_owned(), zone.to_owned())]),
+            present: true,
+            placement_version: 4,
+            process_id: String::new(),
+        };
+        let n1 = make("id-1", "alpha", &["data", "cluster_manager"], "a");
+        let n2 = make("id-2", "beta", &["data", "ingest"], "b");
+        let nodes = [&n1, &n2];
+        let picked = resolve_node_ids(
+            nodes,
+            Some(&n1.id),
+            Some(&n1.id),
+            &["_all".to_owned(), "cluster_manager:false".to_owned()],
+        );
+        assert_eq!(picked, BTreeSet::from([n2.id.clone()]));
+        let local = resolve_node_ids(nodes, Some(&n2.id), Some(&n1.id), &["_local".to_owned()]);
+        assert_eq!(local, BTreeSet::from([n2.id.clone()]));
+        let attr = resolve_node_ids(nodes, Some(&n1.id), Some(&n1.id), &["zo*:a".to_owned()]);
+        assert_eq!(attr, BTreeSet::from([n1.id.clone()]));
     }
 }

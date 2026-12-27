@@ -220,6 +220,22 @@ impl TokenFilter for IcuLowercaseFilter {
             }
         }
     }
+
+    fn is_root_lowercase(&self) -> bool {
+        self.language == CaseLanguage::Root
+    }
+
+    fn lowercase_root_tail_into(&self, tail: &str, out: &mut String) {
+        if tail.is_ascii() {
+            let start = out.len();
+            out.push_str(tail);
+            out[start..].make_ascii_lowercase();
+            return;
+        }
+        for ch in tail.chars() {
+            out.push(CASE_MAPPER.simple_lowercase(ch));
+        }
+    }
 }
 
 #[inline]

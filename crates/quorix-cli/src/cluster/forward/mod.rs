@@ -44,9 +44,10 @@ use self::http_parts::{
     replace_path_id, to_response,
 };
 use self::placement::{
-    UnitWriteTarget, WriteTarget, broadcast_plan_for_state, copies_for_all_units, copies_of,
-    is_split_target, read_node, read_node_for_unit, report_plan_for_state, write_index,
-    write_index_ref, write_target, write_target_unit,
+    ReadChoice, SearchPreference, UnitTarget, UnitWriteTarget, WriteTarget,
+    broadcast_plan_for_state, copies_for_all_units, copies_of, is_split_target,
+    parse_preference_checked, pick_read_node, read_node, report_plan_for_state, unit_targets_for,
+    write_index, write_index_ref, write_target, write_target_unit,
 };
 use self::table::{Plan, RequestView, answer_cursor, decide};
 use super::core::ClusterCore;
@@ -69,6 +70,7 @@ const MAX_BULK_SHARD_CONCURRENCY: usize = 8;
 enum Choice {
     Node(NodeId),
     Wait,
+    Failed(Response<FullBytesBody>),
 }
 
 /// What running a request on a chosen node came to.
@@ -449,6 +451,7 @@ impl ForwardingHandler {
             let state = self.core.state();
             let node = match choose(&state, &tried) {
                 Choice::Node(node) => node,
+                Choice::Failed(response) => return Outcome::Failed(response),
                 Choice::Wait => {
                     tried.clear();
                     if !self.wait_change(deadline).await {
@@ -1128,17 +1131,42 @@ impl ForwardingHandler {
             },
             None => None,
         };
+        let (selected_shards, preference) =
+            match parse_preference_checked(ctx.query.extra.get("preference").map(String::as_str)) {
+                Ok(parsed) => parsed,
+                Err(err) => return error_response(&err),
+            };
         if is_doc_read_group(group)
             && let Some(target) = expr.as_deref()
         {
             if let Err(denied) = quorix_http::authorize_request(&self.engine, &mut ctx) {
                 return error_response(&denied);
             }
-            if let Some(response) = self.route_split_doc_read(&ctx, group, target).await {
+            if let Some(response) = self
+                .route_split_doc_read(&ctx, group, target, selected_shards.as_ref(), &preference)
+                .await
+            {
                 return match response {
                     Ok(outcome) => self.finish(ctx, outcome, cursor).await,
                     Err(resp) => resp,
                 };
+            }
+            if let Some(shards) = &selected_shards {
+                let (id, routing) = extract_doc_read_key(group, &ctx);
+                let state = self.core.state();
+                if let Some(meta) = state.index_by_name(target).or_else(|| {
+                    write_index_ref(&state, target)
+                        .and_then(Result::ok)
+                        .and_then(|name| state.index_by_name(name))
+                }) && !shards.contains(&meta.shard_math().doc_shard(&id, routing.as_deref()))
+                {
+                    let (status, value) = steps::error_body(
+                        503,
+                        "no_shard_available_action_exception",
+                        "no node holds an in-sync copy",
+                    );
+                    return split::json_response(status, &value);
+                }
             }
         }
         let deadline = Instant::now() + READ_WAIT;
@@ -1146,6 +1174,11 @@ impl ForwardingHandler {
         let me = self.me().clone();
         let core = Arc::clone(&self.core);
         let lease = Duration::from_millis(core.settings.raft_timing.election_timeout_max_ms);
+        let only_local_fresh = if preference == SearchPreference::OnlyLocal {
+            Some(super::write_gate::wait_local_fresh(&core, lease, deadline).await)
+        } else {
+            None
+        };
         let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
         let outcome = self
             .dispatch(&request, deadline, true, move |state, tried| {
@@ -1153,28 +1186,68 @@ impl ForwardingHandler {
                 if copies.is_empty() {
                     return Choice::Node(me.clone());
                 }
-                let unit_copies = if placement::any_split(state, &copies) {
-                    copies_for_all_units(state, &copies)
-                } else {
-                    copies
-                };
-                // A node that has not caught up with the cluster yet, or that was cut off from
-                // it, may hold an old copy that its old state still calls in sync; others go
-                // first.
-                let mut skip = tried.to_vec();
-                if !core.is_caught_up() || check_lease(&core, lease).is_err() {
-                    skip.push(me.clone());
+                let local_fresh = only_local_fresh
+                    .unwrap_or_else(|| core.is_caught_up() && check_lease(&core, lease).is_ok());
+                if preference == SearchPreference::Default {
+                    let unit_copies = if placement::any_split(state, &copies) {
+                        copies_for_all_units(state, &copies)
+                    } else {
+                        copies
+                    };
+                    // A node that has not caught up with the cluster yet, or that was cut off from
+                    // it, may hold an old copy that its old state still calls in sync; others go
+                    // first.
+                    let mut skip = tried.to_vec();
+                    if !local_fresh {
+                        skip.push(me.clone());
+                    }
+                    let node = read_node(
+                        &me,
+                        &unit_copies,
+                        &state.data_order,
+                        rotate,
+                        |n| is_present(state, n),
+                        &skip,
+                    );
+                    // No node holds every named index: this node's engine decides what to do.
+                    return Choice::Node(node.unwrap_or_else(|| me.clone()));
                 }
-                let node = read_node(
+                let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+                let selected_map: BTreeMap<String, BTreeSet<u32>> = match &selected_shards {
+                    Some(shards) if !is_doc_read_group(group) => order
+                        .iter()
+                        .map(|name| (name.clone(), shards.clone()))
+                        .collect(),
+                    _ => BTreeMap::new(),
+                };
+                let (targets, _) = unit_targets_for(state, &order, &selected_map);
+                let manager = core.leader_id();
+                match pick_read_node(
+                    state,
                     &me,
-                    &unit_copies,
-                    &state.data_order,
+                    manager.as_ref(),
+                    &targets,
                     rotate,
+                    &preference,
+                    local_fresh,
                     |n| is_present(state, n),
-                    &skip,
-                );
-                // No node holds every named index: this node's engine decides what to do.
-                Choice::Node(node.unwrap_or_else(|| me.clone()))
+                    tried,
+                ) {
+                    ReadChoice::One(node) => Choice::Node(node),
+                    ReadChoice::Failed(status, kind, reason) => {
+                        let (_, value) = steps::error_body(status, kind, &reason);
+                        Choice::Failed(split::json_response(status, &value))
+                    }
+                    ReadChoice::Spread if is_doc_read_group(group) => {
+                        let (_, value) = steps::error_body(
+                            503,
+                            "no_shard_available_action_exception",
+                            "no node holds an in-sync copy",
+                        );
+                        Choice::Failed(split::json_response(503, &value))
+                    }
+                    ReadChoice::Spread => Choice::Node(me.clone()),
+                }
             })
             .await;
         self.finish(ctx, outcome, cursor).await
@@ -1185,8 +1258,10 @@ impl ForwardingHandler {
         ctx: &HttpRequestContext,
         group: &str,
         target: &str,
+        selected_shards: Option<&BTreeSet<u32>>,
+        preference: &SearchPreference,
     ) -> Option<Result<Outcome, Response<FullBytesBody>>> {
-        let (index_name, unit) = {
+        let (index_name, unit, logical_shard) = {
             let state = self.core.state();
             let meta = state.index_by_name(target).or_else(|| {
                 write_index_ref(&state, target)
@@ -1200,33 +1275,80 @@ impl ForwardingHandler {
             if let Err(err) = repeat::check_split_read_routing(meta, &id, routing.as_deref()) {
                 return Some(Err(error_response(&err)));
             }
-            (meta.name.clone(), meta.unit_of(&id, routing.as_deref()))
+            (
+                meta.name.clone(),
+                meta.unit_of(&id, routing.as_deref()),
+                meta.shard_math().doc_shard(&id, routing.as_deref()),
+            )
         };
+        if selected_shards.is_some_and(|s| !s.contains(&logical_shard)) {
+            let (status, value) = steps::error_body(
+                503,
+                "no_shard_available_action_exception",
+                "no node holds an in-sync copy",
+            );
+            return Some(Err(split::json_response(status, &value)));
+        }
         let deadline = Instant::now() + READ_WAIT;
         let request = node_request(ctx, Self::call_timeout(deadline));
         let me = self.me().clone();
         let core = Arc::clone(&self.core);
         let lease = Duration::from_millis(core.settings.raft_timing.election_timeout_max_ms);
+        let only_local_fresh = if *preference == SearchPreference::OnlyLocal {
+            Some(super::write_gate::wait_local_fresh(&core, lease, deadline).await)
+        } else {
+            None
+        };
         let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+        let preference = preference.clone();
         let outcome = self
             .dispatch(&request, deadline, true, move |state, tried| {
                 let Some(meta) = state.index_by_name(&index_name) else {
                     return Choice::Node(me.clone());
                 };
-                let mut skip = tried.to_vec();
-                if !core.is_caught_up() || check_lease(&core, lease).is_err() {
-                    skip.push(me.clone());
-                }
-                let node = read_node_for_unit(
-                    &me,
+                let local_fresh = only_local_fresh
+                    .unwrap_or_else(|| core.is_caught_up() && check_lease(&core, lease).is_ok());
+                let unit_alloc = placement::unit_copies_of(meta, unit);
+                let unplaced = meta.unit_allocation(unit).is_some_and(|a| {
+                    a.primary.is_none() && a.in_sync.is_empty() && a.recovering.is_empty()
+                });
+                let target = UnitTarget {
+                    index: meta.name.clone(),
+                    shard: unit,
+                    split: true,
+                    primary: unit_alloc.primary,
+                    in_sync: unit_alloc.in_sync,
+                    unplaced,
+                };
+                let manager = core.leader_id();
+                match pick_read_node(
                     state,
-                    meta,
-                    unit,
+                    &me,
+                    manager.as_ref(),
+                    std::slice::from_ref(&target),
                     rotate,
+                    &preference,
+                    local_fresh,
                     |n| is_present(state, n),
-                    &skip,
-                );
-                Choice::Node(node.unwrap_or_else(|| me.clone()))
+                    tried,
+                ) {
+                    ReadChoice::One(node) => Choice::Node(node),
+                    ReadChoice::Failed(status, kind, reason) => {
+                        let (_, value) = steps::error_body(status, kind, &reason);
+                        Choice::Failed(split::json_response(status, &value))
+                    }
+                    ReadChoice::Spread if preference == SearchPreference::Default => {
+                        Choice::Node(me.clone())
+                    }
+                    ReadChoice::Spread => {
+                        let (_, value) = steps::error_body(
+                            503,
+                            "no_shard_available_action_exception",
+                            "no node holds an in-sync copy",
+                        );
+                        Choice::Failed(split::json_response(503, &value))
+                    }
+                }
             })
             .await;
         Some(Ok(outcome))

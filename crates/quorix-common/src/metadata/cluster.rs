@@ -110,6 +110,18 @@ pub fn node_supports_108_features(node: &ClusterNode) -> bool {
         .is_some_and(|v| v == "true")
 }
 
+/// Node attribute key advertised by nodes that can read 1.1.0 segment formats (such as
+/// `QIDIDX02` format version 4 with the inline `doc_id -> entry_idx` table).
+pub const COMPAT_110_ATTR: &str = "compat_110";
+
+/// Returns whether `node` reports support for 1.1.0 segment formats.
+#[must_use]
+pub fn node_supports_110_features(node: &ClusterNode) -> bool {
+    node.attributes
+        .get(COMPAT_110_ATTR)
+        .is_some_and(|v| v == "true")
+}
+
 /// Switch enabling split-index placement version reporting and per-shard engines for new indices.
 pub const SPLIT_INDICES_ENABLED: bool = true;
 

@@ -118,7 +118,7 @@ pub use joining::{
     execute_children_agg, execute_nested_agg, execute_parent_agg, execute_reverse_nested_agg,
 };
 pub use key_order::{write_aggregations_in_order, write_in_order_of};
-pub use match_source::{MatchCursor, MatchSource, SegmentMatches};
+pub use match_source::{MatchCursor, MatchSource, SegmentMatches, WindowMatch};
 pub use metrics::{
     AnyMetricAccumulator, AvgAccumulator, ExtendedStatsAccumulator, MaxAccumulator, MinAccumulator,
     StatsAccumulator, SumAccumulator, ValueCountAccumulator, WeightedAvgAccumulator, WelfordState,

@@ -1719,6 +1719,391 @@ pub fn execute_date_histogram_agg(
     )
 }
 
+/// Prepared state for fusing a UTC fixed-interval `date_histogram` over a single-valued
+/// `i64`/`DateMillis` column into a shared sibling pass.
+pub(crate) struct FusedFixedUtcHistoPlan<'a> {
+    pub(crate) name: String,
+    pub(crate) spec: &'a DateHistogramSpec,
+    pub(crate) interval_ms: i64,
+    pub(crate) offset_ms: i64,
+    pub(crate) tz: TimeZone,
+    pub(crate) date_format: Option<String>,
+    pub(crate) hard_bounds_ms: Option<(i64, i64)>,
+    pub(crate) ext_bounds_ms: Option<(i64, i64)>,
+    pub(crate) order: BucketOrder,
+}
+
+impl<'a> FusedFixedUtcHistoPlan<'a> {
+    pub(crate) fn try_new(
+        name: &str,
+        spec: &'a DateHistogramSpec,
+        sub_aggs: &AggTree,
+        segments: &[Arc<dyn SegmentReader>],
+        sec: &SecurityContext,
+        now_ms: i64,
+    ) -> QuorixResult<Option<Self>> {
+        if !sub_aggs.is_empty() || spec.missing.is_some() {
+            return Ok(None);
+        }
+        let Some(fixed) = spec.fixed_interval else {
+            return Ok(None);
+        };
+        let tz = resolve_time_zone(spec.time_zone.as_deref())?;
+        if tz != TimeZone::UTC {
+            return Ok(None);
+        }
+        let is_range = segments
+            .iter()
+            .any(|s| crate::range_values::range_kind(s.as_ref(), &spec.field, sec).is_some());
+        if is_range {
+            return Ok(None);
+        }
+        let all_fast_dv = segments.iter().all(|segment| {
+            segment
+                .field_id_by_name(&spec.field, sec)
+                .and_then(|fid| segment.agg_doc_values(fid, sec))
+                .is_none_or(|dv| {
+                    !dv.is_multi_valued()
+                        && matches!(
+                            dv.column_kind(),
+                            ColumnKind::DateMillis | ColumnKind::NumericI64
+                        )
+                })
+        });
+        if !all_fast_dv {
+            return Ok(None);
+        }
+        let order = BucketOrder::new(&spec.order, sub_aggs)?;
+        let offset_ms = parse_offset_ms(spec.offset.as_deref())?;
+        let date_format = effective_date_format(spec.format.as_deref(), &spec.field, segments, sec);
+        let fmt = date_format.as_deref();
+        let hard_bounds_ms = spec
+            .hard_bounds
+            .as_ref()
+            .map(|hb| {
+                Ok::<_, QuorixError>((
+                    parse_date_bound_ms_with_format(&hb.min, &tz, now_ms, fmt)?,
+                    if matches!(hb.max, DateBound::Unbounded) {
+                        i64::MAX
+                    } else {
+                        parse_date_bound_ms_with_format(&hb.max, &tz, now_ms, fmt)?
+                    },
+                ))
+            })
+            .transpose()?;
+        let ext_bounds_ms = spec
+            .extended_bounds
+            .as_ref()
+            .map(|eb| {
+                Ok::<_, QuorixError>((
+                    parse_date_bound_ms_with_format(&eb.min, &tz, now_ms, fmt)?,
+                    if matches!(eb.max, DateBound::Unbounded) {
+                        i64::MAX
+                    } else {
+                        parse_date_bound_ms_with_format(&eb.max, &tz, now_ms, fmt)?
+                    },
+                ))
+            })
+            .transpose()?;
+        let hard_bounds_ms = match hard_bounds_ms {
+            Some((lo, hi)) => {
+                let step = Step::Fixed(fixed.millis);
+                if let Some((emin, emax)) = ext_bounds_ms {
+                    let outside = (emax != i64::MAX
+                        && hi != i64::MAX
+                        && step.floor(emax, &tz)? > step.floor(hi, &tz)?)
+                        || (emin != i64::MIN
+                            && lo != i64::MIN
+                            && step.floor(emin, &tz)? < step.floor(lo, &tz)?);
+                    if outside {
+                        return Ok(None);
+                    }
+                }
+                let first_key_from = |x: i64| -> QuorixResult<i64> {
+                    let key = step
+                        .floor(x.wrapping_sub(offset_ms), &tz)?
+                        .saturating_add(offset_ms);
+                    if key >= x {
+                        Ok(key)
+                    } else {
+                        Ok(step
+                            .next(key.wrapping_sub(offset_ms), &tz)?
+                            .saturating_add(offset_ms))
+                    }
+                };
+                let lo = if lo == i64::MIN {
+                    lo
+                } else {
+                    first_key_from(step.floor(lo, &tz)?)?
+                };
+                let hi = if hi == i64::MAX {
+                    hi
+                } else {
+                    first_key_from(step.floor(hi, &tz)?)?.saturating_sub(1)
+                };
+                Some((lo, hi))
+            }
+            None => None,
+        };
+        check_field_fls(segments, &spec.field, sec)?;
+        Ok(Some(Self {
+            name: name.to_owned(),
+            spec,
+            interval_ms: fixed.millis,
+            offset_ms,
+            tz,
+            date_format,
+            hard_bounds_ms,
+            ext_bounds_ms,
+            order,
+        }))
+    }
+
+    pub(crate) fn finalize(
+        &self,
+        merged: HashMap<i64, u64>,
+        min_b: Option<i64>,
+        max_b: Option<i64>,
+        ctx: AggContext<'_>,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<DateHistogramResult> {
+        finalize_fixed_utc_buckets(
+            self.spec,
+            &self.order,
+            &self.tz,
+            self.date_format.as_deref(),
+            self.interval_ms,
+            self.offset_ms,
+            self.ext_bounds_ms,
+            merged,
+            min_b,
+            max_b,
+            ctx,
+            tracker,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_fixed_utc_buckets(
+    spec: &DateHistogramSpec,
+    order: &BucketOrder,
+    tz: &TimeZone,
+    fmt: Option<&str>,
+    interval_ms: i64,
+    offset_ms: i64,
+    ext_bounds_ms: Option<(i64, i64)>,
+    merged: HashMap<i64, u64>,
+    mut min_b: Option<i64>,
+    mut max_b: Option<i64>,
+    ctx: AggContext<'_>,
+    tracker: &mut AggMemoryTracker<'_>,
+) -> QuorixResult<DateHistogramResult> {
+    if let Some((emin, emax)) = ext_bounds_ms {
+        if emin != i64::MIN {
+            let eb_min = emin.div_euclid(interval_ms);
+            min_b = Some(min_b.map_or(eb_min, |m| m.min(eb_min)));
+        }
+        if emax != i64::MAX {
+            let eb_max = emax.div_euclid(interval_ms);
+            max_b = Some(max_b.map_or(eb_max, |m| m.max(eb_max)));
+        }
+    }
+    let (Some(lo_b), Some(hi_b)) = (min_b, max_b) else {
+        return Ok(empty_date_histogram_result(spec.keyed));
+    };
+    if lo_b > hi_b {
+        return Ok(empty_date_histogram_result(spec.keyed));
+    }
+    let span_i128 = i128::from(hi_b) - i128::from(lo_b) + 1;
+    check_empty_bucket_span(spec.min_doc_count, span_i128, &ctx)?;
+    let mut raw_buckets: Vec<(i64, u64)> = Vec::new();
+    let use_dense = span_i128 > 0 && span_i128 <= DEFAULT_DENSE_BUCKET_LIMIT as i128;
+    if use_dense {
+        let span = span_i128 as usize;
+        let entry_bytes = (core::mem::size_of::<i64>() + core::mem::size_of::<u64>()) as u64;
+        tracker.reserve((span as u64).saturating_mul(entry_bytes))?;
+        raw_buckets.reserve(span);
+        for i in 0..span {
+            let b = lo_b.saturating_add(i as i64);
+            let cnt = merged.get(&b).copied().unwrap_or(0);
+            if cnt >= spec.min_doc_count {
+                let key_ms = b.saturating_mul(interval_ms).saturating_add(offset_ms);
+                raw_buckets.push((key_ms, cnt));
+            }
+        }
+    } else {
+        let entry_bytes = (core::mem::size_of::<i64>() + core::mem::size_of::<u64>() + 8) as u64;
+        tracker.reserve((merged.len() as u64).saturating_mul(entry_bytes))?;
+        for (b, cnt) in merged {
+            if cnt >= spec.min_doc_count {
+                let key_ms = b.saturating_mul(interval_ms).saturating_add(offset_ms);
+                raw_buckets.push((key_ms, cnt));
+            }
+        }
+        raw_buckets.sort_by_key(|&(k, _)| k);
+    }
+    let mut out_buckets = Vec::with_capacity(raw_buckets.len());
+    for (key_ms, doc_count) in raw_buckets {
+        let key_as_string = format_epoch_millis_with_format(key_ms, tz, first_date_format(fmt));
+        out_buckets.push(DateHistogramBucket {
+            key_as_string,
+            key: key_ms,
+            doc_count,
+            sub_aggs: BTreeMap::new(),
+        });
+    }
+    order.sort(&mut out_buckets);
+    Ok(date_histogram_result(out_buckets, spec.keyed))
+}
+
+/// Per-worker accumulator for [`FusedFixedUtcHistoPlan`].
+#[derive(Default)]
+pub(crate) struct FusedFixedUtcHistoAcc {
+    runs: FixedBucketRuns,
+}
+
+impl FusedFixedUtcHistoAcc {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn try_segment_all_sorted(
+        &mut self,
+        dv: &quorix_index::ScopedDocValues<'_>,
+        plan: &FusedFixedUtcHistoPlan<'_>,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<bool> {
+        let mut pending_err: Option<QuorixError> = None;
+        let mut crossing = Vec::new();
+        let used_sorted = dv.for_each_sorted_fixed_bucket_runs_i64(
+            plan.interval_ms,
+            plan.offset_ms,
+            plan.hard_bounds_ms,
+            |b, n| {
+                if pending_err.is_none()
+                    && let Err(err) = self.runs.add(b, n, tracker)
+                {
+                    pending_err = Some(err);
+                }
+            },
+            |base_doc| crossing.push(base_doc),
+        )?;
+        if let Some(err) = pending_err {
+            return Err(err);
+        }
+        if !used_sorted {
+            return Ok(false);
+        }
+        let all_ones = [u64::MAX; MICRO_BATCH_WORDS];
+        let mut presence = [0_u64; MICRO_BATCH_WORDS];
+        let mut raw = [0_i64; MICRO_BATCH_DOCS];
+        for base_doc in crossing {
+            self.accumulate_window_shared(
+                dv,
+                base_doc,
+                &all_ones,
+                plan,
+                None,
+                &mut presence,
+                &mut raw,
+                tracker,
+            )?;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_window_shared(
+        &mut self,
+        dv: &quorix_index::ScopedDocValues<'_>,
+        base_doc: u32,
+        caller_words: &[u64; MICRO_BATCH_WORDS],
+        plan: &FusedFixedUtcHistoPlan<'_>,
+        shared_decoded: Option<&mut ([u64; MICRO_BATCH_WORDS], [i64; MICRO_BATCH_DOCS], bool)>,
+        scratch_presence: &mut [u64; MICRO_BATCH_WORDS],
+        scratch_raw: &mut [i64; MICRO_BATCH_DOCS],
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<()> {
+        let already_decoded = matches!(shared_decoded, Some((_, _, true)));
+        if !already_decoded
+            && let Some(((b0, n0), (b1, n1))) = dv.count_one_or_two_buckets_window_i64(
+                base_doc,
+                caller_words,
+                plan.interval_ms,
+                plan.offset_ms,
+                plan.hard_bounds_ms,
+            )?
+        {
+            if n0 > 0 {
+                self.runs.add(b0, u64::from(n0), tracker)?;
+            }
+            if n1 > 0 {
+                self.runs.add(b1, u64::from(n1), tracker)?;
+            }
+            return Ok(());
+        }
+        let (presence, raw): (&[u64; MICRO_BATCH_WORDS], &[i64; MICRO_BATCH_DOCS]) =
+            match shared_decoded {
+                Some((p, r, ready)) => {
+                    if !*ready {
+                        let _ = dv.extract_batch_1024_i64(base_doc, caller_words, p, r)?;
+                        *ready = true;
+                    }
+                    (&*p, &*r)
+                }
+                None => {
+                    let _ = dv.extract_batch_1024_i64(
+                        base_doc,
+                        caller_words,
+                        scratch_presence,
+                        scratch_raw,
+                    )?;
+                    (&*scratch_presence, &*scratch_raw)
+                }
+            };
+        let (hmin, hmax) = plan.hard_bounds_ms.unwrap_or((i64::MIN, i64::MAX));
+        for (wi, &bits) in presence.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let base = wi << 6;
+            if bits == u64::MAX && plan.hard_bounds_ms.is_none() {
+                for &ts in &raw[base..base + 64] {
+                    self.runs.add(
+                        ts.wrapping_sub(plan.offset_ms).div_euclid(plan.interval_ms),
+                        1,
+                        tracker,
+                    )?;
+                }
+            } else {
+                let mut w = bits;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let ts = raw[base + bit];
+                    if ts < hmin || ts > hmax {
+                        continue;
+                    }
+                    self.runs.add(
+                        ts.wrapping_sub(plan.offset_ms).div_euclid(plan.interval_ms),
+                        1,
+                        tracker,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        self,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<FixedBucketScan> {
+        self.runs.finish(tracker)
+    }
+}
+
 /// [`execute_date_histogram_agg`] that reads matches straight from `matches` (when given) in its
 /// parallel paths instead of materialising per-window masks from `fill_mask`.
 #[allow(clippy::too_many_arguments)]
@@ -1852,7 +2237,171 @@ pub(crate) fn execute_date_histogram_agg_matched(
         let mut min_b: Option<i64> = None;
         let mut max_b: Option<i64> = None;
 
-        if !has_sub_aggs && should_parallelize_intra_segment(segments, sec) {
+        let all_fast_dv = !has_sub_aggs
+            && missing_ms.is_none()
+            && segments.iter().all(|segment| {
+                segment
+                    .field_id_by_name(&spec.field, sec)
+                    .and_then(|fid| segment.agg_doc_values(fid, sec))
+                    .is_none_or(|dv| {
+                        !dv.is_multi_valued()
+                            && matches!(
+                                dv.column_kind(),
+                                ColumnKind::DateMillis | ColumnKind::NumericI64
+                            )
+                    })
+            });
+
+        if all_fast_dv {
+            let scan_fast_range = |segment: &Arc<dyn SegmentReader>,
+                                   seg_matches: &SegmentMatches,
+                                   range: std::ops::Range<usize>,
+                                   local_tracker: &mut AggMemoryTracker<'_>|
+             -> QuorixResult<FixedBucketScan> {
+                if seg_matches.is_empty() {
+                    return Ok(FixedBucketScan {
+                        map: HashMap::new(),
+                        min_bucket: None,
+                        max_bucket: None,
+                    });
+                }
+                let max_doc = segment.effective_live_docs(sec).max_doc();
+                let Some(dv) = segment
+                    .field_id_by_name(&spec.field, sec)
+                    .and_then(|fid| segment.agg_doc_values(fid, sec))
+                else {
+                    return Ok(FixedBucketScan {
+                        map: HashMap::new(),
+                        min_bucket: None,
+                        max_bucket: None,
+                    });
+                };
+                let mut cursor = seg_matches.cursor();
+                let mut window_mask = SelectionMask::new_empty();
+                let mut runs = FixedBucketRuns::default();
+                let mut presence = [0_u64; MICRO_BATCH_WORDS];
+                let mut raw = [0_i64; MICRO_BATCH_DOCS];
+                let (hmin, hmax) = hard_bounds_ms.unwrap_or((i64::MIN, i64::MAX));
+                let total_windows = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+                let scan_window = |base_doc: u32,
+                                   caller_words: &[u64; MICRO_BATCH_WORDS],
+                                   runs: &mut FixedBucketRuns,
+                                   presence: &mut [u64; MICRO_BATCH_WORDS],
+                                   raw: &mut [i64; MICRO_BATCH_DOCS],
+                                   tracker: &mut AggMemoryTracker<'_>|
+                 -> QuorixResult<()> {
+                    // A window whose stored value range lies in one or two adjacent buckets avoids
+                    // reconstructing `i64` timestamps and per-document division.
+                    if let Some(((b0, n0), (b1, n1))) = dv.count_one_or_two_buckets_window_i64(
+                        base_doc,
+                        caller_words,
+                        interval_ms,
+                        offset_ms,
+                        hard_bounds_ms,
+                    )? {
+                        if n0 > 0 {
+                            runs.add(b0, u64::from(n0), tracker)?;
+                        }
+                        if n1 > 0 {
+                            runs.add(b1, u64::from(n1), tracker)?;
+                        }
+                        return Ok(());
+                    }
+                    let _ = dv.extract_batch_1024_i64(base_doc, caller_words, presence, raw)?;
+                    for (wi, &bits) in presence.iter().enumerate() {
+                        if bits == 0 {
+                            continue;
+                        }
+                        let base = wi << 6;
+                        if bits == u64::MAX && hard_bounds_ms.is_none() {
+                            for &ts in &raw[base..base + 64] {
+                                runs.add(
+                                    ts.wrapping_sub(offset_ms).div_euclid(interval_ms),
+                                    1,
+                                    tracker,
+                                )?;
+                            }
+                        } else {
+                            let mut w = bits;
+                            while w != 0 {
+                                let bit = w.trailing_zeros() as usize;
+                                w &= w - 1;
+                                let ts = raw[base + bit];
+                                if ts < hmin || ts > hmax {
+                                    continue;
+                                }
+                                runs.add(
+                                    ts.wrapping_sub(offset_ms).div_euclid(interval_ms),
+                                    1,
+                                    tracker,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                if seg_matches.is_all()
+                    && dv.is_all_live()
+                    && range.start == 0
+                    && range.end >= total_windows
+                {
+                    let all_ones = [u64::MAX; MICRO_BATCH_WORDS];
+                    let mut pending_err: Option<QuorixError> = None;
+                    let mut crossing_windows: Vec<u32> = Vec::new();
+                    let used_sorted = dv.for_each_sorted_fixed_bucket_runs_i64(
+                        interval_ms,
+                        offset_ms,
+                        hard_bounds_ms,
+                        |b, n| {
+                            if pending_err.is_none()
+                                && let Err(err) = runs.add(b, n, local_tracker)
+                            {
+                                pending_err = Some(err);
+                            }
+                        },
+                        |base_doc| crossing_windows.push(base_doc),
+                    )?;
+                    if let Some(err) = pending_err {
+                        return Err(err);
+                    }
+                    if used_sorted {
+                        for base_doc in crossing_windows {
+                            scan_window(
+                                base_doc,
+                                &all_ones,
+                                &mut runs,
+                                &mut presence,
+                                &mut raw,
+                                local_tracker,
+                            )?;
+                        }
+                        return runs.finish(local_tracker);
+                    }
+                }
+                let all_ones = [u64::MAX; MICRO_BATCH_WORDS];
+                for win_idx in range {
+                    let base_doc = (win_idx as u32) * MICRO_BATCH_DOCS as u32;
+                    if base_doc >= max_doc {
+                        break;
+                    }
+                    let win_state = cursor.fill_or_all(base_doc, max_doc, &mut window_mask);
+                    let caller_words = match win_state {
+                        crate::match_source::WindowMatch::Empty => continue,
+                        crate::match_source::WindowMatch::All => &all_ones,
+                        crate::match_source::WindowMatch::Mask => window_mask.as_words(),
+                    };
+                    scan_window(
+                        base_doc,
+                        caller_words,
+                        &mut runs,
+                        &mut presence,
+                        &mut raw,
+                        local_tracker,
+                    )?;
+                }
+                runs.finish(local_tracker)
+            };
+
             let owned_source;
             let source: &MatchSource = match matches {
                 Some(m) => m,
@@ -1861,126 +2410,62 @@ pub(crate) fn execute_date_histogram_agg_matched(
                     &owned_source
                 }
             };
-            let seg_matches = matches_or_none(source, 0);
-            let segment = &segments[0];
-            let max_doc = segment.effective_live_docs(sec).max_doc();
-            let window_count = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
-            let workers = intra_segment_worker_count(max_doc);
-            let fast_dv_ok = missing_ms.is_none()
-                && segment
-                    .field_id_by_name(&spec.field, sec)
-                    .and_then(|fid| segment.agg_doc_values(fid, sec))
-                    .is_some_and(|dv| {
-                        !dv.is_multi_valued()
-                            && matches!(
-                                dv.column_kind(),
-                                ColumnKind::DateMillis | ColumnKind::NumericI64
-                            )
-                    });
-            let results = parallel_window_chunks(window_count, workers, |_chunk_idx, range| {
-                let mut cursor = seg_matches.cursor();
-                let mut window_mask = SelectionMask::new_empty();
-                let mut runs = FixedBucketRuns::default();
-                if fast_dv_ok {
-                    let dv = segment
-                        .field_id_by_name(&spec.field, sec)
-                        .and_then(|fid| segment.agg_doc_values(fid, sec))
-                        .expect("checked fast_dv_ok");
-                    let mut presence = [0_u64; MICRO_BATCH_WORDS];
-                    let mut raw = [0_i64; MICRO_BATCH_DOCS];
-                    let (hmin, hmax) = hard_bounds_ms.unwrap_or((i64::MIN, i64::MAX));
-                    for win_idx in range {
-                        let base_doc = (win_idx as u32) * MICRO_BATCH_DOCS as u32;
-                        if base_doc >= max_doc {
-                            break;
-                        }
-                        if !cursor.fill(base_doc, max_doc, &mut window_mask) {
-                            continue;
-                        }
-                        // A window whose stored value range lies in one bucket is counted from
-                        // the mask alone.
-                        if let Some((b, n)) =
-                            dv.count_uniform_window_i64(base_doc, window_mask.as_words(), |ts| {
-                                (ts >= hmin && ts <= hmax)
-                                    .then(|| ts.wrapping_sub(offset_ms).div_euclid(interval_ms))
-                            })?
-                        {
-                            if n > 0 {
-                                runs.add(b, u64::from(n));
-                            }
-                            continue;
-                        }
-                        let _ = dv.extract_batch_1024_i64(
-                            base_doc,
-                            window_mask.as_words(),
-                            &mut presence,
-                            &mut raw,
-                        )?;
-                        for (wi, &bits) in presence.iter().enumerate() {
-                            if bits == 0 {
-                                continue;
-                            }
-                            let base = wi << 6;
-                            if bits == u64::MAX && hard_bounds_ms.is_none() {
-                                for &ts in &raw[base..base + 64] {
-                                    runs.add(ts.wrapping_sub(offset_ms).div_euclid(interval_ms), 1);
-                                }
-                            } else {
-                                let mut w = bits;
-                                while w != 0 {
-                                    let bit = w.trailing_zeros() as usize;
-                                    w &= w - 1;
-                                    let ts = raw[base + bit];
-                                    if ts < hmin || ts > hmax {
-                                        continue;
-                                    }
-                                    runs.add(ts.wrapping_sub(offset_ms).div_euclid(interval_ms), 1);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let mut planned = |_seg: usize, base_doc: u32, mask: &mut SelectionMask| {
-                        if range.contains(&((base_doc as usize) / MICRO_BATCH_DOCS)) {
-                            cursor.fill(base_doc, max_doc, mask);
-                        }
-                    };
-                    let mut dedup = DocBucketDedup::default();
-                    dedup.start_segment(segment.as_ref(), &spec.field, sec);
-                    for_each_segment_i64(
-                        0,
-                        segment.as_ref(),
-                        &spec.field,
-                        sec,
-                        missing_ms,
-                        &mut planned,
-                        |doc_id, ts| {
-                            if let Some((hmin, hmax)) = hard_bounds_ms
-                                && (ts < hmin || ts > hmax)
-                            {
-                                return;
-                            }
-                            let b = ts.wrapping_sub(offset_ms).div_euclid(interval_ms);
-                            if dedup.first_time(doc_id, b) {
-                                runs.add(b, 1);
-                            }
-                        },
-                    )?;
-                }
-                Ok::<_, QuorixError>(runs.finish())
-            });
             let mut merged: HashMap<i64, u64> = HashMap::new();
-            for result in results {
-                let (local_map, local_min, local_max) = result?;
-                if let Some(m) = local_min {
-                    min_b = Some(min_b.map_or(m, |cur| cur.min(m)));
+            let mut merge_part =
+                |local_map: HashMap<i64, u64>, local_min: Option<i64>, local_max: Option<i64>| {
+                    if let Some(m) = local_min {
+                        min_b = Some(min_b.map_or(m, |cur| cur.min(m)));
+                    }
+                    if let Some(m) = local_max {
+                        max_b = Some(max_b.map_or(m, |cur| cur.max(m)));
+                    }
+                    for (b, cnt) in local_map {
+                        let slot = merged.entry(b).or_insert(0);
+                        *slot = slot.saturating_add(cnt);
+                    }
+                };
+            if should_parallelize(segments, sec) {
+                let results = parallel_map_indices(segments.len(), |seg_idx| {
+                    let segment = &segments[seg_idx];
+                    let max_doc = segment.effective_live_docs(sec).max_doc();
+                    let windows = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+                    let mut local_tracker = AggMemoryTracker::new(ctx.breaker());
+                    scan_fast_range(
+                        segment,
+                        &matches_or_none(source, seg_idx),
+                        0..windows,
+                        &mut local_tracker,
+                    )
+                });
+                for result in results {
+                    let scan = result?;
+                    merge_part(scan.map, scan.min_bucket, scan.max_bucket);
                 }
-                if let Some(m) = local_max {
-                    max_b = Some(max_b.map_or(m, |cur| cur.max(m)));
+            } else if should_parallelize_intra_segment(segments, sec) {
+                let seg_matches = matches_or_none(source, 0);
+                let segment = &segments[0];
+                let max_doc = segment.effective_live_docs(sec).max_doc();
+                let window_count = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+                let workers = intra_segment_worker_count(max_doc);
+                let results = parallel_window_chunks(window_count, workers, |_chunk_idx, range| {
+                    let mut local_tracker = AggMemoryTracker::new(ctx.breaker());
+                    scan_fast_range(segment, &seg_matches, range, &mut local_tracker)
+                });
+                for result in results {
+                    let scan = result?;
+                    merge_part(scan.map, scan.min_bucket, scan.max_bucket);
                 }
-                for (b, cnt) in local_map {
-                    let slot = merged.entry(b).or_insert(0);
-                    *slot = slot.saturating_add(cnt);
+            } else {
+                for (seg_idx, segment) in segments.iter().enumerate() {
+                    let max_doc = segment.effective_live_docs(sec).max_doc();
+                    let windows = (max_doc as usize).div_ceil(MICRO_BATCH_DOCS);
+                    let scan = scan_fast_range(
+                        segment,
+                        &matches_or_none(source, seg_idx),
+                        0..windows,
+                        tracker,
+                    )?;
+                    merge_part(scan.map, scan.min_bucket, scan.max_bucket);
                 }
             }
             if let Some((emin, emax)) = ext_bounds_ms {
@@ -2432,11 +2917,18 @@ pub(crate) fn date_histogram_result(
     }
 }
 
+pub(crate) struct FixedBucketScan {
+    pub(crate) map: HashMap<i64, u64>,
+    pub(crate) min_bucket: Option<i64>,
+    pub(crate) max_bucket: Option<i64>,
+}
+
 /// Per-bucket counts of fixed-interval bucket keys; consecutive documents of one bucket are
 /// folded into a run so the map is touched once per run.
 #[derive(Default)]
 struct FixedBucketRuns {
     map: HashMap<i64, u64>,
+    reserved_keys: usize,
     last_bucket: i64,
     last_count: u64,
     min_bucket: Option<i64>,
@@ -2444,30 +2936,43 @@ struct FixedBucketRuns {
 }
 
 impl FixedBucketRuns {
+    const ENTRY_BYTES: u64 = (core::mem::size_of::<i64>() + core::mem::size_of::<u64>() + 8) as u64;
+
     #[inline]
-    fn add(&mut self, bucket: i64, n: u64) {
+    fn add(&mut self, bucket: i64, n: u64, tracker: &mut AggMemoryTracker<'_>) -> QuorixResult<()> {
         if self.last_count > 0 && bucket == self.last_bucket {
             self.last_count = self.last_count.saturating_add(n);
-            return;
+            return Ok(());
         }
-        self.flush();
+        self.flush(tracker)?;
         self.last_bucket = bucket;
         self.last_count = n;
         self.min_bucket = Some(self.min_bucket.map_or(bucket, |m| m.min(bucket)));
         self.max_bucket = Some(self.max_bucket.map_or(bucket, |m| m.max(bucket)));
+        Ok(())
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, tracker: &mut AggMemoryTracker<'_>) -> QuorixResult<()> {
         if self.last_count > 0 {
             let slot = self.map.entry(self.last_bucket).or_insert(0);
             *slot = slot.saturating_add(self.last_count);
             self.last_count = 0;
+            if self.map.len() > self.reserved_keys {
+                let growth = (self.map.len() - self.reserved_keys) as u64;
+                tracker.reserve(growth.saturating_mul(Self::ENTRY_BYTES))?;
+                self.reserved_keys = self.map.len();
+            }
         }
+        Ok(())
     }
 
-    fn finish(mut self) -> (HashMap<i64, u64>, Option<i64>, Option<i64>) {
-        self.flush();
-        (self.map, self.min_bucket, self.max_bucket)
+    fn finish(mut self, tracker: &mut AggMemoryTracker<'_>) -> QuorixResult<FixedBucketScan> {
+        self.flush(tracker)?;
+        Ok(FixedBucketScan {
+            map: self.map,
+            min_bucket: self.min_bucket,
+            max_bucket: self.max_bucket,
+        })
     }
 }
 
@@ -3338,23 +3843,26 @@ mod tests {
     #[test]
     fn fixed_bucket_runs_fold_consecutive_buckets_and_track_range() {
         let mut runs = FixedBucketRuns::default();
-        runs.add(5, 1);
-        runs.add(5, 1);
-        runs.add(5, 1022);
-        runs.add(-3, 1);
-        runs.add(5, 2);
-        runs.add(9, 7);
-        let (map, min, max) = runs.finish();
-        assert_eq!(min, Some(-3));
-        assert_eq!(max, Some(9));
-        assert_eq!(map.get(&5), Some(&1026));
-        assert_eq!(map.get(&-3), Some(&1));
-        assert_eq!(map.get(&9), Some(&7));
-        assert_eq!(map.len(), 3);
+        let mut tracker = AggMemoryTracker::new(None);
+        runs.add(5, 1, &mut tracker).expect("add");
+        runs.add(5, 1, &mut tracker).expect("add");
+        runs.add(5, 1022, &mut tracker).expect("add");
+        runs.add(-3, 1, &mut tracker).expect("add");
+        runs.add(5, 2, &mut tracker).expect("add");
+        runs.add(9, 7, &mut tracker).expect("add");
+        let scan = runs.finish(&mut tracker).expect("finish");
+        assert_eq!(scan.min_bucket, Some(-3));
+        assert_eq!(scan.max_bucket, Some(9));
+        assert_eq!(scan.map.get(&5), Some(&1026));
+        assert_eq!(scan.map.get(&-3), Some(&1));
+        assert_eq!(scan.map.get(&9), Some(&7));
+        assert_eq!(scan.map.len(), 3);
 
-        let (empty, min, max) = FixedBucketRuns::default().finish();
-        assert!(empty.is_empty());
-        assert_eq!((min, max), (None, None));
+        let empty = FixedBucketRuns::default()
+            .finish(&mut tracker)
+            .expect("empty finish");
+        assert!(empty.map.is_empty());
+        assert_eq!((empty.min_bucket, empty.max_bucket), (None, None));
     }
 
     #[test]
