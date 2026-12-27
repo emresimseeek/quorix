@@ -372,13 +372,23 @@ async fn allocate_empty_primary_discards_returning_old_primary_and_allocate_repl
     assert_eq!(after_return.primary.as_ref(), Some(&survivor_id));
     assert_eq!(after_return.in_sync, vec![survivor_id.clone()]);
     assert!(after_return.history_id > 0);
-    assert!(cluster.doc_on(old_primary, "lost", "old-0").is_none());
-    assert!(cluster.doc_on(old_primary, "lost", "old-4").is_none());
+    // No client sees the old documents, also before the node has thrown its old files away.
+    for id in ["old-0", "old-4"] {
+        let path = format!("/lost/_doc/{id}");
+        let got = cluster.http(old_primary, "GET", &path, "").await;
+        assert_eq!(got.status, 404, "{}", got.body);
+    }
     let search = cluster.http(old_primary, "GET", "/lost/_search", "").await;
     assert_eq!(search.status, 200, "{}", search.body);
     let sj = search.json().expect("json");
     assert_eq!(sj["hits"]["total"]["value"], 1, "{}", search.body);
     assert_eq!(sj["hits"]["hits"][0]["_id"], "new-0", "{}", search.body);
+    wait_for("the old copy is thrown away", || async {
+        ["old-0", "old-4"]
+            .iter()
+            .all(|id| cluster.doc_on(old_primary, "lost", id).is_none())
+    })
+    .await;
 
     // Also verify allocate_replica places a missing replica onto `third`.
     let scale = cluster
