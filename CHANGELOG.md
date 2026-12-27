@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A `pinned` query inside another query, such as `bool`, looks up its ids once per segment instead of once per 1,024 documents
+  ([#151](https://github.com/emresimseeek/quorix/issues/151)).
+
 ## [1.1.0] - 2026-12-27
 
 For indices that are larger than the memory of the machine. Searches no longer load whole parts of an index into memory,
