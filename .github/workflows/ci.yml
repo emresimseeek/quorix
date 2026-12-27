@@ -157,7 +157,8 @@ jobs:
         env:
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=0
-        run: cargo +nightly-2026-12-07 test -p quorix-analysis --lib _ascii::tests --target "$(rustc +nightly-2026-12-07 -vV | sed -n 's/^host: //p')"
+        run: |
+          cargo +nightly-2026-12-07 test -p quorix-analysis --lib _ascii::tests --target "$(rustc +nightly-2026-12-07 -vV | sed -n 's/^host: //p')"
 
   benchmarks:
     name: Criterion Regression Gate
