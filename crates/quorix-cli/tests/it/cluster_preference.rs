@@ -741,22 +741,19 @@ async fn preference_routes_reads_and_fails_only_local_without_lease() {
     let before = shard_search_counts(&read_stats(&cluster, "a", "orders").await, "orders", 0);
     let before_get = shard_get_counts(&read_stats(&cluster, "a", "orders").await, "orders", 0);
 
-    // Cut heartbeats between leader and follower, then zero the follower's contact timestamp.
+    // Cut the heartbeats and let the lease of the follower run out: one that was on its way when the
+    // link was cut still renews it, and then the follower answers rightly.
     let follower_core = cluster.node(no_lease_holder).cluster_core().expect("core");
     let leader_nid = cluster.id(leader);
     let follower_nid = cluster.id(no_lease_holder);
     let other_nid = cluster.id(other_holder);
     cluster.net.cut_both(&leader_nid, &follower_nid);
     cluster.net.cut_both(&other_nid, &follower_nid);
-    follower_core
-        .raft
-        .leader_contact_handle()
-        .store(0, Ordering::Release);
     let lease = Duration::from_millis(follower_core.settings.raft_timing.election_timeout_max_ms);
-    assert!(
-        check_lease(follower_core, lease).is_err(),
-        "follower lease must be absent"
-    );
+    wait_for("the lease of the follower ended", || async {
+        check_lease(follower_core, lease).is_err()
+    })
+    .await;
 
     // All at once: each of them waits for the lease before it is refused.
     let (r_search, r_count, r_msearch, r_get, r_mget, r_pit) = tokio::join!(

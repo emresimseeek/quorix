@@ -2051,3 +2051,173 @@ async fn generated_id_probe_preserves_encoded_routing() {
     );
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scripted_update_counter_is_not_retried_single_or_bulk() {
+    // Single scripted update.
+    let mut cluster = Cluster::start("any-node-script-single").await;
+    cluster.create("a", "cnt", 2).await;
+    let primary = cluster.wait_in_sync("cnt", 3).await;
+    let (uuid, _) = cluster.allocation("a", "cnt").expect("alloc");
+    let seed = cluster
+        .http(primary, "PUT", "/cnt/_doc/1?refresh=true", r#"{"n":0}"#)
+        .await;
+    assert_eq!(seed.status, 201, "seed: {}", seed.body);
+    let seed_seq = seed.json().expect("seed json")["_seq_no"]
+        .as_i64()
+        .expect("seq");
+    let others: Vec<&'static str> = ["a", "b", "c"]
+        .into_iter()
+        .filter(|n| *n != primary)
+        .collect();
+    let (via, third) = (others[0], others[1]);
+
+    cluster.net.set(
+        &cluster.id(primary),
+        &cluster.id(via),
+        PREFIX_REPLICA,
+        Kind::Hold,
+    );
+    cluster
+        .net
+        .set(&cluster.id(via), &cluster.id(third), HTTP_CALLS, Kind::Hold);
+    let via_addr = cluster.node(via).local_addr();
+    let write = tokio::spawn(async move {
+        quorix_cli::http_request(
+            via_addr,
+            "POST",
+            "/cnt/_update/1",
+            r#"{"script":{"lang":"painless","source":"ctx._source.n += 1"}}"#,
+        )
+        .await
+    });
+    cluster
+        .net
+        .wait_held(&cluster.id(via), PREFIX_REPLICA)
+        .await;
+    wait_for("third received scripted update", || async {
+        cluster
+            .node(third)
+            .engine()
+            .expect("engine")
+            .checkpoints(&uuid)
+            .is_ok_and(|cp| cp.local > seed_seq)
+    })
+    .await;
+    cluster
+        .node(primary)
+        .cluster_core()
+        .expect("core")
+        .transport
+        .shutdown()
+        .await;
+    cluster
+        .net
+        .lift(&cluster.id(primary), &cluster.id(via), PREFIX_REPLICA);
+    cluster.stop(primary).await;
+    wait_for("third promoted for cnt", || async {
+        cluster.agreed_primary("cnt") == Some(third)
+    })
+    .await;
+    cluster.net.lift_all();
+
+    let reply = write.await.expect("join").expect("reply");
+    assert!(
+        reply.status >= 500,
+        "unclear scripted update must fail without retrying: {} {}",
+        reply.status,
+        reply.body
+    );
+    let after = cluster
+        .http(third, "GET", "/cnt/_doc/1", "")
+        .await
+        .json()
+        .expect("after");
+    assert_eq!(after["_source"]["n"], 1, "counter raised twice: {after}");
+    assert_eq!(after["_version"], 2, "unexpected version: {after}");
+    cluster.shutdown().await;
+
+    // Bulk scripted update.
+    let mut cluster = Cluster::start("any-node-script-bulk").await;
+    cluster.create("a", "cntb", 2).await;
+    let primary = cluster.wait_in_sync("cntb", 3).await;
+    let (uuid, _) = cluster.allocation("a", "cntb").expect("alloc");
+    let seed = cluster
+        .http(primary, "PUT", "/cntb/_doc/1?refresh=true", r#"{"n":0}"#)
+        .await;
+    assert_eq!(seed.status, 201, "seed: {}", seed.body);
+    let seed_seq = seed.json().expect("seed json")["_seq_no"]
+        .as_i64()
+        .expect("seq");
+    let others: Vec<&'static str> = ["a", "b", "c"]
+        .into_iter()
+        .filter(|n| *n != primary)
+        .collect();
+    let (via, third) = (others[0], others[1]);
+
+    cluster.net.set(
+        &cluster.id(primary),
+        &cluster.id(via),
+        PREFIX_REPLICA,
+        Kind::Hold,
+    );
+    cluster
+        .net
+        .set(&cluster.id(via), &cluster.id(third), HTTP_CALLS, Kind::Hold);
+    let via_addr = cluster.node(via).local_addr();
+    let write = tokio::spawn(async move {
+        quorix_cli::http_request(
+            via_addr,
+            "POST",
+            "/_bulk",
+            "{\"update\":{\"_index\":\"cntb\",\"_id\":\"1\"}}\n{\"script\":{\"lang\":\"painless\",\"source\":\"ctx._source.n += 1\"}}\n",
+        )
+        .await
+    });
+    cluster
+        .net
+        .wait_held(&cluster.id(via), PREFIX_REPLICA)
+        .await;
+    wait_for("third received bulk scripted update", || async {
+        cluster
+            .node(third)
+            .engine()
+            .expect("engine")
+            .checkpoints(&uuid)
+            .is_ok_and(|cp| cp.local > seed_seq)
+    })
+    .await;
+    cluster
+        .node(primary)
+        .cluster_core()
+        .expect("core")
+        .transport
+        .shutdown()
+        .await;
+    cluster
+        .net
+        .lift(&cluster.id(primary), &cluster.id(via), PREFIX_REPLICA);
+    cluster.stop(primary).await;
+    wait_for("third promoted for cntb", || async {
+        cluster.agreed_primary("cntb") == Some(third)
+    })
+    .await;
+    cluster.net.lift_all();
+
+    let reply = write.await.expect("join").expect("reply");
+    assert_eq!(reply.status, 200, "bulk envelope: {}", reply.body);
+    let json = reply.json().expect("bulk json");
+    let item_status = json["items"][0]["update"]["status"].as_u64().unwrap_or(0);
+    assert!(
+        item_status >= 500,
+        "unclear bulk scripted update must fail without retrying: {json}"
+    );
+    let after = cluster
+        .http(third, "GET", "/cntb/_doc/1", "")
+        .await
+        .json()
+        .expect("after");
+    assert_eq!(after["_source"]["n"], 1, "counter raised twice: {after}");
+    assert_eq!(after["_version"], 2, "unexpected version: {after}");
+    cluster.shutdown().await;
+}

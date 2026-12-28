@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#169](https://github.com/emresimseeek/quorix/issues/169)).
 - Shrinking a multi-shard index through a `cluster_manager`-only node now scopes rollup planning to the scrolled
   indices instead of failing with `404 search_context_missing_exception`.
+- A write without an id whose primary node shuts down at that moment is no longer written twice by the retry (`_version` 2 for a
+  new document). A node that shuts down now closes its QUIC and TCP connections at the same time.
 - The store size of an index counts every segment that is on the disk, also after a refresh or write that failed
   ([#148](https://github.com/emresimseeek/quorix/issues/148)). `_stats` and `_cat/indices` showed too little until the next refresh that succeeded,
   and a rollover by size could come late.
