@@ -892,6 +892,43 @@ impl PluginRegistry {
     }
 
     /// Like [`Self::persist_all_plugin_state`], bounding gate waits to `timeout` and running
+    /// Persists one plugin's state under its writer gate within `timeout` without touching others.
+    pub fn persist_plugin_state_with_timeout(
+        &self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<(), QuorixError> {
+        let Some(plugin) = self.find_plugin(name) else {
+            return Ok(());
+        };
+        let Some(sink) = self.current_sink() else {
+            return Ok(());
+        };
+        self.persist_plugin_until(&plugin, &sink, Instant::now() + timeout)
+    }
+
+    fn persist_plugin_until(
+        &self,
+        plugin: &Arc<dyn PluginRouter>,
+        sink: &Arc<dyn PluginStateSink>,
+        deadline: Instant,
+    ) -> Result<(), QuorixError> {
+        let name = plugin.metadata().name;
+        let gate = self.gate_for(&name);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(_writer) = lock_gate_with_timeout(&gate, remaining) else {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "timed out waiting for plugin [{name}] gate during bounded state persist"
+                ),
+            });
+        };
+        let _held = HeldGateGuard::push(&name);
+        let stamp =
+            self.prepare_gate_and_sync_until(&name, plugin, &gate, Some(sink), Some(deadline))?;
+        self.persist_under_gate_until(&name, plugin, &gate, Some(sink), stamp, Some(deadline))
+    }
+
     /// fence/catch-up/reload under each acquired gate before persisting.
     pub fn persist_all_plugin_state_with_timeout(
         &self,
@@ -904,38 +941,12 @@ impl PluginRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.plugins.iter().map(Arc::clone).collect()
         };
-        let sink = self.current_sink();
-        if sink.is_none() {
+        let Some(sink) = self.current_sink() else {
             return Ok(());
-        }
+        };
         let deadline = Instant::now() + timeout;
         for plugin in plugins {
-            let name = plugin.metadata().name;
-            let gate = self.gate_for(&name);
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let Some(_writer) = lock_gate_with_timeout(&gate, remaining) else {
-                return Err(QuorixError::ServiceUnavailable {
-                    reason: format!(
-                        "timed out waiting for plugin [{name}] gate during bounded state persist"
-                    ),
-                });
-            };
-            let _held = HeldGateGuard::push(&name);
-            let stamp = self.prepare_gate_and_sync_until(
-                &name,
-                &plugin,
-                &gate,
-                sink.as_ref(),
-                Some(deadline),
-            )?;
-            self.persist_under_gate_until(
-                &name,
-                &plugin,
-                &gate,
-                sink.as_ref(),
-                stamp,
-                Some(deadline),
-            )?;
+            self.persist_plugin_until(&plugin, &sink, deadline)?;
         }
         Ok(())
     }

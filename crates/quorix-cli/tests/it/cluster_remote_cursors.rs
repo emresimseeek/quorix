@@ -45,8 +45,8 @@ async fn start_local_cluster(
     let c = QuorixNode::start(attach(config("c", dir, vec![seed], Ports::default())))
         .await
         .expect("start c");
-    let wanted_placement =
-        quorix_common::reported_placement_version(quorix_common::SPLIT_INDICES_ENABLED);
+    // Auto-raise stops at HISTORY_PLACEMENT_VERSION (4); version 5 is raised only at first resize.
+    let wanted_placement = quorix_common::HISTORY_PLACEMENT_VERSION;
     wait_for("three local nodes formed", || async {
         [&a, &b, &c].iter().all(|via| {
             let state = via.cluster_core().expect("cluster").state();

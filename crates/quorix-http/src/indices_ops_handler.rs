@@ -433,11 +433,15 @@ async fn resize(
     let (src, dst) = (index.clone(), target.clone());
     let work = move || run(&eng, &src, &dst, &body);
     if !wait {
-        let id = crate::admin_task::start(
+        // Match OpenSearch 3.10.1: only our placement-version 5 readiness gate runs before the
+        // task is created; request errors are recorded inside the task result.
+        engine.check_resize_placement_ready()?;
+        let id = crate::admin_task::start_with_cancellable(
             &ctx.security_context,
             "indices:admin/resize",
             format!("{verb} from [{index}] to [{target}]"),
             vec![index.clone(), target.clone()],
+            false,
             move || {
                 let meta = work()?;
                 Ok(

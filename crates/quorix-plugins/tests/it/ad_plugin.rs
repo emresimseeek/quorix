@@ -316,23 +316,36 @@ fn many_entities_stay_under_their_memory_share_and_checkpoint_restores_continuit
     let created = engine.create_detector(det).unwrap();
     let _task = engine.start_detector(&created.detector_id, None).unwrap();
 
-    // Feed 1,000 distinct entities, a tenth of what the cap must hold (enough samples to allocate trees and fill shingle windows).
-    for entity_idx in 0..1_000usize {
-        let entity = format!("host-{entity_idx:05}");
-        let base = 10.0 + (entity_idx % 5) as f64;
-        for step in 0..6u64 {
-            let val = base + (step as f64 * 0.05);
-            let _ = engine
-                .ingest_window(
-                    &created.detector_id,
-                    Some(&entity),
-                    step * 60_000,
-                    (step + 1) * 60_000,
-                    &[val],
-                )
-                .unwrap();
-        }
-    }
+    // Feed 1,000 distinct entities through the unified prepare -> score -> commit pipeline.
+    let stamp = engine.detector_run_stamp(&created.detector_id).unwrap();
+    let entity_keys: Vec<String> = (0..1_000usize).map(|i| format!("host-{i:05}")).collect();
+    let (meta, mut models, missing, skipped) = engine
+        .prepare_batch_models(&created.detector_id, None, false, &stamp, &entity_keys)
+        .unwrap();
+    let (prep, _, _) = engine.prepare_entities_from_checkpoints(
+        &meta,
+        missing.into_iter().map(|k| (k, None)).collect(),
+        |_| Err("unused".to_owned()),
+    );
+    models.extend(prep);
+    let windows: Vec<_> = (0..6u64)
+        .map(|step| {
+            let obs = (0..1_000usize)
+                .map(|entity_idx| {
+                    let base = 10.0 + (entity_idx % 5) as f64;
+                    quorix_plugins::EntityObservation {
+                        key: entity_keys[entity_idx].clone(),
+                        display: Some(entity_keys[entity_idx].clone()),
+                        values: vec![base + (step as f64 * 0.05)],
+                    }
+                })
+                .collect();
+            (step * 60_000, (step + 1) * 60_000, obs)
+        })
+        .collect();
+    let batch =
+        engine.score_owned_batch(meta, models, None, 6 * 60_000, 0, &windows, skipped, None);
+    assert!(engine.commit_owned_batch(batch, None));
 
     let tracked = engine
         .detector_tracked_bytes(&created.detector_id)
@@ -437,17 +450,52 @@ fn rest_lifecycle_and_historical_batch_task_run() {
     .unwrap();
     assert_eq!(start_resp.status, 200);
 
-    // 5. Ingest windows with an obvious spike
-    for i in 0..80u64 {
-        let v = if i == 75 {
-            90.0
-        } else {
-            10.0 + (i as f64 * 0.1).sin()
-        };
-        let _ = engine
-            .ingest_window(&id, None, i * 60_000, (i + 1) * 60_000, &[v])
-            .unwrap();
-    }
+    // 5. Score windows with an obvious spike through the unified pipeline
+    let rt_stamp = engine.detector_run_stamp(&id).unwrap();
+    let (rt_meta, mut rt_models, rt_missing, rt_skip) = engine
+        .prepare_batch_models(
+            &id,
+            None,
+            false,
+            &rt_stamp,
+            &["__single_entity__".to_owned()],
+        )
+        .unwrap();
+    let (rt_prep, _, _) = engine.prepare_entities_from_checkpoints(
+        &rt_meta,
+        rt_missing.into_iter().map(|k| (k, None)).collect(),
+        |_| Err("unused".to_owned()),
+    );
+    rt_models.extend(rt_prep);
+    let rt_windows: Vec<_> = (0..80u64)
+        .map(|i| {
+            let v = if i == 75 {
+                90.0
+            } else {
+                10.0 + (i as f64 * 0.1).sin()
+            };
+            (
+                i * 60_000,
+                (i + 1) * 60_000,
+                vec![quorix_plugins::EntityObservation {
+                    key: "__single_entity__".to_owned(),
+                    display: None,
+                    values: vec![v],
+                }],
+            )
+        })
+        .collect();
+    let rt_batch = engine.score_owned_batch(
+        rt_meta,
+        rt_models,
+        None,
+        80 * 60_000,
+        0,
+        &rt_windows,
+        rt_skip,
+        None,
+    );
+    assert!(engine.commit_owned_batch(rt_batch, None));
 
     // 6. Search results
     let res_resp = block_on(registry.dispatch(
@@ -506,20 +554,35 @@ fn rest_lifecycle_and_historical_batch_task_run() {
     .unwrap();
     assert_eq!(stop_resp.status, 200);
 
-    // 9. Historical batch run
-    let batch_series: Vec<(u64, Option<String>, Vec<f64>)> = (0..10u64)
-        .map(|i| (1_000 + i * 1_000, None, vec![12.0 + i as f64 * 0.1]))
-        .collect();
-    let hist_task = engine
-        .run_historical_batch(
-            &id,
-            DetectionDateRange {
-                start_time_ms: 0,
-                end_time_ms: 20_000,
-            },
-            &batch_series,
-        )
+    // 9. Historical batch run through the unified pipeline
+    let range = DetectionDateRange {
+        start_time_ms: 0,
+        end_time_ms: 20_000,
+    };
+    let h_started = engine.start_detector(&id, Some(range)).unwrap();
+    let h_snap = engine.historical_job_snapshots()[0].clone();
+    let (h_meta, h_models, _, h_skip) = engine
+        .prepare_batch_models(&id, Some(&h_started.task_id), true, &h_snap.stamp, &[])
         .unwrap();
+    let h_windows: Vec<_> = (0..10u64)
+        .map(|i| {
+            let ts = 1_000 + i * 1_000;
+            (
+                ts,
+                ts + 60_000,
+                vec![quorix_plugins::EntityObservation {
+                    key: "__single_entity__".to_owned(),
+                    display: None,
+                    values: vec![12.0 + i as f64 * 0.1],
+                }],
+            )
+        })
+        .collect();
+    let h_batch = engine.score_owned_batch(
+        h_meta, h_models, None, 20_000, 20_000, &h_windows, h_skip, None,
+    );
+    assert!(engine.commit_owned_batch(h_batch, None));
+    let hist_task = engine.get_task(&h_started.task_id).unwrap();
     assert_eq!(hist_task.state, TaskState::Finished);
     assert_eq!(hist_task.results_written, 10);
 

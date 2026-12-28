@@ -670,6 +670,168 @@ async fn a_change_of_the_manager_loses_no_run_and_repeats_none() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manager_change_during_snapshot_creates_only_one_snapshot() {
+    use std::time::Duration;
+    struct BarrierSmHost {
+        addr: std::net::SocketAddr,
+        written: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl quorix_plugins::SmHost for BarrierSmHost {
+        fn create_snapshot(
+            &self,
+            repository: &str,
+            name: &str,
+            indices: &str,
+            include_global_state: bool,
+            metadata_json: Option<&str>,
+        ) -> Result<(), String> {
+            let mut body = json!({
+                "indices": indices,
+                "include_global_state": include_global_state,
+            });
+            if let Some(meta) =
+                metadata_json.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            {
+                body["metadata"] = meta;
+            }
+            let body = body.to_string();
+            let addr = self.addr;
+            let path = format!("/_snapshot/{repository}/{name}?wait_for_completion=true");
+            let resp = std::thread::scope(|s| {
+                s.spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?
+                        .block_on(quorix_cli::http_request_with(
+                            addr,
+                            "PUT",
+                            &path,
+                            &body,
+                            &[],
+                        ))
+                        .map_err(|e| e.to_string())
+                })
+                .join()
+                .map_err(|_| "snapshot request thread panicked".to_owned())?
+            })?;
+            if resp.status != 200 {
+                return Err(format!("snapshot create failed with HTTP {}", resp.status));
+            }
+            let _ = self.written.send(());
+            self.release
+                .lock()
+                .expect("lock")
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(|_| "release barrier timed out".to_owned())?;
+            Ok(())
+        }
+        fn list_snapshots(
+            &self,
+            _repository: &str,
+        ) -> Result<Vec<quorix_plugins::SmSnapshotInfo>, String> {
+            Ok(Vec::new())
+        }
+        fn delete_snapshots(&self, _repository: &str, _names: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn zone_offset_ms(&self, _zone: &str, _epoch_ms: u64) -> Option<i64> {
+            Some(0)
+        }
+    }
+
+    let mut s = setup("job-sm-failover-claim").await;
+    std::fs::create_dir_all(s.cluster.dir.0.join("repos")).expect("repo root");
+    s.ok(
+        s.holder,
+        "PUT",
+        "/_snapshot/r",
+        json!({"type": "fs", "settings": {"location": "r1"}}),
+    )
+    .await;
+    for name in s.cluster.alive() {
+        wait_for("the repository on every node", || async {
+            s.cluster
+                .node(name)
+                .engine()
+                .is_some_and(|e| e.snapshot_engine().repositories().get("r").is_ok())
+        })
+        .await;
+    }
+    s.ok(
+        s.holder,
+        "POST",
+        "/_plugins/_sm/policies/nightly",
+        json!({"description": "d", "enabled": true,
+            "creation": {"schedule": {"cron": {"expression": "0 0 1 1 *", "timezone": "UTC"}}},
+            "snapshot_config": {"repository": "r", "indices": s.index}}),
+    )
+    .await;
+    wait_for("the first run is planned on every node", || async {
+        next_run(&s).await.is_some()
+    })
+    .await;
+    let first = next_run(&s).await.expect("planned");
+
+    // Start the snapshot on leader `a`, pause right after the repository wrote it, then kill `a`.
+    let eng_a = Arc::clone(s.cluster.node("a").engine().expect("engine a"));
+    let sm_a = eng_a.ism_backend().sm_engine().expect("sm engine");
+    let addr_a = super::cluster_support::addr(s.cluster.node("a"));
+    let (written_tx, written_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let host = BarrierSmHost {
+        addr: addr_a,
+        written: written_tx,
+        release: std::sync::Mutex::new(release_rx),
+    };
+    let handle = tokio::task::spawn_blocking(move || {
+        let gate = eng_a.plugin_registry().commit_gate("ism");
+        let _ = sm_a.run_due_with_commit(first, &host, &gate);
+    });
+    tokio::task::spawn_blocking(move || {
+        written_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("snapshot was not written before timeout");
+    })
+    .await
+    .expect("join");
+    s.cluster.stop("a").await;
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("old manager task did not stop before timeout")
+        .expect("old manager task panicked");
+
+    wait_for("a new manager on both nodes", || async {
+        ["b", "c"].iter().all(|name| {
+            s.cluster
+                .node(name)
+                .cluster_core()
+                .and_then(|core| core.leader_id())
+                .is_some_and(|leader| leader != s.cluster.id("a"))
+        })
+    })
+    .await;
+    let leader = {
+        let core = s.cluster.node("b").cluster_core().expect("core");
+        s.cluster.name_of(&core.leader_id().expect("a leader"))
+    };
+    // Run the new manager 1s later so without pending_name it picks a new name and duplicates.
+    s.round_on(leader, first + 1_000).await;
+    assert_eq!(
+        snapshot_counts(&s).await,
+        vec![1, 1],
+        "new manager must finish the claimed snapshot instead of creating a second one"
+    );
+    wait_for("trigger advanced past first run", || async {
+        next_run(&s).await.is_some_and(|next| next > first)
+    })
+    .await;
+    s.cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ism_policy_rolls_over_aliases_that_the_manager_does_not_hold() {
     let s = setup("job-ism-rollover").await;
     s.ok(

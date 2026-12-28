@@ -9,11 +9,16 @@ pub mod rcf;
 pub mod router;
 
 pub use detector::{
-    AdEngine, AdResultStore, AdStats, AdTask, AnomalyDetector, AnomalyResultRecord,
+    AdCheckpointStore, AdEngine, AdResultStore, AdStats, AdTask, AnomalyDetector,
+    AnomalyResultRecord, BatchMeta, CHECKPOINT_SCHEMA_VERSION, CHECKPOINT_WRITE_BATCH,
+    CheckpointSaveOutcome, CheckpointWriteItem, DEFAULT_CHECKPOINT_INTERVAL_MS,
     DEFAULT_MAX_HOT_ENTITIES, DEFAULT_MAX_STORED_RESULTS, DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES,
     DetectionDateRange, DetectorRunStamp, DetectorType, EntityObservation, FeatureAttribute,
-    HistoricalJobSnapshot, HistoricalWindow, MultiEntityCache, RealtimeJob, RealtimeJobSnapshot,
-    TaskState, detector_job_id, parse_detector_json, validate_detector,
+    HistoricalJobSnapshot, HistoricalWindow, LoadedCheckpoint, MAX_REALTIME_LAG_WINDOWS,
+    MAX_REPLAY_WINDOWS, MultiEntityCache, OwnedBatch, PreparedEntity, RealtimeJob,
+    RealtimeJobSnapshot, TaskState, config_fingerprint, detector_job_id,
+    deterministic_checkpoint_id, hash_id_parts, parse_detector_json, replay_window_count,
+    validate_detector,
 };
 pub use json::{AdJson, parse_json, parse_json_body};
 pub use rcf::{

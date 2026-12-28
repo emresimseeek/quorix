@@ -413,6 +413,14 @@ async fn cancelled_task_stops_and_reports_the_reason() {
         body["nodes"]["quorix-node-1"]["tasks"][&task]["cancelled"], true,
         "{body}"
     );
+    assert!(
+        body["nodes"]["quorix-node-1"]["tasks"][&task]
+            .as_object()
+            .expect("task object")
+            .get("status")
+            == Some(&Value::Null),
+        "{body}"
+    );
 
     let (status, body) = send(
         &node,
@@ -424,6 +432,195 @@ async fn cancelled_task_stops_and_reports_the_reason() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["completed"], true, "{body}");
     assert_eq!(body["response"]["canceled"], "by user request", "{body}");
+    assert_eq!(body["response"]["requests_per_second"], -1.0, "{body}");
+    assert_eq!(body["response"]["throttled_millis"], 0, "{body}");
+    assert_eq!(body["response"]["throttled_until_millis"], 0, "{body}");
+    assert_eq!(body["response"]["throttled"], "0s", "{body}");
+    assert_eq!(body["response"]["throttled_until"], "0s", "{body}");
+    assert_eq!(
+        body["task"]["status"]["requests_per_second"], -1.0,
+        "{body}"
+    );
+    assert_eq!(body["task"]["status"]["throttled_millis"], 0, "{body}");
+    assert_eq!(
+        body["task"]["status"]["throttled_until_millis"], 0,
+        "{body}"
+    );
+
+    // Cancelling a finished task or an unknown task on a known node returns 200 with node_failures.
+    for missing in [task.as_str(), "quorix-node-1:999999"] {
+        let (status, body) = send(
+            &node,
+            Method::POST,
+            &format!("/_tasks/{missing}/_cancel"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["nodes"], json!({}), "{body}");
+        assert_eq!(
+            body["node_failures"][0]["caused_by"]["type"], "resource_not_found_exception",
+            "{body}"
+        );
+        assert_eq!(
+            body["node_failures"][0]["caused_by"]["reason"],
+            format!("task [{missing}] is not found"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_task_keeps_finished_throttle_delay_and_drops_interrupted_wait() {
+    let node = start_node().await;
+    seed(&node, "src2", 30).await;
+
+    // Start with a short batch #1 delay (10 docs / 20 rps = 500 ms), then slow down during it.
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        "/src2/_update_by_query?wait_for_completion=false&requests_per_second=20&scroll_size=10",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = body["task"].as_str().expect("task id").to_owned();
+
+    let wait_batch_sleeping = |expected_batches: u64| {
+        let node = &node;
+        let task = &task;
+        async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let (st, view) =
+                    send(node, Method::GET, &format!("/_tasks/{task}"), json!({})).await;
+                assert_eq!(st, StatusCode::OK, "{view}");
+                assert_eq!(view["completed"], false, "task ended early: {view}");
+                let batches = view["task"]["status"]["batches"].as_u64().unwrap_or(0);
+                let until = view["task"]["status"]["throttled_until_millis"]
+                    .as_u64()
+                    .unwrap_or(0);
+                if batches == expected_batches && until > 0 {
+                    return view;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for batch {expected_batches} throttle wait: {view}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    };
+
+    wait_batch_sleeping(1).await;
+    // Slowing down during delay #1 leaves delay #1 running and applies 0.001 to delay #2.
+    let (status, rt_body) = send(
+        &node,
+        Method::POST,
+        &format!("/_update_by_query/{task}/_rethrottle?requests_per_second=0.001"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rt_body}");
+    let rt_until = rt_body["nodes"]
+        .as_object()
+        .and_then(|n| n.values().next())
+        .and_then(|info| info["tasks"][&task]["status"]["throttled_until_millis"].as_u64())
+        .unwrap_or(0);
+    assert!(
+        rt_until > 0,
+        "slowdown during delay #1 must keep remaining wait: {rt_body}"
+    );
+
+    let view2 = wait_batch_sleeping(2).await;
+    let kept_before_cancel = view2["task"]["status"]["throttled_millis"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(
+        kept_before_cancel >= 400,
+        "full delay #1 (~500ms) must be recorded before cancel: {view2}"
+    );
+    // Stay inside delay #2 long enough that counting the interrupted wait would visibly raise throttled_millis.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        &format!("/_tasks/{task}/_cancel"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        &node,
+        Method::GET,
+        &format!("/_tasks/{task}?wait_for_completion=true&timeout=60s"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["completed"], true, "{body}");
+    assert_eq!(body["response"]["batches"], 2, "{body}");
+    assert_eq!(body["response"]["updated"], 20, "{body}");
+    assert_eq!(body["response"]["canceled"], "by user request", "{body}");
+    assert_eq!(body["response"]["requests_per_second"], -1.0, "{body}");
+    assert_eq!(body["response"]["throttled_until_millis"], 0, "{body}");
+    assert_eq!(
+        body["task"]["status"]["throttled_until_millis"], 0,
+        "{body}"
+    );
+    assert_eq!(
+        body["response"]["throttled_millis"].as_u64(),
+        Some(kept_before_cancel),
+        "interrupted delay #2 must not change throttled_millis: {body}"
+    );
+    assert_eq!(
+        body["task"]["status"]["throttled_millis"].as_u64(),
+        Some(kept_before_cancel),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn finished_throttled_tasks_keep_their_requests_per_second() {
+    let node = start_node().await;
+    seed(&node, "src", 4).await;
+
+    for (path, payload) in [
+        (
+            "/_reindex?wait_for_completion=false&requests_per_second=100",
+            json!({"source": {"index": "src", "size": 2}, "dest": {"index": "dst"}}),
+        ),
+        (
+            "/src/_update_by_query?wait_for_completion=false&requests_per_second=100",
+            json!({"query": {"match_all": {}}, "script": {"source": "ctx._source.v = 2"}}),
+        ),
+        (
+            "/src/_delete_by_query?wait_for_completion=false&requests_per_second=100",
+            json!({"query": {"match_all": {}}}),
+        ),
+    ] {
+        let (status, body) = send(&node, Method::POST, path, payload).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let task = body["task"].as_str().expect("task id");
+        let (status, body) = send(
+            &node,
+            Method::GET,
+            &format!("/_tasks/{task}?wait_for_completion=true&timeout=60s"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body["completed"], true, "{path}: {body}");
+        assert_eq!(
+            body["response"]["requests_per_second"], 100.0,
+            "{path}: {body}"
+        );
+        assert_eq!(
+            body["task"]["status"]["requests_per_second"], 100.0,
+            "{path}: {body}"
+        );
+    }
 }
 
 #[tokio::test]

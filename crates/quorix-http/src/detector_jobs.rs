@@ -1,551 +1,1144 @@
-//! Runs anomaly detectors over the real indices of the node and keeps their results in the
-//! result index.
-//!
-//! [`run_due`] is called by the background task of the node. A real-time detector looks at one
-//! window of its interval per round, a historical task walks through its date range in bounded
-//! steps. A failure is recorded on the task and the next window is tried as usual.
+//! Runs anomaly detectors with one prepare -> score -> write -> commit pipeline, best-effort
+//! model checkpoints, paged `composite` replay on miss/unreadable checkpoint, `create_only`
+//! results, and OpenSearch 3.10 TTL (`plugins.anomaly_detection.checkpoint_ttl` = `7d`) cleanup.
 
 #![cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 #![deny(unsafe_code)]
 
-use std::sync::{Arc, Weak};
-
-use crate::alerting_jobs::JobHooks;
-use crate::engine::SingleNodeEngine;
-
-/// Result index used when a detector names none.
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-const DEFAULT_RESULT_INDEX: &str = ".opendistro-anomaly-results";
-/// Most entities of a window that are scored.
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-const MAX_ENTITIES: usize = 1000;
-/// Most windows of a historical task that one round processes.
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-const MAX_HISTORICAL_WINDOWS: u64 = 100;
-/// How long results stay in the default result index (the retention setting of OpenSearch).
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-const RESULT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-/// Time between two cleanups of the result index.
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-const PURGE_EVERY_MS: u64 = 10 * 60 * 1000;
-/// Results removed by one cleanup.
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-const PURGE_BATCH: usize = 1000;
+#[cfg(not(any(feature = "all-plugins", feature = "plugin-ad")))]
+pub(crate) fn run_due(_engine: &std::sync::Arc<crate::engine::SingleNodeEngine>, _now_ms: u64) {}
 
 #[cfg(not(any(feature = "all-plugins", feature = "plugin-ad")))]
-pub(crate) fn run_due(_engine: &Arc<SingleNodeEngine>, _now_ms: u64) {}
-
-/// Runs the detectors that are due at `now_ms`.
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
-    use crate::alerting_jobs::{is_leader, run_bounded};
-    let hooks = engine.job_hooks();
-    let Some(ad) = hooks.ad() else {
-        return;
-    };
-    let realtime = ad.realtime_job_snapshots();
-    let historical = ad.historical_job_snapshots();
-    if (realtime.is_empty() && historical.is_empty()) || !is_leader(engine) {
-        return;
-    }
-    let mut jobs: Vec<(String, Box<dyn FnOnce() + Send>)> = Vec::new();
-    let last_purge = hooks
-        .last_purge_ms
-        .load(std::sync::atomic::Ordering::Acquire);
-    if now_ms.saturating_sub(last_purge) >= PURGE_EVERY_MS {
-        hooks
-            .last_purge_ms
-            .store(now_ms, std::sync::atomic::Ordering::Release);
-        let engine = Arc::clone(engine);
-        jobs.push((
-            "ad:purge".to_owned(),
-            Box::new(move || purge_old_results(&engine, now_ms)),
-        ));
-    }
-    for snapshot in realtime {
-        let engine = Arc::clone(engine);
-        let ad = Arc::clone(ad);
-        let key = format!("ad:{}", snapshot.job.detector.detector_id);
-        jobs.push((
-            key,
-            Box::new(move || run_realtime(&engine, &ad, &snapshot, now_ms)),
-        ));
-    }
-    for snapshot in historical {
-        let engine = Arc::clone(engine);
-        let ad = Arc::clone(ad);
-        let key = format!("adh:{}", snapshot.task.task_id);
-        jobs.push((
-            key,
-            Box::new(move || run_historical(&engine, &ad, &snapshot)),
-        ));
-    }
-    run_bounded(hooks, jobs);
+pub fn flush_checkpoints_for_shutdown(
+    _engine: &std::sync::Arc<crate::engine::SingleNodeEngine>,
+    _deadline: std::time::Instant,
+) {
 }
 
-/// Deletes results older than the retention period from the default result index.
+#[cfg(not(any(feature = "all-plugins", feature = "plugin-ad")))]
+pub fn cleanup_old_checkpoints(
+    _engine: &std::sync::Arc<crate::engine::SingleNodeEngine>,
+    _now_ms: u64,
+) {
+}
+
 #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-fn purge_old_results(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
-    let body = serde_json::json!({
-        "size": PURGE_BATCH,
-        "_source": false,
-        "query": {"range": {"execution_end_time": {"lt": now_ms.saturating_sub(RESULT_RETENTION_MS)}}},
-    });
-    let sec = quorix_common::SecurityContext::unrestricted();
-    if !crate::job_access::is_local(
-        engine,
-        DEFAULT_RESULT_INDEX,
-        crate::job_access::Access::Write,
-    ) {
-        let by_query = serde_json::json!({"query": body["query"]});
-        let _ = crate::job_access::delete_by_query(
+pub(crate) use enabled::{IndexCheckpointStore, IndexResultStore, run_due};
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+pub use enabled::{cleanup_old_checkpoints, flush_checkpoints_for_shutdown};
+#[cfg(all(test, any(feature = "all-plugins", feature = "plugin-ad")))]
+pub(crate) use enabled::{
+    collect_window_observations, deterministic_result_id, replay_missing_entities, run_historical,
+    run_realtime, search_partial_error,
+};
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+mod enabled {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::time::{Duration, Instant};
+
+    use crate::alerting_jobs::JobHooks;
+    use crate::engine::SingleNodeEngine;
+    use quorix_plugins::CommitGate;
+    use serde_json::{Map, Value, json};
+
+    const DEFAULT_RESULT_INDEX: &str = ".opendistro-anomaly-results";
+    const CHECKPOINT_INDEX: &str = ".opendistro-anomaly-checkpoints";
+    const MAX_ENTITIES: usize = 1000;
+    const MAX_HISTORICAL_WINDOWS: u64 = 100;
+    const RESULT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+    const CHECKPOINT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+    const PURGE_EVERY_MS: u64 = 10 * 60 * 1000;
+    const PURGE_BATCH: usize = 1000;
+    const MAX_WRITE_RETRIES: u32 = 3;
+    const WRITE_RETRY_PAUSE: Duration = Duration::from_millis(50);
+    const REPLAY_PAGE_SIZE: usize = 2000;
+    const MAX_REPLAY_PAGES: usize = 64;
+    const MAX_BAD_LOGS: usize = 256;
+    const MAX_AD_SERVED_KEYS: usize = 4096;
+
+    type JobEntry = (String, Box<dyn FnOnce() + Send>);
+
+    fn log_once(key: &str, msg: &str) {
+        static SEEN: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+        let mut seen = SEEN
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.len() >= MAX_BAD_LOGS {
+            seen.clear();
+        }
+        if seen.insert(key.to_owned()) {
+            eprintln!("quorix: warning: {msg}");
+        }
+    }
+
+    fn order_ad_jobs(hooks: &JobHooks, jobs: &mut [JobEntry]) {
+        let mut served = hooks
+            .ad_last_served_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if served.len() > MAX_AD_SERVED_KEYS {
+            let active: BTreeSet<&str> = jobs.iter().map(|(k, _)| k.as_str()).collect();
+            served.retain(|k, _| active.contains(k.as_str()));
+        }
+        jobs.sort_by_key(|(k, _)| served.get(k).copied().unwrap_or(0));
+    }
+
+    fn mark_ad_served(hooks: &JobHooks, key: &str, now_ms: u64) {
+        hooks
+            .ad_last_served_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.to_owned(), now_ms);
+    }
+
+    /// Runs due detectors, result retention purge, and checkpoint TTL cleanup.
+    pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
+        use crate::alerting_jobs::{is_leader, run_bounded};
+        let hooks = engine.job_hooks();
+        let Some(ad) = hooks.ad() else {
+            return;
+        };
+        let (realtime, historical) = (ad.realtime_job_snapshots(), ad.historical_job_snapshots());
+        if !is_leader(engine) {
+            return;
+        }
+        let mut jobs: Vec<JobEntry> = Vec::new();
+        let wrap = |hooks: &Arc<JobHooks>, key: String, f: Box<dyn FnOnce() + Send>| {
+            let h = Arc::clone(hooks);
+            let k = key.clone();
+            (
+                key,
+                Box::new(move || {
+                    mark_ad_served(&h, &k, now_ms);
+                    f();
+                }) as Box<dyn FnOnce() + Send>,
+            )
+        };
+        if now_ms.saturating_sub(hooks.last_purge_ms.load(Ordering::Acquire)) >= PURGE_EVERY_MS {
+            hooks.last_purge_ms.store(now_ms, Ordering::Release);
+            let e = Arc::clone(engine);
+            jobs.push(wrap(
+                hooks,
+                "ad:purge".to_owned(),
+                Box::new(move || purge_old_results(&e, now_ms)),
+            ));
+        }
+        if now_ms.saturating_sub(hooks.last_sweep_ms.load(Ordering::Acquire)) >= PURGE_EVERY_MS {
+            hooks.last_sweep_ms.store(now_ms, Ordering::Release);
+            let e = Arc::clone(engine);
+            jobs.push(wrap(
+                hooks,
+                "ad:ttl".to_owned(),
+                Box::new(move || cleanup_old_checkpoints(&e, now_ms)),
+            ));
+        }
+        for snapshot in realtime {
+            let (e, a) = (Arc::clone(engine), Arc::clone(ad));
+            let key = format!("ad:{}", snapshot.job.detector.detector_id);
+            jobs.push(wrap(
+                hooks,
+                key,
+                Box::new(move || {
+                    let _ = run_realtime(&e, &a, &snapshot, now_ms);
+                }),
+            ));
+        }
+        for snapshot in historical {
+            let (e, a) = (Arc::clone(engine), Arc::clone(ad));
+            let key = format!("adh:{}", snapshot.task.task_id);
+            jobs.push(wrap(
+                hooks,
+                key,
+                Box::new(move || run_historical(&e, &a, &snapshot)),
+            ));
+        }
+        order_ad_jobs(hooks, &mut jobs);
+        run_bounded(hooks, jobs);
+    }
+
+    /// Best-effort bounded checkpoint flush before shutdown index flush.
+    pub fn flush_checkpoints_for_shutdown(engine: &Arc<SingleNodeEngine>, deadline: Instant) {
+        if let Some(ad) = engine.job_hooks().ad() {
+            ad.flush_checkpoints(None, MAX_REPLAY_PAGES, deadline);
+        }
+    }
+
+    fn delete_older_than(engine: &Arc<SingleNodeEngine>, index: &str, field: &str, cutoff: u64) {
+        let body = json!({"query": {"range": {field: {"lt": cutoff}}}}).to_string();
+        if let Err(err) = crate::job_access::delete_by_query(
+            engine,
+            index,
+            &body,
+            PURGE_BATCH,
+            &quorix_common::SecurityContext::unrestricted(),
+        ) {
+            log_once(
+                &format!("cleanup:{index}:{field}"),
+                &format!("ad cleanup on [{index}] failed ({err})"),
+            );
+        }
+    }
+
+    fn purge_old_results(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
+        delete_older_than(
             engine,
             DEFAULT_RESULT_INDEX,
-            &by_query.to_string(),
-            PURGE_BATCH,
-            &sec,
+            "execution_end_time",
+            now_ms.saturating_sub(RESULT_RETENTION_MS),
         );
-        return;
     }
-    let Ok(response) =
-        crate::alerting_jobs::search_value(engine, DEFAULT_RESULT_INDEX, &body.to_string(), &sec)
-    else {
-        return;
-    };
-    let hits = response
-        .pointer("/hits/hits")
-        .and_then(serde_json::Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    for hit in hits {
-        let (Some(index), Some(id)) = (
-            hit.get("_index").and_then(serde_json::Value::as_str),
-            hit.get("_id").and_then(serde_json::Value::as_str),
-        ) else {
-            continue;
-        };
-        let _ = engine.delete_doc(index, id, &crate::engine::WriteOptions::default());
-    }
-}
 
-#[cfg(all(test, any(feature = "all-plugins", feature = "plugin-ad")))]
-pub(crate) fn run_realtime_for_test(
-    engine: &Arc<SingleNodeEngine>,
-    ad: &Arc<quorix_plugins::AdEngine>,
-    snapshot: &quorix_plugins::RealtimeJobSnapshot,
-    now_ms: u64,
-) {
-    run_realtime(engine, ad, snapshot, now_ms);
-}
+    /// Deletes checkpoints older than `max(checkpoint_ttl (7d), 3 * slowest detector interval)`.
+    pub fn cleanup_old_checkpoints(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
+        let slowest_ms = engine
+            .job_hooks()
+            .ad()
+            .map(|ad| ad.max_detection_interval_ms())
+            .unwrap_or(0);
+        let ttl_ms = CHECKPOINT_TTL_MS.max(slowest_ms.saturating_mul(3));
+        delete_older_than(
+            engine,
+            CHECKPOINT_INDEX,
+            "updated_time_ms",
+            now_ms.saturating_sub(ttl_ms),
+        );
+    }
 
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-fn run_realtime(
-    engine: &Arc<SingleNodeEngine>,
-    ad: &Arc<quorix_plugins::AdEngine>,
-    snapshot: &quorix_plugins::RealtimeJobSnapshot,
-    now_ms: u64,
-) {
-    let detector = &snapshot.job.detector;
-    let interval = detector.detection_interval_minutes.max(1) * 60_000;
-    let delay = detector.window_delay_minutes * 60_000;
-    let anchor = detector.enabled_time_ms.unwrap_or(now_ms);
-    let reference = now_ms.saturating_sub(delay);
-    if reference < anchor + interval {
-        return;
-    }
-    let end = anchor + (reference - anchor) / interval * interval;
-    if snapshot
-        .job
-        .last_window_end_ms
-        .is_some_and(|last| last >= end)
-    {
-        return;
-    }
-    let observations = collect_window_observations(engine, detector, end - interval, end);
-    // Check the stamp and apply model state, counters, results, and checkpoint together under
-    // the plugin gate so a concurrent recreation is never touched.
-    let applied = engine
-        .plugin_registry()
-        .run_plugin_job_step("anomaly-detection", || {
-            let obs_ref = observations
-                .as_ref()
-                .map(Vec::as_slice)
-                .map_err(String::as_str);
-            ad.apply_realtime_window_if_matches(
-                &detector.detector_id,
-                &snapshot.stamp,
-                end - interval,
-                end,
-                obs_ref,
-            )
-        });
-    if let Ok(Some(records)) = applied {
-        ad.store_results(&records);
-    }
-}
-
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-fn run_historical(
-    engine: &Arc<SingleNodeEngine>,
-    ad: &Arc<quorix_plugins::AdEngine>,
-    snapshot: &quorix_plugins::HistoricalJobSnapshot,
-) {
-    let task = &snapshot.task;
-    let detector = &snapshot.detector;
-    let Some(range) = task.detection_date_range else {
-        return;
-    };
-    let start_cursor = task.current_piece_ms;
-    let interval = detector.detection_interval_minutes.max(1) * 60_000;
-    let mut cursor = start_cursor.unwrap_or(range.start_time_ms);
-    let mut windows = Vec::new();
-    let mut query_error = None;
-    for _ in 0..MAX_HISTORICAL_WINDOWS {
-        if cursor >= range.end_time_ms {
-            break;
+    fn persist_missing_identities(
+        engine: &Arc<SingleNodeEngine>,
+        ad: &quorix_plugins::AdEngine,
+    ) -> Result<(), String> {
+        let missing = ad.missing_persisted_identities();
+        if missing.is_empty() {
+            return Ok(());
         }
-        let end = (cursor + interval).min(range.end_time_ms);
-        match collect_window_observations(engine, detector, cursor, end) {
-            Ok(obs) => {
-                windows.push((cursor, end, obs));
-                cursor = end;
+        match engine
+            .plugin_registry()
+            .persist_plugin_state_with_timeout("anomaly-detection", Duration::from_secs(5))
+        {
+            Ok(()) => {
+                ad.mark_identities_persisted(&missing);
+                Ok(())
             }
-            Err(error) => {
-                query_error = Some(error);
+            Err(err) => Err(format!("identity persist failed: {err}")),
+        }
+    }
+
+    /// Returns a reason if a search response is partial (`_shards.failed`, `timed_out`, or
+    /// `terminated_early`). Callers accept partial aggregations and keep the warning for `_profile`.
+    pub(crate) fn search_partial_error(resp: &Value) -> Option<String> {
+        if resp
+            .pointer("/_shards/failed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0
+        {
+            Some("search response has failed shards".to_owned())
+        } else if resp
+            .get("timed_out")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            Some("search response timed out".to_owned())
+        } else if resp
+            .get("terminated_early")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            Some("search response terminated early".to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn write_records_with_retry(
+        engine: &Arc<SingleNodeEngine>,
+        ad: &Arc<quorix_plugins::AdEngine>,
+        records: &[quorix_plugins::AnomalyResultRecord],
+    ) -> Option<String> {
+        if records.is_empty() {
+            return None;
+        }
+        let store = ad
+            .result_store()
+            .unwrap_or_else(|| Arc::new(IndexResultStore::new(Arc::downgrade(engine.job_hooks()))));
+        let mut last_err = String::new();
+        for attempt in 0..MAX_WRITE_RETRIES {
+            match store.store_batch(records) {
+                Ok(()) => return None,
+                Err(err) => {
+                    last_err = err;
+                    if attempt + 1 < MAX_WRITE_RETRIES {
+                        std::thread::sleep(WRITE_RETRY_PAUSE);
+                    }
+                }
+            }
+        }
+        Some(last_err)
+    }
+
+    pub(crate) fn run_realtime(
+        engine: &Arc<SingleNodeEngine>,
+        ad: &Arc<quorix_plugins::AdEngine>,
+        snapshot: &quorix_plugins::RealtimeJobSnapshot,
+        now_ms: u64,
+    ) -> bool {
+        let detector = &snapshot.job.detector;
+        let interval = detector.detection_interval_minutes.max(1) * 60_000;
+        let delay = detector.window_delay_minutes * 60_000;
+        let anchor = detector.enabled_time_ms.unwrap_or(now_ms);
+        let reference = now_ms.saturating_sub(delay);
+        if reference < anchor + interval {
+            return true;
+        }
+        let end = anchor + (reference - anchor) / interval * interval;
+        if let Some(last) = snapshot.job.last_window_end_ms {
+            if last >= end {
+                return true;
+            }
+            if (end - last) / interval > quorix_plugins::MAX_REALTIME_LAG_WINDOWS {
+                ad.reset_realtime_stream_on_lag(&detector.detector_id, &snapshot.stamp);
+                return true;
+            }
+        }
+        if let Err(err) = persist_missing_identities(engine, ad) {
+            ad.record_checkpoint_error(&detector.detector_id, err.clone());
+            ad.note_task_error(&detector.detector_id, false, Some(err));
+            return false;
+        }
+        let (observations, mut partial_err) =
+            match collect_window_observations(engine, detector, end - interval, end) {
+                Ok(res) => res,
+                Err(err) => {
+                    ad.note_task_error(&detector.detector_id, false, Some(err));
+                    return false;
+                }
+            };
+        let obs_keys: Vec<String> = observations.iter().map(|o| o.key.clone()).collect();
+        let Some((meta, mut prepared, missing_keys, mut skipped)) = ad.prepare_batch_models(
+            &detector.detector_id,
+            None,
+            false,
+            &snapshot.stamp,
+            &obs_keys,
+        ) else {
+            return false;
+        };
+        if !missing_keys.is_empty() {
+            let loaded = match (
+                ad.checkpoint_store(),
+                ad.is_identity_persisted(&meta.detector_id),
+            ) {
+                (Some(store), true) => {
+                    let ids: Vec<String> = missing_keys
+                        .iter()
+                        .map(|k| {
+                            quorix_plugins::deterministic_checkpoint_id(
+                                &meta.detector_id,
+                                &meta.instance_id,
+                                &meta.stream_id,
+                                k,
+                            )
+                        })
+                        .collect();
+                    match store.mget(&ids) {
+                        Ok(docs) if docs.len() == ids.len() => {
+                            missing_keys.iter().cloned().zip(docs).collect()
+                        }
+                        Ok(_) => {
+                            log_once(
+                                &format!("mget_len:{}", meta.detector_id),
+                                &format!(
+                                    "ad checkpoint _mget length mismatch for [{}]; replaying",
+                                    meta.detector_id
+                                ),
+                            );
+                            missing_keys.iter().cloned().map(|k| (k, None)).collect()
+                        }
+                        Err(err) => {
+                            log_once(
+                                &format!("mget_err:{}", meta.detector_id),
+                                &format!(
+                                    "ad checkpoint _mget failed for [{}] ({err}); replaying",
+                                    meta.detector_id
+                                ),
+                            );
+                            missing_keys.iter().cloned().map(|k| (k, None)).collect()
+                        }
+                    }
+                }
+                _ => missing_keys.iter().cloned().map(|k| (k, None)).collect(),
+            };
+            let (mut missing_prep, bad, refused) =
+                ad.prepare_entities_from_checkpoints(&meta, loaded, |s| {
+                    quorix_security::base64_decode(s).map_err(str::to_owned)
+                });
+            for (k, reason) in bad {
+                log_once(
+                    &format!("bad_cp:{}:{k}", meta.detector_id),
+                    &format!(
+                        "ad checkpoint [{}:{k}] treated as missing ({reason})",
+                        meta.detector_id
+                    ),
+                );
+            }
+            skipped = skipped.saturating_add(refused.len() as u64);
+            match replay_missing_entities(
+                engine,
+                detector,
+                anchor,
+                interval,
+                end,
+                &mut missing_prep,
+                REPLAY_PAGE_SIZE,
+                MAX_REPLAY_PAGES,
+            ) {
+                Ok((replay_refused, p_err)) => {
+                    skipped = skipped.saturating_add(replay_refused as u64);
+                    if partial_err.is_none() {
+                        partial_err = p_err;
+                    }
+                }
+                Err(err) => {
+                    ad.note_task_error(&detector.detector_id, false, Some(err));
+                    return false;
+                }
+            }
+            prepared.extend(missing_prep);
+        }
+        let batch = ad.score_owned_batch(
+            meta,
+            prepared,
+            None,
+            end,
+            0,
+            &[(end - interval, end, observations)],
+            skipped,
+            partial_err,
+        );
+        let write_err = write_records_with_retry(engine, ad, &batch.records);
+        let write_ok = write_err.is_none();
+        let detector_id = batch.meta.detector_id.clone();
+        let committed = engine
+            .plugin_registry()
+            .commit_gate("anomaly-detection")
+            .commit(Box::new(move || ad.commit_owned_batch(batch, write_err)));
+        let Ok(true) = committed else {
+            return false;
+        };
+        if write_ok
+            && let Some(ad) = engine.job_hooks().ad()
+            && let Some(store) = ad.checkpoint_store()
+        {
+            let items = ad.collect_due_checkpoints(
+                Some(&detector_id),
+                quorix_plugins::CHECKPOINT_WRITE_BATCH,
+                quorix_plugins::DEFAULT_CHECKPOINT_INTERVAL_MS,
+                now_ms,
+                false,
+            );
+            if !items.is_empty() {
+                let outcomes = store.save_batch(&items);
+                ad.apply_checkpoint_outcomes(&items, &outcomes, now_ms);
+            }
+        }
+        write_ok
+    }
+
+    pub(crate) fn run_historical(
+        engine: &Arc<SingleNodeEngine>,
+        ad: &Arc<quorix_plugins::AdEngine>,
+        snapshot: &quorix_plugins::HistoricalJobSnapshot,
+    ) {
+        let (task, detector) = (&snapshot.task, &snapshot.detector);
+        let Some(range) = task.detection_date_range else {
+            return;
+        };
+        let start_cursor = task.current_piece_ms;
+        let interval = detector.detection_interval_minutes.max(1) * 60_000;
+        let mut cursor = start_cursor.unwrap_or(range.start_time_ms);
+        let (mut windows, mut first_partial) = (Vec::new(), None);
+        for _ in 0..MAX_HISTORICAL_WINDOWS {
+            if cursor >= range.end_time_ms {
                 break;
             }
+            let end = (cursor + interval).min(range.end_time_ms);
+            match collect_window_observations(engine, detector, cursor, end) {
+                Ok((obs, partial_err)) => {
+                    if first_partial.is_none() {
+                        first_partial = partial_err;
+                    }
+                    windows.push((cursor, end, obs));
+                    cursor = end;
+                }
+                Err(err) => {
+                    let ad_c = Arc::clone(ad);
+                    let det_id = detector.detector_id.clone();
+                    let task_id = task.task_id.clone();
+                    let stamp = snapshot.stamp.clone();
+                    let _ = engine
+                        .plugin_registry()
+                        .commit_gate("anomaly-detection")
+                        .commit(Box::new(move || {
+                            ad_c.fail_historical_if_matches(
+                                &det_id,
+                                &task_id,
+                                &stamp,
+                                start_cursor,
+                                err,
+                            )
+                        }));
+                    return;
+                }
+            }
         }
-    }
-    let applied = engine
-        .plugin_registry()
-        .run_plugin_job_step("anomaly-detection", || {
-            ad.apply_historical_windows_if_matches(
-                &detector.detector_id,
-                &task.task_id,
-                &snapshot.stamp,
-                start_cursor,
-                cursor,
-                range.end_time_ms,
-                &windows,
-                query_error,
-            )
-        });
-    if let Ok(Some(records)) = applied {
-        ad.store_results(&records);
-    }
-}
-
-/// Aggregates the features of one window without mutating detector state.
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-fn collect_window_observations(
-    engine: &Arc<SingleNodeEngine>,
-    detector: &quorix_plugins::AnomalyDetector,
-    start_ms: u64,
-    end_ms: u64,
-) -> Result<Vec<quorix_plugins::EntityObservation>, String> {
-    use serde_json::{Map, Value, json};
-    let features: Vec<_> = detector
-        .features
-        .iter()
-        .filter(|feature| feature.feature_enabled)
-        .collect();
-    if features.is_empty() {
-        return Err("the detector has no enabled feature".to_owned());
-    }
-    let mut aggs = Map::new();
-    let mut names = Vec::with_capacity(features.len());
-    for feature in &features {
-        let defined = feature
-            .aggregation_query
-            .as_ref()
-            .and_then(|query| serde_json::from_str::<Value>(&query.to_json_string()).ok())
-            .and_then(|value| match value {
-                Value::Object(map) if !map.is_empty() => Some(map),
-                _ => None,
-            });
-        let map = defined.unwrap_or_else(|| {
-            let mut fallback = Map::new();
-            fallback.insert(
-                feature.feature_id.clone(),
-                json!({"avg": {"field": feature.field}}),
-            );
-            fallback
-        });
-        if let Some(name) = map.keys().next() {
-            names.push(name.clone());
-        }
-        aggs.extend(map);
-    }
-    let filter = detector
-        .filter_query
-        .as_ref()
-        .and_then(|query| serde_json::from_str::<Value>(&query.to_json_string()).ok())
-        .unwrap_or_else(|| json!({"match_all": {}}));
-    let mut body = json!({
-        "size": 0,
-        "query": {"bool": {"filter": [
-            filter,
-            {"range": {detector.time_field.clone(): {"gte": start_ms, "lt": end_ms}}},
-        ]}},
-    });
-    let categorized = !detector.category_field.is_empty();
-    body["aggs"] = if categorized {
-        let sources: Vec<Value> = detector
-            .category_field
+        let mut seen = BTreeSet::new();
+        let obs_keys: Vec<String> = windows
             .iter()
-            .enumerate()
-            .map(|(position, field)| json!({format!("c{position}"): {"terms": {"field": field}}}))
+            .flat_map(|(_, _, obs)| obs.iter())
+            .filter(|o| seen.insert(o.key.as_str()))
+            .map(|o| o.key.clone())
             .collect();
-        json!({"__entities": {
-            "composite": {"size": MAX_ENTITIES, "sources": sources},
-            "aggs": Value::Object(aggs),
-        }})
-    } else {
-        Value::Object(aggs)
-    };
-    let sec = match detector.creator.as_ref() {
-        Some(creator) => crate::alerting_jobs::job_security(engine, creator),
-        None => crate::alerting_jobs::missing_creator_security(engine),
-    };
-    let response = crate::alerting_jobs::search_value(
-        engine,
-        &detector.indices.join(","),
-        &body.to_string(),
-        &sec,
-    )?;
-    let aggregations = response.get("aggregations").cloned().unwrap_or(Value::Null);
-    let mut observations = Vec::new();
-    let mut collect = |key: String, display: Option<String>, scope: &Value| {
-        let values: Vec<Option<f64>> = names
-            .iter()
-            .map(|name| aggregate_value(scope.get(name)))
-            .collect();
-        if values.iter().all(Option::is_none) {
+        let Some((meta, models, _missing, skipped)) = ad.prepare_batch_models(
+            &detector.detector_id,
+            Some(&task.task_id),
+            true,
+            &snapshot.stamp,
+            &obs_keys,
+        ) else {
             return;
+        };
+        let batch = ad.score_owned_batch(
+            meta,
+            models,
+            start_cursor,
+            cursor,
+            range.end_time_ms,
+            &windows,
+            skipped,
+            first_partial,
+        );
+        let write_err = write_records_with_retry(engine, ad, &batch.records);
+        let ad_c = Arc::clone(ad);
+        let _ = engine
+            .plugin_registry()
+            .commit_gate("anomaly-detection")
+            .commit(Box::new(move || ad_c.commit_owned_batch(batch, write_err)));
+    }
+
+    fn write_bulk_action(ndjson: &mut String, meta: Value, source: Option<&str>) {
+        ndjson.push_str(&meta.to_string());
+        ndjson.push('\n');
+        if let Some(src) = source {
+            ndjson.push_str(src);
+            ndjson.push('\n');
         }
-        let values: Vec<f64> = values.into_iter().map(|v| v.unwrap_or(0.0)).collect();
-        observations.push(quorix_plugins::EntityObservation {
+    }
+
+    fn feature_aggs(
+        detector: &quorix_plugins::AnomalyDetector,
+    ) -> Result<(Map<String, Value>, Vec<String>), String> {
+        let features: Vec<_> = detector
+            .features
+            .iter()
+            .filter(|f| f.feature_enabled)
+            .collect();
+        if features.is_empty() {
+            return Err("the detector has no enabled feature".to_owned());
+        }
+        let (mut aggs, mut names) = (Map::new(), Vec::with_capacity(features.len()));
+        for feature in features {
+            let map = feature
+                .aggregation_query
+                .as_ref()
+                .and_then(|q| serde_json::from_str::<Value>(&q.to_json_string()).ok())
+                .and_then(|v| match v {
+                    Value::Object(m) if !m.is_empty() => Some(m),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    let mut fb = Map::new();
+                    fb.insert(
+                        feature.feature_id.clone(),
+                        json!({"avg": {"field": feature.field}}),
+                    );
+                    fb
+                });
+            if let Some(name) = map.keys().next() {
+                names.push(name.clone());
+            }
+            aggs.extend(map);
+        }
+        Ok((aggs, names))
+    }
+
+    fn extract_entity(bucket_key: &Map<String, Value>, cat_count: usize) -> (String, String) {
+        let vals: Vec<Value> = (0..cat_count)
+            .filter_map(|i| bucket_key.get(&format!("c{i}")).cloned())
+            .collect();
+        let key = serde_json::to_string(&Value::Array(vals.clone())).unwrap_or_default();
+        let display = vals
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                o => o.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        (key, display)
+    }
+
+    fn extract_obs(
+        key: String,
+        display: Option<String>,
+        names: &[String],
+        scope: &Value,
+    ) -> Option<quorix_plugins::EntityObservation> {
+        let vals: Vec<Option<f64>> = names
+            .iter()
+            .map(|n| aggregate_value(scope.get(n)))
+            .collect();
+        if vals.iter().all(Option::is_none) {
+            return None;
+        }
+        Some(quorix_plugins::EntityObservation {
             key,
             display,
-            values,
-        });
-    };
-    if categorized {
-        let buckets = aggregations
-            .pointer("/__entities/buckets")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-        for bucket in buckets {
-            let (key, display) = bucket
-                .get("key")
-                .and_then(Value::as_object)
-                .map(|object| {
-                    let typed_values: Vec<Value> = object.values().cloned().collect();
-                    let key =
-                        serde_json::to_string(&Value::Array(typed_values)).unwrap_or_default();
-                    let display = object
-                        .values()
-                        .map(|value| match value {
-                            Value::String(text) => text.clone(),
-                            other => other.to_string(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    (key, display)
-                })
-                .unwrap_or_else(|| ("[]".to_owned(), String::new()));
-            collect(key, Some(display), bucket);
+            values: vals.into_iter().map(|v| v.unwrap_or(0.0)).collect(),
+        })
+    }
+
+    fn detector_security(
+        engine: &SingleNodeEngine,
+        detector: &quorix_plugins::AnomalyDetector,
+    ) -> quorix_common::SecurityContext {
+        match detector.creator.as_ref() {
+            Some(c) => crate::alerting_jobs::job_security(engine, c),
+            None => crate::alerting_jobs::missing_creator_security(engine),
         }
-    } else {
-        collect("__single_entity__".to_owned(), None, &aggregations);
     }
-    Ok(observations)
-}
 
-/// The number that an aggregation result stands for.
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-fn aggregate_value(result: Option<&serde_json::Value>) -> Option<f64> {
-    let result = result?;
-    if let Some(value) = result.get("value") {
-        return value.as_f64();
-    }
-    if let Some(values) = result.get("values").and_then(serde_json::Value::as_object) {
-        return values.values().find_map(serde_json::Value::as_f64);
-    }
-    result.get("doc_count").and_then(serde_json::Value::as_f64)
-}
-
-/// Keeps the results of detectors in their result index.
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-pub(crate) struct IndexResultStore {
-    hooks: Weak<JobHooks>,
-}
-
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-impl IndexResultStore {
-    pub(crate) fn new(hooks: Weak<JobHooks>) -> Self {
-        Self { hooks }
-    }
-}
-
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-fn deterministic_result_id(record: &quorix_plugins::AnomalyResultRecord) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x0100_0000_01b3);
-            h2 = h2
-                .rotate_left(7)
-                .wrapping_add(u64::from(b))
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    /// Aggregates features for one window `[start_ms, end_ms)`. Partial responses are used (as in
+    /// OpenSearch 3.10.1 and Quorix 1.1.1) and the partial reason is returned for `_profile`.
+    pub(crate) fn collect_window_observations(
+        engine: &Arc<SingleNodeEngine>,
+        detector: &quorix_plugins::AnomalyDetector,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Result<(Vec<quorix_plugins::EntityObservation>, Option<String>), String> {
+        let (aggs, names) = feature_aggs(detector)?;
+        let filter = detector
+            .filter_query
+            .as_ref()
+            .and_then(|q| serde_json::from_str::<Value>(&q.to_json_string()).ok())
+            .unwrap_or_else(|| json!({"match_all": {}}));
+        let cat_count = detector.category_field.len();
+        let agg_body = if cat_count > 0 {
+            let sources: Vec<Value> = detector
+                .category_field
+                .iter()
+                .enumerate()
+                .map(|(i, f)| json!({format!("c{i}"): {"terms": {"field": f}}}))
+                .collect();
+            json!({"__entities": {"composite": {"size": MAX_ENTITIES, "sources": sources}, "aggs": Value::Object(aggs)}})
+        } else {
+            Value::Object(aggs)
+        };
+        let body = json!({"size": 0, "query": {"bool": {"filter": [filter, {"range": {detector.time_field.clone(): {"gte": start_ms, "lt": end_ms}}}]}}, "aggs": agg_body});
+        let resp = crate::alerting_jobs::search_value(
+            engine,
+            &detector.indices.join(","),
+            &body.to_string(),
+            &detector_security(engine, detector),
+        )?;
+        let partial_err = search_partial_error(&resp);
+        let aggr = resp.get("aggregations").cloned().unwrap_or(Value::Null);
+        let mut out = Vec::new();
+        if cat_count > 0 {
+            for b in aggr
+                .pointer("/__entities/buckets")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice)
+            {
+                if let Some(obj) = b.get("key").and_then(Value::as_object) {
+                    let (k, d) = extract_entity(obj, cat_count);
+                    if let Some(o) = extract_obs(k, Some(d), &names, b) {
+                        out.push(o);
+                    }
+                }
+            }
+        } else if let Some(o) = extract_obs("__single_entity__".to_owned(), None, &names, &aggr) {
+            out.push(o);
         }
-        // Separator prevents boundary collisions across fields.
-        h1 ^= 0xff;
-        h1 = h1.wrapping_mul(0x0100_0000_01b3);
-        h2 = h2
-            .rotate_left(13)
-            .wrapping_add(0xff)
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    };
-    mix(record.detector_id.as_bytes());
-    mix(record.task_id.as_deref().unwrap_or("rt").as_bytes());
-    mix(record
-        .entity_key
-        .as_deref()
-        .or(record.entity.as_deref())
-        .unwrap_or("")
-        .as_bytes());
-    mix(&record.data_start_time_ms.to_be_bytes());
-    mix(&record.data_end_time_ms.to_be_bytes());
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&h1.to_be_bytes());
-    bytes[8..].copy_from_slice(&h2.to_be_bytes());
-    let mut out = String::with_capacity(22);
-    for chunk in bytes.chunks(3) {
-        let n = chunk
+        Ok((out, partial_err))
+    }
+
+    /// One paged `composite` replay (`date_histogram` first, then entity `terms`) using a single
+    /// per-field `terms` filter for all entity counts. Refused entities are dropped immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replay_missing_entities(
+        engine: &Arc<SingleNodeEngine>,
+        detector: &quorix_plugins::AnomalyDetector,
+        anchor: u64,
+        interval: u64,
+        end: u64,
+        prepared: &mut Vec<quorix_plugins::PreparedEntity>,
+        page_size: usize,
+        max_pages: usize,
+    ) -> Result<(usize, Option<String>), String> {
+        let range_end = end.saturating_sub(interval);
+        let orig_k = quorix_plugins::replay_window_count(detector) as u64;
+        if orig_k == 0
+            || anchor >= range_end
+            || !prepared
+                .iter()
+                .any(|p| p.last_window_end_ms().is_none_or(|t| t < range_end))
+        {
+            return Ok((0, None));
+        }
+        let (aggs, names) = feature_aggs(detector)?;
+        let base_filter = detector
+            .filter_query
+            .as_ref()
+            .and_then(|q| serde_json::from_str::<Value>(&q.to_json_string()).ok())
+            .unwrap_or_else(|| json!({"match_all": {}}));
+        let cat_count = detector.category_field.len();
+        let mut entity_filters = Vec::new();
+        if cat_count > 0 {
+            let mut per_field: Vec<Vec<Value>> = vec![Vec::new(); cat_count];
+            let mut seen_per_field: Vec<BTreeSet<String>> = vec![BTreeSet::new(); cat_count];
+            for p in prepared.iter() {
+                let Ok(arr) = serde_json::from_str::<Vec<Value>>(&p.entity_key) else {
+                    continue;
+                };
+                for (i, v) in arr.into_iter().take(cat_count).enumerate() {
+                    if seen_per_field[i].insert(v.to_string()) {
+                        per_field[i].push(v);
+                    }
+                }
+            }
+            for (f, vals) in detector.category_field.iter().zip(per_field) {
+                if !vals.is_empty() {
+                    entity_filters.push(json!({"terms": {f: vals}}));
+                }
+            }
+        }
+        let mut sources = vec![json!({"__w": {"date_histogram": {
+            "field": detector.time_field,
+            "fixed_interval": format!("{interval}ms"),
+            "offset": format!("{}ms", anchor % interval),
+            "order": "asc",
+            "missing_bucket": false,
+        }}})];
+        for (i, f) in detector.category_field.iter().enumerate() {
+            sources.push(json!({format!("c{i}"): {"terms": {"field": f}}}));
+        }
+        let by_key: HashMap<String, usize> = prepared
             .iter()
             .enumerate()
-            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
-        let symbols = chunk.len() + 1;
-        for i in 0..symbols {
-            out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            .map(|(i, p)| (p.entity_key.clone(), i))
+            .collect();
+        let sec = detector_security(engine, detector);
+        let expr = detector.indices.join(",");
+        let mut partial_err = None;
+        let mut k = orig_k;
+        loop {
+            let range_start = anchor.max(end.saturating_sub((k + 1) * interval));
+            if range_start >= range_end {
+                return Ok((0, partial_err));
+            }
+            let mut filters = vec![
+                base_filter.clone(),
+                json!({"range": {detector.time_field.clone(): {"gte": range_start, "lt": range_end}}}),
+            ];
+            filters.extend(entity_filters.iter().cloned());
+            let mut buffered: Vec<(usize, u64, Vec<f64>)> = Vec::new();
+            let mut after: Option<Value> = None;
+            let mut completed = false;
+            for _ in 0..max_pages {
+                let mut comp = json!({"size": page_size, "sources": sources});
+                if let Some(a) = &after {
+                    comp["after"] = a.clone();
+                }
+                let body = json!({"size": 0, "query": {"bool": {"filter": filters}}, "aggs": {"__replay": {"composite": comp, "aggs": Value::Object(aggs.clone())}}});
+                let resp =
+                    crate::alerting_jobs::search_value(engine, &expr, &body.to_string(), &sec)?;
+                if partial_err.is_none() {
+                    partial_err = search_partial_error(&resp);
+                }
+                let buckets = resp
+                    .pointer("/aggregations/__replay/buckets")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                if buckets.is_empty() {
+                    completed = true;
+                    break;
+                }
+                for b in buckets {
+                    let Some(kobj) = b.get("key").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    let Some(w_start) = kobj.get("__w").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let w_end = w_start.saturating_add(interval);
+                    let ekey = if cat_count > 0 {
+                        extract_entity(kobj, cat_count).0
+                    } else {
+                        "__single_entity__".to_owned()
+                    };
+                    if let Some(&idx) = by_key.get(ekey.as_str())
+                        && let Some(obs) = extract_obs(ekey, None, &names, b)
+                    {
+                        buffered.push((idx, w_end, obs.values));
+                    }
+                }
+                after = resp.pointer("/aggregations/__replay/after_key").cloned();
+                if buckets.len() < page_size || after.is_none() {
+                    completed = true;
+                    break;
+                }
+            }
+            if completed {
+                let mut dropped = vec![false; prepared.len()];
+                for (idx, w_end, values) in buffered {
+                    if !dropped[idx] && prepared[idx].learn_replay_window(w_end, &values).is_err() {
+                        dropped[idx] = true;
+                    }
+                }
+                let (mut refused, mut i) = (0usize, 0usize);
+                prepared.retain(|_| {
+                    let keep = !dropped[i];
+                    if !keep {
+                        refused += 1;
+                    }
+                    i += 1;
+                    keep
+                });
+                return Ok((refused, partial_err));
+            }
+            let avail = (range_end - range_start).div_ceil(interval);
+            let eff_k = k.min(avail);
+            if eff_k <= 1 {
+                log_once(
+                    &format!("replay_budget:{}", detector.detector_id),
+                    &format!(
+                        "ad replay for [{}] skipped after exceeding page budget at K=1; entities learn from new data",
+                        detector.detector_id
+                    ),
+                );
+                return Ok((0, partial_err));
+            }
+            let next_k = (eff_k / 2).max(1);
+            eprintln!(
+                "quorix: warning: ad replay for [{}] shortened window count from {eff_k} to {next_k} after hitting page budget",
+                detector.detector_id
+            );
+            k = next_k;
         }
     }
-    out
-}
 
-#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-impl quorix_plugins::AdResultStore for IndexResultStore {
-    fn store(&self, record: &quorix_plugins::AnomalyResultRecord) {
-        let Some(engine) = self.hooks.upgrade().and_then(|hooks| hooks.engine()) else {
-            return;
-        };
-        let Some(ad) = self.hooks.upgrade().and_then(|hooks| hooks.ad().cloned()) else {
-            return;
-        };
-        let source = ad.result_document(record);
-        let id = deterministic_result_id(record);
-        let _ = engine.index_doc(
-            &record.result_index,
-            Some(&id),
-            source.to_json_string().as_bytes(),
-            &crate::engine::WriteOptions::default(),
-        );
+    fn aggregate_value(result: Option<&Value>) -> Option<f64> {
+        let r = result?;
+        r.get("value")
+            .and_then(Value::as_f64)
+            .or_else(|| {
+                r.get("values")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.values().find_map(Value::as_f64))
+            })
+            .or_else(|| r.get("doc_count").and_then(Value::as_f64))
     }
 
-    fn search_raw(
-        &self,
-        expression: &str,
-        body: &str,
-        sec: &quorix_common::SecurityContext,
-    ) -> Option<Result<String, (u16, String)>> {
-        let engine = self.hooks.upgrade().and_then(|hooks| hooks.engine())?;
-        let sec = crate::alerting_jobs::job_security(&engine, sec);
-        Some(crate::job_access::search_raw(
-            &engine, expression, body, &sec,
-        ))
+    pub(crate) struct IndexResultStore {
+        hooks: Weak<JobHooks>,
     }
 
-    fn search(
-        &self,
-        detector_id: Option<&str>,
-        result_index: Option<&str>,
-        size: usize,
-    ) -> Option<Vec<quorix_plugins::AnomalyResultRecord>> {
-        use serde_json::{Value, json};
-        let engine = self.hooks.upgrade().and_then(|hooks| hooks.engine())?;
-        let expression = result_index.unwrap_or(DEFAULT_RESULT_INDEX);
-        let query = detector_id.map_or_else(
-            || json!({"match_all": {}}),
-            |id| json!({"match_phrase": {"detector_id": id}}),
-        );
-        let body = json!({
-            "size": size.min(10_000),
-            "sort": [{"data_end_time": {"order": "desc", "unmapped_type": "long"}}],
-            "query": query,
-        });
-        let sec = quorix_common::SecurityContext::unrestricted();
-        let response =
-            crate::alerting_jobs::search_value(&engine, expression, &body.to_string(), &sec)
-                .ok()?;
-        let hits = response.pointer("/hits/hits")?.as_array()?;
-        let number =
-            |source: &Value, key: &str| source.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let floats = |source: &Value, key: &str| -> Vec<f64> {
-            source
-                .get(key)
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.get("data").unwrap_or(item).as_f64())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let mut records = Vec::with_capacity(hits.len());
-        for hit in hits {
-            let source = hit.get("_source")?;
-            records.push(quorix_plugins::AnomalyResultRecord {
-                detector_id: source.get("detector_id")?.as_str()?.to_owned(),
-                task_id: source
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                entity: source.get("entity").and_then(Value::as_array).map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|part| part.get("value").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                }),
-                entity_key: None,
-                result_index: hit
-                    .get("_index")
-                    .and_then(Value::as_str)
-                    .unwrap_or(expression)
-                    .to_owned(),
-                data_start_time_ms: number(source, "data_start_time"),
-                data_end_time_ms: number(source, "data_end_time"),
-                anomaly_score: source
-                    .get("anomaly_score")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-                anomaly_grade: source
-                    .get("anomaly_grade")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-                confidence: source
-                    .get("confidence")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-                feature_values: floats(source, "feature_data"),
-                expected_values: floats(source, "expected_values"),
-                attribution: floats(source, "attribution"),
+    impl IndexResultStore {
+        pub(crate) fn new(hooks: Weak<JobHooks>) -> Self {
+            Self { hooks }
+        }
+    }
+
+    pub(crate) fn deterministic_result_id(record: &quorix_plugins::AnomalyResultRecord) -> String {
+        quorix_plugins::hash_id_parts(&[
+            record.detector_id.as_bytes(),
+            record.stream_id.as_bytes(),
+            record
+                .entity_key
+                .as_deref()
+                .or(record.entity.as_deref())
+                .unwrap_or("")
+                .as_bytes(),
+            &record.data_start_time_ms.to_be_bytes(),
+            &record.data_end_time_ms.to_be_bytes(),
+        ])
+    }
+
+    impl quorix_plugins::AdResultStore for IndexResultStore {
+        fn store(&self, record: &quorix_plugins::AnomalyResultRecord) {
+            let _ = self.store_batch(std::slice::from_ref(record));
+        }
+
+        fn store_batch(
+            &self,
+            records: &[quorix_plugins::AnomalyResultRecord],
+        ) -> Result<(), String> {
+            let Some(hooks) = self.hooks.upgrade() else {
+                return Ok(());
+            };
+            let (Some(engine), Some(ad)) = (hooks.engine(), hooks.ad().cloned()) else {
+                return Ok(());
+            };
+            if records.is_empty() {
+                return Ok(());
+            }
+            let mut ndjson = String::new();
+            for record in records {
+                let id = deterministic_result_id(record);
+                let src = ad.result_document(record).to_json_string();
+                write_bulk_action(
+                    &mut ndjson,
+                    json!({"create": {"_index": record.result_index, "_id": id}}),
+                    Some(&src),
+                );
+            }
+            let sec = quorix_common::SecurityContext::unrestricted();
+            for entry in crate::job_access::bulk(&engine, ndjson, records.len(), None, &sec)? {
+                let status = entry.get("status").and_then(Value::as_u64).unwrap_or(500);
+                if !matches!(status, 200 | 201 | 409) {
+                    let reason = entry
+                        .pointer("/error/reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("bulk item error");
+                    return Err(format!("result _bulk item HTTP {status}: {reason}"));
+                }
+            }
+            Ok(())
+        }
+
+        fn search_raw(
+            &self,
+            expression: &str,
+            body: &str,
+            sec: &quorix_common::SecurityContext,
+        ) -> Option<Result<String, (u16, String)>> {
+            let engine = self.hooks.upgrade()?.engine()?;
+            Some(crate::job_access::search_raw(
+                &engine,
+                expression,
+                body,
+                &crate::alerting_jobs::job_security(&engine, sec),
+            ))
+        }
+    }
+
+    pub(crate) struct IndexCheckpointStore {
+        hooks: Weak<JobHooks>,
+    }
+
+    impl IndexCheckpointStore {
+        pub(crate) fn new(hooks: Weak<JobHooks>) -> Self {
+            Self { hooks }
+        }
+
+        fn ensure_index(engine: &SingleNodeEngine) -> Result<(), String> {
+            if engine
+                .metadata_store()
+                .current_state()
+                .index_by_name(CHECKPOINT_INDEX)
+                .is_some()
+            {
+                return Ok(());
+            }
+            let body = json!({
+                "settings": {"index": {"hidden": true, "number_of_shards": 1, "auto_expand_replicas": "0-1"}},
+                "mappings": {"dynamic": false, "properties": {
+                    "detector_id": {"type": "keyword"},
+                    "detector_instance_id": {"type": "keyword"},
+                    "stream_id": {"type": "keyword"},
+                    "entity_key": {"type": "keyword"},
+                    "config_fingerprint": {"type": "keyword"},
+                    "last_window_end_ms": {"type": "long"},
+                    "updated_time_ms": {"type": "long"},
+                    "schema_version": {"type": "integer"},
+                    "model_b64": {"type": "keyword", "index": false}
+                }}
             });
+            match engine.create_index(CHECKPOINT_INDEX, body.to_string().as_bytes()) {
+                Ok(_) | Err(quorix_common::QuorixError::ResourceAlreadyExists { .. }) => Ok(()),
+                Err(err) => Err(err.to_string()),
+            }
         }
-        Some(records)
+    }
+
+    fn parse_checkpoint_source(source: &Value) -> quorix_plugins::LoadedCheckpoint {
+        let invalid = || quorix_plugins::LoadedCheckpoint {
+            detector_id: String::new(),
+            instance_id: String::new(),
+            stream_id: String::new(),
+            entity_key: String::new(),
+            model_b64: String::new(),
+            last_window_end_ms: 0,
+            schema_version: 0,
+            config_fingerprint: String::new(),
+        };
+        let (
+            Some(det),
+            Some(inst),
+            Some(stream),
+            Some(ekey),
+            Some(b64),
+            Some(end_ms),
+            Some(ver),
+            Some(fp),
+        ) = (
+            source.get("detector_id").and_then(Value::as_str),
+            source.get("detector_instance_id").and_then(Value::as_str),
+            source.get("stream_id").and_then(Value::as_str),
+            source.get("entity_key").and_then(Value::as_str),
+            source.get("model_b64").and_then(Value::as_str),
+            source.get("last_window_end_ms").and_then(Value::as_u64),
+            source.get("schema_version").and_then(Value::as_u64),
+            source.get("config_fingerprint").and_then(Value::as_str),
+        )
+        else {
+            return invalid();
+        };
+        if b64.len() > 8 * 1024 * 1024 {
+            return invalid();
+        }
+        quorix_plugins::LoadedCheckpoint {
+            detector_id: det.to_owned(),
+            instance_id: inst.to_owned(),
+            stream_id: stream.to_owned(),
+            entity_key: ekey.to_owned(),
+            model_b64: b64.to_owned(),
+            last_window_end_ms: end_ms,
+            schema_version: ver as u32,
+            config_fingerprint: fp.to_owned(),
+        }
+    }
+
+    impl quorix_plugins::AdCheckpointStore for IndexCheckpointStore {
+        fn mget(
+            &self,
+            doc_ids: &[String],
+        ) -> Result<Vec<Option<quorix_plugins::LoadedCheckpoint>>, String> {
+            let engine = self
+                .hooks
+                .upgrade()
+                .and_then(|h| h.engine())
+                .ok_or("engine closed")?;
+            let docs = crate::job_access::mget(&engine, CHECKPOINT_INDEX, doc_ids)?;
+            Ok(docs
+                .into_iter()
+                .map(|opt| opt.map(|src| parse_checkpoint_source(&src)))
+                .collect())
+        }
+
+        fn save_batch(
+            &self,
+            items: &[quorix_plugins::CheckpointWriteItem],
+        ) -> Vec<quorix_plugins::CheckpointSaveOutcome> {
+            self.save_batch_until(items, None)
+        }
+
+        fn save_batch_until(
+            &self,
+            items: &[quorix_plugins::CheckpointWriteItem],
+            deadline: Option<Instant>,
+        ) -> Vec<quorix_plugins::CheckpointSaveOutcome> {
+            use quorix_plugins::CheckpointSaveOutcome;
+            let Some(engine) = self.hooks.upgrade().and_then(|h| h.engine()) else {
+                return vec![
+                    CheckpointSaveOutcome::Failed("engine closed".to_owned());
+                    items.len()
+                ];
+            };
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return vec![
+                    CheckpointSaveOutcome::Failed(
+                        "checkpoint flush deadline expired".to_owned()
+                    );
+                    items.len()
+                ];
+            }
+            if let Err(err) = Self::ensure_index(&engine) {
+                return vec![CheckpointSaveOutcome::Failed(err); items.len()];
+            }
+            // Use strict external versioning with version = last_window_end_ms so a late flush
+            // from a former manager cannot overwrite a newer or equal cursor (first model stays;
+            // 409 counts as saved). Config/instance changes rotate stream_id/instance_id and use
+            // a new document ID.
+            let mut ndjson = String::new();
+            for item in items {
+                let src = json!({
+                    "detector_id": item.detector_id,
+                    "detector_instance_id": item.instance_id,
+                    "stream_id": item.stream_id,
+                    "entity_key": item.entity_key,
+                    "config_fingerprint": item.config_fingerprint,
+                    "last_window_end_ms": item.last_window_end_ms,
+                    "updated_time_ms": item.updated_time_ms,
+                    "schema_version": quorix_plugins::CHECKPOINT_SCHEMA_VERSION,
+                    "model_b64": quorix_security::base64_encode(&item.model_bytes),
+                });
+                write_bulk_action(
+                    &mut ndjson,
+                    json!({"index": {
+                        "_index": CHECKPOINT_INDEX,
+                        "_id": item.doc_id,
+                        "version_type": "external",
+                        "version": item.last_window_end_ms.max(1),
+                    }}),
+                    Some(&src.to_string()),
+                );
+            }
+            let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let sec = quorix_common::SecurityContext::unrestricted();
+            let entries = match crate::job_access::bulk(&engine, ndjson, items.len(), timeout, &sec)
+            {
+                Ok(v) => v,
+                Err(err) => return vec![CheckpointSaveOutcome::Failed(err); items.len()],
+            };
+            entries
+                .into_iter()
+                .map(
+                    |e| match e.get("status").and_then(Value::as_u64).unwrap_or(500) {
+                        200 | 201 | 409 => CheckpointSaveOutcome::Saved,
+                        s => CheckpointSaveOutcome::Failed(format!(
+                            "HTTP {s}: {}",
+                            e.pointer("/error/reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("bulk item error")
+                        )),
+                    },
+                )
+                .collect()
+        }
+
+        fn delete_for_detector(&self, detector_id: &str) {
+            let Some(engine) = self.hooks.upgrade().and_then(|h| h.engine()) else {
+                return;
+            };
+            let body = json!({"query": {"term": {"detector_id": detector_id}}}).to_string();
+            if let Err(err) = crate::job_access::delete_by_query(
+                &engine,
+                CHECKPOINT_INDEX,
+                &body,
+                PURGE_BATCH,
+                &quorix_common::SecurityContext::unrestricted(),
+            ) {
+                log_once(
+                    &format!("delete_cp:{detector_id}"),
+                    &format!("ad checkpoint delete for [{detector_id}] failed ({err})"),
+                );
+            }
+        }
     }
 }

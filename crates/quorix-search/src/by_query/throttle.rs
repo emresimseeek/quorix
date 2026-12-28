@@ -39,7 +39,10 @@ pub fn normalize_rps(rps: f64) -> f64 {
 struct ThrottleState {
     rps: f64,
     next_available: Instant,
-    throttled_until_ms: u64,
+    /// When the current sleep started (or was reset by a speedup/equal `_rethrottle`).
+    wait_started: Option<Instant>,
+    /// Incremented whenever `_rethrottle` reschedules or cancels the active wait.
+    generation: u64,
 }
 
 struct ThrottleInner {
@@ -74,7 +77,8 @@ impl ThrottleHandle {
                 state: Mutex::new(ThrottleState {
                     rps: normalized,
                     next_available: Instant::now(),
-                    throttled_until_ms: 0,
+                    wait_started: None,
+                    generation: 0,
                 }),
                 notify: Notify::new(),
                 throttled_millis: AtomicU64::new(0),
@@ -98,26 +102,55 @@ impl ThrottleHandle {
         self.inner.throttled_millis.load(Ordering::Relaxed)
     }
 
-    /// Returns the current remaining throttle wait in milliseconds (best-effort snapshot).
+    /// Returns the current remaining throttle wait in milliseconds.
     #[must_use]
     pub fn throttled_until_millis(&self) -> u64 {
-        self.inner
-            .state
-            .lock()
-            .map(|g| g.throttled_until_ms)
-            .unwrap_or(0)
+        let Ok(guard) = self.inner.state.lock() else {
+            return 0;
+        };
+        if guard.wait_started.is_none() || guard.rps <= 0.0 {
+            return 0;
+        }
+        guard
+            .next_available
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
     }
 
-    /// Live-updates the rate limit and wakes any sleeping waiters immediately so speedup
-    /// takes effect without waiting for the previous long sleep to expire.
+    /// Live-updates the rate limit matching OpenSearch `DelayedPrepareBulkRequest.rethrottle`:
+    /// - Unlimited (`<= 0`): cancels the current wait immediately without charging elapsed time.
+    /// - Lower rate (`0 < new < old`): leaves the current wait intact; applies from the next batch.
+    /// - Equal or higher rate (`new >= old`): scales the remaining wait by `old / new` and
+    ///   restarts the elapsed wait clock from now.
     pub fn rethrottle(&self, new_rps: f64) {
         let normalized = normalize_rps(new_rps);
+        let mut wake = false;
         if let Ok(mut guard) = self.inner.state.lock() {
+            let old_rps = guard.rps;
             guard.rps = normalized;
-            guard.next_available = Instant::now();
-            guard.throttled_until_ms = 0;
+            let now = Instant::now();
+            if normalized <= 0.0 {
+                guard.next_available = now;
+                guard.wait_started = None;
+                guard.generation = guard.generation.wrapping_add(1);
+                wake = true;
+            } else if guard.next_available > now && old_rps > 0.0 && normalized >= old_rps {
+                let remaining = guard.next_available.duration_since(now);
+                let scaled = remaining
+                    .mul_f64(old_rps / normalized)
+                    .min(MAX_THROTTLE_WAIT_TIME);
+                guard.next_available = now + scaled;
+                if guard.wait_started.is_some() {
+                    guard.wait_started = Some(now);
+                }
+                guard.generation = guard.generation.wrapping_add(1);
+                wake = true;
+            }
         }
-        self.inner.notify.notify_waiters();
+        if wake {
+            self.inner.notify.notify_waiters();
+        }
     }
 
     /// Returns the throttle wait duration to add to the next scroll keep-alive so the scroll
@@ -153,15 +186,39 @@ impl ThrottleHandle {
     ///
     /// Returns `Ok(slept_ms)` or `Err(QuorixError::TaskCancelled)` if `cancel` fires while waiting.
     pub async fn acquire_batch(&self, items: u64, cancel: &CancellationToken) -> QuorixResult<u64> {
+        self.acquire_inner(items, cancel, false).await
+    }
+
+    /// Waits for the throttle delay of a completed batch of `items` documents, matching OpenSearch
+    /// `WorkerBulkByScrollTaskState`: `throttled_millis` counts a delay only once it completes,
+    /// and cancellation zeroes `throttled_until_millis` without adding the interrupted wait.
+    pub async fn wait_after_batch(
+        &self,
+        items: u64,
+        cancel: &CancellationToken,
+    ) -> QuorixResult<u64> {
+        self.acquire_inner(items, cancel, true).await
+    }
+
+    async fn acquire_inner(
+        &self,
+        items: u64,
+        cancel: &CancellationToken,
+        wait_now: bool,
+    ) -> QuorixResult<u64> {
         if items == 0 {
             return Ok(0);
         }
 
-        let mut total_slept_ms = 0u64;
-        let wait_start = Instant::now();
+        let mut scheduled_wait = false;
+        let mut wait_start = Instant::now();
+        let mut seen_gen = 0u64;
 
         loop {
             if cancel.is_cancelled() {
+                if let Ok(mut guard) = self.inner.state.lock() {
+                    guard.wait_started = None;
+                }
                 return Err(QuorixError::TaskCancelled {
                     reason: "task cancelled while throttled".to_owned(),
                 });
@@ -174,50 +231,77 @@ impl ThrottleHandle {
                 })?;
 
                 if guard.rps <= 0.0 {
-                    guard.throttled_until_ms = 0;
-                    return Ok(total_slept_ms);
+                    guard.wait_started = None;
+                    return Ok(0);
                 }
 
                 let now = Instant::now();
-                let interval = Duration::from_secs_f64((items as f64) / guard.rps);
-                let scheduled = if guard.next_available > now {
+                let interval =
+                    Duration::from_secs_f64((items as f64) / guard.rps).min(MAX_THROTTLE_WAIT_TIME);
+                let scheduled = if wait_now && !scheduled_wait {
+                    scheduled_wait = true;
+                    let next = guard.next_available.max(now) + interval;
+                    guard.next_available = next;
+                    guard.wait_started = Some(now);
+                    wait_start = now;
+                    seen_gen = guard.generation;
+                    next
+                } else if guard.next_available > now {
+                    if guard.wait_started.is_none() {
+                        guard.wait_started = Some(now);
+                        wait_start = now;
+                        seen_gen = guard.generation;
+                    } else if guard.generation != seen_gen {
+                        wait_start = guard.wait_started.unwrap_or(now);
+                        seen_gen = guard.generation;
+                    }
                     guard.next_available
                 } else {
                     now
                 };
 
                 if scheduled <= now {
-                    guard.next_available = now + interval;
-                    guard.throttled_until_ms = 0;
-                    return Ok(total_slept_ms);
+                    if !wait_now {
+                        guard.next_available = now + interval;
+                    }
+                    guard.wait_started = None;
+                    return Ok(0);
                 }
 
-                let remaining = scheduled.duration_since(now);
-                guard.throttled_until_ms = remaining.as_millis().min(u128::from(u64::MAX)) as u64;
-                remaining
+                scheduled.duration_since(now)
             };
 
             let notified = self.inner.notify.notified();
             tokio::select! {
                 () = wait_cancelled(cancel) => {
-                    let slept = wait_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                    let delta = slept.saturating_sub(total_slept_ms);
-                    self.inner.throttled_millis.fetch_add(delta, Ordering::Relaxed);
+                    // Only finished delays count in throttled_millis; clear throttled_until_millis.
+                    if let Ok(mut guard) = self.inner.state.lock() {
+                        guard.wait_started = None;
+                    }
                     return Err(QuorixError::TaskCancelled {
                         reason: "task cancelled while throttled".to_owned(),
                     });
                 }
                 () = tokio::time::sleep(wait_dur) => {
+                    let mut guard = self.inner.state.lock().map_err(|_| QuorixError::Internal {
+                        reason: "ThrottleHandle mutex poisoned".to_owned(),
+                        caused_by: None,
+                    })?;
+                    if guard.rps <= 0.0 {
+                        guard.wait_started = None;
+                        return Ok(0);
+                    }
+                    if guard.generation != seen_gen {
+                        // Rescheduled concurrently; loop to wait the new remaining time.
+                        continue;
+                    }
                     let slept = wait_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                    let delta = slept.saturating_sub(total_slept_ms);
-                    total_slept_ms = slept;
-                    self.inner.throttled_millis.fetch_add(delta, Ordering::Relaxed);
+                    self.inner.throttled_millis.fetch_add(slept, Ordering::Relaxed);
+                    guard.wait_started = None;
+                    return Ok(slept);
                 }
                 () = notified => {
-                    let slept = wait_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                    let delta = slept.saturating_sub(total_slept_ms);
-                    total_slept_ms = slept;
-                    self.inner.throttled_millis.fetch_add(delta, Ordering::Relaxed);
+                    // Rethrottle either set unlimited or rescheduled the wait; loop handles both.
                 }
             }
         }
@@ -348,6 +432,34 @@ mod tests {
             .await
             .expect_err("must cancel");
         assert!(matches!(err, QuorixError::TaskCancelled { .. }));
+        assert_eq!(throttle.throttled_millis(), 0);
+        assert_eq!(throttle.throttled_until_millis(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_after_batch_keeps_finished_delays_and_drops_interrupted_wait() {
+        let throttle = ThrottleHandle::new(50.0); // 1 doc = 20ms
+        let cancel = CancellationToken::new();
+        assert!(throttle.wait_after_batch(3, &cancel).await.is_ok()); // ~60ms finished
+        let finished = throttle.throttled_millis();
+        assert!(
+            finished >= 40,
+            "expected finished wait >= 40ms, got {finished}"
+        );
+        assert_eq!(throttle.throttled_until_millis(), 0);
+
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_bg.cancel();
+        });
+        let err = throttle
+            .wait_after_batch(100, &cancel) // 2000ms wait, interrupted at ~50ms
+            .await
+            .expect_err("must cancel");
+        assert!(matches!(err, QuorixError::TaskCancelled { .. }));
+        assert_eq!(throttle.throttled_millis(), finished);
+        assert_eq!(throttle.throttled_until_millis(), 0);
     }
 
     #[test]
@@ -359,5 +471,104 @@ mod tests {
         assert_eq!(slow.wait_time_for(0), Duration::ZERO);
         assert_eq!(slow.wait_time_for(1000), Duration::from_secs(1000));
         assert_eq!(slow.wait_time_for(10_000), MAX_THROTTLE_WAIT_TIME);
+    }
+
+    #[tokio::test]
+    async fn rethrottle_slowdown_keeps_current_wait_and_applies_next_batch() {
+        let throttle = ThrottleHandle::new(25.0); // 10 items = 400ms
+        let cancel = CancellationToken::new();
+        let bg = throttle.clone();
+        let rt_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            bg.rethrottle(1.0); // slowdown: must NOT wake current 400ms wait
+            bg.throttled_until_millis()
+        });
+        let started = Instant::now();
+        let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
+        let elapsed = started.elapsed();
+        let until_after_rt = rt_task.await.expect("join");
+        assert!(
+            until_after_rt >= 150,
+            "slowdown must keep remaining wait, got {until_after_rt}ms"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "slowdown woke early after {elapsed:?}"
+        );
+        assert!(slept >= 350, "expected full wait recorded, got {slept}ms");
+        assert_eq!(throttle.throttled_until_millis(), 0);
+        assert_eq!(throttle.wait_time_for(10), Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn rethrottle_speedup_scales_remaining_wait_and_resets_elapsed() {
+        let throttle = ThrottleHandle::new(5.0); // 10 items = 2000ms
+        let cancel = CancellationToken::new();
+        let bg = throttle.clone();
+        let rt_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            bg.rethrottle(50.0); // 10x faster: ~1800ms * 0.1 = ~180ms
+            bg.throttled_until_millis()
+        });
+        let started = Instant::now();
+        let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
+        let elapsed = started.elapsed();
+        let until_after_rt = rt_task.await.expect("join");
+        assert!(
+            (100..=280).contains(&until_after_rt),
+            "expected scaled remaining wait ~180ms, got {until_after_rt}ms"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(320) && elapsed < Duration::from_millis(800),
+            "expected total elapsed ~380ms, got {elapsed:?}"
+        );
+        // OpenSearch counts only the rescheduled wait duration, not the pre-rethrottle portion.
+        assert!(
+            slept < 300,
+            "expected rescheduled wait only (~180ms), got {slept}ms"
+        );
+        assert_eq!(throttle.throttled_millis(), slept);
+    }
+
+    #[tokio::test]
+    async fn rethrottle_unlimited_wakes_immediately_with_zero_throttled_millis() {
+        let throttle = ThrottleHandle::new(5.0); // 10 items = 2000ms
+        let cancel = CancellationToken::new();
+        let bg = throttle.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            bg.rethrottle(-1.0);
+        });
+        let started = Instant::now();
+        let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "unlimited must wake immediately"
+        );
+        assert_eq!(slept, 0);
+        assert_eq!(throttle.throttled_millis(), 0);
+        assert_eq!(throttle.throttled_until_millis(), 0);
+    }
+
+    #[tokio::test]
+    async fn rethrottle_equal_rate_keeps_remaining_wait_and_resets_elapsed() {
+        let throttle = ThrottleHandle::new(5.0); // 10 items = 2000ms
+        let cancel = CancellationToken::new();
+        let bg = throttle.clone();
+        let rt_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            bg.rethrottle(5.0); // equal rate: ~1700ms * 1.0 = ~1700ms
+            bg.throttled_until_millis()
+        });
+        let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
+        let until_after_rt = rt_task.await.expect("join");
+        assert!(
+            (1400..=1900).contains(&until_after_rt),
+            "expected remaining wait ~1700ms, got {until_after_rt}ms"
+        );
+        assert!(
+            (1400..=1900).contains(&slept),
+            "expected rescheduled wait ~1700ms (not ~2000ms), got {slept}ms"
+        );
     }
 }

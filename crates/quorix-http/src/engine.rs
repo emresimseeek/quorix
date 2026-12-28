@@ -797,6 +797,32 @@ impl RefreshPolicy {
 }
 
 /// Per-write options (`op_type`, optimistic concurrency, `refresh`, `routing`).
+/// Owner metadata supplied when creating a resize target; `target_uuid` is assigned atomically
+/// with index creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResizeOwnerSpec {
+    /// UUID of the source index being copied.
+    pub source_uuid: IndexUuid,
+    /// Node running the resize operation.
+    pub owner_node_id: quorix_common::NodeId,
+    /// Ephemeral process id of `owner_node_id`.
+    pub owner_process_id: String,
+    /// Unix timestamp in milliseconds when the resize started.
+    pub started_at_ms: i64,
+}
+
+impl ResizeOwnerSpec {
+    pub(crate) fn into_owner(self, target_uuid: IndexUuid) -> quorix_common::ResizeOwner {
+        quorix_common::ResizeOwner {
+            target_uuid,
+            source_uuid: self.source_uuid,
+            owner_node_id: self.owner_node_id,
+            owner_process_id: self.owner_process_id,
+            started_at_ms: self.started_at_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     /// `op_type=create` (fails with `409` when a live document already exists).
@@ -5107,6 +5133,8 @@ pub struct SingleNodeEngine {
     pub(crate) plugin_registry: Arc<quorix_plugins::PluginRegistry>,
     /// Serializes background and test-driven job rounds on this node so two rounds never overlap.
     pub(crate) job_round_lock: std::sync::Mutex<()>,
+    /// Tracks active resize target UUIDs on this node for the level-triggered orphan reconciler.
+    pub(crate) resize_tracker: Arc<crate::indices_ops::ResizeTracker>,
     pub(crate) clock: Arc<dyn QuorixClock>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     pub(crate) ism_clock: Arc<crate::ism_live_backend::SingleNodeIsmClock>,
@@ -5833,6 +5861,11 @@ impl SingleNodeEngine {
             sql_ppl_service: Arc::new(quorix_plugins::quorix_sql_ppl::SqlPplService::new()),
             plugin_registry,
             job_round_lock: std::sync::Mutex::new(()),
+            resize_tracker: Arc::new(crate::indices_ops::ResizeTracker::new(
+                quorix_common::NodeId::new("local")
+                    .unwrap_or_else(|_| quorix_common::NodeId::new("n").expect("id")),
+                fresh_uuid().to_hyphenated_string(),
+            )),
             clock,
             #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
             ism_clock,
@@ -6750,16 +6783,18 @@ impl SingleNodeEngine {
         body: &[u8],
         routing_num_shards: Option<u32>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
-        self.create_index_routed_mode(name, body, routing_num_shards, true)
+        self.create_index_routed_mode(name, body, routing_num_shards, true, None, None)
     }
 
-    pub(crate) fn create_index_routed_lenient(
+    pub(crate) fn create_index_routed_lenient_with_owner(
         &self,
         name: &str,
         body: &[u8],
         routing_num_shards: Option<u32>,
+        target_uuid: Option<IndexUuid>,
+        owner: Option<ResizeOwnerSpec>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
-        self.create_index_routed_mode(name, body, routing_num_shards, false)
+        self.create_index_routed_mode(name, body, routing_num_shards, false, target_uuid, owner)
     }
 
     fn create_index_routed_mode(
@@ -6768,6 +6803,8 @@ impl SingleNodeEngine {
         body: &[u8],
         routing_num_shards: Option<u32>,
         strict: bool,
+        target_uuid: Option<IndexUuid>,
+        owner: Option<ResizeOwnerSpec>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         validate_index_name(name)?;
         let resolved = if strict {
@@ -6854,7 +6891,7 @@ impl SingleNodeEngine {
                 Self::validate_mapping_normalizers(name, mapping.fields.values(), &settings.extra)?;
             }
         }
-        let metadata = self.create_index_with(name, mapping, settings)?;
+        let metadata = self.create_index_with(name, mapping, settings, target_uuid, owner)?;
         let mut combined_aliases: BTreeMap<String, AliasDefinition> =
             resolved.map(|tpl| tpl.aliases).unwrap_or_default();
         if let Some(inline_aliases) = parse_inline_aliases(&merged_body)? {
@@ -6881,6 +6918,8 @@ impl SingleNodeEngine {
         name: &str,
         mapping: IndexMapping,
         settings: IndexSettings,
+        target_uuid: Option<IndexUuid>,
+        owner: Option<ResizeOwnerSpec>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         crate::index_settings::validate_new_index(name, &mapping, &settings)?;
         if let Some(existing) = self.store.current_state().index_by_name(name) {
@@ -6898,8 +6937,18 @@ impl SingleNodeEngine {
             &[name],
             u64::from(settings.number_of_shards) * (1 + u64::from(settings.number_of_replicas)),
         )?;
-        let uuid = fresh_uuid();
-        let delta = if self.should_split_here(settings.number_of_shards) {
+        let uuid = target_uuid.unwrap_or_else(fresh_uuid);
+        let split = self.should_split_here(settings.number_of_shards);
+        let delta = if let Some(spec) = owner {
+            ClusterStateDelta::CreateResizeTarget {
+                uuid,
+                name: name.to_owned(),
+                settings,
+                mapping,
+                split,
+                owner: spec.into_owner(uuid),
+            }
+        } else if split {
             ClusterStateDelta::CreateSplitIndex {
                 uuid,
                 name: name.to_owned(),
@@ -7208,6 +7257,25 @@ impl SingleNodeEngine {
     pub fn delete_index_by_uuid(&self, index_uuid: IndexUuid) -> QuorixResult<()> {
         self.store
             .apply_delta_sync(ClusterStateDelta::DeleteIndex { index_uuid })?;
+        self.apply_cluster_state()
+    }
+
+    /// Removes an unfinished resize target only if its owner record still matches
+    /// `(owner_node_id, owner_process_id)` and its unfinished marker and blocks remain present.
+    pub fn remove_resize_target(
+        &self,
+        target_uuid: IndexUuid,
+        owner_node_id: quorix_common::NodeId,
+        owner_process_id: String,
+        require_owner_absent: bool,
+    ) -> QuorixResult<()> {
+        self.store
+            .apply_delta_sync(ClusterStateDelta::RemoveResizeTarget {
+                target_uuid,
+                owner_node_id,
+                owner_process_id,
+                require_owner_absent,
+            })?;
         self.apply_cluster_state()
     }
 

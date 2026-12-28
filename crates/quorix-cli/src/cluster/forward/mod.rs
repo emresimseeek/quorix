@@ -371,6 +371,9 @@ impl ForwardingHandler {
             }
         };
         let body = ctx.body.clone();
+        if !wait && let Err(err) = self.engine.check_resize_placement_ready() {
+            return error_response(&err);
+        }
         let runner = ForwardingHandler {
             inner: Arc::clone(&self.inner),
             core: Arc::clone(&self.core),
@@ -378,69 +381,110 @@ impl ForwardingHandler {
             rotate: AtomicUsize::new(0),
             ids: FlakeIdGenerator::system(),
         };
-        let run = move |ctx: HttpRequestContext| async move {
+        let run = move |ctx: HttpRequestContext,
+                        status_guard: Option<Arc<quorix_search::TaskGuard>>| async move {
+            let pre_target_uuid = quorix_common::IndexUuid::generate(&mut OsRng::new());
+            // Mark target active BEFORE proposing CreateResizeTarget; dropping this guard notifies
+            // the level-triggered reconciler on every exit path (error, timeout, panic).
+            let resize_guard = runner.engine.begin_resize(pre_target_uuid);
             let eng = Arc::clone(&runner.engine);
             let (s, t, b) = (source.clone(), target.clone(), body.clone());
-            let prepared =
-                tokio::task::spawn_blocking(move || eng.prepare_resize_index(&s, &t, &b, mode))
-                    .await
-                    .map_err(|err| QuorixError::Internal {
-                        reason: format!("resize prepare failed: {err}"),
-                        caused_by: None,
-                    })??;
-            let (target_meta, blocks) = prepared;
-            let target_uuid = target_meta.uuid;
-            if let Err(err) = runner
-                .copy_index_for_resize(&ctx, &source, &target_meta.name, target_uuid)
+            let body_res: Result<String, QuorixError> = async {
+                let (source_uuid, (target_meta, blocks)) = tokio::task::spawn_blocking(move || {
+                    let source_uuid = eng.get_index_metadata(&s)?.uuid;
+                    let owner = eng.resize_owner_spec(source_uuid);
+                    let prepared = eng.prepare_resize_index_with_owner(
+                        &s,
+                        &t,
+                        &b,
+                        mode,
+                        Some(pre_target_uuid),
+                        Some(owner),
+                    )?;
+                    Ok::<_, QuorixError>((source_uuid, prepared))
+                })
                 .await
-            {
-                let eng = Arc::clone(&runner.engine);
-                let cleanup =
-                    tokio::task::spawn_blocking(move || eng.delete_index_by_uuid(target_uuid))
-                        .await;
-                let cleanup_err = match cleanup {
-                    Ok(Ok(())) => None,
-                    Ok(Err(del_err)) => Some(del_err.to_string()),
-                    Err(join_err) => Some(join_err.to_string()),
-                };
-                if let Some(reason) = cleanup_err {
-                    runner.core.logger.warn(
-                        "cluster",
-                        "resize_cleanup_failed",
-                        &[("index", &target_meta.name), ("error", &reason)],
-                    );
-                    return Err(QuorixError::Internal {
+                .map_err(|err| QuorixError::Internal {
+                    reason: format!("resize prepare failed: {err}"),
+                    caused_by: None,
+                })??;
+                let target_uuid = target_meta.uuid;
+                runner
+                    .copy_index_for_resize(
+                        &ctx,
+                        &source,
+                        source_uuid,
+                        &target_meta.name,
+                        target_uuid,
+                        status_guard.as_ref(),
+                    )
+                    .await?;
+                if runner
+                    .core
+                    .state()
+                    .index_by_name(&source)
+                    .map(|m| m.uuid)
+                    != Some(source_uuid)
+                {
+                    return Err(QuorixError::IllegalState {
                         reason: format!(
-                            "{err}; cleanup of target index [{}] also failed: {reason}",
-                            target_meta.name
+                            "resize source [{source}] was replaced or deleted before finish (expected uuid [{source_uuid}])"
                         ),
-                        caused_by: None,
                     });
                 }
-                return Err(err);
+                let eng = Arc::clone(&runner.engine);
+                let finish_res = tokio::task::spawn_blocking(move || {
+                    eng.finish_resize_blocks_by_uuid(target_uuid, blocks)
+                })
+                .await
+                .map_err(|err| QuorixError::Internal {
+                    reason: format!("resize finish failed: {err}"),
+                    caused_by: None,
+                })?;
+                if let Err(err) = finish_res {
+                    let state = runner.core.state();
+                    let has_owner = state
+                        .custom_value(
+                            quorix_common::RESIZE_OWNER_CUSTOM_KIND,
+                            &target_uuid.to_hyphenated_string(),
+                        )
+                        .is_some();
+                    if let Some(meta) = state.indices.get(&target_uuid)
+                        && !has_owner
+                        && !meta
+                            .settings
+                            .extra
+                            .contains_key("__quorix_resize_in_progress")
+                        && !meta.settings.extra.contains_key("index.blocks.read")
+                    {
+                        return Ok(meta.name.clone());
+                    }
+                    return Err(err);
+                }
+                Ok(target_meta.name.clone())
             }
-            let eng = Arc::clone(&runner.engine);
-            tokio::task::spawn_blocking(move || {
-                eng.finish_resize_blocks_by_uuid(target_uuid, blocks)
-            })
-            .await
-            .map_err(|err| QuorixError::Internal {
-                reason: format!("resize finish failed: {err}"),
-                caused_by: None,
-            })??;
-            Ok::<String, QuorixError>(target_meta.name.clone())
+            .await;
+            drop(resize_guard);
+            if body_res.is_err() {
+                runner
+                    .engine
+                    .wait_resize_target_removed(pre_target_uuid, std::time::Duration::from_secs(2))
+                    .await;
+            }
+            body_res
         };
         if !wait {
             let index = ctx.matched.param("index").unwrap_or_default().to_owned();
             let target_name = ctx.matched.param("target").unwrap_or_default().to_owned();
             let sec = ctx.security_context.clone();
-            let id = quorix_http::admin_task::start_async_with_progress(
+            let id = quorix_http::admin_task::start_async_with_status(
                 &sec,
                 "indices:admin/resize",
                 format!("{verb} from [{index}] to [{target_name}]"),
                 vec![index, target_name],
-                move |_progress| async move {
-                    let name = run(ctx).await?;
+                false,
+                move |status_guard| async move {
+                    let name = run(ctx, Some(status_guard)).await?;
                     Ok(serde_json::json!({
                         "acknowledged": true,
                         "shards_acknowledged": true,
@@ -462,7 +506,19 @@ impl ForwardingHandler {
                 None,
             );
         }
-        match run(ctx).await {
+        // Run detached from the client request future so dropping the connection never cancels
+        // an in-progress resize midway through copy/finish.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = tx.send(run(ctx, None).await);
+        });
+        let outcome = rx.await.unwrap_or_else(|_| {
+            Err(QuorixError::Internal {
+                reason: "resize task terminated unexpectedly".to_owned(),
+                caused_by: None,
+            })
+        });
+        match outcome {
             Ok(name) => {
                 let bytes = serde_json::to_vec(&serde_json::json!({
                     "acknowledged": true,
@@ -1320,26 +1376,9 @@ impl ForwardingHandler {
                 "update_by_query" => quorix_http::by_query::Kind::Update,
                 _ => quorix_http::by_query::Kind::Reindex,
             };
-            let source_expr = match kind {
-                quorix_http::by_query::Kind::Reindex => reindex_sources(&ctx.body),
-                _ => indices.clone(),
-            };
-            let dest_name = (kind == quorix_http::by_query::Kind::Reindex)
-                .then(|| reindex_dest(&ctx.body))
-                .flatten();
-            let needs_cluster = {
-                let state = self.core.state();
-                by_query_needs_cluster(
-                    &state,
-                    self.me(),
-                    source_expr.as_deref(),
-                    dest_name.as_deref(),
-                    |n| is_present(&state, n),
-                )
-            };
-            if needs_cluster {
-                return self.by_query_across(&mut ctx, kind).await;
-            }
+            // Always run clustered by-query through the cluster backend so bulk writes and
+            // refreshes follow the current primary even if the local copy is a replica or moves.
+            return self.by_query_across(&mut ctx, kind).await;
         }
         let mut read_indices = indices;
         if cursor.is_none()
@@ -3218,44 +3257,6 @@ impl ForwardingHandler {
     }
 }
 
-fn by_query_needs_cluster(
-    state: &quorix_common::ClusterState,
-    me: &NodeId,
-    source_expr: Option<&str>,
-    dest_name: Option<&str>,
-    usable: impl Fn(&NodeId) -> bool,
-) -> bool {
-    let copies = copies_of(state, source_expr);
-    if copies.is_empty() {
-        return false;
-    }
-    let unit_copies = copies_for_all_units(state, &copies);
-    let src_node = read_node(me, &unit_copies, &state.data_order, 0, &usable, &[]);
-    match (src_node, dest_name) {
-        (None, _) => true,
-        (Some(src), Some(dest)) => {
-            if let Some(meta) = write_index_ref(state, dest)
-                .and_then(Result::ok)
-                .and_then(|name| state.index_by_name(name))
-                .filter(|m| m.is_split())
-            {
-                !meta.unit_allocations().all(|(unit, _)| {
-                    matches!(
-                        write_target_unit(state, dest, unit, &usable),
-                        UnitWriteTarget::Primary { node, .. } if node == src
-                    )
-                })
-            } else {
-                !matches!(
-                    write_target(state, dest, &usable),
-                    WriteTarget::Primary { node, .. } if node == src
-                )
-            }
-        }
-        (Some(_), None) => false,
-    }
-}
-
 fn has_shards_field(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -3787,17 +3788,6 @@ fn reindex_sources(body: &[u8]) -> Option<String> {
     (!names.is_empty()).then(|| names.join(","))
 }
 
-fn reindex_dest(body: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(body).ok()?;
-    let mut dest: Option<String> = None;
-    json_scan::scan_strings(text, |found| {
-        if dest.is_none() && found.path.as_slice() == ["dest", "index"] {
-            dest = Some(found.value.to_owned());
-        }
-    });
-    dest
-}
-
 fn reindex_has_remote(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -4048,76 +4038,6 @@ mod tests {
         for group in ["search", "mget", "scroll", "index", "bulk"] {
             assert!(!is_doc_read_group(group), "{group}");
         }
-    }
-
-    #[test]
-    fn by_query_needs_cluster_checks_all_units_of_split_indices() {
-        use quorix_common::{
-            ClusterState, ClusterStateDelta, IndexAllocation, IndexMapping, IndexSettings,
-        };
-        let n1 = NodeId::new("n1").unwrap();
-        let n2 = NodeId::new("n2").unwrap();
-        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
-        let u_src = IndexUuid::from_bytes([10; 16]);
-        let u_dst = IndexUuid::from_bytes([11; 16]);
-        for (name, uuid) in [("src_split", u_src), ("dst_split", u_dst)] {
-            state = state
-                .apply_delta_pure(ClusterStateDelta::CreateIndex {
-                    name: name.to_owned(),
-                    uuid,
-                    settings: IndexSettings::new(2, 0),
-                    mapping: IndexMapping::default(),
-                    shards: Vec::new(),
-                    primary_terms: Vec::new(),
-                })
-                .unwrap()
-                .next_state;
-        }
-        state.data_order = Arc::new(vec![n1.clone(), n2.clone()]);
-        let alloc = |node: &NodeId| IndexAllocation {
-            primary_term: 1,
-            primary: Some(node.clone()),
-            in_sync: vec![node.clone()],
-            recovering: Vec::new(),
-            ..IndexAllocation::default()
-        };
-        let mut src = (**state.index_by_uuid(&u_src).unwrap()).clone();
-        src.allocation = alloc(&n1);
-        src.shard_allocations = vec![alloc(&n1)];
-        Arc::make_mut(&mut state.indices).insert(u_src, Arc::new(src));
-        assert!(!by_query_needs_cluster(
-            &state,
-            &n1,
-            Some("src_split"),
-            None,
-            |_| true,
-        ));
-
-        let mut src_split_nodes = (**state.index_by_uuid(&u_src).unwrap()).clone();
-        src_split_nodes.shard_allocations = vec![alloc(&n2)];
-        Arc::make_mut(&mut state.indices).insert(u_src, Arc::new(src_split_nodes));
-        assert!(by_query_needs_cluster(
-            &state,
-            &n1,
-            Some("src_split"),
-            None,
-            |_| true,
-        ));
-
-        let mut src_local = (**state.index_by_uuid(&u_src).unwrap()).clone();
-        src_local.shard_allocations = vec![alloc(&n1)];
-        Arc::make_mut(&mut state.indices).insert(u_src, Arc::new(src_local));
-        let mut dst = (**state.index_by_uuid(&u_dst).unwrap()).clone();
-        dst.allocation = alloc(&n1);
-        dst.shard_allocations = vec![alloc(&n2)];
-        Arc::make_mut(&mut state.indices).insert(u_dst, Arc::new(dst));
-        assert!(by_query_needs_cluster(
-            &state,
-            &n1,
-            Some("src_split"),
-            Some("dst_split"),
-            |_| true,
-        ));
     }
 
     #[test]

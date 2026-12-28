@@ -82,7 +82,7 @@ pub enum ImputationMethod {
 
 impl ImputationMethod {
     #[must_use]
-    fn to_tag(self) -> u8 {
+    pub(crate) fn to_tag(self) -> u8 {
         match self {
             Self::ForwardFill => 0,
             Self::Linear => 1,
@@ -712,50 +712,220 @@ impl RctTree {
         }
     }
 
-    fn read_checkpoint(cursor: &mut Cursor<'_>) -> Result<Self, String> {
+    fn read_checkpoint(
+        cursor: &mut Cursor<'_>,
+        expected_dim: usize,
+        expected_sample_size: usize,
+    ) -> Result<Self, String> {
         let dim = cursor.read_u32()? as usize;
         let sample_size = cursor.read_u32()? as usize;
-        if dim == 0 || sample_size == 0 || sample_size > 4096 {
+        if dim != expected_dim || sample_size != expected_sample_size {
             return Err("invalid tree dimensions in checkpoint".to_owned());
         }
         let root = cursor.read_u32()?;
         let total_mass = cursor.read_u32()? as usize;
+        if total_mass > sample_size {
+            return Err("invalid tree mass in checkpoint".to_owned());
+        }
         let node_count = cursor.read_u32()? as usize;
         if node_count > sample_size * 4 + 8 {
             return Err("invalid node count in checkpoint".to_owned());
         }
+        let nodes_bytes = node_count
+            .checked_mul(24)
+            .ok_or_else(|| "node byte size overflow in checkpoint".to_owned())?;
+        if cursor.remaining() < nodes_bytes {
+            return Err("truncated node array in checkpoint".to_owned());
+        }
+        if root != NONE_IDX && (root as usize) >= node_count {
+            return Err("invalid root node index in checkpoint".to_owned());
+        }
         let mut nodes = Vec::with_capacity(node_count);
         for _ in 0..node_count {
+            let parent = cursor.read_u32()?;
+            let left = cursor.read_u32()?;
+            let right = cursor.read_u32()?;
+            let cut_dim_or_slot = cursor.read_u32()?;
+            let cut_val = cursor.read_f32()?;
+            let mass = cursor.read_u32()?;
+            if (parent != NONE_IDX && (parent as usize) >= node_count)
+                || (left != NONE_IDX && (left as usize) >= node_count)
+                || (right != NONE_IDX && (right as usize) >= node_count)
+            {
+                return Err("out-of-bounds node link in checkpoint".to_owned());
+            }
+            if (left == NONE_IDX) != (right == NONE_IDX) {
+                return Err("internal node with single child in checkpoint".to_owned());
+            }
+            if left != NONE_IDX && left == right {
+                return Err("internal node with duplicate child in checkpoint".to_owned());
+            }
+            if !cut_val.is_finite() {
+                return Err("non-finite cut value in checkpoint".to_owned());
+            }
+            if left != NONE_IDX && (cut_dim_or_slot as usize) >= dim {
+                return Err("out-of-bounds cut dimension in checkpoint".to_owned());
+            }
             nodes.push(RctNode {
-                parent: cursor.read_u32()?,
-                left: cursor.read_u32()?,
-                right: cursor.read_u32()?,
-                cut_dim_or_slot: cursor.read_u32()?,
-                cut_val: cursor.read_f32()?,
-                mass: cursor.read_u32()?,
+                parent,
+                left,
+                right,
+                cut_dim_or_slot,
+                cut_val,
+                mass,
             });
         }
         let free_node_count = cursor.read_u32()? as usize;
+        if free_node_count > node_count {
+            return Err("invalid free node count in checkpoint".to_owned());
+        }
+        let free_bytes = free_node_count
+            .checked_mul(4)
+            .ok_or_else(|| "free node byte size overflow in checkpoint".to_owned())?;
+        if cursor.remaining() < free_bytes {
+            return Err("truncated free node list in checkpoint".to_owned());
+        }
         let mut free_nodes = Vec::with_capacity(free_node_count);
+        let mut is_free = vec![false; node_count];
         for _ in 0..free_node_count {
-            free_nodes.push(cursor.read_u32()?);
+            let idx = cursor.read_u32()?;
+            if (idx as usize) >= node_count {
+                return Err("out-of-bounds free node index in checkpoint".to_owned());
+            }
+            if is_free[idx as usize] {
+                return Err("duplicate free node index in checkpoint".to_owned());
+            }
+            let node = nodes[idx as usize];
+            if node.parent != NONE_IDX
+                || node.left != NONE_IDX
+                || node.right != NONE_IDX
+                || node.mass != 0
+            {
+                return Err("free node is not cleared in checkpoint".to_owned());
+            }
+            is_free[idx as usize] = true;
+            free_nodes.push(idx);
         }
         let mut points = vec![0.0f32; sample_size * dim];
         let mut slot_seq = vec![0u64; sample_size];
         let mut slot_active = vec![false; sample_size];
-        let mut free_slots = Vec::new();
+        let mut active_slot_count = 0usize;
         for slot in 0..sample_size {
             let active = cursor.read_u8()? != 0;
             slot_active[slot] = active;
             if active {
+                active_slot_count += 1;
                 slot_seq[slot] = cursor.read_u64()?;
                 let start = slot * dim;
                 for v in &mut points[start..start + dim] {
-                    *v = cursor.read_f32()?;
+                    let coord = cursor.read_f32()?;
+                    if !coord.is_finite() {
+                        return Err("non-finite point coordinate in checkpoint".to_owned());
+                    }
+                    *v = coord;
                 }
-            } else {
+            }
+        }
+        // Match `RctTree::new` free-slot pop order (lowest slot index first) so a restored tree
+        // stays byte-for-byte identical to an uninterrupted run.
+        let mut free_slots = Vec::with_capacity(sample_size.saturating_sub(active_slot_count));
+        for slot in (0..sample_size).rev() {
+            if !slot_active[slot] {
                 free_slots.push(slot as u32);
             }
+        }
+        if active_slot_count != total_mass {
+            return Err("active slot count does not match tree mass in checkpoint".to_owned());
+        }
+        // Bounded iterative walk verifying acyclicity, parent symmetry, leaf/slot bijection,
+        // no unreachable nodes, no free/active overlap, and exact bottom-up subtree mass.
+        let mut visited = vec![false; node_count];
+        let mut seen_slot = vec![false; sample_size];
+        let mut visited_count = 0usize;
+        let mut seen_slot_count = 0usize;
+        if root == NONE_IDX {
+            if total_mass != 0 {
+                return Err("empty root with non-zero mass in checkpoint".to_owned());
+            }
+        } else {
+            let root_idx = root as usize;
+            if is_free[root_idx] {
+                return Err("root node is in free list in checkpoint".to_owned());
+            }
+            if nodes[root_idx].parent != NONE_IDX {
+                return Err("root node has non-empty parent in checkpoint".to_owned());
+            }
+            let mut stack = Vec::with_capacity(node_count.min(64));
+            let mut postorder = Vec::with_capacity(node_count);
+            stack.push(root);
+            while let Some(curr) = stack.pop() {
+                let ci = curr as usize;
+                if is_free[ci] {
+                    return Err("active tree overlaps free list in checkpoint".to_owned());
+                }
+                if visited[ci] {
+                    return Err("cycle or shared node in checkpoint tree".to_owned());
+                }
+                visited[ci] = true;
+                visited_count += 1;
+                if visited_count > node_count {
+                    return Err("tree walk exceeded node count in checkpoint".to_owned());
+                }
+                postorder.push(curr);
+                let node = nodes[ci];
+                if node.is_leaf() {
+                    let slot = node.cut_dim_or_slot as usize;
+                    if slot >= sample_size || !slot_active[slot] {
+                        return Err(
+                            "leaf references invalid or inactive slot in checkpoint".to_owned()
+                        );
+                    }
+                    if seen_slot[slot] {
+                        return Err("duplicate leaf referencing same slot in checkpoint".to_owned());
+                    }
+                    seen_slot[slot] = true;
+                    seen_slot_count += 1;
+                } else {
+                    let li = node.left as usize;
+                    let ri = node.right as usize;
+                    if is_free[li] || is_free[ri] {
+                        return Err("internal child is in free list in checkpoint".to_owned());
+                    }
+                    if nodes[li].parent != curr || nodes[ri].parent != curr {
+                        return Err("child parent link mismatch in checkpoint".to_owned());
+                    }
+                    if visited[li] || visited[ri] {
+                        return Err("cycle or shared child in checkpoint tree".to_owned());
+                    }
+                    stack.push(node.right);
+                    stack.push(node.left);
+                }
+            }
+            for &curr in postorder.iter().rev() {
+                let node = nodes[curr as usize];
+                if node.is_leaf() {
+                    if node.mass != 1 {
+                        return Err("leaf node mass must be 1 in checkpoint".to_owned());
+                    }
+                } else {
+                    let expected = nodes[node.left as usize]
+                        .mass
+                        .checked_add(nodes[node.right as usize].mass)
+                        .ok_or_else(|| "subtree mass overflow in checkpoint".to_owned())?;
+                    if node.mass != expected {
+                        return Err("internal node mass mismatch in checkpoint".to_owned());
+                    }
+                }
+            }
+            if nodes[root_idx].mass as usize != total_mass {
+                return Err("root mass does not match total_mass in checkpoint".to_owned());
+            }
+        }
+        if visited_count + free_node_count != node_count {
+            return Err("unreachable nodes present in checkpoint tree".to_owned());
+        }
+        if seen_slot_count != total_mass {
+            return Err("active slots do not match leaves in checkpoint tree".to_owned());
         }
         Ok(Self {
             dim,
@@ -851,6 +1021,22 @@ impl RandomCutForest {
             + self.feature_mean.capacity() * size_of::<f64>()
     }
 
+    /// Conservative initial heap estimate for reserving breaker memory before allocation.
+    #[must_use]
+    pub fn estimated_initial_bytes(config: &RcfConfig) -> usize {
+        let dim = config.effective_dim().max(1);
+        let sample_size = config.sample_size.max(4);
+        let per_tree = size_of::<RctTree>()
+            + sample_size * dim * size_of::<f32>()
+            + sample_size * size_of::<u64>()
+            + sample_size * size_of::<bool>()
+            + sample_size * size_of::<u32>();
+        size_of::<Self>()
+            + config.num_trees.saturating_mul(per_tree)
+            + dim * size_of::<f32>()
+            + config.num_features.saturating_mul(2 * size_of::<f64>())
+    }
+
     /// Imputes a missing interval (e.g., gap in telemetry) and advances the shingle window.
     pub fn process_missing_interval(&mut self) -> AnomalyResult {
         let imputed = self.impute_vector(None);
@@ -862,7 +1048,7 @@ impl RandomCutForest {
     pub fn process(&mut self, values: &[f64]) -> AnomalyResult {
         let nf = self.config.num_features;
         let clean = self.impute_vector(Some(values));
-        self.observations += 1;
+        self.observations = self.observations.saturating_add(1);
 
         // Shift shingle window left by `num_features` and append new observation.
         if self.config.shingle_size > 1 {
@@ -934,7 +1120,7 @@ impl RandomCutForest {
             } else {
                 self.score_var = 0.25;
             }
-            self.baseline_updates += 1;
+            self.baseline_updates = self.baseline_updates.saturating_add(1);
             let feat_alpha = (1.0 / (self.baseline_updates as f64)).max(0.05);
             for i in 0..nf {
                 self.feature_mean[i] += feat_alpha * (clean[i] - self.feature_mean[i]);
@@ -1064,9 +1250,59 @@ impl RandomCutForest {
         out
     }
 
+    /// Upper bound on serialized checkpoint byte length for `config`.
+    #[must_use]
+    pub fn max_checkpoint_bytes(config: &RcfConfig) -> usize {
+        let dim = config.effective_dim();
+        let max_nodes = config.sample_size.saturating_mul(4).saturating_add(8);
+        let per_tree = 20usize
+            .saturating_add(max_nodes.saturating_mul(24))
+            .saturating_add(4)
+            .saturating_add(max_nodes.saturating_mul(4))
+            .saturating_add(
+                config
+                    .sample_size
+                    .saturating_mul(1 + 8 + dim.saturating_mul(4)),
+            );
+        87usize
+            .saturating_add(dim.saturating_mul(4))
+            .saturating_add(config.num_features.saturating_mul(16))
+            .saturating_add(config.num_trees.saturating_mul(per_tree))
+            .saturating_add(8)
+    }
+
+    /// Upper bound on base64-encoded checkpoint length for `config`.
+    #[must_use]
+    pub fn max_checkpoint_base64_len(config: &RcfConfig) -> usize {
+        Self::max_checkpoint_bytes(config)
+            .div_ceil(3)
+            .saturating_mul(4)
+    }
+
     /// Restores a [`RandomCutForest`] from bytes produced by [`Self::to_checkpoint_bytes`].
     pub fn from_checkpoint_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 4 + 2 + 8 {
+        Self::from_checkpoint_bytes_inner(bytes, None)
+    }
+
+    /// Restores a [`RandomCutForest`] after checking byte length and header against `expected`
+    /// before allocating model arrays or trees.
+    pub fn from_checkpoint_bytes_for_config(
+        bytes: &[u8],
+        expected: &RcfConfig,
+    ) -> Result<Self, String> {
+        Self::from_checkpoint_bytes_inner(bytes, Some(expected))
+    }
+
+    fn from_checkpoint_bytes_inner(
+        bytes: &[u8],
+        expected: Option<&RcfConfig>,
+    ) -> Result<Self, String> {
+        if let Some(cfg) = expected
+            && bytes.len() > Self::max_checkpoint_bytes(cfg)
+        {
+            return Err("checkpoint exceeds maximum byte size for detector config".to_owned());
+        }
+        if bytes.len() < 87 + 8 {
             return Err("checkpoint buffer too short".to_owned());
         }
         let payload_len = bytes.len() - 8;
@@ -1109,6 +1345,14 @@ impl RandomCutForest {
             warmup_samples,
         };
         config.validate()?;
+        if let Some(exp) = expected
+            && config != *exp
+        {
+            return Err("checkpoint config header mismatch".to_owned());
+        }
+        if bytes.len() > Self::max_checkpoint_bytes(&config) {
+            return Err("checkpoint exceeds maximum byte size for header config".to_owned());
+        }
 
         let rng_state = cursor.read_u64()?;
         let shingle_count = cursor.read_u32()? as usize;
@@ -1118,21 +1362,54 @@ impl RandomCutForest {
         let baseline_updates = cursor.read_u64()?;
 
         let dim = config.effective_dim();
+        const MAX_CHECKPOINT_COUNTER: u64 = u64::MAX / 2;
+        if shingle_count > config.shingle_size {
+            return Err("invalid shingle count in checkpoint".to_owned());
+        }
+        if observations > MAX_CHECKPOINT_COUNTER || baseline_updates > MAX_CHECKPOINT_COUNTER {
+            return Err("checkpoint counter overflow".to_owned());
+        }
+        if !score_mean.is_finite() || !score_var.is_finite() || score_var < 0.0 {
+            return Err("invalid baseline score statistics in checkpoint".to_owned());
+        }
+        let min_arrays = dim
+            .checked_mul(4)
+            .and_then(|s| num_features.checked_mul(16).and_then(|f| s.checked_add(f)))
+            .ok_or_else(|| "checkpoint array size overflow".to_owned())?;
+        if cursor.remaining() < min_arrays {
+            return Err("truncated checkpoint feature arrays".to_owned());
+        }
         let mut shingle = Vec::with_capacity(dim);
         for _ in 0..dim {
-            shingle.push(cursor.read_f32()?);
+            let v = cursor.read_f32()?;
+            if !v.is_finite() {
+                return Err("non-finite shingle value in checkpoint".to_owned());
+            }
+            shingle.push(v);
         }
         let mut last_valid = Vec::with_capacity(num_features);
         for _ in 0..num_features {
-            last_valid.push(cursor.read_f64()?);
+            let v = cursor.read_f64()?;
+            if !v.is_finite() {
+                return Err("non-finite last_valid value in checkpoint".to_owned());
+            }
+            last_valid.push(v);
         }
         let mut feature_mean = Vec::with_capacity(num_features);
         for _ in 0..num_features {
-            feature_mean.push(cursor.read_f64()?);
+            let v = cursor.read_f64()?;
+            if !v.is_finite() {
+                return Err("non-finite feature_mean value in checkpoint".to_owned());
+            }
+            feature_mean.push(v);
         }
         let mut trees = Vec::with_capacity(num_trees);
         for _ in 0..num_trees {
-            trees.push(RctTree::read_checkpoint(&mut cursor)?);
+            trees.push(RctTree::read_checkpoint(
+                &mut cursor,
+                dim,
+                config.sample_size,
+            )?);
         }
         if cursor.pos != payload.len() {
             return Err("trailing bytes in checkpoint payload".to_owned());
@@ -1171,6 +1448,10 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {

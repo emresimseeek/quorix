@@ -2,10 +2,14 @@
 //! failures are retried and recorded, and `_explain` reports the state of both workflows.
 
 use super::{ManagedSmRecord, SmEngine, SmPolicy, SmSchedule};
+use crate::snapshot::SnapshotState;
 
 const RETRY_PAUSE_MS: u64 = 60_000;
 const MAX_RETRIES: u32 = 3;
 const HISTORY_LIMIT: usize = 10_000;
+/// Upper bound for an `IN_PROGRESS` snapshot when the policy sets no `creation.time_limit`,
+/// so a stuck snapshot never blocks a policy indefinitely.
+const DEFAULT_IN_PROGRESS_LIMIT_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// One snapshot as the host lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,8 +18,8 @@ pub struct SmSnapshotInfo {
     pub name: String,
     /// Start time in Unix epoch milliseconds.
     pub start_ms: u64,
-    /// Whether the snapshot is still being taken.
-    pub in_progress: bool,
+    /// Current lifecycle state of the snapshot.
+    pub state: SnapshotState,
     /// Value of `metadata.sm_policy` on the snapshot manifest, when present.
     pub sm_policy: Option<String>,
 }
@@ -35,6 +39,18 @@ pub trait SmHost {
         include_global_state: bool,
         metadata_json: Option<&str>,
     ) -> Result<(), String>;
+
+    /// Reads one snapshot by exact name without failing on unrelated corrupt manifests.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the snapshot or repository cannot be read.
+    fn get_snapshot(&self, repository: &str, name: &str) -> Result<Option<SmSnapshotInfo>, String> {
+        Ok(self
+            .list_snapshots(repository)?
+            .into_iter()
+            .find(|s| s.name == name))
+    }
 
     /// Lists the snapshots of a repository.
     ///
@@ -78,6 +94,8 @@ struct Flow {
     retries: u32,
     retry_at_ms: u64,
     latest: Option<Exec>,
+    /// Snapshot name claimed before calling create so a new manager never duplicates a trigger.
+    pending_name: Option<String>,
 }
 
 impl Flow {
@@ -86,8 +104,12 @@ impl Flow {
             serde_json::json!({"status": e.status, "start_ms": e.start_ms, "end_ms": e.end_ms,
                 "message": e.message, "cause": e.cause})
         });
-        serde_json::json!({"trigger_ms": self.trigger_ms, "retries": self.retries,
-            "retry_at_ms": self.retry_at_ms, "latest": latest})
+        let mut obj = serde_json::json!({"trigger_ms": self.trigger_ms, "retries": self.retries,
+            "retry_at_ms": self.retry_at_ms, "latest": latest});
+        if let Some(name) = &self.pending_name {
+            obj["pending_name"] = serde_json::json!(name);
+        }
+        obj
     }
 
     fn from_json(v: &serde_json::Value) -> Self {
@@ -108,6 +130,7 @@ impl Flow {
                 message: l["message"].as_str().unwrap_or_default().to_owned(),
                 cause: l["cause"].as_str().map(str::to_owned),
             }),
+            pending_name: v["pending_name"].as_str().map(str::to_owned),
         }
     }
 
@@ -474,10 +497,11 @@ impl SmEngine {
         trigger: u64,
         now: u64,
         next: Option<u64>,
-        outcome: Result<(), String>,
+        outcome: Result<&str, String>,
     ) -> (bool, usize) {
         let (status, end_ms, message, cause, result) = match outcome {
-            Ok(()) => {
+            Ok(st) => {
+                flow.pending_name = None;
                 flow.retries = 0;
                 flow.trigger_ms = next;
                 let (created, deleted, msg) = if is_del {
@@ -493,13 +517,14 @@ impl SmEngine {
                     if history.len() > HISTORY_LIMIT {
                         history.remove(0);
                     }
-                    (
-                        true,
-                        0,
-                        format!("Snapshot {} has been created.", targets[0]),
-                    )
+                    let verb = if st == "PARTIAL" {
+                        "completed partially"
+                    } else {
+                        "has been created"
+                    };
+                    (true, 0, format!("Snapshot {} {verb}.", targets[0]))
                 };
-                ("SUCCESS", Some(now), msg, None, (created, deleted))
+                (st, Some(now), msg, None, (created, deleted))
             }
             Err(cause) => {
                 flow.retries += 1;
@@ -510,18 +535,14 @@ impl SmEngine {
                     format!("Caught exception while creating snapshot {}.", targets[0])
                 };
                 if exhausted {
+                    flow.pending_name = None;
                     flow.retries = 0;
                     flow.trigger_ms = next;
                 } else {
                     flow.retry_at_ms = now + RETRY_PAUSE_MS;
                 }
-                (
-                    if exhausted { "FAILED" } else { "RETRYING" },
-                    exhausted.then_some(now),
-                    msg,
-                    Some(cause),
-                    (false, 0),
-                )
+                let st = if exhausted { "FAILED" } else { "RETRYING" };
+                (st, exhausted.then_some(now), msg, Some(cause), (false, 0))
             }
         };
         flow.latest = Some(Exec {
@@ -644,8 +665,8 @@ impl SmEngine {
             return;
         }
         let next = sched.next_after(now.max(trigger), &offset);
-        let targets = if is_del {
-            match self.expired_snapshots(policy, &history, now, host) {
+        if is_del {
+            let targets = match self.expired_snapshots(policy, &history, now, host) {
                 Ok(v) if !v.is_empty() => v,
                 res => {
                     report.fired += 1;
@@ -657,49 +678,175 @@ impl SmEngine {
                         trigger,
                         now,
                         next,
-                        res.map(|_| ()),
+                        res.map(|_| "SUCCESS"),
                     );
                     self.cas_update(name, &expected, &rt, (None, c, d), commit, report);
                     return;
                 }
+            };
+            let mut still_same = false;
+            if commit
+                .read_under_gate(Box::new(|| {
+                    still_same = read_rec().as_ref() == Some(&expected)
+                }))
+                .is_err()
+                || !still_same
+            {
+                return;
             }
-        } else {
-            rt.counter = rt.counter.wrapping_add(1);
-            vec![self.snapshot_name(policy, now, rt.counter, host)]
-        };
-        // Re-read under the gate before calling the repository outside the gate.
-        let mut still_same = false;
-        if commit
-            .read_under_gate(Box::new(|| {
-                still_same = read_rec().as_ref() == Some(&expected)
-            }))
-            .is_err()
-            || !still_same
-        {
+            report.fired += 1;
+            let mut extra_deleted = 0;
+            let res = match host.delete_snapshots(&policy.repository, &targets) {
+                Ok(()) => Ok("SUCCESS"),
+                Err(err) => {
+                    // Best-effort relist after partial failure; the next run reconciles if this fails.
+                    if let Ok(after) = host.list_snapshots(&policy.repository) {
+                        let gone: Vec<String> = targets
+                            .iter()
+                            .filter(|t| {
+                                after.iter().all(|s| {
+                                    s.name != **t || !is_owned_by_policy(policy, &history, s)
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        history.retain(|(n, _)| !gone.contains(n));
+                        extra_deleted = gone.len();
+                        if extra_deleted == targets.len() {
+                            Ok("SUCCESS")
+                        } else {
+                            Err(err)
+                        }
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+            let (_, d) = Self::apply_outcome(
+                &mut rt.deletion,
+                &mut history,
+                true,
+                &targets,
+                trigger,
+                now,
+                next,
+                res,
+            );
+            self.cas_update(
+                name,
+                &expected,
+                &rt,
+                (Some(&history), false, extra_deleted + d),
+                commit,
+                report,
+            );
             return;
         }
-        report.fired += 1;
-        let res = if is_del {
-            host.delete_snapshots(&policy.repository, &targets)
+        // Creation: persist pending_name before calling create_snapshot; recover by exact lookup.
+        let mut base = expected.clone();
+        let target = if let Some(pending) = cur.pending_name.clone() {
+            let done = match host.get_snapshot(&policy.repository, &pending) {
+                Ok(Some(s)) if !is_owned_by_policy(policy, &history, &s) => Some((
+                    "FAILED",
+                    format!("Snapshot {pending} belongs to another policy."),
+                )),
+                Ok(Some(s)) if s.state == SnapshotState::InProgress => {
+                    let limit = policy
+                        .extra
+                        .creation_time_limit
+                        .as_deref()
+                        .and_then(crate::snapshot::json::parse_duration_ms)
+                        .unwrap_or(DEFAULT_IN_PROGRESS_LIMIT_MS);
+                    if now.saturating_sub(trigger) < limit {
+                        return;
+                    }
+                    Some((
+                        "TIME_LIMIT_EXCEEDED",
+                        format!("Snapshot {pending} exceeded time limit."),
+                    ))
+                }
+                Ok(Some(s))
+                    if matches!(s.state, SnapshotState::Success | SnapshotState::Partial) =>
+                {
+                    let st = if s.state == SnapshotState::Partial {
+                        "PARTIAL"
+                    } else {
+                        "SUCCESS"
+                    };
+                    let (c, _) = Self::apply_outcome(
+                        &mut rt.creation,
+                        &mut history,
+                        false,
+                        &[pending],
+                        trigger,
+                        now,
+                        next,
+                        Ok(st),
+                    );
+                    self.cas_update(name, &base, &rt, (Some(&history), c, 0), commit, report);
+                    return;
+                }
+                Ok(Some(s)) => Some((
+                    "FAILED",
+                    format!("Snapshot {pending} finished with state {:?}.", s.state),
+                )),
+                Ok(None) => None,
+                Err(err) => {
+                    Self::apply_outcome(
+                        &mut rt.creation,
+                        &mut history,
+                        false,
+                        &[pending],
+                        trigger,
+                        now,
+                        next,
+                        Err(err),
+                    );
+                    self.cas_update(name, &base, &rt, (Some(&history), false, 0), commit, report);
+                    return;
+                }
+            };
+            if let Some((status, message)) = done {
+                rt.creation.pending_name = None;
+                rt.creation.retries = 0;
+                rt.creation.trigger_ms = next;
+                rt.creation.latest = Some(Exec {
+                    status: status.to_owned(),
+                    start_ms: trigger,
+                    end_ms: Some(now),
+                    message,
+                    cause: None,
+                });
+                self.cas_update(name, &base, &rt, (Some(&history), false, 0), commit, report);
+                return;
+            }
+            pending
         } else {
-            let metadata = snapshot_metadata(policy);
-            host.create_snapshot(
+            rt.counter = rt.counter.wrapping_add(1);
+            let name_gen = self.snapshot_name(policy, now, rt.counter, host);
+            rt.creation.pending_name = Some(name_gen.clone());
+            if !self.cas_update(name, &base, &rt, (None, false, 0), commit, report) {
+                return;
+            }
+            base = (policy.clone(), rt.clone(), base.2);
+            name_gen
+        };
+        report.fired += 1;
+        let metadata = snapshot_metadata(policy);
+        let res = host
+            .create_snapshot(
                 &policy.repository,
-                &targets[0],
+                &target,
                 &policy.extra.indices_raw,
                 policy.extra.include_global_state.unwrap_or(true),
                 Some(&metadata),
             )
-        };
-        let (created, deleted) = Self::apply_outcome(
-            if is_del {
-                &mut rt.deletion
-            } else {
-                &mut rt.creation
-            },
+            .map(|()| "SUCCESS");
+        let (created, _) = Self::apply_outcome(
+            &mut rt.creation,
             &mut history,
-            is_del,
-            &targets,
+            false,
+            &[target],
             trigger,
             now,
             next,
@@ -707,9 +854,9 @@ impl SmEngine {
         );
         self.cas_update(
             name,
-            &expected,
+            &base,
             &rt,
-            (Some(&history), created, deleted),
+            (Some(&history), created, 0),
             commit,
             report,
         );
@@ -751,7 +898,9 @@ impl SmEngine {
         let mut snapshots: Vec<SmSnapshotInfo> = host
             .list_snapshots(&policy.repository)?
             .into_iter()
-            .filter(|s| !s.in_progress && is_owned_by_policy(policy, history, s))
+            .filter(|s| {
+                s.state != SnapshotState::InProgress && is_owned_by_policy(policy, history, s)
+            })
             .collect();
         snapshots.sort_by(|a, b| a.start_ms.cmp(&b.start_ms).then(a.name.cmp(&b.name)));
         let min_count = policy.deletion.min_count.unwrap_or(1);

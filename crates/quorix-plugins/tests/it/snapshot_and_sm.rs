@@ -667,6 +667,15 @@ fn a_manifest_that_cannot_be_read_stops_delete_and_cleanup_before_any_blob_goes(
             .expect("put");
         assert!(engine.delete_snapshot("sim-repo", "good").await.is_err());
         assert!(engine.cleanup_repository("sim-repo").await.is_err());
+        assert!(engine.get_snapshots_strict("sim-repo").await.is_err());
+        assert_eq!(
+            engine
+                .get_snapshots("sim-repo", "good")
+                .await
+                .expect("targeted read ignores corrupt foreign manifest")[0]
+                .snapshot,
+            "good"
+        );
         assert_eq!(blob_names(&store).await, blobs);
 
         // Once the damaged manifest is gone the delete works.

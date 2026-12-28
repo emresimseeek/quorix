@@ -44,6 +44,10 @@ pub(crate) struct JobHooks {
     in_flight: Arc<Mutex<BTreeSet<String>>>,
     /// When result indices were last cleaned of old results.
     pub(crate) last_purge_ms: AtomicU64,
+    /// When orphan checkpoints were last swept.
+    pub(crate) last_sweep_ms: AtomicU64,
+    /// AD-only oldest-served order (never shared with alerting or other runners).
+    pub(crate) ad_last_served_ms: Mutex<BTreeMap<String, u64>>,
     cron_scanned: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -58,6 +62,8 @@ impl JobHooks {
             ad: OnceLock::new(),
             in_flight: Arc::new(Mutex::new(BTreeSet::new())),
             last_purge_ms: AtomicU64::new(0),
+            last_sweep_ms: AtomicU64::new(0),
+            ad_last_served_ms: Mutex::new(BTreeMap::new()),
             cron_scanned: Mutex::new(BTreeMap::new()),
         })
     }
@@ -97,6 +103,40 @@ impl JobHooks {
         registry: &PluginRegistry,
         node: &crate::ism_live_backend::SingleNodeIsmBackend,
     ) {
+        #[cfg(any(
+            feature = "all-plugins",
+            feature = "plugin-alerting",
+            feature = "plugin-ad"
+        ))]
+        struct WeakJobGate(Weak<JobHooks>, &'static str);
+        #[cfg(any(
+            feature = "all-plugins",
+            feature = "plugin-alerting",
+            feature = "plugin-ad"
+        ))]
+        impl quorix_plugins::CommitGate for WeakJobGate {
+            fn read_under_gate(
+                &self,
+                f: Box<dyn FnOnce() + '_>,
+            ) -> Result<(), quorix_common::QuorixError> {
+                match self.0.upgrade().and_then(|h| h.engine()) {
+                    Some(eng) => eng.plugin_registry().commit_gate(self.1).read_under_gate(f),
+                    None => {
+                        f();
+                        Ok(())
+                    }
+                }
+            }
+            fn commit(
+                &self,
+                f: Box<dyn FnOnce() -> bool + '_>,
+            ) -> Result<bool, quorix_common::QuorixError> {
+                match self.0.upgrade().and_then(|h| h.engine()) {
+                    Some(eng) => eng.plugin_registry().commit_gate(self.1).commit(f),
+                    None => Ok(f()),
+                }
+            }
+        }
         #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
         {
             use quorix_plugins::{AlertingEngine, AlertingPluginRouter};
@@ -123,34 +163,7 @@ impl JobHooks {
             }));
             let _ = self.alerting.set(Arc::clone(&engine));
             let router = Arc::new(AlertingPluginRouter::new(engine));
-            struct WeakAlertingGate(Weak<JobHooks>);
-            impl quorix_plugins::CommitGate for WeakAlertingGate {
-                fn read_under_gate(
-                    &self,
-                    f: Box<dyn FnOnce() + '_>,
-                ) -> Result<(), quorix_common::QuorixError> {
-                    match self.0.upgrade().and_then(|h| h.engine()) {
-                        Some(eng) => eng
-                            .plugin_registry()
-                            .commit_gate("alerting")
-                            .read_under_gate(f),
-                        None => {
-                            f();
-                            Ok(())
-                        }
-                    }
-                }
-                fn commit(
-                    &self,
-                    f: Box<dyn FnOnce() -> bool + '_>,
-                ) -> Result<bool, quorix_common::QuorixError> {
-                    match self.0.upgrade().and_then(|h| h.engine()) {
-                        Some(eng) => eng.plugin_registry().commit_gate("alerting").commit(f),
-                        None => Ok(f()),
-                    }
-                }
-            }
-            router.set_commit_gate(Arc::new(WeakAlertingGate(Arc::downgrade(self))));
+            router.set_commit_gate(Arc::new(WeakJobGate(Arc::downgrade(self), "alerting")));
             registry.register(router);
         }
         #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
@@ -160,8 +173,16 @@ impl JobHooks {
             engine.set_result_store(Arc::new(crate::detector_jobs::IndexResultStore::new(
                 Arc::downgrade(self),
             )));
+            engine.set_checkpoint_store(Arc::new(crate::detector_jobs::IndexCheckpointStore::new(
+                Arc::downgrade(self),
+            )));
             let _ = self.ad.set(Arc::clone(&engine));
-            registry.register(Arc::new(quorix_plugins::AdPluginRouter::new(engine)));
+            let router = Arc::new(quorix_plugins::AdPluginRouter::new(engine));
+            router.set_commit_gate(Arc::new(WeakJobGate(
+                Arc::downgrade(self),
+                "anomaly-detection",
+            )));
+            registry.register(router);
         }
         #[cfg(not(any(
             feature = "all-plugins",

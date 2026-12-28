@@ -1842,6 +1842,27 @@ impl SnapshotEngine {
         Ok(manifest)
     }
 
+    /// Lists snapshots using a strict repository sync so any unreadable manifest returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError`] if the repository or any manifest cannot be read.
+    pub async fn get_snapshots_strict(
+        &self,
+        repo_name: &str,
+    ) -> Result<Vec<SnapshotManifest>, SnapshotError> {
+        let repo = self.repos.get(repo_name)?;
+        self.sync_repo(&repo, true).await?;
+        Ok(self
+            .manifests
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((r, _), _)| r == repo_name)
+            .map(|((_, _), m)| m.clone())
+            .collect())
+    }
+
     /// Retrieves snapshots matching `pattern` (`_all`, comma-separated, or glob).
     ///
     /// # Errors

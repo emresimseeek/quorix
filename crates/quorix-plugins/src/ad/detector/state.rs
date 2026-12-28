@@ -7,7 +7,7 @@ use super::{
 use crate::ad::json::{AdJson, parse_json};
 use crate::ad::rcf::ImputationMethod;
 use crate::scheduler::JobSpec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -245,6 +245,16 @@ impl AdEngine {
             "tasks",
             AdJson::Array(inner.tasks.values().map(AdTask::to_json).collect()),
         );
+        let mut instances = AdJson::object();
+        for (k, v) in &inner.detector_instances {
+            instances.insert(k, AdJson::string(v));
+        }
+        root.insert("detector_instances", instances);
+        let mut streams = AdJson::object();
+        for (k, v) in &inner.detector_streams {
+            streams.insert(k, AdJson::string(v));
+        }
+        root.insert("detector_streams", streams);
         root.to_json_string()
     }
 
@@ -275,6 +285,31 @@ impl AdEngine {
             let task = task_from_json(item)?;
             tasks.insert(task.task_id.clone(), task);
         }
+        let mut detector_instances = BTreeMap::new();
+        if let Some(AdJson::Object(map)) = root.get("detector_instances") {
+            for (k, v) in map {
+                if detectors.contains_key(k)
+                    && let Some(s) = v.as_str()
+                {
+                    detector_instances.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        let mut detector_streams = BTreeMap::new();
+        if let Some(AdJson::Object(map)) = root.get("detector_streams") {
+            for (k, v) in map {
+                if detectors.contains_key(k)
+                    && let Some(s) = v.as_str()
+                {
+                    detector_streams.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        let persisted_identities: BTreeSet<String> = detector_instances
+            .keys()
+            .filter(|id| detector_streams.contains_key(*id))
+            .cloned()
+            .collect();
         let mut inner = self
             .inner
             .write()
@@ -317,12 +352,36 @@ impl AdEngine {
                     DetectorState {
                         detector,
                         cache,
+                        historical_caches: BTreeMap::new(),
+                        shared_access_tick: 0,
                         last_window_end_ms: None,
+                        last_checkpoint_time_ms: None,
+                        last_checkpoint_error: None,
+                        breaker_refused_count: 0,
                     },
                 )
             })
             .collect();
+        let now = self.now_ms();
+        for task in tasks.values_mut() {
+            if task.detection_date_range.is_some()
+                && task.state == TaskState::Running
+                && !inner.active_historical.contains(&task.task_id)
+            {
+                task.state = TaskState::Stopped;
+                task.execution_end_time_ms = Some(now);
+                task.error = Some("Interrupted by restart or manager change".to_owned());
+            }
+        }
+        inner.active_historical.retain(|id| {
+            tasks
+                .get(id)
+                .is_some_and(|t| t.state == TaskState::Running && t.detection_date_range.is_some())
+        });
         inner.detector_generations = generations;
+        inner.detector_instances = detector_instances;
+        inner.detector_streams = detector_streams;
+        inner.persisted_identities = persisted_identities;
         inner.tasks = tasks;
         if let Some(scheduler) = &self.scheduler {
             // Jobs registered for detectors that are no longer running (a rolled back start or

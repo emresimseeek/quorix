@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use quorix_common::{
     ClusterStateDelta, FieldMapping, FieldType, IndexMetadata, IndexSettings, IndexSettingsUpdate,
-    QuorixError, QuorixResult, SecurityContext, SegmentUlid, ShardKey, wildcard_match,
+    MetadataStore, QuorixError, QuorixResult, SecurityContext, SegmentUlid, ShardKey,
+    wildcard_match,
 };
 use quorix_index::{QsegSegmentReader, SegmentReader, render_mapping_json_with_analyzers};
 use quorix_query::{Query, parse_query_dsl};
@@ -153,7 +154,12 @@ pub(crate) fn check_write_allowed_with_resize(
     if has_index_block(meta, "write")
         && !(resize_copy_target.is_some() && has_resize_in_progress(meta))
     {
-        return Err(block_error(&meta.name, "8/index write"));
+        let desc = if has_resize_in_progress(meta) {
+            "8/index write (resize in progress)"
+        } else {
+            "8/index write"
+        };
+        return Err(block_error(&meta.name, desc));
     }
     Ok(())
 }
@@ -1333,16 +1339,123 @@ impl SingleNodeEngine {
         Ok(count)
     }
 
-    /// Validates a `_shrink`, `_split`, or `_clone` request and creates the target index
-    /// without applying its copied write/read-only blocks yet so a cluster caller can populate
-    /// target shards across nodes before calling [`Self::finish_resize_blocks`].
-    pub fn prepare_resize_index(
+    /// Returns the `(node_id, process_id)` identity stamped on resize owner records created by
+    /// this engine.
+    pub fn set_resize_identity(&self, node_id: quorix_common::NodeId, process_id: String) {
+        self.resize_tracker.set_identity(node_id, process_id);
+    }
+
+    /// Builds a [`crate::engine::ResizeOwnerSpec`] for this node's current identity.
+    #[must_use]
+    pub fn resize_owner_spec(
+        &self,
+        source_uuid: quorix_common::IndexUuid,
+    ) -> crate::engine::ResizeOwnerSpec {
+        let (owner_node_id, owner_process_id) = self.resize_tracker.identity();
+        let started_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        crate::engine::ResizeOwnerSpec {
+            source_uuid,
+            owner_node_id,
+            owner_process_id,
+            started_at_ms,
+        }
+    }
+
+    /// Marks `target_uuid` as actively resizing on this node until the returned guard drops.
+    /// Must be called before proposing `CreateResizeTarget`.
+    #[must_use]
+    pub fn begin_resize(&self, target_uuid: quorix_common::IndexUuid) -> ActiveResizeGuard {
+        self.resize_tracker.begin(target_uuid)
+    }
+
+    /// Waits up to `timeout` for the reconciler to remove `target_uuid` from committed state.
+    pub async fn wait_resize_target_removed(
+        &self,
+        target_uuid: quorix_common::IndexUuid,
+        timeout: std::time::Duration,
+    ) {
+        let mut rx = self.store.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self
+            .store
+            .current_state()
+            .indices
+            .contains_key(&target_uuid)
+        {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Read-only check that a clustered node can enter placement version `5` without mutating
+    /// cluster state (so invalid resize requests never raise placement version prematurely).
+    pub fn check_resize_placement_ready(&self) -> QuorixResult<()> {
+        let state = self.store.current_state();
+        if !state.is_clustered_state()
+            || state.placement_version >= quorix_common::RESIZE_OWNER_PLACEMENT_VERSION
+        {
+            return Ok(());
+        }
+        let lagging = lagging_resize_members(&state);
+        if state.placement_version == 0 || !lagging.is_empty() {
+            return Err(not_ready_for_resize_error(
+                state.placement_version,
+                &lagging,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ensures a clustered node is at [`quorix_common::RESIZE_OWNER_PLACEMENT_VERSION`], raising
+    /// it from `4` to `5` when every Raft member (including absent ones) supports `5`. Refuses
+    /// with `ServiceUnavailable` (HTTP `503`) naming lagging members instead of falling back.
+    pub fn ensure_resize_placement_version(&self) -> QuorixResult<()> {
+        self.check_resize_placement_ready()?;
+        let state = self.store.current_state();
+        if !state.is_clustered_state()
+            || state.placement_version >= quorix_common::RESIZE_OWNER_PLACEMENT_VERSION
+        {
+            return Ok(());
+        }
+        let nodes: Vec<quorix_common::NodeId> = state.nodes.keys().cloned().collect();
+        match self
+            .store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::RESIZE_OWNER_PLACEMENT_VERSION,
+                nodes,
+            }) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let latest = self.store.current_state();
+                if latest.placement_version >= quorix_common::RESIZE_OWNER_PLACEMENT_VERSION {
+                    return Ok(());
+                }
+                let latest_lagging = lagging_resize_members(&latest);
+                if latest.placement_version == 0 || !latest_lagging.is_empty() {
+                    return Err(not_ready_for_resize_error(
+                        latest.placement_version,
+                        &latest_lagging,
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn validate_resize_request_inner(
         &self,
         source: &str,
         target: &str,
         body: &[u8],
         mode: TransformMode,
-    ) -> QuorixResult<PreparedResize> {
+    ) -> QuorixResult<(Arc<IndexMetadata>, u32, ResizeRequest)> {
         validate_index_name(target)?;
         let src_meta = self.get_index_metadata(source)?;
         let request = ResizeRequest::parse(body, target)?;
@@ -1447,9 +1560,33 @@ impl SingleNodeEngine {
                 reason: format!("Invalid index name [{target}], already exists as alias"),
             });
         }
+        self.check_resize_placement_ready()?;
+        Ok((src_meta, target_shards, request))
+    }
+
+    /// Like [`Self::validate_resize_request`], creating the target with an atomic owner record.
+    ///
+    /// Never falls back to untracked creation: clustered nodes must reach placement version `5`
+    /// first, and standalone nodes always record their own ephemeral process id.
+    pub fn prepare_resize_index_with_owner(
+        &self,
+        source: &str,
+        target: &str,
+        body: &[u8],
+        mode: TransformMode,
+        target_uuid: Option<quorix_common::IndexUuid>,
+        owner: Option<crate::engine::ResizeOwnerSpec>,
+    ) -> QuorixResult<PreparedResize> {
+        let (src_meta, target_shards, request) =
+            self.validate_resize_request_inner(source, target, body, mode)?;
+        let src_shards = src_meta.settings.number_of_shards;
+        let src_routing = src_meta.settings.routing_num_shards;
 
         let (create_body, blocks) = build_resize_create_body(&src_meta, target_shards, &request)?;
         let create_body = mark_resize_in_progress(create_body)?;
+        self.ensure_resize_placement_version()?;
+        let effective_owner = owner.unwrap_or_else(|| self.resize_owner_spec(src_meta.uuid));
+        let state = self.store.current_state();
         let routing = (!(mode == TransformMode::Split && src_shards == 1)).then_some(src_routing);
         let clustered = self.cluster().is_clustered();
         let split_target = target_shards > 1
@@ -1460,15 +1597,27 @@ impl SingleNodeEngine {
                 state.placement_version,
             );
         let target_meta = if split_target {
-            self.create_split_index_routed_lenient(target, &create_body, routing)?
+            self.create_split_index_routed_lenient_with_owner(
+                target,
+                &create_body,
+                routing,
+                target_uuid,
+                Some(effective_owner),
+            )?
         } else {
-            self.create_index_routed_lenient(target, &create_body, routing)?
+            self.create_index_routed_lenient_with_owner(
+                target,
+                &create_body,
+                routing,
+                target_uuid,
+                Some(effective_owner),
+            )?
         };
         Ok((target_meta, blocks))
     }
 
     /// Lifts the temporary resize marker/blocks and applies the copied write/read-only blocks
-    /// to the resized target identified by `index_uuid`, checked at apply time.
+    /// to the resized target identified by `index_uuid`, always via [`ClusterStateDelta::FinishResize`].
     pub fn finish_resize_blocks_by_uuid(
         &self,
         index_uuid: quorix_common::IndexUuid,
@@ -1482,7 +1631,10 @@ impl SingleNodeEngine {
             update = update.set_extra(key, value);
         }
         self.store
-            .apply_delta_sync(ClusterStateDelta::UpdateSettings { index_uuid, update })?;
+            .apply_delta_sync(ClusterStateDelta::FinishResize {
+                target_uuid: index_uuid,
+                update,
+            })?;
         self.apply_cluster_state()
     }
 
@@ -1494,7 +1646,17 @@ impl SingleNodeEngine {
         mode: TransformMode,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         let src_meta = self.get_index_metadata(source)?;
-        let (target_meta, blocks) = self.prepare_resize_index(source, target, body, mode)?;
+        let target_uuid = quorix_common::IndexUuid::generate(&mut quorix_common::OsRng::new());
+        let _guard = self.begin_resize(target_uuid);
+        let owner = self.resize_owner_spec(src_meta.uuid);
+        let (target_meta, blocks) = self.prepare_resize_index_with_owner(
+            source,
+            target,
+            body,
+            mode,
+            Some(target_uuid),
+            Some(owner),
+        )?;
         let clustered = self.cluster().is_clustered();
         let cloned_directly = mode == TransformMode::Clone
             && !clustered
@@ -1506,10 +1668,7 @@ impl SingleNodeEngine {
         } else {
             self.copy_index_docs(source, target, target_meta.uuid)
         };
-        if let Err(err) = copy_res {
-            let _ = self.delete_index_by_uuid(target_meta.uuid);
-            return Err(err);
-        }
+        copy_res?;
         self.finish_resize_blocks_by_uuid(target_meta.uuid, blocks)?;
         Ok(target_meta)
     }
@@ -2520,6 +2679,283 @@ pub enum TransformMode {
     Clone,
 }
 
+/// Tracks active resize target UUIDs on one node so the level-triggered reconciler removes only
+/// targets that are no longer running here.
+pub struct ResizeTracker {
+    identity: std::sync::RwLock<(quorix_common::NodeId, String)>,
+    active: std::sync::Mutex<std::collections::HashSet<quorix_common::IndexUuid>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl ResizeTracker {
+    /// Creates a new tracker for `(node_id, process_id)`.
+    #[must_use]
+    pub fn new(node_id: quorix_common::NodeId, process_id: String) -> Self {
+        Self {
+            identity: std::sync::RwLock::new((node_id, process_id)),
+            active: std::sync::Mutex::new(std::collections::HashSet::new()),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Updates the `(node_id, process_id)` stamped on newly created resize targets.
+    pub fn set_identity(&self, node_id: quorix_common::NodeId, process_id: String) {
+        *self.identity.write().unwrap_or_else(|p| p.into_inner()) = (node_id, process_id);
+    }
+
+    /// Returns the current `(node_id, process_id)`.
+    #[must_use]
+    pub fn identity(&self) -> (quorix_common::NodeId, String) {
+        self.identity
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Inserts `target_uuid` before `CreateResizeTarget` is proposed and returns a drop guard
+    /// that removes it and wakes the reconciler on every exit path.
+    #[must_use]
+    pub fn begin(self: &Arc<Self>, target_uuid: quorix_common::IndexUuid) -> ActiveResizeGuard {
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(target_uuid);
+        ActiveResizeGuard {
+            tracker: Arc::clone(self),
+            target_uuid,
+        }
+    }
+
+    fn contains(&self, target_uuid: &quorix_common::IndexUuid) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(target_uuid)
+    }
+
+    fn notify_handle(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.notify)
+    }
+}
+
+/// Drop guard keeping a resize target UUID marked active until the operation exits in any way.
+pub struct ActiveResizeGuard {
+    tracker: Arc<ResizeTracker>,
+    target_uuid: quorix_common::IndexUuid,
+}
+
+impl Drop for ActiveResizeGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.target_uuid);
+        self.tracker.notify.notify_waiters();
+    }
+}
+
+fn lagging_resize_members(state: &quorix_common::ClusterState) -> Vec<String> {
+    let mut lagging: Vec<String> = state
+        .nodes
+        .values()
+        .filter(|n| n.placement_version < quorix_common::RESIZE_OWNER_PLACEMENT_VERSION)
+        .map(|n| format!("{}(v{})", n.name, n.placement_version))
+        .collect();
+    lagging.sort();
+    lagging
+}
+
+fn not_ready_for_resize_error(current_version: u32, lagging: &[String]) -> QuorixError {
+    let detail = if lagging.is_empty() {
+        format!("cluster placement version is [{current_version}]")
+    } else {
+        format!(
+            "cluster placement version is [{current_version}]; lagging members: {}",
+            lagging.join(", ")
+        )
+    };
+    QuorixError::ServiceUnavailable {
+        reason: format!(
+            "resize requires placement version [{}] ({detail}); finish upgrading or remove lagging members first",
+            quorix_common::RESIZE_OWNER_PLACEMENT_VERSION
+        ),
+    }
+}
+
+/// Selects every `resize_owner/*` entry that should be removed now:
+/// - owned by this `(node_id, process_id)` and not actively running (`require_owner_absent = false`);
+/// - owned by a node/process that is no longer present, when this node leads or runs standalone
+///   (`require_owner_absent = true`).
+#[must_use]
+pub fn orphaned_resize_targets(
+    state: &quorix_common::ClusterState,
+    tracker: &ResizeTracker,
+    is_leader: bool,
+) -> Vec<(quorix_common::ResizeOwner, bool)> {
+    let (my_node_id, my_process_id) = tracker.identity();
+    let prefix = format!("{}/", quorix_common::RESIZE_OWNER_CUSTOM_KIND);
+    let mut out = Vec::new();
+    for (key, raw) in state.custom.iter() {
+        if !key.starts_with(&prefix) {
+            continue;
+        }
+        let Ok(owner) = serde_json::from_str::<quorix_common::ResizeOwner>(raw) else {
+            continue;
+        };
+        if owner.owner_process_id.is_empty() {
+            continue;
+        }
+        let is_mine = owner.owner_node_id == my_node_id && owner.owner_process_id == my_process_id;
+        if is_mine {
+            if !tracker.contains(&owner.target_uuid) {
+                out.push((owner, false));
+            }
+        } else if is_leader || !state.is_clustered_state() {
+            let alive = state
+                .nodes
+                .get(&owner.owner_node_id)
+                .is_some_and(|n| n.present && n.process_id == owner.owner_process_id);
+            if !alive {
+                out.push((owner, true));
+            }
+        }
+    }
+    out
+}
+
+/// Maximum concurrent `RemoveResizeTarget` proposals issued by one node's reconciler.
+const MAX_CONCURRENT_RESIZE_REMOVALS: usize = 4;
+const RESIZE_RECONCILE_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+const RESIZE_RECONCILE_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+const RESIZE_RECONCILE_IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn has_any_resize_owner(state: &quorix_common::ClusterState) -> bool {
+    let prefix = format!("{}/", quorix_common::RESIZE_OWNER_CUSTOM_KIND);
+    state.custom.keys().any(|k| k.starts_with(&prefix))
+}
+
+/// Handle for the node's level-triggered resize orphan reconciler task.
+pub struct ResizeReconciler {
+    cancel: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ResizeReconciler {
+    /// Stops the reconciler and waits for it to finish.
+    pub async fn stop(self) {
+        let _ = self.cancel.send(true);
+        let _ = self.task.await;
+    }
+}
+
+/// Runs one reconciliation pass over committed `resize_owner` entries, returning
+/// `(attempted_any, any_failed)`.
+pub async fn reconcile_resize_targets_once<F, Fut>(
+    engine: &Arc<SingleNodeEngine>,
+    is_leader: bool,
+    wait_own_term: F,
+) -> (bool, bool)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let state = engine.store.current_state();
+    let candidates = orphaned_resize_targets(&state, &engine.resize_tracker, is_leader);
+    if candidates.is_empty() {
+        return (false, false);
+    }
+    let need_own_term = state.is_clustered_state() && candidates.iter().any(|(_, absent)| *absent);
+    let own_term_ok = !need_own_term || wait_own_term().await;
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut any_failed = !own_term_ok;
+    for (owner, require_owner_absent) in candidates {
+        if require_owner_absent && !own_term_ok {
+            continue;
+        }
+        while in_flight.len() >= MAX_CONCURRENT_RESIZE_REMOVALS {
+            if !matches!(in_flight.join_next().await, Some(Ok(Ok(())))) {
+                any_failed = true;
+            }
+        }
+        let eng = Arc::clone(engine);
+        in_flight.spawn_blocking(move || {
+            eng.remove_resize_target(
+                owner.target_uuid,
+                owner.owner_node_id,
+                owner.owner_process_id,
+                require_owner_absent,
+            )
+        });
+    }
+    while let Some(res) = in_flight.join_next().await {
+        if !matches!(res, Ok(Ok(()))) {
+            any_failed = true;
+        }
+    }
+    (true, any_failed)
+}
+
+/// Spawns the dedicated level-triggered reconciler task for both clustered and standalone nodes.
+pub fn spawn_resize_reconciler<L, W, Fut>(
+    engine: Arc<SingleNodeEngine>,
+    is_leader: L,
+    wait_own_term: W,
+) -> ResizeReconciler
+where
+    L: Fn() -> bool + Send + Sync + 'static,
+    W: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
+{
+    let (cancel, mut shutdown) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut backoff = RESIZE_RECONCILE_MIN_BACKOFF;
+        let mut state_rx = engine.store.subscribe();
+        let notify = engine.resize_tracker.notify_handle();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let (attempted, any_failed) =
+                reconcile_resize_targets_once(&engine, is_leader(), &wait_own_term).await;
+            if attempted {
+                let delay = if any_failed {
+                    let d = backoff;
+                    backoff = (backoff * 2).min(RESIZE_RECONCILE_MAX_BACKOFF);
+                    d
+                } else {
+                    backoff = RESIZE_RECONCILE_MIN_BACKOFF;
+                    RESIZE_RECONCILE_MIN_BACKOFF
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    res = state_rx.changed() => { if res.is_err() { break; } }
+                    () = notify.notified() => { backoff = RESIZE_RECONCILE_MIN_BACKOFF; }
+                    _ = shutdown.changed() => { if *shutdown.borrow() { break; } }
+                }
+            } else if has_any_resize_owner(&engine.store.current_state()) {
+                // Re-check periodically while any resize_owner entry exists so a leadership
+                // change (whose Raft blank entry publishes no state version) is still picked up.
+                backoff = RESIZE_RECONCILE_MIN_BACKOFF;
+                tokio::select! {
+                    () = tokio::time::sleep(RESIZE_RECONCILE_IDLE_POLL) => {}
+                    res = state_rx.changed() => { if res.is_err() { break; } }
+                    () = notify.notified() => {}
+                    _ = shutdown.changed() => { if *shutdown.borrow() { break; } }
+                }
+            } else {
+                backoff = RESIZE_RECONCILE_MIN_BACKOFF;
+                tokio::select! {
+                    res = state_rx.changed() => { if res.is_err() { break; } }
+                    () = notify.notified() => {}
+                    _ = shutdown.changed() => { if *shutdown.borrow() { break; } }
+                }
+            }
+        }
+    });
+    ResizeReconciler { cancel, task }
+}
+
 /// Polls `SegmentReader::fetch_stored_sources` synchronously for in-memory segment readers.
 ///
 /// `QsegSegmentReader::fetch_stored_sources` resolves immediately via `Box::pin(async { ... })`.
@@ -2615,10 +3051,19 @@ mod resize_guard_tests {
                 br#"{"settings":{"number_of_shards":1,"index.blocks.write":true}}"#,
             )
             .expect("create src");
+        let old_uuid = quorix_common::IndexUuid::from_bytes([0x51; 16]);
+        let _guard = engine.begin_resize(old_uuid);
         let (target_meta, blocks) = engine
-            .prepare_resize_index("src", "dst", b"{}", TransformMode::Clone)
+            .prepare_resize_index_with_owner(
+                "src",
+                "dst",
+                b"{}",
+                TransformMode::Clone,
+                Some(old_uuid),
+                None,
+            )
             .expect("prepare");
-        let old_uuid = target_meta.uuid;
+        assert_eq!(target_meta.uuid, old_uuid);
         assert!(
             engine
                 .get_index_metadata("dst")
@@ -2661,8 +3106,17 @@ mod resize_guard_tests {
         engine
             .create_index("src", br#"{"settings":{"index.blocks.write":true}}"#)
             .expect("create src");
+        let old_uuid = quorix_common::IndexUuid::from_bytes([0x52; 16]);
+        let _guard = engine.begin_resize(old_uuid);
         let (old_meta, _) = engine
-            .prepare_resize_index("src", "dst", b"{}", TransformMode::Clone)
+            .prepare_resize_index_with_owner(
+                "src",
+                "dst",
+                b"{}",
+                TransformMode::Clone,
+                Some(old_uuid),
+                None,
+            )
             .expect("prepare");
         engine
             .delete_index_by_uuid(old_meta.uuid)
@@ -2680,5 +3134,305 @@ mod resize_guard_tests {
         assert!(err.to_string().contains("was replaced"), "{err}");
         let count = engine.collect_index_docs("dst").expect("docs").len();
         assert_eq!(count, 0, "replacement index must remain empty");
+    }
+
+    #[test]
+    fn finish_resize_helper_never_falls_back_to_update_settings() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index(
+                "src",
+                br#"{"settings":{"number_of_shards":1,"index.blocks.write":true}}"#,
+            )
+            .expect("create src");
+        let tgt_uuid = quorix_common::IndexUuid::from_bytes([0x53; 16]);
+        let _guard = engine.begin_resize(tgt_uuid);
+        let (target_meta, blocks) = engine
+            .prepare_resize_index_with_owner(
+                "src",
+                "dst",
+                b"{}",
+                TransformMode::Clone,
+                Some(tgt_uuid),
+                None,
+            )
+            .expect("prepare");
+        engine
+            .finish_resize_blocks_by_uuid(target_meta.uuid, blocks.clone())
+            .expect("first finish");
+        // User sets write block after finish whose response was lost.
+        engine
+            .update_settings(
+                "dst",
+                IndexSettingsUpdate::default().set_extra("index.blocks.write", "true"),
+            )
+            .expect("user write block");
+        // Repeating the finish helper must refuse and preserve the user's write block.
+        assert!(
+            engine
+                .finish_resize_blocks_by_uuid(target_meta.uuid, blocks)
+                .is_err(),
+            "repeated finish_resize_blocks_by_uuid must never fall back to UpdateSettings"
+        );
+        let meta = engine.get_index_metadata("dst").expect("dst meta");
+        assert_eq!(
+            meta.settings
+                .extra
+                .get("index.blocks.write")
+                .map(String::as_str),
+            Some("true"),
+            "user write block must remain set"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconciler_retries_after_timeout_without_state_change() {
+        use crate::engine::SyncMetadataStore;
+        use quorix_common::{ApplyOutcome, BoxFuture, ClusterState, MetadataStore};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailOnceRemoveStore {
+            inner: Arc<crate::engine::EngineMetadataStore>,
+            removes: AtomicUsize,
+        }
+
+        impl MetadataStore for FailOnceRemoveStore {
+            fn current_state(&self) -> Arc<ClusterState> {
+                self.inner.current_state()
+            }
+            fn last_leader_contact_ms(&self) -> u64 {
+                self.inner.last_leader_contact_ms()
+            }
+            fn is_caught_up(&self) -> bool {
+                self.inner.is_caught_up()
+            }
+            fn wait_for_security_epoch(
+                &self,
+                epoch: u64,
+                timeout: std::time::Duration,
+            ) -> BoxFuture<'_, QuorixResult<()>> {
+                self.inner.wait_for_security_epoch(epoch, timeout)
+            }
+            fn apply_delta(
+                &self,
+                delta: ClusterStateDelta,
+            ) -> BoxFuture<'_, QuorixResult<ApplyOutcome>> {
+                let res = self.apply_delta_sync(delta);
+                Box::pin(async move { res })
+            }
+            fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+                self.inner.subscribe()
+            }
+            fn wait_for_state_version(
+                &self,
+                version: u64,
+                timeout: std::time::Duration,
+            ) -> BoxFuture<'_, QuorixResult<()>> {
+                self.inner.wait_for_state_version(version, timeout)
+            }
+        }
+
+        impl crate::engine::SyncMetadataStore for FailOnceRemoveStore {
+            fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome> {
+                if matches!(delta, ClusterStateDelta::RemoveResizeTarget { .. })
+                    && self.removes.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    return Err(QuorixError::Timeout {
+                        reason: "simulated timeout".to_owned(),
+                    });
+                }
+                self.inner.apply_delta_sync(delta)
+            }
+        }
+
+        let base = SingleNodeEngine::new().expect("base");
+        base.create_index(
+            "src",
+            br#"{"settings":{"number_of_shards":1,"index.blocks.write":true}}"#,
+        )
+        .expect("create src");
+        let tgt_uuid = quorix_common::IndexUuid::from_bytes([0x54; 16]);
+        let _guard = base.begin_resize(tgt_uuid);
+        let (tgt_meta, _) = base
+            .prepare_resize_index_with_owner(
+                "src",
+                "dst",
+                b"{}",
+                TransformMode::Clone,
+                Some(tgt_uuid),
+                None,
+            )
+            .expect("prepare");
+        let inner = Arc::clone(base.metadata_store());
+        let wrapped = Arc::new(FailOnceRemoveStore {
+            inner,
+            removes: AtomicUsize::new(0),
+        });
+        let engine_store = crate::engine::EngineMetadataStore::from_sync(
+            Arc::clone(&wrapped) as Arc<dyn crate::engine::SyncMetadataStore>
+        );
+        let engine = SingleNodeEngine::with_engine_store_and_persistence(
+            engine_store,
+            Arc::clone(&base.pools),
+            crate::engine::DEFAULT_INDEXING_BUFFER_BYTES,
+            None,
+        )
+        .expect("wrapped engine");
+        // Different process_id simulates an orphaned target after restart; no membership change follows.
+        let reconciler = spawn_resize_reconciler(Arc::clone(&engine), || true, || async { true });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while engine
+            .metadata_store()
+            .current_state()
+            .indices
+            .contains_key(&tgt_meta.uuid)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "reconciler did not retry after timeout"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(wrapped.removes.load(Ordering::SeqCst) >= 2);
+        reconciler.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconciler_wakes_when_node_becomes_leader_without_state_change() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let base = SingleNodeEngine::new().expect("base");
+        base.create_index(
+            "src",
+            br#"{"settings":{"number_of_shards":1,"index.blocks.write":true}}"#,
+        )
+        .expect("create src");
+        let tgt_uuid = quorix_common::IndexUuid::from_bytes([0x99; 16]);
+        let _guard = base.begin_resize(tgt_uuid);
+        let (tgt_meta, _) = base
+            .prepare_resize_index_with_owner(
+                "src",
+                "dst",
+                b"{}",
+                TransformMode::Clone,
+                Some(tgt_uuid),
+                None,
+            )
+            .expect("prepare");
+        // Wrap in a second engine whose node_id/process_id differ (simulating another node
+        // that sees the orphan while it is a follower, then becomes leader without a state change).
+        let follower = SingleNodeEngine::with_engine_store_and_persistence(
+            Arc::clone(base.metadata_store()),
+            Arc::clone(&base.pools),
+            crate::engine::DEFAULT_INDEXING_BUFFER_BYTES,
+            None,
+        )
+        .expect("follower");
+        // On a node without a cluster every foreign target is an orphan, so two nodes have to be
+        // in the state before the reconciler starts.
+        let _ = base
+            .metadata_store()
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: quorix_common::ClusterNode {
+                    id: quorix_common::NodeId::new("a").expect("id"),
+                    raft_id: 1,
+                    name: "a".to_owned(),
+                    control_addr: String::new(),
+                    data_addr: String::new(),
+                    http_addr: String::new(),
+                    roles: vec!["data".to_owned()],
+                    version: "1.1.2".to_owned(),
+                    attributes: std::collections::BTreeMap::new(),
+                    present: true,
+                    placement_version: quorix_common::RESIZE_OWNER_PLACEMENT_VERSION,
+                    process_id: "a-1".to_owned(),
+                },
+            });
+        let _ = base
+            .metadata_store()
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: quorix_common::ClusterNode {
+                    id: quorix_common::NodeId::new("b").expect("id"),
+                    raft_id: 2,
+                    name: "b".to_owned(),
+                    control_addr: String::new(),
+                    data_addr: String::new(),
+                    http_addr: String::new(),
+                    roles: vec!["data".to_owned()],
+                    version: "1.1.2".to_owned(),
+                    attributes: std::collections::BTreeMap::new(),
+                    present: true,
+                    placement_version: quorix_common::RESIZE_OWNER_PLACEMENT_VERSION,
+                    process_id: "b-1".to_owned(),
+                },
+            });
+        let nodes = vec![
+            quorix_common::NodeId::new("a").expect("id"),
+            quorix_common::NodeId::new("b").expect("id"),
+        ];
+        base.metadata_store()
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::PLACEMENT_VERSION,
+                nodes: nodes.clone(),
+            })
+            .expect("raise v1");
+        for (id, raft_id, name, pid) in [("a", 1, "a", "a-1"), ("b", 2, "b", "b-1")] {
+            base.metadata_store()
+                .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                    node: quorix_common::ClusterNode {
+                        id: quorix_common::NodeId::new(id).expect("id"),
+                        raft_id,
+                        name: name.to_owned(),
+                        control_addr: String::new(),
+                        data_addr: String::new(),
+                        http_addr: String::new(),
+                        roles: vec!["data".to_owned()],
+                        version: "1.1.2".to_owned(),
+                        attributes: std::collections::BTreeMap::new(),
+                        present: true,
+                        placement_version: quorix_common::RESIZE_OWNER_PLACEMENT_VERSION,
+                        process_id: pid.to_owned(),
+                    },
+                })
+                .expect("rejoin v5");
+        }
+        base.metadata_store()
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::RESIZE_OWNER_PLACEMENT_VERSION,
+                nodes,
+            })
+            .expect("raise v5");
+        let is_leader = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&is_leader);
+        let reconciler = spawn_resize_reconciler(
+            Arc::clone(&follower),
+            move || flag.load(Ordering::SeqCst),
+            || async { true },
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            follower
+                .metadata_store()
+                .current_state()
+                .indices
+                .contains_key(&tgt_meta.uuid),
+            "follower must not remove another node's target"
+        );
+        // Flip leadership with NO state_version change and NO local guard drop.
+        is_leader.store(true, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(7);
+        while follower
+            .metadata_store()
+            .current_state()
+            .indices
+            .contains_key(&tgt_meta.uuid)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "new leader reconciler never woke up without a state change"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        reconciler.stop().await;
     }
 }

@@ -3,7 +3,7 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -24,6 +24,105 @@ pub const DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_HOT_ENTITIES: usize = 16_384;
 /// Default maximum stored anomaly result records retained in memory.
 pub const DEFAULT_MAX_STORED_RESULTS: usize = 50_000;
+/// Default checkpoint interval (`5 min`), write batch, schema version, and window caps.
+pub const DEFAULT_CHECKPOINT_INTERVAL_MS: u64 = 5 * 60 * 1000;
+pub const CHECKPOINT_WRITE_BATCH: usize = 25;
+pub const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+pub const MAX_REPLAY_WINDOWS: usize = 64;
+pub const MAX_REALTIME_LAG_WINDOWS: u64 = 120;
+
+/// Completed windows replayed for a cold or checkpoint-loaded model (`40` default, cap `64`).
+#[must_use]
+pub fn replay_window_count(detector: &AnomalyDetector) -> usize {
+    let shingle = if detector.category_field.is_empty() {
+        detector.shingle_size.clamp(1, 128)
+    } else {
+        detector.shingle_size.clamp(1, 8)
+    };
+    (32 + shingle).min(MAX_REPLAY_WINDOWS)
+}
+
+/// Deterministic 22-character URL-safe hash over separator-delimited byte slices.
+#[must_use]
+pub fn hash_id_parts(parts: &[&[u8]]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let (mut h1, mut h2) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+    for part in parts {
+        for &b in *part {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            h2 = h2
+                .rotate_left(7)
+                .wrapping_add(u64::from(b))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        h1 = (h1 ^ 0xff).wrapping_mul(0x0100_0000_01b3);
+        h2 = h2
+            .rotate_left(13)
+            .wrapping_add(0xff)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&h1.to_be_bytes());
+    bytes[8..].copy_from_slice(&h2.to_be_bytes());
+    let mut out = String::with_capacity(22);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |a, (i, b)| a | (u32::from(*b) << (16 - 8 * i)));
+        out.extend(
+            (0..=chunk.len()).map(|i| char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize])),
+        );
+    }
+    out
+}
+
+/// Deterministic checkpoint document ID scoped by detector, instance, stream, and entity.
+#[must_use]
+pub fn deterministic_checkpoint_id(
+    detector_id: &str,
+    instance_id: &str,
+    stream_id: &str,
+    entity_key: &str,
+) -> String {
+    hash_id_parts(&[
+        detector_id.as_bytes(),
+        instance_id.as_bytes(),
+        stream_id.as_bytes(),
+        entity_key.as_bytes(),
+    ])
+}
+
+/// Deterministic fingerprint of model-affecting detector configuration fields.
+#[must_use]
+pub fn config_fingerprint(detector: &AnomalyDetector) -> String {
+    let mut buf = format!(
+        "{}|{}|{}|{}|{}|{}",
+        detector.time_field,
+        detector.indices.join("\x1f"),
+        detector.category_field.join("\x1f"),
+        detector.detection_interval_minutes,
+        detector.window_delay_minutes,
+        detector.shingle_size
+    );
+    buf.push('|');
+    buf.push(char::from(b'0' + detector.imputation.to_tag()));
+    for feat in detector.features.iter().filter(|f| f.feature_enabled) {
+        buf.push('\x1e');
+        buf.push_str(&feat.feature_id);
+        buf.push(':');
+        buf.push_str(&feat.field);
+        if let Some(q) = &feat.aggregation_query {
+            buf.push(':');
+            buf.push_str(&q.to_json_string());
+        }
+    }
+    if let Some(f) = &detector.filter_query {
+        buf.push('\x1d');
+        buf.push_str(&f.to_json_string());
+    }
+    hash_id_parts(&[buf.as_bytes()])
+}
 
 /// Lifecycle state for an Anomaly Detection task (OpenSearch 3.10.1 compatible).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -356,6 +455,8 @@ pub struct AnomalyResultRecord {
     pub detector_id: String,
     /// Task ID associated with this run.
     pub task_id: Option<String>,
+    /// Stream ID identifying this learning history (`task_id` for historical, random for RT).
+    pub stream_id: String,
     /// Optional entity key (for multi-entity detectors, serialized for clients).
     pub entity: Option<String>,
     /// Unambiguous key used for deterministic result document IDs (not serialized).
@@ -378,6 +479,10 @@ pub struct AnomalyResultRecord {
     pub expected_values: Vec<f64>,
     /// Feature attribution weights.
     pub attribution: Vec<f64>,
+    /// Immutable `(feature_id, feature_name)` captured when scoring.
+    pub feature_meta: Vec<(String, String)>,
+    /// Immutable category field names captured when scoring.
+    pub category_fields: Vec<String>,
 }
 
 impl AnomalyResultRecord {
@@ -430,8 +535,159 @@ impl AnomalyResultRecord {
 struct EntityEntry {
     forest: RandomCutForest,
     last_access_tick: u64,
+    last_window_end_ms: Option<u64>,
+    last_checkpoint_ms: Option<u64>,
+    last_checkpoint_attempt_ms: Option<u64>,
+    dirty: bool,
     tracked_bytes: usize,
-    _reservation: Option<MemoryReservation>,
+    reservation: MemoryReservation,
+}
+
+/// Prepared model for one entity scored outside the engine lock.
+pub struct PreparedEntity {
+    /// Unambiguous entity cache key.
+    pub entity_key: String,
+    forest: RandomCutForest,
+    last_window_end_ms: Option<u64>,
+    last_checkpoint_ms: Option<u64>,
+    last_checkpoint_attempt_ms: Option<u64>,
+    dirty: bool,
+    tracked_bytes: usize,
+    reservation: MemoryReservation,
+}
+
+impl PreparedEntity {
+    /// Cursor of the last window already folded into this model.
+    #[must_use]
+    pub const fn last_window_end_ms(&self) -> Option<u64> {
+        self.last_window_end_ms
+    }
+
+    /// Folds one replay observation without emitting results, skipping windows `<= cursor`.
+    pub fn learn_replay_window(
+        &mut self,
+        window_end_ms: u64,
+        values: &[f64],
+    ) -> Result<(), String> {
+        if self
+            .last_window_end_ms
+            .is_some_and(|last| last >= window_end_ms)
+        {
+            return Ok(());
+        }
+        let _ = self.forest.process(values);
+        let new_est = self.forest.estimated_bytes();
+        if new_est > self.tracked_bytes {
+            let delta = new_est - self.tracked_bytes;
+            self.reservation
+                .try_grow_no_reclaim(delta as u64)
+                .map_err(|e| format!("circuit breaker refused replay growth: {e}"))?;
+            self.tracked_bytes = new_est;
+        }
+        self.last_window_end_ms = Some(window_end_ms);
+        Ok(())
+    }
+
+    fn process_scored(
+        &mut self,
+        window_end_ms: u64,
+        values: &[f64],
+    ) -> Result<AnomalyResult, String> {
+        let res = self.forest.process(values);
+        let new_est = self.forest.estimated_bytes();
+        if new_est > self.tracked_bytes {
+            let delta = new_est - self.tracked_bytes;
+            self.reservation
+                .try_grow_no_reclaim(delta as u64)
+                .map_err(|e| format!("circuit breaker refused model growth: {e}"))?;
+            self.tracked_bytes = new_est;
+        }
+        self.last_window_end_ms = Some(window_end_ms);
+        self.dirty = true;
+        Ok(res)
+    }
+}
+
+/// Immutable detector/task snapshot carried through prepare -> score -> write -> commit.
+#[derive(Debug, Clone)]
+pub struct BatchMeta {
+    /// Detector ID.
+    pub detector_id: String,
+    /// Instance ID of the detector stream.
+    pub instance_id: String,
+    /// Stream ID (`task_id` for historical, random for real-time).
+    pub stream_id: String,
+    /// Owning task ID.
+    pub task_id: Option<String>,
+    /// Whether this batch belongs to a historical analysis.
+    pub is_historical: bool,
+    /// Run stamp verified on commit.
+    pub stamp: DetectorRunStamp,
+    /// Target result index.
+    pub result_index: String,
+    /// Immutable `(feature_id, feature_name)` pairs.
+    pub feature_meta: Vec<(String, String)>,
+    /// Immutable category field names.
+    pub category_fields: Vec<String>,
+    /// Model configuration captured before scoring.
+    pub rcf_config: RcfConfig,
+    /// Model configuration fingerprint.
+    pub config_fingerprint: String,
+    /// Hot entities already refused by the breaker during preparation.
+    pub refused_keys: BTreeSet<String>,
+}
+
+/// Self-contained scored batch ready to write and commit atomically.
+pub struct OwnedBatch {
+    /// Immutable metadata captured before scoring.
+    pub meta: BatchMeta,
+    /// Cursor before this batch (historical only).
+    pub start_cursor: Option<u64>,
+    /// End of the last window covered by this batch.
+    pub next_window_end_ms: u64,
+    /// End of the historical range (0 for real-time).
+    pub end_time_ms: u64,
+    /// Computed result records awaiting durable write.
+    pub records: Vec<AnomalyResultRecord>,
+    /// Updated entity models to install on commit.
+    pub models: Vec<PreparedEntity>,
+    /// Entities skipped due to breaker refusal or cache overflow.
+    pub skipped: u64,
+    /// Partial-search or breaker warning to keep on the owning task.
+    pub error: Option<String>,
+}
+
+/// Reserves breaker budget before constructing or decoding an entity forest.
+fn allocate_forest_reserved(
+    breaker: &CircuitBreakerRegistry,
+    config: &RcfConfig,
+    checkpoint: Option<&[u8]>,
+) -> Result<(RandomCutForest, usize, MemoryReservation), String> {
+    let est = match checkpoint {
+        Some(bytes) => {
+            if bytes.len() > RandomCutForest::max_checkpoint_bytes(config) {
+                return Err("checkpoint exceeds maximum byte size for detector config".to_owned());
+            }
+            bytes
+                .len()
+                .max(RandomCutForest::estimated_initial_bytes(config))
+        }
+        None => RandomCutForest::estimated_initial_bytes(config),
+    };
+    let mut reservation = breaker
+        .reserve(BreakerKind::Request, est as u64)
+        .map_err(|e| format!("circuit breaker refused model allocation: {e}"))?;
+    let forest = match checkpoint {
+        Some(bytes) => RandomCutForest::from_checkpoint_bytes_for_config(bytes, config)?,
+        None => RandomCutForest::new(config.clone())?,
+    };
+    let actual = forest.estimated_bytes();
+    if actual > est {
+        reservation
+            .try_grow_no_reclaim((actual - est) as u64)
+            .map_err(|e| format!("circuit breaker refused model growth: {e}"))?;
+    }
+    Ok((forest, actual.max(est), reservation))
 }
 
 /// Bounded LRU multi-entity RCF model cache enforced by [`CircuitBreakerRegistry`].
@@ -440,8 +696,6 @@ pub struct MultiEntityCache {
     max_hot_entities: usize,
     breaker: Arc<CircuitBreakerRegistry>,
     entries: HashMap<String, EntityEntry>,
-    /// Compact binary checkpoints of evicted entities for seamless restart/rehydration.
-    checkpoints: HashMap<String, Vec<u8>>,
     total_tracked_bytes: usize,
     access_tick: u64,
     evictions: u64,
@@ -451,7 +705,6 @@ impl std::fmt::Debug for MultiEntityCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MultiEntityCache")
             .field("hot_entities", &self.entries.len())
-            .field("checkpoints", &self.checkpoints.len())
             .field("total_tracked_bytes", &self.total_tracked_bytes)
             .field("max_memory_bytes", &self.max_memory_bytes)
             .field("evictions", &self.evictions)
@@ -472,7 +725,6 @@ impl MultiEntityCache {
             max_hot_entities,
             breaker,
             entries: HashMap::new(),
-            checkpoints: HashMap::new(),
             total_tracked_bytes: 0,
             access_tick: 0,
             evictions: 0,
@@ -483,12 +735,6 @@ impl MultiEntityCache {
     #[must_use]
     pub fn hot_entity_count(&self) -> usize {
         self.entries.len()
-    }
-
-    /// Number of checkpointed (cold/evicted) entities.
-    #[must_use]
-    pub fn checkpoint_count(&self) -> usize {
-        self.checkpoints.len()
     }
 
     /// Observations that the most trained hot entity has taken in.
@@ -519,38 +765,50 @@ impl MultiEntityCache {
         self.max_memory_bytes
     }
 
-    /// Processes an observation for `entity_key`, creating or rehydrating its RCF model
-    /// and evicting LRU models if the memory budget or entity cap would be exceeded.
+    /// Processes an observation for `entity_key`, reserving breaker budget before allocation.
     pub fn process_entity(
         &mut self,
         entity_key: &str,
         config: &RcfConfig,
         values: &[f64],
     ) -> Result<AnomalyResult, String> {
+        let pinned = BTreeSet::new();
         self.access_tick += 1;
         let tick = self.access_tick;
-
         if !self.entries.contains_key(entity_key) {
-            let forest = if let Some(cp) = self.checkpoints.remove(entity_key) {
-                RandomCutForest::from_checkpoint_bytes(&cp)?
-            } else {
-                RandomCutForest::new(config.clone())?
-            };
-            let est = forest.estimated_bytes();
-            self.ensure_capacity(est);
-            let reservation = self.breaker.reserve(BreakerKind::Request, est as u64).ok();
-            self.total_tracked_bytes += est;
+            let est = RandomCutForest::estimated_initial_bytes(config);
+            self.ensure_capacity_pinned(est, &pinned, Some(entity_key));
+            let (forest, tracked_bytes, reservation) =
+                allocate_forest_reserved(&self.breaker, config, None).or_else(|e| {
+                    if self.entries.is_empty() {
+                        Err(e)
+                    } else {
+                        self.ensure_capacity_pinned(
+                            self.max_memory_bytes,
+                            &pinned,
+                            Some(entity_key),
+                        );
+                        allocate_forest_reserved(&self.breaker, config, None)
+                    }
+                })?;
+            if self.total_tracked_bytes.saturating_add(tracked_bytes) > self.max_memory_bytes {
+                self.ensure_capacity_pinned(tracked_bytes, &pinned, Some(entity_key));
+            }
+            self.total_tracked_bytes += tracked_bytes;
             self.entries.insert(
                 entity_key.to_owned(),
                 EntityEntry {
                     forest,
                     last_access_tick: tick,
-                    tracked_bytes: est,
-                    _reservation: reservation,
+                    last_window_end_ms: None,
+                    last_checkpoint_ms: None,
+                    last_checkpoint_attempt_ms: None,
+                    dirty: false,
+                    tracked_bytes,
+                    reservation,
                 },
             );
         }
-
         let entry = self
             .entries
             .get_mut(entity_key)
@@ -558,58 +816,68 @@ impl MultiEntityCache {
         entry.last_access_tick = tick;
         let result = entry.forest.process(values);
         let new_est = entry.forest.estimated_bytes();
-        let old_est = entry.tracked_bytes;
-        if new_est > old_est {
-            let delta = new_est - old_est;
-            entry.tracked_bytes = new_est;
+        if new_est > entry.tracked_bytes {
+            let delta = new_est - entry.tracked_bytes;
+            if entry.reservation.try_grow_no_reclaim(delta as u64).is_err() {
+                if let Some(removed) = self.entries.remove(entity_key) {
+                    self.total_tracked_bytes = self
+                        .total_tracked_bytes
+                        .saturating_sub(removed.tracked_bytes);
+                    self.evictions += 1;
+                }
+                return Err("circuit breaker refused model growth".to_owned());
+            }
             self.total_tracked_bytes += delta;
-        } else if old_est > new_est {
-            let delta = old_est - new_est;
             entry.tracked_bytes = new_est;
-            self.total_tracked_bytes = self.total_tracked_bytes.saturating_sub(delta);
         }
-
-        // Enforce cap strictly after tree node growth.
+        entry.dirty = true;
         if self.total_tracked_bytes > self.max_memory_bytes {
-            self.ensure_capacity_excluding(0, Some(entity_key));
+            self.ensure_capacity_pinned(0, &pinned, Some(entity_key));
         }
-
         Ok(result)
     }
 
-    /// Serializes all hot entity models into binary checkpoints keyed by entity ID.
-    #[must_use]
-    pub fn checkpoint_all(&self) -> BTreeMap<String, Vec<u8>> {
-        let mut out = BTreeMap::new();
-        for (key, bytes) in &self.checkpoints {
-            out.insert(key.clone(), bytes.clone());
+    fn insert_prepared_pinned_at(
+        &mut self,
+        prepared: PreparedEntity,
+        pinned: &BTreeSet<String>,
+        tick: u64,
+    ) -> bool {
+        if let Some(old) = self.entries.remove(&prepared.entity_key) {
+            self.total_tracked_bytes = self.total_tracked_bytes.saturating_sub(old.tracked_bytes);
         }
-        for (key, entry) in &self.entries {
-            out.insert(key.clone(), entry.forest.to_checkpoint_bytes());
+        self.ensure_capacity_pinned(prepared.tracked_bytes, pinned, Some(&prepared.entity_key));
+        let fits = self
+            .total_tracked_bytes
+            .saturating_add(prepared.tracked_bytes)
+            <= self.max_memory_bytes
+            && self.entries.len() < self.max_hot_entities;
+        if !fits {
+            return false;
         }
-        out
+        self.total_tracked_bytes += prepared.tracked_bytes;
+        self.entries.insert(
+            prepared.entity_key,
+            EntityEntry {
+                forest: prepared.forest,
+                last_access_tick: tick,
+                last_window_end_ms: prepared.last_window_end_ms,
+                last_checkpoint_ms: prepared.last_checkpoint_ms,
+                last_checkpoint_attempt_ms: prepared.last_checkpoint_attempt_ms,
+                dirty: prepared.dirty,
+                tracked_bytes: prepared.tracked_bytes,
+                reservation: prepared.reservation,
+            },
+        );
+        true
     }
 
-    /// Restores entity models from checkpoints into the cold checkpoint store (lazy rehydration).
-    pub fn restore_checkpoints(&mut self, checkpoints: BTreeMap<String, Vec<u8>>) {
-        self.entries.clear();
-        self.total_tracked_bytes = 0;
-        self.checkpoints = checkpoints.into_iter().collect();
-    }
-
-    /// Forces checkpointing and clearing of a single entity model.
-    pub fn checkpoint_entity(&mut self, entity_key: &str) -> Option<Vec<u8>> {
-        if let Some(entry) = self.entries.get(entity_key) {
-            return Some(entry.forest.to_checkpoint_bytes());
-        }
-        self.checkpoints.get(entity_key).cloned()
-    }
-
-    fn ensure_capacity(&mut self, needed_bytes: usize) {
-        self.ensure_capacity_excluding(needed_bytes, None);
-    }
-
-    fn ensure_capacity_excluding(&mut self, needed_bytes: usize, exclude_key: Option<&str>) {
+    fn ensure_capacity_pinned(
+        &mut self,
+        needed_bytes: usize,
+        pinned: &BTreeSet<String>,
+        exclude_key: Option<&str>,
+    ) {
         while !self.entries.is_empty()
             && (self.total_tracked_bytes.saturating_add(needed_bytes) > self.max_memory_bytes
                 || self.entries.len() >= self.max_hot_entities)
@@ -617,7 +885,7 @@ impl MultiEntityCache {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(k, _)| exclude_key != Some(k.as_str()))
+                .filter(|(k, _)| exclude_key != Some(k.as_str()) && !pinned.contains(k.as_str()))
                 .min_by_key(|(_, entry)| entry.last_access_tick)
                 .map(|(k, _)| k.clone());
             let Some(victim_key) = victim else {
@@ -627,8 +895,6 @@ impl MultiEntityCache {
                 self.total_tracked_bytes = self
                     .total_tracked_bytes
                     .saturating_sub(removed.tracked_bytes);
-                self.checkpoints
-                    .insert(victim_key, removed.forest.to_checkpoint_bytes());
                 self.evictions += 1;
             }
         }
@@ -638,8 +904,161 @@ impl MultiEntityCache {
 struct DetectorState {
     detector: AnomalyDetector,
     cache: MultiEntityCache,
+    /// Separate per-task caches for historical analyses keyed by `task_id` (`stream_id`).
+    historical_caches: BTreeMap<String, MultiEntityCache>,
+    /// Shared monotonic access clock across RT and historical caches for fair LRU eviction.
+    shared_access_tick: u64,
     /// End of the last window the detector has seen; the next one starts there.
     last_window_end_ms: Option<u64>,
+    last_checkpoint_time_ms: Option<u64>,
+    last_checkpoint_error: Option<String>,
+    /// Cumulative entities skipped in real-time windows due to breaker refusal or cache overflow.
+    breaker_refused_count: u64,
+}
+
+impl DetectorState {
+    fn total_tracked_bytes(&self) -> usize {
+        self.cache.total_tracked_bytes
+            + self
+                .historical_caches
+                .values()
+                .map(|c| c.total_tracked_bytes)
+                .sum::<usize>()
+    }
+
+    fn total_hot_entities(&self) -> usize {
+        self.cache.entries.len()
+            + self
+                .historical_caches
+                .values()
+                .map(|c| c.entries.len())
+                .sum::<usize>()
+    }
+
+    /// Evicts oldest unpinned entries across both RT and historical caches using the shared clock.
+    fn enforce_shared_bound(
+        &mut self,
+        max_bytes: usize,
+        max_entities: usize,
+        pinned_task: Option<&str>,
+        pinned: &BTreeSet<String>,
+    ) {
+        while self.total_tracked_bytes() > max_bytes || self.total_hot_entities() > max_entities {
+            let mut oldest: Option<(u64, Option<String>, String)> = None;
+            for (k, e) in &self.cache.entries {
+                if pinned_task.is_none() && pinned.contains(k) {
+                    continue;
+                }
+                if oldest.as_ref().is_none_or(|o| e.last_access_tick < o.0) {
+                    oldest = Some((e.last_access_tick, None, k.clone()));
+                }
+            }
+            for (tid, cache) in &self.historical_caches {
+                for (k, e) in &cache.entries {
+                    if pinned_task == Some(tid.as_str()) && pinned.contains(k) {
+                        continue;
+                    }
+                    if oldest.as_ref().is_none_or(|o| e.last_access_tick < o.0) {
+                        oldest = Some((e.last_access_tick, Some(tid.clone()), k.clone()));
+                    }
+                }
+            }
+            let Some((_, task_opt, key)) = oldest else {
+                break;
+            };
+            let target = match task_opt {
+                None => &mut self.cache,
+                Some(ref tid) => match self.historical_caches.get_mut(tid) {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
+            if let Some(removed) = target.entries.remove(&key) {
+                target.total_tracked_bytes = target
+                    .total_tracked_bytes
+                    .saturating_sub(removed.tracked_bytes);
+                target.evictions += 1;
+            }
+        }
+    }
+}
+
+/// Checkpoint loaded from `.opendistro-anomaly-checkpoints`.
+#[derive(Debug, Clone)]
+pub struct LoadedCheckpoint {
+    /// Stored detector ID (validated against requested ID).
+    pub detector_id: String,
+    /// Stored detector instance ID (validated against requested ID).
+    pub instance_id: String,
+    /// Stored stream ID (validated against requested ID).
+    pub stream_id: String,
+    /// Stored entity key (validated against requested key).
+    pub entity_key: String,
+    /// Raw base64-encoded RCF payload (checked against `max_checkpoint_base64_len` before decode).
+    pub model_b64: String,
+    /// Last window end already folded into this entity model.
+    pub last_window_end_ms: u64,
+    /// Checkpoint document schema version.
+    pub schema_version: u32,
+    /// Model-affecting detector configuration fingerprint.
+    pub config_fingerprint: String,
+}
+
+/// One checkpoint write request built from a dirty hot entity model.
+/// Checkpoints use strict `version_type=external` with `version = last_window_end_ms.max(1)` so a
+/// late flush from an old manager cannot overwrite a newer or equal cursor (first model stays);
+/// changed configurations and new instances always rotate `stream_id`/`instance_id` and therefore
+/// use a new document ID.
+#[derive(Debug, Clone)]
+pub struct CheckpointWriteItem {
+    /// Deterministic document ID.
+    pub doc_id: String,
+    /// Detector ID.
+    pub detector_id: String,
+    /// Detector instance ID.
+    pub instance_id: String,
+    /// Stream ID.
+    pub stream_id: String,
+    /// Entity cache key.
+    pub entity_key: String,
+    /// Configuration fingerprint.
+    pub config_fingerprint: String,
+    /// Last window end folded into this model.
+    pub last_window_end_ms: u64,
+    /// Write timestamp in epoch ms.
+    pub updated_time_ms: u64,
+    /// Raw RCF binary bytes.
+    pub model_bytes: Vec<u8>,
+}
+
+/// Result of attempting to write one checkpoint document.
+#[derive(Debug, Clone)]
+pub enum CheckpointSaveOutcome {
+    /// Saved (last-writer-wins).
+    Saved,
+    /// Failed transiently or permanently (never blocks detection).
+    Failed(String),
+}
+
+/// Durable best-effort store for entity RCF checkpoints.
+pub trait AdCheckpointStore: Send + Sync {
+    /// Reads checkpoints for `doc_ids` in matching order; any read error must return `Err`.
+    fn mget(&self, doc_ids: &[String]) -> Result<Vec<Option<LoadedCheckpoint>>, String>;
+
+    /// Writes `items` best-effort and returns one outcome per item in matching order.
+    fn save_batch(&self, items: &[CheckpointWriteItem]) -> Vec<CheckpointSaveOutcome>;
+
+    /// Like [`Self::save_batch`], bounding remote request waits to `deadline` when set.
+    fn save_batch_until(
+        &self,
+        items: &[CheckpointWriteItem],
+        _deadline: Option<std::time::Instant>,
+    ) -> Vec<CheckpointSaveOutcome> {
+        self.save_batch(items)
+    }
+
+    /// Best-effort deletion of all checkpoints belonging to `detector_id`.
+    fn delete_for_detector(&self, _detector_id: &str) {}
 }
 
 /// Durable home of anomaly results, for example an index of the node.
@@ -647,13 +1066,13 @@ pub trait AdResultStore: Send + Sync {
     /// Writes one result.
     fn store(&self, record: &AnomalyResultRecord);
 
-    /// Reads results, newest first; `None` when the store cannot answer.
-    fn search(
-        &self,
-        detector_id: Option<&str>,
-        result_index: Option<&str>,
-        size: usize,
-    ) -> Option<Vec<AnomalyResultRecord>>;
+    /// Writes a batch of results with `create_only` semantics; `409` counts as done.
+    fn store_batch(&self, records: &[AnomalyResultRecord]) -> Result<(), String> {
+        for record in records {
+            self.store(record);
+        }
+        Ok(())
+    }
 
     /// Runs `body` as a search over the result indices `expression` with the rights of `sec` and
     /// returns the answer of the node as JSON text; `None` when the store cannot search.
@@ -732,8 +1151,15 @@ pub struct DetectorRunStamp {
 struct AdEngineInner {
     detectors: BTreeMap<String, DetectorState>,
     detector_generations: BTreeMap<String, u64>,
+    detector_instances: BTreeMap<String, String>,
+    detector_streams: BTreeMap<String, String>,
+    /// Detectors whose `(instance_id, stream_id)` is confirmed persisted in plugin state.
+    persisted_identities: BTreeSet<String>,
     next_generation: u64,
     tasks: BTreeMap<String, AdTask>,
+    /// Historical tasks actively started on this process (never resumed after restart/takeover).
+    active_historical: BTreeSet<String>,
+    has_result_store: bool,
     results: Vec<AnomalyResultRecord>,
     total_anomalies_detected: u64,
     total_windows_processed: u64,
@@ -749,6 +1175,7 @@ pub struct AdEngine {
     clock_ms: Mutex<u64>,
     real_clock: Option<Arc<dyn QuorixClock>>,
     result_store: RwLock<Option<Arc<dyn AdResultStore>>>,
+    checkpoint_store: RwLock<Option<Arc<dyn AdCheckpointStore>>>,
     max_memory_bytes: usize,
     max_hot_entities: usize,
 }
@@ -809,8 +1236,13 @@ impl AdEngine {
             inner: RwLock::new(AdEngineInner {
                 detectors: BTreeMap::new(),
                 detector_generations: BTreeMap::new(),
+                detector_instances: BTreeMap::new(),
+                detector_streams: BTreeMap::new(),
+                persisted_identities: BTreeSet::new(),
                 next_generation: 0,
                 tasks: BTreeMap::new(),
+                active_historical: BTreeSet::new(),
+                has_result_store: false,
                 results: Vec::new(),
                 total_anomalies_detected: 0,
                 total_windows_processed: 0,
@@ -821,6 +1253,7 @@ impl AdEngine {
             clock_ms: Mutex::new(1_700_000_000_000),
             real_clock: None,
             result_store: RwLock::new(None),
+            checkpoint_store: RwLock::new(None),
             max_memory_bytes,
             max_hot_entities,
         }
@@ -835,51 +1268,40 @@ impl AdEngine {
 
     /// Installs the durable store of results.
     pub fn set_result_store(&self, store: Arc<dyn AdResultStore>) {
+        self.inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_result_store = true;
         *self
             .result_store
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
     }
 
-    fn result_store(&self) -> Option<Arc<dyn AdResultStore>> {
+    /// Returns the installed result store, if any.
+    #[must_use]
+    pub fn result_store(&self) -> Option<Arc<dyn AdResultStore>> {
         self.result_store
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// Running real-time detectors and the end of their last window.
-    #[must_use]
-    pub fn realtime_jobs(&self) -> Vec<RealtimeJob> {
-        self.inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .detectors
-            .values()
-            .filter(|state| state.detector.running && state.detector.detection_date_range.is_none())
-            .map(|state| RealtimeJob {
-                detector: state.detector.clone(),
-                last_window_end_ms: state.last_window_end_ms,
-            })
-            .collect()
+    /// Installs the durable best-effort checkpoint store.
+    pub fn set_checkpoint_store(&self, store: Arc<dyn AdCheckpointStore>) {
+        *self
+            .checkpoint_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
     }
 
-    /// Running historical tasks with their detector.
+    /// Returns the installed checkpoint store, if any.
     #[must_use]
-    pub fn historical_jobs(&self) -> Vec<(AdTask, AnomalyDetector)> {
-        let inner = self
-            .inner
+    pub fn checkpoint_store(&self) -> Option<Arc<dyn AdCheckpointStore>> {
+        self.checkpoint_store
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner
-            .tasks
-            .values()
-            .filter(|task| task.state == TaskState::Running && task.detection_date_range.is_some())
-            .filter_map(|task| {
-                let state = inner.detectors.get(&task.detector_id)?;
-                Some((task.clone(), state.detector.clone()))
-            })
-            .collect()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn detector_stamp_locked(inner: &AdEngineInner, detector_id: &str) -> Option<DetectorRunStamp> {
@@ -892,7 +1314,9 @@ impl AdEngine {
         let latest_task_id = inner
             .tasks
             .values()
-            .find(|t| t.detector_id == detector_id && t.is_latest)
+            .find(|t| {
+                t.detector_id == detector_id && t.is_latest && t.detection_date_range.is_none()
+            })
             .map(|t| t.task_id.clone());
         Some(DetectorRunStamp {
             generation,
@@ -953,32 +1377,6 @@ impl AdEngine {
             .collect()
     }
 
-    /// Remembers that the detector has seen the data up to `end_ms`.
-    pub fn record_window_end(&self, detector_id: &str, end_ms: u64) {
-        if let Some(state) = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .detectors
-            .get_mut(detector_id)
-        {
-            state.last_window_end_ms = Some(end_ms);
-        }
-    }
-
-    /// Remembers where a historical task goes on after a restart.
-    pub fn set_task_progress(&self, task_id: &str, next_window_start_ms: u64) {
-        if let Some(task) = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tasks
-            .get_mut(task_id)
-        {
-            task.current_piece_ms = Some(next_window_start_ms);
-        }
-    }
-
     /// Ends a task with `state` and, for a failure, the reason.
     pub fn finish_task(&self, task_id: &str, state: TaskState, error: Option<String>) {
         let now = self.now_ms();
@@ -986,34 +1384,11 @@ impl AdEngine {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let detector_id = match inner.tasks.get_mut(task_id) {
-            // A task that was stopped meanwhile stays stopped.
-            Some(task) if task.state != TaskState::Running => return,
-            Some(task) => {
-                task.state = state;
-                task.execution_end_time_ms = Some(now);
-                task.error = error;
-                task.detector_id.clone()
-            }
-            None => return,
-        };
-        // Only stop a detector when this task is still its latest task; an old task from a
-        // deleted detector must not stop a recreated detector sharing the same id.
-        let is_latest_for_detector = inner
-            .tasks
-            .get(task_id)
-            .is_some_and(|task| task.detector_id == detector_id && task.is_latest);
-        if state != TaskState::Running
-            && is_latest_for_detector
-            && let Some(detector) = inner.detectors.get_mut(&detector_id)
-            && detector.detector.detection_date_range.is_some()
-        {
-            detector.detector.running = false;
-        }
+        Self::finish_task_locked(&mut inner, task_id, state, error, now);
     }
 
-    /// Records a failure of the latest task of a detector without stopping the detector.
-    pub fn note_task_error(&self, detector_id: &str, error: Option<String>) {
+    /// Records a failure on the latest task of `detector_id` matching `is_historical`.
+    pub fn note_task_error(&self, detector_id: &str, is_historical: bool, error: Option<String>) {
         for task in self
             .inner
             .write()
@@ -1021,7 +1396,10 @@ impl AdEngine {
             .tasks
             .values_mut()
         {
-            if task.detector_id == detector_id && task.is_latest {
+            if task.detector_id == detector_id
+                && task.is_latest
+                && task.detection_date_range.is_some() == is_historical
+            {
                 task.error.clone_from(&error);
             }
         }
@@ -1086,12 +1464,19 @@ impl AdEngine {
         inner.next_generation = inner.next_generation.wrapping_add(1).max(1);
         let generation = inner.next_generation;
         inner.detector_generations.insert(id.clone(), generation);
+        inner.detector_instances.insert(id.clone(), random_id());
+        inner.detector_streams.insert(id.clone(), random_id());
         inner.detectors.insert(
             id,
             DetectorState {
                 detector: detector.clone(),
                 cache,
+                historical_caches: BTreeMap::new(),
+                shared_access_tick: 0,
                 last_window_end_ms: None,
+                last_checkpoint_time_ms: None,
+                last_checkpoint_error: None,
+                breaker_refused_count: 0,
             },
         );
         Ok(detector)
@@ -1154,6 +1539,22 @@ impl AdEngine {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner
+            .detectors
+            .get(detector_id)
+            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?
+            .detector
+            .running
+        {
+            return Err(format!("Job is running: {detector_id}"));
+        }
+        if inner.tasks.values().any(|t| {
+            t.detector_id == detector_id
+                && t.detection_date_range.is_some()
+                && t.state == TaskState::Running
+        }) {
+            return Err("Historical is running".to_owned());
+        }
         let state = inner
             .detectors
             .get_mut(detector_id)
@@ -1164,10 +1565,22 @@ impl AdEngine {
         updated.primary_term = state.detector.primary_term;
         updated.running = state.detector.running;
         state.detector = updated.clone();
+        state.cache = MultiEntityCache::new(
+            self.max_memory_bytes,
+            self.max_hot_entities,
+            Arc::clone(&self.breaker),
+        );
+        state.last_window_end_ms = None;
+        state.last_checkpoint_time_ms = None;
+        state.last_checkpoint_error = None;
+        inner
+            .detector_streams
+            .insert(detector_id.to_owned(), random_id());
+        inner.persisted_identities.remove(detector_id);
         Ok(updated)
     }
 
-    /// Deletes a detector and its associated jobs/state.
+    /// Deletes a detector and atomically drops all its tasks and active historical state.
     pub fn delete_detector(&self, detector_id: &str) -> Result<AnomalyDetector, String> {
         let mut inner = self
             .inner
@@ -1178,6 +1591,19 @@ impl AdEngine {
             .remove(detector_id)
             .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
         inner.detector_generations.remove(detector_id);
+        inner.detector_instances.remove(detector_id);
+        inner.detector_streams.remove(detector_id);
+        inner.persisted_identities.remove(detector_id);
+        let task_ids: Vec<String> = inner
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.detector_id == detector_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for tid in task_ids {
+            inner.active_historical.remove(&tid);
+            inner.tasks.remove(&tid);
+        }
         if let Some(ref sched) = self.scheduler {
             let mut disabled = JobSpec::new(
                 detector_job_id(detector_id),
@@ -1188,6 +1614,13 @@ impl AdEngine {
             let _ = sched.register_job(disabled);
         }
         Ok(removed.detector)
+    }
+
+    /// Best-effort deletion of all stored checkpoints for `detector_id` (outside writer gate).
+    pub fn delete_detector_checkpoints(&self, detector_id: &str) {
+        if let Some(store) = self.checkpoint_store() {
+            store.delete_for_detector(detector_id);
+        }
     }
 
     /// Starts a real-time detector (registering it with the virtual-bucket scheduler if wired)
@@ -1216,13 +1649,24 @@ impl AdEngine {
             (true, false) => "HISTORICAL_SINGLE_ENTITY",
             (true, true) => "HISTORICAL_HC_DETECTOR",
         };
+        let interval_ms = state.detector.detection_interval_minutes.max(1) * 60_000;
         // A historical analysis runs as a task; only a real-time start turns the detector on.
         if !is_historical {
             state.detector.running = true;
             state.detector.enabled_time_ms = Some(now);
             state.last_window_end_ms = None;
+            state.last_checkpoint_time_ms = None;
+            state.last_checkpoint_error = None;
+            state.cache = MultiEntityCache::new(
+                self.max_memory_bytes,
+                self.max_hot_entities,
+                Arc::clone(&self.breaker),
+            );
+            inner
+                .detector_streams
+                .insert(detector_id.to_owned(), random_id());
+            inner.persisted_identities.remove(detector_id);
         }
-        let interval_ms = state.detector.detection_interval_minutes.max(1) * 60_000;
 
         if !is_historical && let Some(ref sched) = self.scheduler {
             let _ = sched.register_job(JobSpec::new(
@@ -1232,9 +1676,9 @@ impl AdEngine {
             ));
         }
 
-        // Mark previous tasks for this detector as not latest.
+        // Mark previous tasks of the same kind (RT vs historical) as not latest.
         for t in inner.tasks.values_mut() {
-            if t.detector_id == detector_id {
+            if t.detector_id == detector_id && t.detection_date_range.is_some() == is_historical {
                 t.is_latest = false;
             }
         }
@@ -1252,6 +1696,9 @@ impl AdEngine {
             current_piece_ms: None,
             error: None,
         };
+        if is_historical {
+            inner.active_historical.insert(task_id.clone());
+        }
         inner.tasks.insert(task_id, task.clone());
         Ok(task)
     }
@@ -1278,79 +1725,73 @@ impl AdEngine {
             disabled.enabled = false;
             let _ = sched.register_job(disabled);
         }
+        let mut stopped_ids = Vec::new();
         for task in inner.tasks.values_mut() {
             if task.detector_id == detector_id
                 && matches!(task.state, TaskState::Created | TaskState::Running)
             {
                 task.state = TaskState::Stopped;
                 task.execution_end_time_ms = Some(now);
+                stopped_ids.push(task.task_id.clone());
+            }
+        }
+        for tid in stopped_ids {
+            inner.active_historical.remove(&tid);
+            if let Some(state) = inner.detectors.get_mut(detector_id) {
+                state.historical_caches.remove(&tid);
             }
         }
         Ok(snapshot)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn ingest_observation_locked(
-        inner: &mut AdEngineInner,
-        detector_id: &str,
-        explicit_task_id: Option<&str>,
-        entity_key: Option<&str>,
-        entity: Option<&str>,
-        data_start_time_ms: u64,
-        data_end_time_ms: u64,
-        values: &[f64],
-    ) -> Result<AnomalyResultRecord, String> {
-        let task_id = match explicit_task_id {
-            Some(tid) => Some(tid.to_owned()),
-            None => inner
-                .tasks
-                .values()
-                .find(|t| t.detector_id == detector_id && t.is_latest)
-                .map(|t| t.task_id.clone()),
+    /// Flushes dirty checkpoints in at most `max_batches` batches up to `deadline`.
+    pub fn flush_checkpoints(
+        &self,
+        detector_id: Option<&str>,
+        max_batches: usize,
+        deadline: std::time::Instant,
+    ) {
+        let Some(store) = self.checkpoint_store() else {
+            return;
         };
-        let state = inner
+        let now_ms = self.now_ms();
+        for _ in 0..max_batches {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            let items = self.collect_due_checkpoints_until(
+                detector_id,
+                CHECKPOINT_WRITE_BATCH,
+                0,
+                now_ms,
+                true,
+                Some(deadline),
+            );
+            if items.is_empty() {
+                break;
+            }
+            let outcomes = store.save_batch_until(&items, Some(deadline));
+            self.apply_checkpoint_outcomes(&items, &outcomes, now_ms);
+            if outcomes
+                .iter()
+                .all(|o| matches!(o, CheckpointSaveOutcome::Failed(_)))
+            {
+                break;
+            }
+        }
+    }
+
+    /// Largest detection interval in milliseconds across all known detectors.
+    #[must_use]
+    pub fn max_detection_interval_ms(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .detectors
-            .get_mut(detector_id)
-            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
-        let rcf_cfg = state.detector.rcf_config();
-        let result_index = state
-            .detector
-            .result_index
-            .clone()
-            .unwrap_or_else(|| ".opendistro-anomaly-results".to_owned());
-        let model_key = entity_key.or(entity).unwrap_or("__single_entity__");
-        let res = state.cache.process_entity(model_key, &rcf_cfg, values)?;
-
-        let record = AnomalyResultRecord {
-            detector_id: detector_id.to_owned(),
-            task_id: task_id.clone(),
-            entity: entity.map(str::to_owned),
-            entity_key: entity_key.map(str::to_owned),
-            result_index,
-            data_start_time_ms,
-            data_end_time_ms,
-            anomaly_score: res.anomaly_score,
-            anomaly_grade: res.anomaly_grade,
-            confidence: res.confidence,
-            feature_values: values.to_vec(),
-            expected_values: res.expected_values,
-            attribution: res.attribution,
-        };
-
-        inner.total_windows_processed += 1;
-        if res.is_anomaly {
-            inner.total_anomalies_detected += 1;
-        }
-        if let Some(ref tid) = task_id
-            && let Some(task) = inner.tasks.get_mut(tid)
-        {
-            task.results_written += 1;
-        }
-        if inner.results.len() >= DEFAULT_MAX_STORED_RESULTS {
-            inner.results.remove(0);
-        }
-        inner.results.push(record.clone());
-        Ok(record)
+            .values()
+            .map(|s| s.detector.detection_interval_minutes.max(1) * 60_000)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Writes `records` to the attached [`AdResultStore`], outside the engine lock.
@@ -1362,142 +1803,7 @@ impl AdEngine {
         }
     }
 
-    /// Verifies `stamp` and applies a real-time window's observations, counters, task error, and
-    /// cursor together under one lock acquisition. Returns `None` when the detector changed or
-    /// stopped before the lock was acquired.
-    pub fn apply_realtime_window_if_matches(
-        &self,
-        detector_id: &str,
-        stamp: &DetectorRunStamp,
-        start_ms: u64,
-        end_ms: u64,
-        observations: Result<&[EntityObservation], &str>,
-    ) -> Option<Vec<AnomalyResultRecord>> {
-        let mut inner = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let matches = inner
-            .detectors
-            .get(detector_id)
-            .is_some_and(|s| s.detector.running)
-            && Self::detector_stamp_locked(&inner, detector_id).as_ref() == Some(stamp);
-        if !matches {
-            return None;
-        }
-        let mut records = Vec::new();
-        let mut first_error = None;
-        match observations {
-            Ok(obs) => {
-                for item in obs {
-                    match Self::ingest_observation_locked(
-                        &mut inner,
-                        detector_id,
-                        stamp.latest_task_id.as_deref(),
-                        Some(item.key.as_str()),
-                        item.display.as_deref(),
-                        start_ms,
-                        end_ms,
-                        &item.values,
-                    ) {
-                        Ok(record) => records.push(record),
-                        Err(err) => {
-                            first_error.get_or_insert(err);
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                first_error = Some(err.to_owned());
-            }
-        }
-        if let Some(state) = inner.detectors.get_mut(detector_id) {
-            state.last_window_end_ms = Some(end_ms);
-        }
-        if let Some(ref tid) = stamp.latest_task_id {
-            if let Some(task) = inner.tasks.get_mut(tid) {
-                task.error.clone_from(&first_error);
-            }
-        } else {
-            for task in inner.tasks.values_mut() {
-                if task.detector_id == detector_id && task.is_latest {
-                    task.error.clone_from(&first_error);
-                }
-            }
-        }
-        Some(records)
-    }
-
-    /// Verifies `stamp` (generation and detector version) and the historical task cursor, then
-    /// applies collected windows and updates task progress/completion together under one lock
-    /// acquisition, attributing all results and counters to `task_id`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_historical_windows_if_matches(
-        &self,
-        detector_id: &str,
-        task_id: &str,
-        stamp: &DetectorRunStamp,
-        start_cursor: Option<u64>,
-        next_cursor: u64,
-        end_time_ms: u64,
-        windows: &[HistoricalWindow],
-        query_error: Option<String>,
-    ) -> Option<Vec<AnomalyResultRecord>> {
-        let now = self.now_ms();
-        let mut inner = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let detector_matches = inner.detector_generations.get(detector_id).copied()
-            == Some(stamp.generation)
-            && inner.detectors.get(detector_id).is_some_and(|s| {
-                s.detector.seq_no == stamp.seq_no
-                    && s.detector.primary_term == stamp.primary_term
-                    && s.detector.last_update_time_ms == stamp.last_update_time_ms
-            });
-        let task_matches = inner.tasks.get(task_id).is_some_and(|current| {
-            current.detector_id == detector_id
-                && current.state == TaskState::Running
-                && current.current_piece_ms == start_cursor
-        });
-        if !detector_matches || !task_matches {
-            return None;
-        }
-        let mut records = Vec::new();
-        let mut first_error = query_error;
-        for (start_ms, end_ms, obs) in windows {
-            if first_error.is_some() {
-                break;
-            }
-            for item in obs {
-                match Self::ingest_observation_locked(
-                    &mut inner,
-                    detector_id,
-                    Some(task_id),
-                    Some(item.key.as_str()),
-                    item.display.as_deref(),
-                    *start_ms,
-                    *end_ms,
-                    &item.values,
-                ) {
-                    Ok(record) => records.push(record),
-                    Err(err) => {
-                        first_error = Some(err);
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            Self::finish_task_locked(&mut inner, task_id, TaskState::Failed, Some(error), now);
-        } else if next_cursor >= end_time_ms {
-            Self::finish_task_locked(&mut inner, task_id, TaskState::Finished, None, now);
-        } else if let Some(task) = inner.tasks.get_mut(task_id) {
-            task.current_piece_ms = Some(next_cursor);
-        }
-        Some(records)
-    }
-
+    /// Ends a task with `state` and, for a failure, the reason.
     fn finish_task_locked(
         inner: &mut AdEngineInner,
         task_id: &str,
@@ -1515,6 +1821,10 @@ impl AdEngine {
             }
             None => return,
         };
+        inner.active_historical.remove(task_id);
+        if let Some(state) = inner.detectors.get_mut(&detector_id) {
+            state.historical_caches.remove(task_id);
+        }
         let is_latest_for_detector = inner
             .tasks
             .get(task_id)
@@ -1528,91 +1838,6 @@ impl AdEngine {
         }
     }
 
-    fn ingest_window_for_task(
-        &self,
-        detector_id: &str,
-        task_id: Option<&str>,
-        entity: Option<&str>,
-        data_start_time_ms: u64,
-        data_end_time_ms: u64,
-        values: &[f64],
-    ) -> Result<AnomalyResultRecord, String> {
-        let mut inner = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let record = Self::ingest_observation_locked(
-            &mut inner,
-            detector_id,
-            task_id,
-            None,
-            entity,
-            data_start_time_ms,
-            data_end_time_ms,
-            values,
-        )?;
-        drop(inner);
-        if let Some(store) = self.result_store() {
-            store.store(&record);
-        }
-        Ok(record)
-    }
-
-    /// Ingests one observation window for a detector (optionally scoped to an `entity` key)
-    /// and stores the resulting [`AnomalyResultRecord`].
-    pub fn ingest_window(
-        &self,
-        detector_id: &str,
-        entity: Option<&str>,
-        data_start_time_ms: u64,
-        data_end_time_ms: u64,
-        values: &[f64],
-    ) -> Result<AnomalyResultRecord, String> {
-        self.ingest_window_for_task(
-            detector_id,
-            None,
-            entity,
-            data_start_time_ms,
-            data_end_time_ms,
-            values,
-        )
-    }
-
-    /// Runs a historical batch analysis over `(timestamp_ms, entity, values)` points and marks
-    /// the task [`TaskState::Finished`].
-    pub fn run_historical_batch(
-        &self,
-        detector_id: &str,
-        date_range: DetectionDateRange,
-        series: &[(u64, Option<String>, Vec<f64>)],
-    ) -> Result<AdTask, String> {
-        let task = self.start_detector(detector_id, Some(date_range))?;
-        for (ts, entity, vals) in series {
-            if *ts >= date_range.start_time_ms && *ts < date_range.end_time_ms {
-                let _ = self.ingest_window_for_task(
-                    detector_id,
-                    Some(&task.task_id),
-                    entity.as_deref(),
-                    *ts,
-                    ts.saturating_add(60_000),
-                    vals,
-                )?;
-            }
-        }
-        let end = self.now_ms();
-        let mut inner = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let updated = inner
-            .tasks
-            .get_mut(&task.task_id)
-            .ok_or_else(|| "historical task vanished".to_owned())?;
-        updated.state = TaskState::Finished;
-        updated.execution_end_time_ms = Some(end);
-        Ok(updated.clone())
-    }
-
     /// Returns a preview of anomaly scoring over synthetic or supplied samples without
     /// mutating persistent detector state.
     pub fn preview_detector(
@@ -1624,7 +1849,7 @@ impl AdEngine {
         Ok(samples.iter().map(|v| forest.process(v)).collect())
     }
 
-    /// Searches stored anomaly results, optionally filtered by `detector_id` and `result_index`.
+    /// Searches in-memory anomaly results, optionally filtered by `detector_id` and `result_index`.
     #[must_use]
     pub fn search_results(
         &self,
@@ -1632,11 +1857,6 @@ impl AdEngine {
         result_index: Option<&str>,
         size: usize,
     ) -> Vec<AnomalyResultRecord> {
-        if let Some(store) = self.result_store()
-            && let Some(found) = store.search(detector_id, result_index, size.max(1))
-        {
-            return found;
-        }
         let inner = self
             .inner
             .read()
@@ -1652,7 +1872,7 @@ impl AdEngine {
             .collect()
     }
 
-    /// The result as OpenSearch stores and returns it: features and entities carry their names.
+    /// The result as OpenSearch stores and returns it, using immutable metadata captured at scoring.
     #[must_use]
     pub fn result_document(&self, record: &AnomalyResultRecord) -> AdJson {
         let mut source = record.to_json();
@@ -1660,26 +1880,35 @@ impl AdEngine {
         let executed = self.now_ms();
         source.insert("execution_start_time", AdJson::u64(executed));
         source.insert("execution_end_time", AdJson::u64(executed));
-        let Some(detector) = self.get_detector(&record.detector_id) else {
+        let (feature_meta, category_fields) = if !record.feature_meta.is_empty() {
+            (record.feature_meta.clone(), record.category_fields.clone())
+        } else if let Some(detector) = self.get_detector(&record.detector_id) {
+            (
+                detector
+                    .features
+                    .iter()
+                    .filter(|f| f.feature_enabled)
+                    .map(|f| (f.feature_id.clone(), f.feature_name.clone()))
+                    .collect(),
+                detector.category_field,
+            )
+        } else {
             return source;
         };
-        let named: Vec<AdJson> = detector
-            .features
+        let named: Vec<AdJson> = feature_meta
             .iter()
-            .filter(|feature| feature.feature_enabled)
             .zip(&record.feature_values)
-            .map(|(feature, value)| {
+            .map(|((fid, fname), value)| {
                 let mut item = AdJson::object();
-                item.insert("feature_id", AdJson::string(&feature.feature_id));
-                item.insert("feature_name", AdJson::string(&feature.feature_name));
+                item.insert("feature_id", AdJson::string(fid));
+                item.insert("feature_name", AdJson::string(fname));
                 item.insert("data", AdJson::f64(*value));
                 item
             })
             .collect();
         source.insert("feature_data", AdJson::Array(named));
         if let Some(entity) = &record.entity {
-            let parts = detector
-                .category_field
+            let parts = category_fields
                 .iter()
                 .zip(entity.split(','))
                 .map(|(name, value)| {
@@ -1716,7 +1945,387 @@ impl AdEngine {
         matches
     }
 
-    /// Fetches a task by ID.
+    fn stamp_matches_for(
+        cur: &DetectorRunStamp,
+        expected: &DetectorRunStamp,
+        is_historical: bool,
+    ) -> bool {
+        if is_historical {
+            // Historical batches validate instance, config, task, and historical cursor separately
+            // so concurrent real-time commits cannot starve them.
+            cur.generation == expected.generation
+                && cur.seq_no == expected.seq_no
+                && cur.primary_term == expected.primary_term
+                && cur.last_update_time_ms == expected.last_update_time_ms
+        } else {
+            cur == expected
+        }
+    }
+
+    /// Captures immutable metadata and clones hot models for `obs_keys` (with breaker reservation).
+    /// Returns `(meta, hot_models, missing_keys, skipped_count)`.
+    pub fn prepare_batch_models(
+        &self,
+        detector_id: &str,
+        task_id: Option<&str>,
+        is_historical: bool,
+        stamp: &DetectorRunStamp,
+        obs_keys: &[String],
+    ) -> Option<(BatchMeta, Vec<PreparedEntity>, Vec<String>, u64)> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = inner.detectors.get(detector_id)?;
+        let valid = if is_historical {
+            task_id.is_some_and(|tid| {
+                inner
+                    .tasks
+                    .get(tid)
+                    .is_some_and(|t| t.detector_id == detector_id && t.state == TaskState::Running)
+            })
+        } else {
+            state.detector.running
+        };
+        if !valid
+            || !Self::detector_stamp_locked(&inner, detector_id)
+                .is_some_and(|cur| Self::stamp_matches_for(&cur, stamp, is_historical))
+        {
+            return None;
+        }
+        let instance_id = inner
+            .detector_instances
+            .get(detector_id)
+            .cloned()
+            .unwrap_or_default();
+        let stream_id = if is_historical {
+            task_id.unwrap_or_default().to_owned()
+        } else {
+            inner
+                .detector_streams
+                .get(detector_id)
+                .cloned()
+                .unwrap_or_else(|| "rt".to_owned())
+        };
+        let cache = if is_historical {
+            state.historical_caches.get(&stream_id)
+        } else {
+            Some(&state.cache)
+        };
+        let mut hot = Vec::new();
+        let mut missing = Vec::new();
+        let mut refused_keys = BTreeSet::new();
+        for key in obs_keys {
+            match cache.and_then(|c| c.entries.get(key)) {
+                Some(entry) => {
+                    let est = entry.tracked_bytes as u64;
+                    if let Ok(reservation) = self.breaker.reserve(BreakerKind::Request, est) {
+                        hot.push(PreparedEntity {
+                            entity_key: key.clone(),
+                            forest: entry.forest.clone(),
+                            last_window_end_ms: entry.last_window_end_ms,
+                            last_checkpoint_ms: entry.last_checkpoint_ms,
+                            last_checkpoint_attempt_ms: entry.last_checkpoint_attempt_ms,
+                            dirty: entry.dirty,
+                            tracked_bytes: entry.tracked_bytes,
+                            reservation,
+                        });
+                    } else {
+                        refused_keys.insert(key.clone());
+                    }
+                }
+                None => missing.push(key.clone()),
+            }
+        }
+        let skipped = refused_keys.len() as u64;
+        let meta = BatchMeta {
+            detector_id: detector_id.to_owned(),
+            instance_id,
+            stream_id,
+            task_id: task_id
+                .map(str::to_owned)
+                .or_else(|| stamp.latest_task_id.clone()),
+            is_historical,
+            stamp: stamp.clone(),
+            result_index: state
+                .detector
+                .result_index
+                .clone()
+                .unwrap_or_else(|| ".opendistro-anomaly-results".to_owned()),
+            feature_meta: state
+                .detector
+                .features
+                .iter()
+                .filter(|f| f.feature_enabled)
+                .map(|f| (f.feature_id.clone(), f.feature_name.clone()))
+                .collect(),
+            category_fields: state.detector.category_field.clone(),
+            rcf_config: state.detector.rcf_config(),
+            config_fingerprint: config_fingerprint(&state.detector),
+            refused_keys,
+        };
+        Some((meta, hot, missing, skipped))
+    }
+
+    /// Scores `windows` into `models` outside all locks, returning a self-contained [`OwnedBatch`].
+    /// Refused entities are dropped immediately and never re-allocated later in the same batch.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn score_owned_batch(
+        &self,
+        mut meta: BatchMeta,
+        models: Vec<PreparedEntity>,
+        start_cursor: Option<u64>,
+        next_window_end_ms: u64,
+        end_time_ms: u64,
+        windows: &[HistoricalWindow],
+        initial_skipped: u64,
+        partial_error: Option<String>,
+    ) -> OwnedBatch {
+        let mut by_key: HashMap<String, PreparedEntity> = models
+            .into_iter()
+            .map(|m| (m.entity_key.clone(), m))
+            .collect();
+        let mut refused_keys = std::mem::take(&mut meta.refused_keys);
+        let mut records = Vec::new();
+        let mut skipped = initial_skipped;
+        let mut first_error = partial_error.or_else(|| {
+            (skipped > 0).then(|| format!("circuit breaker refused {skipped} entity model(s)"))
+        });
+        for (w_start, w_end, obs) in windows {
+            for item in obs {
+                if refused_keys.contains(&item.key) {
+                    continue;
+                }
+                if meta.is_historical && !by_key.contains_key(&item.key) {
+                    match allocate_forest_reserved(&self.breaker, &meta.rcf_config, None) {
+                        Ok((forest, tracked_bytes, reservation)) => {
+                            by_key.insert(
+                                item.key.clone(),
+                                PreparedEntity {
+                                    entity_key: item.key.clone(),
+                                    forest,
+                                    last_window_end_ms: None,
+                                    last_checkpoint_ms: None,
+                                    last_checkpoint_attempt_ms: None,
+                                    dirty: false,
+                                    tracked_bytes,
+                                    reservation,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            refused_keys.insert(item.key.clone());
+                            skipped += 1;
+                            first_error.get_or_insert(err);
+                            continue;
+                        }
+                    }
+                }
+                let Some(model) = by_key.get_mut(&item.key) else {
+                    if initial_skipped == 0 {
+                        refused_keys.insert(item.key.clone());
+                        skipped += 1;
+                        first_error.get_or_insert_with(|| {
+                            "entity model unavailable (breaker or cache overflow)".to_owned()
+                        });
+                    }
+                    continue;
+                };
+                if model.last_window_end_ms.is_some_and(|last| last >= *w_end) {
+                    continue;
+                }
+                match model.process_scored(*w_end, &item.values) {
+                    Ok(res) => records.push(AnomalyResultRecord {
+                        detector_id: meta.detector_id.clone(),
+                        task_id: meta.task_id.clone(),
+                        stream_id: meta.stream_id.clone(),
+                        entity: item.display.clone(),
+                        entity_key: Some(item.key.clone()),
+                        result_index: meta.result_index.clone(),
+                        data_start_time_ms: *w_start,
+                        data_end_time_ms: *w_end,
+                        anomaly_score: res.anomaly_score,
+                        anomaly_grade: res.anomaly_grade,
+                        confidence: res.confidence,
+                        feature_values: item.values.clone(),
+                        expected_values: res.expected_values,
+                        attribution: res.attribution,
+                        feature_meta: meta.feature_meta.clone(),
+                        category_fields: meta.category_fields.clone(),
+                    }),
+                    Err(err) => {
+                        by_key.remove(&item.key);
+                        refused_keys.insert(item.key.clone());
+                        skipped += 1;
+                        first_error.get_or_insert(err);
+                    }
+                }
+            }
+        }
+        OwnedBatch {
+            meta,
+            start_cursor,
+            next_window_end_ms,
+            end_time_ms,
+            records,
+            models: by_key.into_values().collect(),
+            skipped,
+            error: first_error,
+        }
+    }
+
+    /// Commits a scored batch iff detector, instance, stream, stamp, and task still match.
+    /// Models are marked checkpoint-dirty only when `write_err` is `None`.
+    pub fn commit_owned_batch(&self, batch: OwnedBatch, write_err: Option<String>) -> bool {
+        let now = self.now_ms();
+        let meta = &batch.meta;
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id_ok = inner.detector_instances.get(&meta.detector_id) == Some(&meta.instance_id)
+            && (meta.is_historical
+                || inner.detector_streams.get(&meta.detector_id) == Some(&meta.stream_id))
+            && inner
+                .detectors
+                .get(&meta.detector_id)
+                .is_some_and(|s| meta.is_historical || s.detector.running)
+            && Self::detector_stamp_locked(&inner, &meta.detector_id)
+                .is_some_and(|cur| Self::stamp_matches_for(&cur, &meta.stamp, meta.is_historical));
+        let task_ok = if meta.is_historical {
+            meta.task_id.as_deref().is_some_and(|tid| {
+                inner.tasks.get(tid).is_some_and(|t| {
+                    t.detector_id == meta.detector_id
+                        && t.state == TaskState::Running
+                        && t.current_piece_ms == batch.start_cursor
+                })
+            })
+        } else {
+            true
+        };
+        if !id_ok || !task_ok {
+            return false;
+        }
+        let wrote_ok = write_err.is_none();
+        let err_text = write_err.or(batch.error);
+        if meta.is_historical && !wrote_ok {
+            if let Some(ref tid) = meta.task_id {
+                Self::finish_task_locked(&mut inner, tid, TaskState::Failed, err_text, now);
+            }
+            return true;
+        }
+        let pinned: BTreeSet<String> = batch.models.iter().map(|m| m.entity_key.clone()).collect();
+        let mut extra_skipped = 0u64;
+        if let Some(state) = inner.detectors.get_mut(&meta.detector_id) {
+            let (max_mem, max_hot) = (state.cache.max_memory_bytes, state.cache.max_hot_entities);
+            let pinned_task = meta.is_historical.then_some(meta.stream_id.as_str());
+            for mut model in batch.models {
+                if !wrote_ok {
+                    model.dirty = false;
+                }
+                state.shared_access_tick = state.shared_access_tick.saturating_add(1);
+                let tick = state.shared_access_tick;
+                let inserted = if meta.is_historical {
+                    let brk = Arc::clone(&state.cache.breaker);
+                    state
+                        .historical_caches
+                        .entry(meta.stream_id.clone())
+                        .or_insert_with(|| MultiEntityCache::new(max_mem, max_hot, brk))
+                        .insert_prepared_pinned_at(model, &pinned, tick)
+                } else {
+                    state.cache.insert_prepared_pinned_at(model, &pinned, tick)
+                };
+                if !inserted {
+                    extra_skipped += 1;
+                }
+            }
+            state.enforce_shared_bound(max_mem, max_hot, pinned_task, &pinned);
+            if !meta.is_historical && batch.next_window_end_ms > 0 {
+                state.last_window_end_ms = Some(batch.next_window_end_ms);
+            }
+            let total_skip = batch.skipped.saturating_add(extra_skipped);
+            if total_skip > 0 {
+                state.breaker_refused_count =
+                    state.breaker_refused_count.saturating_add(total_skip);
+            }
+        }
+        if wrote_ok {
+            for rec in &batch.records {
+                inner.total_windows_processed += 1;
+                if rec.anomaly_grade > 0.0 {
+                    inner.total_anomalies_detected += 1;
+                }
+                if inner.results.len() >= DEFAULT_MAX_STORED_RESULTS {
+                    inner.results.remove(0);
+                }
+                inner.results.push(rec.clone());
+            }
+        }
+        if let Some(ref tid) = meta.task_id {
+            if let Some(task) = inner.tasks.get_mut(tid) {
+                if wrote_ok {
+                    task.results_written += batch.records.len() as u64;
+                }
+                if meta.is_historical {
+                    if task.error.is_none() {
+                        task.error = err_text;
+                    }
+                } else {
+                    task.error = err_text;
+                }
+                if meta.is_historical && batch.next_window_end_ms < batch.end_time_ms {
+                    task.current_piece_ms = Some(batch.next_window_end_ms);
+                }
+            }
+            if meta.is_historical && batch.next_window_end_ms >= batch.end_time_ms {
+                let kept_err = inner.tasks.get(tid).and_then(|t| t.error.clone());
+                Self::finish_task_locked(&mut inner, tid, TaskState::Finished, kept_err, now);
+            }
+        }
+        true
+    }
+
+    /// Fails a historical task through the commit gate (e.g. search error).
+    pub fn fail_historical_if_matches(
+        &self,
+        detector_id: &str,
+        task_id: &str,
+        stamp: &DetectorRunStamp,
+        start_cursor: Option<u64>,
+        err: String,
+    ) -> bool {
+        let now = self.now_ms();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ok = inner.detector_generations.get(detector_id).copied() == Some(stamp.generation)
+            && inner.tasks.get(task_id).is_some_and(|t| {
+                t.detector_id == detector_id
+                    && t.state == TaskState::Running
+                    && t.current_piece_ms == start_cursor
+            });
+        if ok {
+            Self::finish_task_locked(&mut inner, task_id, TaskState::Failed, Some(err), now);
+        }
+        ok
+    }
+
+    /// Records a checkpoint or identity-persistence error for `_profile`.
+    pub fn record_checkpoint_error(&self, detector_id: &str, err: String) {
+        if let Some(state) = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detectors
+            .get_mut(detector_id)
+        {
+            state.last_checkpoint_error = Some(err);
+        }
+    }
+
+    /// Fetches a task by ID using the acknowledged `results_written` counter.
     #[must_use]
     pub fn get_task(&self, task_id: &str) -> Option<AdTask> {
         self.inner
@@ -1725,6 +2334,381 @@ impl AdEngine {
             .tasks
             .get(task_id)
             .cloned()
+    }
+
+    /// Assigns missing `(instance_id, stream_id)` for detectors migrated from older state.
+    /// Returns `(detector_id, instance_id, stream_id)` tuples needing durable persistence.
+    #[must_use]
+    pub fn missing_persisted_identities(&self) -> Vec<(String, String, String)> {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ids: Vec<String> = inner.detectors.keys().cloned().collect();
+        let mut missing = Vec::new();
+        for id in ids {
+            if !inner.detector_instances.contains_key(&id) {
+                inner.detector_instances.insert(id.clone(), random_id());
+                inner.persisted_identities.remove(&id);
+            }
+            if !inner.detector_streams.contains_key(&id) {
+                inner.detector_streams.insert(id.clone(), random_id());
+                inner.persisted_identities.remove(&id);
+            }
+            if !inner.persisted_identities.contains(&id)
+                && let (Some(inst), Some(stream)) = (
+                    inner.detector_instances.get(&id),
+                    inner.detector_streams.get(&id),
+                )
+            {
+                missing.push((id, inst.clone(), stream.clone()));
+            }
+        }
+        missing
+    }
+
+    /// Marks tuples as durably persisted only if each detector's current `(instance_id, stream_id)`
+    /// still matches the tuple that was persisted.
+    pub fn mark_identities_persisted(&self, identities: &[(String, String, String)]) {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, inst, stream) in identities {
+            if inner.detector_instances.get(id) == Some(inst)
+                && inner.detector_streams.get(id) == Some(stream)
+            {
+                inner.persisted_identities.insert(id.clone());
+            }
+        }
+    }
+
+    /// Returns `(instance_id, current_stream_id)` for `detector_id`.
+    #[must_use]
+    pub fn detector_identity(&self, detector_id: &str) -> Option<(String, String)> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some((
+            inner.detector_instances.get(detector_id)?.clone(),
+            inner.detector_streams.get(detector_id)?.clone(),
+        ))
+    }
+
+    /// Returns whether `detector_id` has its current `(instance_id, stream_id)` durably persisted.
+    #[must_use]
+    pub fn is_identity_persisted(&self, detector_id: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .persisted_identities
+            .contains(detector_id)
+    }
+
+    /// Returns `(last_checkpoint_time_ms, last_checkpoint_error, breaker_refused_count)` for `_profile`.
+    #[must_use]
+    pub fn detector_checkpoint_status(
+        &self,
+        detector_id: &str,
+    ) -> (Option<u64>, Option<String>, u64) {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detectors
+            .get(detector_id)
+            .map_or((None, None, 0), |s| {
+                (
+                    s.last_checkpoint_time_ms,
+                    s.last_checkpoint_error.clone(),
+                    s.breaker_refused_count,
+                )
+            })
+    }
+
+    /// Rotates a lagging real-time detector to a fresh stream without flushing old models.
+    pub fn reset_realtime_stream_on_lag(
+        &self,
+        detector_id: &str,
+        stamp: &DetectorRunStamp,
+    ) -> bool {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = inner
+            .detectors
+            .get(detector_id)
+            .is_some_and(|s| s.detector.running)
+            && Self::detector_stamp_locked(&inner, detector_id).as_ref() == Some(stamp);
+        if !matches {
+            return false;
+        }
+        if let Some(state) = inner.detectors.get_mut(detector_id) {
+            state.cache = MultiEntityCache::new(
+                self.max_memory_bytes,
+                self.max_hot_entities,
+                Arc::clone(&self.breaker),
+            );
+            state.last_window_end_ms = None;
+            state.last_checkpoint_time_ms = None;
+            state.last_checkpoint_error = None;
+        }
+        inner
+            .detector_streams
+            .insert(detector_id.to_owned(), random_id());
+        inner.persisted_identities.remove(detector_id);
+        true
+    }
+
+    /// Reserves breaker budget and decodes checkpoints one at a time outside locks.
+    /// Corrupt, wrong-identity, wrong-schema, wrong-fingerprint, or oversized checkpoints count
+    /// as missing (preserving `(seq_no, primary_term)` so they are overwritten).
+    /// A breaker refusal skips only that entity and returns it in `refused`.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn prepare_entities_from_checkpoints<F>(
+        &self,
+        meta: &BatchMeta,
+        loaded: Vec<(String, Option<LoadedCheckpoint>)>,
+        decode_b64: F,
+    ) -> (Vec<PreparedEntity>, Vec<(String, String)>, Vec<String>)
+    where
+        F: Fn(&str) -> Result<Vec<u8>, String>,
+    {
+        let config = &meta.rcf_config;
+        let max_b64 = RandomCutForest::max_checkpoint_base64_len(config);
+        let mut prepared = Vec::with_capacity(loaded.len());
+        let mut bad = Vec::new();
+        let mut refused = Vec::new();
+        for (entity_key, maybe_cp) in loaded {
+            let decoded_ok = match maybe_cp {
+                None => None,
+                Some(cp) => {
+                    let id_ok = cp.detector_id == meta.detector_id
+                        && cp.instance_id == meta.instance_id
+                        && cp.stream_id == meta.stream_id
+                        && cp.entity_key == entity_key;
+                    if !id_ok {
+                        bad.push((
+                            entity_key.clone(),
+                            "checkpoint identity mismatch".to_owned(),
+                        ));
+                        None
+                    } else if cp.schema_version != CHECKPOINT_SCHEMA_VERSION {
+                        bad.push((
+                            entity_key.clone(),
+                            format!("schema mismatch ({})", cp.schema_version),
+                        ));
+                        None
+                    } else if cp.config_fingerprint != meta.config_fingerprint {
+                        bad.push((entity_key.clone(), "config fingerprint mismatch".to_owned()));
+                        None
+                    } else if cp.model_b64.len() > max_b64 {
+                        bad.push((entity_key.clone(), "checkpoint base64 too large".to_owned()));
+                        None
+                    } else {
+                        match decode_b64(&cp.model_b64) {
+                            Ok(bytes) => Some((bytes, cp.last_window_end_ms)),
+                            Err(err) => {
+                                bad.push((entity_key.clone(), err));
+                                None
+                            }
+                        }
+                    }
+                }
+            };
+            let built = match decoded_ok {
+                Some((bytes, end_ms)) => {
+                    match allocate_forest_reserved(&self.breaker, config, Some(&bytes)) {
+                        Ok((f, b, r)) => Some((f, b, r, Some(end_ms))),
+                        Err(err) if err.starts_with("circuit breaker") => None,
+                        Err(err) => {
+                            bad.push((entity_key.clone(), err));
+                            allocate_forest_reserved(&self.breaker, config, None)
+                                .ok()
+                                .map(|(f, b, r)| (f, b, r, None))
+                        }
+                    }
+                }
+                None => allocate_forest_reserved(&self.breaker, config, None)
+                    .ok()
+                    .map(|(f, b, r)| (f, b, r, None)),
+            };
+            let Some(built) = built else {
+                refused.push(entity_key);
+                continue;
+            };
+            prepared.push(PreparedEntity {
+                entity_key,
+                forest: built.0,
+                tracked_bytes: built.1,
+                reservation: built.2,
+                last_window_end_ms: built.3,
+                last_checkpoint_ms: None,
+                last_checkpoint_attempt_ms: None,
+                dirty: false,
+            });
+        }
+        (prepared, bad, refused)
+    }
+
+    /// Collects up to `budget` dirty hot models (oldest saved first), clones under the read lock,
+    /// and encodes outside the lock.
+    #[must_use]
+    pub fn collect_due_checkpoints(
+        &self,
+        detector_id: Option<&str>,
+        budget: usize,
+        interval_ms: u64,
+        now_ms: u64,
+        force: bool,
+    ) -> Vec<CheckpointWriteItem> {
+        self.collect_due_checkpoints_until(detector_id, budget, interval_ms, now_ms, force, None)
+    }
+
+    /// Picks up to `budget` dirty hot models by metadata first (oldest saved/attempted first),
+    /// clones only those forests under the read lock, and encodes them outside the lock.
+    #[must_use]
+    pub fn collect_due_checkpoints_until(
+        &self,
+        detector_id: Option<&str>,
+        budget: usize,
+        interval_ms: u64,
+        now_ms: u64,
+        force: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Vec<CheckpointWriteItem> {
+        let mut cloned = Vec::new();
+        {
+            let inner = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut meta: Vec<(u64, &str, &str)> = Vec::new();
+            for (id, state) in &inner.detectors {
+                if detector_id.is_some_and(|target| target != id)
+                    || !inner.persisted_identities.contains(id)
+                    || state.detector.detection_date_range.is_some()
+                    || !inner.detector_instances.contains_key(id)
+                    || !inner.detector_streams.contains_key(id)
+                {
+                    continue;
+                }
+                for (entity_key, entry) in &state.cache.entries {
+                    let due = entry.dirty
+                        && entry.last_window_end_ms.is_some()
+                        && (force
+                            || entry
+                                .last_checkpoint_ms
+                                .is_none_or(|last| now_ms.saturating_sub(last) >= interval_ms));
+                    if due {
+                        let order = entry
+                            .last_checkpoint_ms
+                            .max(entry.last_checkpoint_attempt_ms)
+                            .unwrap_or(0);
+                        meta.push((order, id.as_str(), entity_key.as_str()));
+                    }
+                }
+            }
+            // Select only the top `budget` models by metadata before cloning any forest.
+            meta.sort_by_key(|c| c.0);
+            meta.truncate(budget);
+            cloned.reserve(meta.len());
+            for (_, id, entity_key) in meta {
+                let (Some(state), Some(instance_id), Some(stream_id)) = (
+                    inner.detectors.get(id),
+                    inner.detector_instances.get(id),
+                    inner.detector_streams.get(id),
+                ) else {
+                    continue;
+                };
+                let Some(entry) = state.cache.entries.get(entity_key) else {
+                    continue;
+                };
+                let Some(last_window_end_ms) = entry.last_window_end_ms else {
+                    continue;
+                };
+                let fp = config_fingerprint(&state.detector);
+                let max_bytes = RandomCutForest::max_checkpoint_bytes(&state.detector.rcf_config());
+                cloned.push((
+                    id.to_owned(),
+                    instance_id.clone(),
+                    stream_id.clone(),
+                    entity_key.to_owned(),
+                    fp,
+                    last_window_end_ms,
+                    max_bytes,
+                    entry.forest.clone(),
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(cloned.len());
+        for (id, instance_id, stream_id, entity_key, fp, last_window_end_ms, max_bytes, forest) in
+            cloned
+        {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
+            }
+            let model_bytes = forest.to_checkpoint_bytes();
+            if model_bytes.len() > max_bytes {
+                continue;
+            }
+            out.push(CheckpointWriteItem {
+                doc_id: deterministic_checkpoint_id(&id, &instance_id, &stream_id, &entity_key),
+                detector_id: id,
+                instance_id,
+                stream_id,
+                entity_key,
+                config_fingerprint: fp,
+                last_window_end_ms,
+                updated_time_ms: now_ms,
+                model_bytes,
+            });
+        }
+        out
+    }
+
+    /// Applies best-effort checkpoint save outcomes.
+    pub fn apply_checkpoint_outcomes(
+        &self,
+        items: &[CheckpointWriteItem],
+        outcomes: &[CheckpointSaveOutcome],
+        now_ms: u64,
+    ) {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (item, outcome) in items.iter().zip(outcomes) {
+            let same_stream = inner.detector_instances.get(&item.detector_id)
+                == Some(&item.instance_id)
+                && inner.detector_streams.get(&item.detector_id) == Some(&item.stream_id);
+            if !same_stream {
+                continue;
+            }
+            let Some(state) = inner.detectors.get_mut(&item.detector_id) else {
+                continue;
+            };
+            match outcome {
+                CheckpointSaveOutcome::Saved => {
+                    state.last_checkpoint_time_ms = Some(now_ms);
+                    state.last_checkpoint_error = None;
+                    if let Some(entry) = state.cache.entries.get_mut(&item.entity_key) {
+                        entry.last_checkpoint_ms = Some(now_ms);
+                        if entry.last_window_end_ms == Some(item.last_window_end_ms) {
+                            entry.dirty = false;
+                        }
+                    }
+                }
+                CheckpointSaveOutcome::Failed(err) => {
+                    state.last_checkpoint_error = Some(err.clone());
+                    // Push failing entities to the back of the save order to prevent starvation.
+                    if let Some(entry) = state.cache.entries.get_mut(&item.entity_key) {
+                        entry.last_checkpoint_attempt_ms = Some(now_ms);
+                    }
+                }
+            }
+        }
     }
 
     /// Lists all tasks sorted by ID.
@@ -1741,12 +2725,19 @@ impl AdEngine {
 
     /// Deletes a task by ID.
     pub fn delete_task(&self, task_id: &str) -> Result<AdTask, String> {
-        self.inner
+        let mut inner = self
+            .inner
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.active_historical.remove(task_id);
+        let removed = inner
             .tasks
             .remove(task_id)
-            .ok_or_else(|| format!("Can't find task with id: {task_id}"))
+            .ok_or_else(|| format!("Can't find task with id: {task_id}"))?;
+        if let Some(state) = inner.detectors.get_mut(&removed.detector_id) {
+            state.historical_caches.remove(task_id);
+        }
+        Ok(removed)
     }
 
     /// Snapshots runtime statistics for `/_plugins/_anomaly_detection/stats`.
@@ -1756,17 +2747,16 @@ impl AdEngine {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut active_detectors = 0usize;
+        let active_detectors = inner
+            .detectors
+            .values()
+            .filter(|s| s.detector.running)
+            .count();
         let mut hot_entities = 0usize;
-        let mut checkpointed_entities = 0usize;
         let mut tracked_memory_bytes = 0usize;
         let mut evictions = 0u64;
         for state in inner.detectors.values() {
-            if state.detector.running {
-                active_detectors += 1;
-            }
             hot_entities += state.cache.hot_entity_count();
-            checkpointed_entities += state.cache.checkpoint_count();
             tracked_memory_bytes += state.cache.tracked_bytes();
             evictions += state.cache.evictions();
         }
@@ -1778,44 +2768,10 @@ impl AdEngine {
             total_windows_processed: inner.total_windows_processed,
             total_anomalies_detected: inner.total_anomalies_detected,
             hot_entities,
-            checkpointed_entities,
+            checkpointed_entities: 0,
             tracked_memory_bytes,
             evictions,
         }
-    }
-
-    /// Checkpoints all entity models for a detector.
-    pub fn checkpoint_detector(
-        &self,
-        detector_id: &str,
-    ) -> Result<BTreeMap<String, Vec<u8>>, String> {
-        let inner = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = inner
-            .detectors
-            .get(detector_id)
-            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
-        Ok(state.cache.checkpoint_all())
-    }
-
-    /// Restores checkpointed entity models into a detector.
-    pub fn restore_detector_checkpoints(
-        &self,
-        detector_id: &str,
-        checkpoints: BTreeMap<String, Vec<u8>>,
-    ) -> Result<(), String> {
-        let mut inner = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = inner
-            .detectors
-            .get_mut(detector_id)
-            .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
-        state.cache.restore_checkpoints(checkpoints);
-        Ok(())
     }
 
     /// Model updates that the most trained entity of a detector has taken in.

@@ -356,14 +356,135 @@ pub(crate) fn shrink_remote(
     .map(|_| ())
 }
 
+/// Runs a `_bulk` request with `sec` (clustered via `job_http`, standalone via `core_handler::run_bulk`),
+/// verifies `items.len() == expected_len`, and returns each item's inner result object.
+pub(crate) fn bulk(
+    engine: &SingleNodeEngine,
+    ndjson: String,
+    expected_len: usize,
+    timeout: Option<Duration>,
+    sec: &SecurityContext,
+) -> Result<Vec<Value>, String> {
+    if timeout.is_some_and(|t| t.is_zero()) {
+        return Err("bulk deadline expired".to_owned());
+    }
+    let raw = if engine.cluster().is_clustered() {
+        let mut req = job_request("POST", "/_bulk".to_owned(), ndjson.into_bytes(), sec);
+        if let Some(t) = timeout {
+            req.timeout = t;
+        }
+        let resp = engine
+            .cluster()
+            .job_http(None, req)
+            .map_err(|e| e.to_string())?;
+        if resp.status != 200 {
+            return Err(format!("_bulk failed with HTTP {}", resp.status));
+        }
+        resp.body.to_vec()
+    } else {
+        crate::core_handler::run_bulk(engine, &Bytes::from(ndjson), timeout, sec)
+            .map_err(|e| e.to_string())?
+    };
+    let val: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let items = val
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or("_bulk missing items")?;
+    if items.len() != expected_len {
+        return Err("_bulk items length mismatch".to_owned());
+    }
+    items
+        .iter()
+        .map(|item| {
+            item.as_object()
+                .and_then(|m| m.values().next())
+                .cloned()
+                .ok_or_else(|| "_bulk malformed item".to_owned())
+        })
+        .collect()
+}
+
+/// Reads `ids` from `index` in chunks of 100 (`_mget` via `job_http` when clustered,
+/// `doc_reads::execute_mget` when standalone). Returns `None` for missing docs/indices;
+/// any item error other than `index_not_found_exception` fails the call.
+pub(crate) fn mget(
+    engine: &SingleNodeEngine,
+    index: &str,
+    ids: &[String],
+) -> Result<Vec<Option<Value>>, String> {
+    const MGET_CHUNK: usize = 100;
+    let sec = SecurityContext::unrestricted();
+    let mut out = Vec::with_capacity(ids.len());
+    let path = format!("/{}/_mget", encode_expression(index));
+    for chunk in ids.chunks(MGET_CHUNK) {
+        let body = serde_json::json!({"ids": chunk}).to_string().into_bytes();
+        let raw = if engine.cluster().is_clustered() {
+            let resp = engine
+                .cluster()
+                .job_http(None, job_request("POST", path.clone(), body, &sec))
+                .map_err(|e| e.to_string())?;
+            if resp.status == 404 {
+                out.extend(std::iter::repeat_n(None, chunk.len()));
+                continue;
+            }
+            if resp.status != 200 {
+                return Err(format!("_mget failed with HTTP {}", resp.status));
+            }
+            resp.body.to_vec()
+        } else {
+            match crate::doc_reads::execute_mget(
+                engine,
+                &body,
+                Some(index),
+                &BTreeMap::new(),
+                &sec,
+                false,
+            ) {
+                Ok(bytes) => bytes,
+                Err(QuorixError::IndexNotFound { .. }) => {
+                    out.extend(std::iter::repeat_n(None, chunk.len()));
+                    continue;
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        };
+        let val: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        let docs = val
+            .get("docs")
+            .and_then(Value::as_array)
+            .ok_or("_mget missing docs array")?;
+        if docs.len() != chunk.len() {
+            return Err("_mget docs length mismatch".to_owned());
+        }
+        for doc in docs {
+            if let Some(err) = doc.get("error") {
+                if err.get("type").and_then(Value::as_str) == Some("index_not_found_exception") {
+                    out.push(None);
+                    continue;
+                }
+                return Err(format!("_mget item error: {err}"));
+            }
+            match doc.get("found").and_then(Value::as_bool) {
+                Some(true) => out.push(Some(doc.get("_source").cloned().unwrap_or(Value::Null))),
+                Some(false) => out.push(None),
+                None => return Err("_mget item missing found flag".to_owned()),
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Deletes at most `max_docs` documents of `expression` that match `body` (`{"query": ...}`).
 pub(crate) fn delete_by_query(
-    engine: &SingleNodeEngine,
+    engine: &std::sync::Arc<SingleNodeEngine>,
     expression: &str,
     body: &str,
     max_docs: usize,
     sec: &SecurityContext,
 ) -> Result<Value, String> {
+    if !engine.cluster().is_clustered() {
+        return crate::by_query::run_delete(engine, expression, body, max_docs, sec);
+    }
     let path = format!(
         "/{}/_delete_by_query?conflicts=proceed&refresh=true&max_docs={max_docs}",
         encode_expression(expression)

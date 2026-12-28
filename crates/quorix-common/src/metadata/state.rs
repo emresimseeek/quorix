@@ -12,8 +12,21 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::cluster::{
     ClusterNode, HISTORY_PLACEMENT_VERSION, IndexAllocation, PRIMARY_TERM_PLACEMENT_VERSION,
-    SHARD_PLACEMENT_VERSION, is_zero,
+    RESIZE_OWNER_CUSTOM_KIND, RESIZE_OWNER_PLACEMENT_VERSION, ResizeOwner, SHARD_PLACEMENT_VERSION,
+    is_zero,
 };
+
+fn has_resize_marker_and_blocks(settings: &IndexSettings) -> bool {
+    let is_true = |key: &str| {
+        settings
+            .extra
+            .get(key)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    };
+    is_true("__quorix_resize_in_progress")
+        && is_true("index.blocks.write")
+        && is_true("index.blocks.read")
+}
 use super::templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DataStreamMetadata, IndexTemplate,
     IngestPipelineMetadata, LegacyIndexTemplate, patterns_actually_overlap, wildcard_match,
@@ -2780,6 +2793,46 @@ pub enum ClusterStateDelta {
         /// Expected primary term of unit `0` when the conversion started.
         primary_term: u64,
     },
+    /// Creates an index target for `_shrink`, `_split`, or `_clone` and records its owner in
+    /// `ClusterState::custom` in the same transition.
+    CreateResizeTarget {
+        /// Target index UUID.
+        uuid: IndexUuid,
+        /// Target index name.
+        name: String,
+        /// Target index settings (carrying temporary resize blocks and marker).
+        settings: IndexSettings,
+        /// Target index mapping.
+        #[serde(default)]
+        mapping: IndexMapping,
+        /// Whether to create a split layout (`number_of_shards > 1` with per-shard units).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split: bool,
+        /// Owner running the copy operation.
+        owner: ResizeOwner,
+    },
+    /// Atomically applies final resize settings (removing temporary blocks/marker) and clears the
+    /// `resize_owner/{target_uuid}` record.
+    FinishResize {
+        /// Target index UUID.
+        target_uuid: IndexUuid,
+        /// Final settings update lifting temporary resize blocks/marker.
+        update: IndexSettingsUpdate,
+    },
+    /// Removes an unfinished resize target only if its owner entry still matches
+    /// `(owner_node_id, owner_process_id)` and the unfinished marker and both blocks are present.
+    /// When `require_owner_absent` is `true`, the owner process must also no longer be present
+    /// in the cluster (used by the leader orphan sweep).
+    RemoveResizeTarget {
+        /// Target index UUID.
+        target_uuid: IndexUuid,
+        /// Expected owner node ID.
+        owner_node_id: NodeId,
+        /// Expected owner ephemeral process ID.
+        owner_process_id: String,
+        /// When `true`, refuse if the owner process is still present in the cluster.
+        require_owner_absent: bool,
+    },
 }
 
 impl std::fmt::Debug for ClusterStateDelta {
@@ -2849,6 +2902,9 @@ impl ClusterStateDelta {
             Self::AllocatePrimary { .. } => "AllocatePrimary",
             Self::RerouteBatch { .. } => "RerouteBatch",
             Self::RollbackConvertLayout { .. } => "RollbackConvertLayout",
+            Self::CreateResizeTarget { .. } => "CreateResizeTarget",
+            Self::FinishResize { .. } => "FinishResize",
+            Self::RemoveResizeTarget { .. } => "RemoveResizeTarget",
         }
     }
 
@@ -2863,6 +2919,8 @@ impl ClusterStateDelta {
         !matches!(
             self,
             Self::DeleteIndex { .. }
+                | Self::FinishResize { .. }
+                | Self::RemoveResizeTarget { .. }
                 | Self::AdvanceSecurityEpoch { .. }
                 | Self::DeleteComponentTemplate { .. }
                 | Self::DeleteIndexTemplate { .. }
@@ -2888,8 +2946,11 @@ impl ClusterStateDelta {
         match self {
             Self::CreateIndex { .. }
             | Self::CreateSplitIndex { .. }
+            | Self::CreateResizeTarget { .. }
             | Self::DeleteIndex { .. }
+            | Self::RemoveResizeTarget { .. }
             | Self::UpdateSettings { .. }
+            | Self::FinishResize { .. }
             | Self::CreateDataStream { .. }
             | Self::CreateSplitDataStream { .. }
             | Self::RolloverDataStream { .. }
@@ -2908,6 +2969,9 @@ impl ClusterStateDelta {
         match self {
             Self::SetPlacementVersion { version, .. } => Some(*version),
             Self::RaisePrimaryTerm { .. } => Some(PRIMARY_TERM_PLACEMENT_VERSION),
+            Self::CreateResizeTarget { .. }
+            | Self::FinishResize { .. }
+            | Self::RemoveResizeTarget { .. } => Some(RESIZE_OWNER_PLACEMENT_VERSION),
             Self::AllocateReplica { .. }
             | Self::AllocatePrimary { .. }
             | Self::RerouteBatch { .. } => Some(HISTORY_PLACEMENT_VERSION),
@@ -3236,6 +3300,29 @@ impl ClusterState {
                 index_uuid,
                 primary_term,
             } => self.apply_rollback_convert_layout(index_uuid, primary_term),
+            ClusterStateDelta::CreateResizeTarget {
+                uuid,
+                name,
+                settings,
+                mapping,
+                split,
+                owner,
+            } => self.apply_create_resize_target(uuid, name, settings, mapping, split, owner),
+            ClusterStateDelta::FinishResize {
+                target_uuid,
+                update,
+            } => self.apply_finish_resize(target_uuid, update),
+            ClusterStateDelta::RemoveResizeTarget {
+                target_uuid,
+                owner_node_id,
+                owner_process_id,
+                require_owner_absent,
+            } => self.apply_remove_resize_target(
+                target_uuid,
+                owner_node_id,
+                owner_process_id,
+                require_owner_absent,
+            ),
         }
     }
 
@@ -3442,7 +3529,253 @@ impl ClusterState {
         })
     }
 
-    fn apply_delete_index(&self, index_uuid: IndexUuid) -> QuorixResult<StateTransition> {
+    fn apply_create_resize_target(
+        &self,
+        uuid: IndexUuid,
+        name: String,
+        settings: IndexSettings,
+        mapping: IndexMapping,
+        split: bool,
+        owner: ResizeOwner,
+    ) -> QuorixResult<StateTransition> {
+        if self.is_clustered_state() && self.placement_version < RESIZE_OWNER_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "CreateResizeTarget requires placement version [{RESIZE_OWNER_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        if !has_resize_marker_and_blocks(&settings) {
+            return Err(QuorixError::IllegalArgument {
+                reason: "resize target must carry __quorix_resize_in_progress, index.blocks.write, and index.blocks.read"
+                    .to_owned(),
+            });
+        }
+        if owner.target_uuid != uuid {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "resize owner target_uuid [{}] does not match created index [{uuid}]",
+                    owner.target_uuid
+                ),
+            });
+        }
+        if owner.owner_process_id.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "resize owner process_id must not be empty".to_owned(),
+            });
+        }
+        if (self.is_clustered_state() || self.nodes.contains_key(&owner.owner_node_id))
+            && !self
+                .nodes
+                .get(&owner.owner_node_id)
+                .is_some_and(|node| node.present && node.process_id == owner.owner_process_id)
+        {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "resize owner [{}] (process [{}]) is not present in committed cluster state; retry once joined",
+                    owner.owner_node_id, owner.owner_process_id
+                ),
+            });
+        }
+        if !self.indices.contains_key(&owner.source_uuid) {
+            return Err(QuorixError::IndexNotFound {
+                index: owner.source_uuid.to_string(),
+                index_uuid: Some(owner.source_uuid.to_string()),
+            });
+        }
+        let owner_json = serde_json::to_string(&owner).map_err(|err| QuorixError::Internal {
+            reason: format!("failed to encode resize owner: {err}"),
+            caused_by: None,
+        })?;
+        let mut transition = self.apply_create_index_with_layout(
+            uuid,
+            name.clone(),
+            settings.clone(),
+            mapping.clone(),
+            Vec::new(),
+            split,
+            Vec::new(),
+        )?;
+        let key = custom_key(RESIZE_OWNER_CUSTOM_KIND, &uuid.to_hyphenated_string());
+        if transition.mutated {
+            let mut next_custom = (*transition.next_state.custom).clone();
+            next_custom.insert(key, Arc::new(owner_json));
+            transition.next_state.custom = Arc::new(next_custom);
+        }
+        transition.canonical_delta = ClusterStateDelta::CreateResizeTarget {
+            uuid,
+            name,
+            settings,
+            mapping,
+            split,
+            owner,
+        };
+        Ok(transition)
+    }
+
+    fn apply_finish_resize(
+        &self,
+        target_uuid: IndexUuid,
+        update: IndexSettingsUpdate,
+    ) -> QuorixResult<StateTransition> {
+        if self.is_clustered_state() && self.placement_version < RESIZE_OWNER_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "FinishResize requires placement version [{RESIZE_OWNER_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        let key = custom_key(
+            RESIZE_OWNER_CUSTOM_KIND,
+            &target_uuid.to_hyphenated_string(),
+        );
+        let Some(raw) = self.custom.get(&key) else {
+            return Err(QuorixError::IllegalState {
+                reason: format!("resize operation for target [{target_uuid}] has already ended"),
+            });
+        };
+        let owner: ResizeOwner =
+            serde_json::from_str(raw).map_err(|err| QuorixError::IllegalState {
+                reason: format!("invalid resize owner record for target [{target_uuid}]: {err}"),
+            })?;
+        if !self.indices.contains_key(&owner.source_uuid) {
+            return Err(QuorixError::IndexNotFound {
+                index: owner.source_uuid.to_string(),
+                index_uuid: Some(owner.source_uuid.to_string()),
+            });
+        }
+        let mut transition = self.apply_update_settings_inner(target_uuid, update.clone(), true)?;
+        let mut next_custom = (*transition.next_state.custom).clone();
+        next_custom.remove(&key);
+        transition.next_state.custom = Arc::new(next_custom);
+        if !transition.mutated {
+            let next_state_version = self.next_state_version()?;
+            transition.next_state.state_version = next_state_version;
+            transition.outcome.state_version = next_state_version;
+            transition.mutated = true;
+        }
+        transition.canonical_delta = ClusterStateDelta::FinishResize {
+            target_uuid,
+            update,
+        };
+        Ok(transition)
+    }
+
+    fn apply_remove_resize_target(
+        &self,
+        target_uuid: IndexUuid,
+        owner_node_id: NodeId,
+        owner_process_id: String,
+        require_owner_absent: bool,
+    ) -> QuorixResult<StateTransition> {
+        if self.is_clustered_state() && self.placement_version < RESIZE_OWNER_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "RemoveResizeTarget requires placement version [{RESIZE_OWNER_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        if owner_process_id.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "resize owner process_id must not be empty".to_owned(),
+            });
+        }
+        let key = custom_key(
+            RESIZE_OWNER_CUSTOM_KIND,
+            &target_uuid.to_hyphenated_string(),
+        );
+        let Some(raw) = self.custom.get(&key) else {
+            return Err(QuorixError::IllegalState {
+                reason: format!("no active resize owner recorded for target [{target_uuid}]"),
+            });
+        };
+        let owner: ResizeOwner =
+            serde_json::from_str(raw).map_err(|err| QuorixError::IllegalState {
+                reason: format!("invalid resize owner record for target [{target_uuid}]: {err}"),
+            })?;
+        if owner.target_uuid != target_uuid
+            || owner.owner_node_id != owner_node_id
+            || owner.owner_process_id != owner_process_id
+        {
+            return Err(QuorixError::IllegalState {
+                reason: format!("resize owner mismatch for target [{target_uuid}]"),
+            });
+        }
+        if require_owner_absent
+            && self
+                .nodes
+                .get(&owner.owner_node_id)
+                .is_some_and(|node| node.present && node.process_id == owner.owner_process_id)
+        {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "resize owner [{}] (process [{}]) is still active for target [{target_uuid}]",
+                    owner.owner_node_id, owner.owner_process_id
+                ),
+            });
+        }
+        if let Some(meta) = self.indices.get(&target_uuid)
+            && !has_resize_marker_and_blocks(&meta.settings)
+        {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "refusing to remove target [{}/{}]: missing unfinished resize marker or blocks",
+                    meta.name, target_uuid
+                ),
+            });
+        }
+
+        let mut next_custom = (*self.custom).clone();
+        next_custom.remove(&key);
+        let (next_indices, next_by_name, next_aliases) = if self.indices.contains_key(&target_uuid)
+        {
+            self.remove_index_from_maps(target_uuid)?
+        } else {
+            (
+                Arc::clone(&self.indices),
+                Arc::clone(&self.indices_by_name),
+                Arc::clone(&self.aliases),
+            )
+        };
+        let next_state_version = self.next_state_version()?;
+        let next_state = ClusterState {
+            state_version: next_state_version,
+            indices: next_indices,
+            indices_by_name: next_by_name,
+            aliases: next_aliases,
+            custom: Arc::new(next_custom),
+            ..self.clone()
+        };
+        Ok(StateTransition {
+            next_state,
+            canonical_delta: ClusterStateDelta::RemoveResizeTarget {
+                target_uuid,
+                owner_node_id,
+                owner_process_id,
+                require_owner_absent,
+            },
+            outcome: ApplyOutcome {
+                state_version: next_state_version,
+                mapping_version: None,
+                security_epoch: self.security_epoch,
+                rejected_groups: Vec::new(),
+            },
+            mutated: true,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn remove_index_from_maps(
+        &self,
+        index_uuid: IndexUuid,
+    ) -> QuorixResult<(
+        Arc<CoarseMap<IndexUuid, Arc<IndexMetadata>>>,
+        Arc<CoarseMap<String, IndexUuid>>,
+        Arc<CoarseMap<String, Arc<BTreeMap<String, AliasDefinition>>>>,
+    )> {
         let Some(existing) = self.indices.get(&index_uuid) else {
             return Err(QuorixError::IndexNotFound {
                 index: index_uuid.to_string(),
@@ -3457,7 +3790,6 @@ impl ClusterState {
                 ),
             });
         }
-
         let mut next_indices = (*self.indices).clone();
         let mut next_by_name = (*self.indices_by_name).clone();
         next_indices.remove(&index_uuid);
@@ -3481,6 +3813,23 @@ impl ClusterState {
         for alias_name in empty_aliases {
             next_aliases.remove(&alias_name);
         }
+        Ok((
+            Arc::new(next_indices),
+            Arc::new(next_by_name),
+            Arc::new(next_aliases),
+        ))
+    }
+
+    fn apply_delete_index(&self, index_uuid: IndexUuid) -> QuorixResult<StateTransition> {
+        let (next_indices, next_by_name, next_aliases) = self.remove_index_from_maps(index_uuid)?;
+        let owner_key = custom_key(RESIZE_OWNER_CUSTOM_KIND, &index_uuid.to_hyphenated_string());
+        let next_custom = if self.custom.contains_key(&owner_key) {
+            let mut next = (*self.custom).clone();
+            next.remove(&owner_key);
+            Arc::new(next)
+        } else {
+            Arc::clone(&self.custom)
+        };
 
         let next_state_version = self.next_state_version()?;
         let next_state = ClusterState {
@@ -3489,15 +3838,15 @@ impl ClusterState {
             state_version: next_state_version,
             cluster_version: self.cluster_version,
             security_epoch: self.security_epoch,
-            indices: Arc::new(next_indices),
-            indices_by_name: Arc::new(next_by_name),
+            indices: next_indices,
+            indices_by_name: next_by_name,
             component_templates: Arc::clone(&self.component_templates),
             index_templates: Arc::clone(&self.index_templates),
             legacy_templates: Arc::clone(&self.legacy_templates),
-            aliases: Arc::new(next_aliases),
+            aliases: next_aliases,
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
-            custom: Arc::clone(&self.custom),
+            custom: next_custom,
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
             placement_version: self.placement_version,
@@ -3677,12 +4026,40 @@ impl ClusterState {
         index_uuid: IndexUuid,
         update: IndexSettingsUpdate,
     ) -> QuorixResult<StateTransition> {
+        self.apply_update_settings_inner(index_uuid, update, false)
+    }
+
+    fn apply_update_settings_inner(
+        &self,
+        index_uuid: IndexUuid,
+        update: IndexSettingsUpdate,
+        allow_resize_blocks: bool,
+    ) -> QuorixResult<StateTransition> {
         let Some(existing_meta) = self.indices.get(&index_uuid) else {
             return Err(QuorixError::IndexNotFound {
                 index: index_uuid.to_string(),
                 index_uuid: Some(index_uuid.to_string()),
             });
         };
+        if !allow_resize_blocks {
+            let owner_key =
+                custom_key(RESIZE_OWNER_CUSTOM_KIND, &index_uuid.to_hyphenated_string());
+            if self.custom.contains_key(&owner_key)
+                && update.extra.keys().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "index.blocks.write" | "index.blocks.read" | "__quorix_resize_in_progress"
+                    )
+                })
+            {
+                return Err(QuorixError::IllegalState {
+                    reason: format!(
+                        "cannot modify resize blocks on index [{}] while resize operation is in progress",
+                        existing_meta.name
+                    ),
+                });
+            }
+        }
 
         let mut next_settings = existing_meta.settings.clone();
         let old_replicas = next_settings.number_of_replicas;
@@ -4201,6 +4578,8 @@ impl ClusterState {
 
         let mut touched_aliases = std::collections::BTreeSet::new();
 
+        let mut next_custom = (*self.custom).clone();
+        let mut custom_changed = false;
         for action in &actions {
             match action {
                 AliasAction::Add {
@@ -4280,6 +4659,11 @@ impl ClusterState {
                         });
                     };
                     next_indices.remove(&uuid);
+                    let owner_key =
+                        custom_key(RESIZE_OWNER_CUSTOM_KIND, &uuid.to_hyphenated_string());
+                    if next_custom.remove(&owner_key).is_some() {
+                        custom_changed = true;
+                    }
                     let empty: Vec<String> = next_aliases
                         .iter_mut()
                         .filter_map(|(alias_name, bindings)| {
@@ -4338,7 +4722,11 @@ impl ClusterState {
             aliases: Arc::new(aliases_cow),
             data_streams: Arc::clone(&self.data_streams),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
-            custom: Arc::clone(&self.custom),
+            custom: if custom_changed {
+                Arc::new(next_custom)
+            } else {
+                Arc::clone(&self.custom)
+            },
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
             placement_version: self.placement_version,
@@ -4776,10 +5164,16 @@ impl ClusterState {
         let mut next_by_name = (*self.indices_by_name).clone();
         let mut next_aliases = (*self.aliases).clone();
         let mut next_ds = (*self.data_streams).clone();
+        let mut next_custom = (*self.custom).clone();
+        let mut custom_changed = false;
 
         for backing_name in &existing_ds.backing_indices {
             if let Some(uuid) = next_by_name.remove(backing_name) {
                 next_indices.remove(&uuid);
+                let owner_key = custom_key(RESIZE_OWNER_CUSTOM_KIND, &uuid.to_hyphenated_string());
+                if next_custom.remove(&owner_key).is_some() {
+                    custom_changed = true;
+                }
             }
             let empty_aliases: Vec<String> = next_aliases
                 .iter_mut()
@@ -4816,7 +5210,11 @@ impl ClusterState {
             aliases: Arc::new(next_aliases),
             data_streams: Arc::new(next_ds),
             ingest_pipelines: Arc::clone(&self.ingest_pipelines),
-            custom: Arc::clone(&self.custom),
+            custom: if custom_changed {
+                Arc::new(next_custom)
+            } else {
+                Arc::clone(&self.custom)
+            },
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
             placement_version: self.placement_version,
@@ -4949,6 +5347,12 @@ impl ClusterState {
                     .to_owned(),
             });
         }
+        if kind == RESIZE_OWNER_CUSTOM_KIND {
+            return Err(QuorixError::IllegalArgument {
+                reason: "resize_owner records can only be changed by resize state deltas"
+                    .to_owned(),
+            });
+        }
         let key = custom_key(&kind, &id);
         if self.custom.get(&key).is_some_and(|old| **old == value) {
             return Ok(
@@ -4998,6 +5402,12 @@ impl ClusterState {
     }
 
     fn apply_delete_custom(&self, kind: String, id: String) -> QuorixResult<StateTransition> {
+        if kind == RESIZE_OWNER_CUSTOM_KIND {
+            return Err(QuorixError::IllegalArgument {
+                reason: "resize_owner records can only be changed by resize state deltas"
+                    .to_owned(),
+            });
+        }
         let key = custom_key(&kind, &id);
         if self.custom.get(&key).is_none() {
             return Ok(
