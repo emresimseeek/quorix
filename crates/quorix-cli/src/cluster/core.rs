@@ -368,6 +368,12 @@ impl ClusterCore {
         self.applied.send_replace(Some(state));
     }
 
+    /// Last cluster state that the engine has applied.
+    #[must_use]
+    pub fn applied_state(&self) -> Option<Arc<ClusterState>> {
+        self.applied.borrow().clone()
+    }
+
     /// Waits until the engine took over every index whose primary the cluster state puts on this
     /// node. Between the commit of such a state and its application the engine refuses writes to
     /// the index, although every node sends them here. After `deadline` the caller goes on and

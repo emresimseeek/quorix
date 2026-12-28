@@ -33,6 +33,7 @@ pub async fn open(
     state_dir: &Path,
     storage: Arc<NativeStorageIo>,
     cluster_uuid: IndexUuid,
+    loaded_transport_tls: Option<QuicTlsConfig>,
     logger: &NodeLogger,
 ) -> QuorixResult<Clustered> {
     let settings = ClusterSettings::from_config(config)?;
@@ -85,9 +86,10 @@ pub async fn open(
             caused_by: None,
         })??;
     }
-    let tls: QuicTlsConfig = match &config.transport_tls {
-        Some(tls) => tls.quic_tls_config()?,
-        None => {
+    let tls: QuicTlsConfig = match (loaded_transport_tls, &config.transport_tls) {
+        (Some(tls), _) => tls,
+        (None, Some(tls)) => tls.quic_tls_config()?,
+        (None, None) => {
             logger.warn(
                 "cluster",
                 "transport_without_peer_authentication",

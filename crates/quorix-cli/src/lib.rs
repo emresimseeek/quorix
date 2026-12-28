@@ -15,6 +15,7 @@ pub mod node;
 mod recovery_files;
 pub mod split_files;
 pub mod storage_backend;
+pub mod tls_watch;
 
 pub use config::{
     CheckConfigArgs, CliAction, CliArgs, ConfigDiagnostic, ConfigDiagnosticKind,

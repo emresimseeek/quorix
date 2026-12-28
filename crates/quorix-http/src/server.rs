@@ -1227,6 +1227,57 @@ impl ServerHandle {
     }
 }
 
+const READY_FALSE: u8 = 0;
+const READY_TRUE: u8 = 1;
+const READY_STOPPED: u8 = 2;
+
+/// One-way lock-free readiness state backing unauthenticated `GET /_quorix/ready`.
+///
+/// Once [`Self::stop`] is called during shutdown, [`Self::set_ready`] can never flip the flag
+/// back to ready, regardless of task scheduling order.
+#[derive(Debug)]
+pub struct ReadinessFlag(std::sync::atomic::AtomicU8);
+
+impl ReadinessFlag {
+    /// Creates a readiness flag initialized to `ready`.
+    #[must_use]
+    pub const fn new(ready: bool) -> Self {
+        Self(std::sync::atomic::AtomicU8::new(if ready {
+            READY_TRUE
+        } else {
+            READY_FALSE
+        }))
+    }
+
+    /// Returns `true` only when ready and not stopped.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == READY_TRUE
+    }
+
+    /// Updates readiness unless shutdown has already stopped this flag.
+    pub fn set_ready(&self, ready: bool) {
+        let next = if ready { READY_TRUE } else { READY_FALSE };
+        let _ = self.0.try_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |cur| (cur != READY_STOPPED).then_some(next),
+        );
+    }
+
+    /// Permanently marks this node unready for shutdown.
+    pub fn stop(&self) {
+        self.0
+            .store(READY_STOPPED, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns `true` once [`Self::stop`] has been called.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == READY_STOPPED
+    }
+}
+
 /// Internal bundle of observability telemetry, tracing, and profiling state.
 #[derive(Clone)]
 struct ObservabilityState {
@@ -1235,6 +1286,7 @@ struct ObservabilityState {
     profiler: Arc<crate::pprof_handler::CooperativeProfiler>,
     security: crate::metrics_handler::ObservabilitySecurityPolicy,
     engine: Option<Arc<crate::engine::SingleNodeEngine>>,
+    ready: Arc<ReadinessFlag>,
 }
 
 impl Default for ObservabilityState {
@@ -1245,6 +1297,7 @@ impl Default for ObservabilityState {
             profiler: Arc::new(crate::pprof_handler::CooperativeProfiler::new()),
             security: crate::metrics_handler::ObservabilitySecurityPolicy::Disabled,
             engine: None,
+            ready: Arc::new(ReadinessFlag::new(true)),
         }
     }
 }
@@ -1319,6 +1372,13 @@ impl QuorixHttpServer {
         security: crate::metrics_handler::ObservabilitySecurityPolicy,
     ) -> Self {
         self.observability.security = security;
+        self
+    }
+
+    /// Attaches the lock-free readiness flag backing unauthenticated `GET /_quorix/ready`.
+    #[must_use]
+    pub fn with_readiness_flag(mut self, ready: Arc<ReadinessFlag>) -> Self {
+        self.observability.ready = ready;
         self
     }
 
@@ -1818,6 +1878,24 @@ async fn handle_request<H: HttpHandler + ?Sized>(
     security_freshness_guard: Option<Arc<quorix_security::CoordinatorFreshnessGuard>>,
     observability: ObservabilityState,
 ) -> Response<FullBytesBody> {
+    // Unauthenticated constant-work probe endpoints: no locks, allocations, auth, or metadata.
+    if matches!(*req.method(), Method::GET | Method::HEAD) {
+        match req.uri().path() {
+            "/_quorix/live" => {
+                return maybe_close_http1(probe_response(StatusCode::OK), req.version());
+            }
+            "/_quorix/ready" => {
+                let status = if observability.ready.is_ready() {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                return maybe_close_http1(probe_response(status), req.version());
+            }
+            _ => {}
+        }
+    }
+
     let req_start = std::time::Instant::now();
     let req_start_unix_ns = crate::otlp_tracer::current_time_unix_nano();
     let (parts, incoming) = req.into_parts();
@@ -2386,6 +2464,12 @@ async fn handle_request<H: HttpHandler + ?Sized>(
 /// Marks early-rejection HTTP/1.x responses with `Connection: close` so hyper does not attempt
 /// to keep alive a socket with an unread request body. Never sets `Connection` on HTTP/2
 /// (prohibited by RFC 9113 §8.2.2).
+fn probe_response(status: StatusCode) -> Response<FullBytesBody> {
+    let mut resp = Response::new(FullBytesBody::empty());
+    *resp.status_mut() = status;
+    resp
+}
+
 fn maybe_close_http1(
     mut response: Response<FullBytesBody>,
     version: Version,
@@ -2602,5 +2686,99 @@ mod tests {
             .await
             .expect_err("signed Content-Length must fail");
         assert!(matches!(err, BodyReadError::InvalidContentLength(_)));
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn probes_bypass_auth_and_return_empty_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ready = Arc::new(ReadinessFlag::new(false));
+        let cfg = HttpServerConfig::default()
+            .with_bind_addr("127.0.0.1:0".parse().expect("addr"))
+            .with_security_mode(crate::security_gate::HttpSecurityMode::Enforced);
+        let server = QuorixHttpServer::bind(cfg, test_breakers(1024 * 1024, 1024 * 1024))
+            .await
+            .expect("bind")
+            .with_readiness_flag(Arc::clone(&ready));
+        let addr = server.local_addr();
+        let handle = server.start_default();
+
+        async fn send(addr: SocketAddr, req: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            String::from_utf8(buf).expect("utf8")
+        }
+
+        let live = send(
+            addr,
+            "GET /_quorix/live HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (live_head, live_body) = live.split_once("\r\n\r\n").expect("split");
+        assert!(live_head.starts_with("HTTP/1.1 200"), "{live_head}");
+        assert!(live_body.is_empty(), "live body must be empty: {live_body}");
+        assert!(!live_head.to_ascii_lowercase().contains("www-authenticate"));
+
+        let not_ready = send(
+            addr,
+            "GET /_quorix/ready HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (nr_head, nr_body) = not_ready.split_once("\r\n\r\n").expect("split");
+        assert!(nr_head.starts_with("HTTP/1.1 503"), "{nr_head}");
+        assert!(nr_body.is_empty(), "ready body must be empty: {nr_body}");
+
+        ready.set_ready(true);
+        let ok = send(
+            addr,
+            "GET /_quorix/ready HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (ok_head, ok_body) = ok.split_once("\r\n\r\n").expect("split");
+        assert!(ok_head.starts_with("HTTP/1.1 200"), "{ok_head}");
+        assert!(ok_body.is_empty(), "ready body must be empty: {ok_body}");
+
+        let head_ready = send(
+            addr,
+            "HEAD /_quorix/ready HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head_ready.starts_with("HTTP/1.1 200"), "{head_ready}");
+
+        // Once stopped for shutdown, late set_ready(true) must never re-open readiness.
+        ready.stop();
+        ready.set_ready(true);
+        assert!(ready.is_stopped());
+        let stopped = send(
+            addr,
+            "GET /_quorix/ready HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(stopped.starts_with("HTTP/1.1 503"), "{stopped}");
+
+        let post_ready = send(
+            addr,
+            "POST /_quorix/ready HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            !post_ready.starts_with("HTTP/1.1 200"),
+            "POST must not bypass auth: {post_ready}"
+        );
+
+        let root = send(
+            addr,
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            root.starts_with("HTTP/1.1 401"),
+            "root must still require auth: {root}"
+        );
+
+        handle.shutdown_and_wait().await.expect("shutdown");
     }
 }

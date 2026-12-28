@@ -1,0 +1,63 @@
+{{- $pr := (.Values.monitoring | default dict).prometheusRule | default dict -}}
+{{- if $pr.enabled }}
+{{- $full := include "quorix.fullname" . -}}
+{{- $clusterName := .Values.clusterName -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $full }}
+  {{- with $pr.namespace }}
+  namespace: {{ . }}
+  {{- end }}
+  labels:
+    {{- include "quorix.labels" . | nindent 4 }}
+    {{- with $pr.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $pr.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  groups:
+    - name: quorix.rules
+      rules:
+        - alert: QuorixDown
+          expr: up{service="{{ $full }}"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Quorix target {{ "{{ $labels.instance }}" }} is down"
+            description: "Prometheus cannot scrape Quorix service {{ $full }} for more than 2 minutes."
+        - alert: QuorixHighCircuitBreakerUsage
+          expr: quorix_circuit_breaker_used_bytes{cluster="{{ $clusterName }}",breaker="parent"} / clamp_min(quorix_circuit_breaker_limit_bytes{cluster="{{ $clusterName }}",breaker="parent"}, 1) > 0.85
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Quorix parent circuit breaker usage above 85% on {{ "{{ $labels.node }}" }}"
+        - alert: QuorixCircuitBreakerTripped
+          expr: increase(quorix_circuit_breaker_tripped_total{cluster="{{ $clusterName }}"}[5m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "Quorix circuit breaker tripped on {{ "{{ $labels.node }}" }} ({{ "{{ $labels.breaker }}" }})"
+        - alert: QuorixTlsCertExpiringSoon
+          expr: quorix_tls_cert_expiry_seconds{cluster="{{ $clusterName }}"} < 1209600
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Quorix TLS certificate expires in less than 14 days on {{ "{{ $labels.node }}" }} ({{ "{{ $labels.listener }}" }})"
+        - alert: QuorixTlsCertExpiringCritical
+          expr: quorix_tls_cert_expiry_seconds{cluster="{{ $clusterName }}"} < 259200
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Quorix TLS certificate expires in less than 3 days on {{ "{{ $labels.node }}" }} ({{ "{{ $labels.listener }}" }})"
+        {{- with $pr.additionalRules }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

@@ -1,0 +1,67 @@
+{{- $sm := (.Values.monitoring | default dict).serviceMonitor | default dict -}}
+{{- if $sm.enabled }}
+{{- $full := include "quorix.fullname" . -}}
+{{- $sec := .Values.security | default dict -}}
+{{- $scheme := $sm.scheme | default (ternary "https" "http" $sec.enabled) -}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $full }}
+  {{- with $sm.namespace }}
+  namespace: {{ . }}
+  {{- end }}
+  labels:
+    {{- include "quorix.labels" . | nindent 4 }}
+    {{- with $sm.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $sm.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "quorix.selectorLabels" . | nindent 6 }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  endpoints:
+    - port: http
+      path: {{ $sm.path | default "/_prometheus/metrics" | quote }}
+      scheme: {{ $scheme }}
+      interval: {{ $sm.interval | default "30s" }}
+      scrapeTimeout: {{ $sm.scrapeTimeout | default "10s" }}
+      {{- if $sm.tlsConfig }}
+      tlsConfig:
+        {{- toYaml $sm.tlsConfig | nindent 8 }}
+      {{- else if eq $scheme "https" }}
+      {{- if $sm.insecureSkipVerify }}
+      tlsConfig:
+        insecureSkipVerify: true
+      {{- else }}
+      tlsConfig:
+        ca:
+          secret:
+            name: {{ include "quorix.httpTlsSecretName" . }}
+            key: ca.crt
+        serverName: {{ printf "%s.%s.svc" $full .Release.Namespace | quote }}
+      {{- end }}
+      {{- end }}
+      {{- with $sm.basicAuth }}
+      basicAuth:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sm.authorization }}
+      authorization:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sm.relabelings }}
+      relabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sm.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

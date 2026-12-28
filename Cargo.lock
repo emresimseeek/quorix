@@ -4440,7 +4440,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-agg"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "criterion",
  "hashbrown 0.17.2",
@@ -4459,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-analysis"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "fancy-regex 0.21.0",
  "flate2",
@@ -4480,7 +4480,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-cli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "mimalloc",
  "openraft",
@@ -4495,6 +4495,7 @@ dependencies = [
  "quorix-security",
  "quorix-storage",
  "quorix-transport",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",
@@ -4507,7 +4508,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-cluster"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "prost",
  "quorix-common",
@@ -4523,7 +4524,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-common"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "bumpalo",
@@ -4544,7 +4545,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-conformance"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "hyper",
  "hyper-util",
@@ -4567,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-http"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bumpalo",
  "ciborium",
@@ -4600,7 +4601,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-index"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -4627,7 +4628,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-ml"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "candle-core",
  "hyper",
@@ -4648,7 +4649,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-painless"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -4667,7 +4668,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-plugins"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "quorix-cluster",
  "quorix-common",
@@ -4685,7 +4686,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-query"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "criterion",
  "h3o",
@@ -4705,7 +4706,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-raft"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "futures-core",
@@ -4725,7 +4726,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-search"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bytes",
  "fst",
@@ -4744,7 +4745,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-security"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -4768,7 +4769,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-sql-ppl"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "datafusion",
  "quorix-agg",
@@ -4783,7 +4784,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-storage"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "criterion",
  "crossbeam-queue",
@@ -4809,7 +4810,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-transport"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "prost",
@@ -4827,7 +4828,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-vector"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "criterion",
  "quorix-common",
@@ -6876,7 +6877,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
