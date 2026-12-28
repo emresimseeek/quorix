@@ -125,21 +125,6 @@ impl QuarantineRecoveryReport {
     }
 }
 
-/// Report emitted by [`validate_infra_artifacts`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InfraValidationReport {
-    pub checked_files: Vec<String>,
-    pub violations: Vec<String>,
-}
-
-impl InfraValidationReport {
-    /// Returns `true` when every Dockerfile, Helm template, and runbook script passed checks.
-    #[must_use]
-    pub fn is_passed(&self) -> bool {
-        !self.checked_files.is_empty() && self.violations.is_empty()
-    }
-}
-
 fn make_req(method: &str, path: impl Into<String>, body: Option<Vec<u8>>) -> HttpRequest {
     HttpRequest {
         method: method.to_owned(),
@@ -645,102 +630,5 @@ pub async fn run_quarantine_recovery_verification() -> QuarantineRecoveryReport 
         recovered_seq_no,
         primary_seq_no: 10,
         recovered_bytes_match_primary: recovered_bytes == primary_bytes,
-    }
-}
-
-fn check_contains(violations: &mut Vec<String>, file: &str, content: &str, required: &[&str]) {
-    for needle in required {
-        if !content.contains(needle) {
-            violations.push(format!("{file}: missing required pattern '{needle}'"));
-        }
-    }
-}
-
-/// Statically validates production Dockerfiles, Helm chart templates, and runbook scripts.
-pub fn validate_infra_artifacts(repo_root: &Path) -> InfraValidationReport {
-    let mut checked_files = Vec::new();
-    let mut violations = Vec::new();
-
-    let checks: &[(&str, &[&str])] = &[
-        (
-            "docker/Dockerfile",
-            &[
-                "ghcr.io/emresimseeek/quorix",
-                "glibc-2.28",
-                "distroless",
-                "USER 65532:65532",
-                "ldd",
-                "9200 9300 9301",
-                "HEALTHCHECK",
-                "network.host=0.0.0.0",
-            ],
-        ),
-        (
-            "docker/Dockerfile.static",
-            &[
-                "x86_64-unknown-linux-musl",
-                "FROM scratch",
-                "--no-default-features",
-                "USER 1000:1000",
-                "statically linked",
-                "io.quorix.runtime.ort=\"disabled\"",
-            ],
-        ),
-        (
-            "docker/Dockerfile.quorix-ml-cuda",
-            &[
-                "quorix-ml-cuda",
-                "load-dynamic",
-                "USER quorix",
-                "ORT_DYLIB_PATH",
-                "9200 9300 9301",
-            ],
-        ),
-        (
-            "docker/verify-images.sh",
-            &[
-                "MAX_GLIBC_MB=\"${MAX_GLIBC_MB:-",
-                "MAX_STATIC_MB=\"${MAX_STATIC_MB:-",
-                "io_uring_setup",
-                "ldd",
-            ],
-        ),
-        (
-            "deploy/helm/quorix/values.yaml",
-            &[
-                "persistence:",
-                "security:",
-                "probes:",
-                "terminationGracePeriodSeconds: 60",
-            ],
-        ),
-        (
-            "deploy/helm/quorix/templates/statefulset.yaml",
-            &[
-                "kind: StatefulSet",
-                "readinessProbe:",
-                "livenessProbe:",
-                "\"health\"",
-                "terminationGracePeriodSeconds:",
-            ],
-        ),
-        (
-            "deploy/helm/quorix/templates/configmap.yaml",
-            &["kind: ConfigMap", "quorix.yml", "plugins.security.disabled"],
-        ),
-    ];
-
-    for (rel_path, required) in checks {
-        checked_files.push((*rel_path).to_owned());
-        let full_path = repo_root.join(rel_path);
-        match std::fs::read_to_string(&full_path) {
-            Ok(content) => check_contains(&mut violations, rel_path, &content, required),
-            Err(err) => violations.push(format!("{rel_path}: failed to read file: {err}")),
-        }
-    }
-
-    InfraValidationReport {
-        checked_files,
-        violations,
     }
 }

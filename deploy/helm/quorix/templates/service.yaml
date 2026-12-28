@@ -1,21 +1,40 @@
 {{- $full := include "quorix.fullname" . -}}
+{{- $svc := .Values.service | default dict -}}
+{{- $headless := .Values.headlessService | default dict -}}
+{{- $clusterCfg := .Values.cluster | default dict -}}
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ $full }}
   labels:
     {{- include "quorix.labels" . | nindent 4 }}
-  {{- with .Values.service.annotations }}
+  {{- with $svc.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.service.type }}
+  type: {{ $svc.type }}
+  {{- with $svc.clusterIP }}
+  clusterIP: {{ . | quote }}
+  {{- end }}
+  {{- if and (eq $svc.type "LoadBalancer") $svc.loadBalancerIP }}
+  loadBalancerIP: {{ $svc.loadBalancerIP | quote }}
+  {{- end }}
+  {{- if and (eq $svc.type "LoadBalancer") $svc.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml $svc.loadBalancerSourceRanges | nindent 4 }}
+  {{- end }}
+  {{- if and (or (eq $svc.type "NodePort") (eq $svc.type "LoadBalancer")) $svc.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ $svc.externalTrafficPolicy }}
+  {{- end }}
   ports:
     - name: http
-      port: {{ .Values.service.httpPort }}
+      port: {{ $svc.httpPort }}
       targetPort: http
       protocol: TCP
+      {{- if and (or (eq $svc.type "NodePort") (eq $svc.type "LoadBalancer")) (gt (int (default 0 $svc.nodePort)) 0) }}
+      nodePort: {{ int $svc.nodePort }}
+      {{- end }}
   selector:
     {{- include "quorix.selectorLabels" . | nindent 4 }}
 ---
@@ -25,7 +44,7 @@ metadata:
   name: {{ $full }}-headless
   labels:
     {{- include "quorix.labels" . | nindent 4 }}
-  {{- with .Values.headlessService.annotations }}
+  {{- with $headless.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -39,11 +58,11 @@ spec:
       protocol: TCP
     {{- if ge (int .Values.replicaCount) 3 }}
     - name: transport
-      port: {{ .Values.cluster.transportPort }}
+      port: {{ $clusterCfg.transportPort }}
       targetPort: transport
       protocol: TCP
     - name: control
-      port: {{ .Values.cluster.controlPort }}
+      port: {{ $clusterCfg.controlPort }}
       targetPort: control
       protocol: TCP
     {{- end }}

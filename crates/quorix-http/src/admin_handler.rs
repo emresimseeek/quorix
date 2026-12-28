@@ -3540,6 +3540,9 @@ async fn dispatch_plugin_route(
         path_params: BTreeMap::new(),
     };
     let sec = ctx.security_context.clone();
+    if !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        let _ = engine.apply_cluster_state();
+    }
     let result = engine.plugin_registry().dispatch(req, &sec).await?;
     Some(result.map(|plugin_resp| {
         let status = StatusCode::from_u16(plugin_resp.status).unwrap_or(StatusCode::OK);

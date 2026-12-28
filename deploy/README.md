@@ -57,7 +57,7 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
 deletes the data. The nodes run the released image
-`ghcr.io/emresimseeek/quorix:1.1.0`; to use another one, set `QUORIX_IMAGE`.
+`ghcr.io/emresimseeek/quorix:1.1.1`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -95,9 +95,12 @@ done
 ### Kubernetes (Helm)
 
 ```bash
-helm install quorix deploy/helm/quorix --set replicaCount=3
+helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.1.1 --set replicaCount=3
 kubectl rollout status statefulset/quorix
 ```
+
+The chart is published with every release since 1.1.0, with the same version as the image. From a copy of the repository use
+`deploy/helm/quorix` in place of the `oci://` address, as the examples below do.
 
 `replicaCount` is `1` (default, one node, nothing else changes) or `3` and more. The chart refuses `2`, a
 cluster without persistent volumes, and a cluster with security but without transport certificates. It creates:
@@ -107,13 +110,27 @@ cluster without persistent volumes, and a cluster with security but without tran
   (`discovery.seed_hosts` and `cluster.initial_cluster_manager_nodes` name the first three pods);
 - pod anti-affinity (`cluster.podAntiAffinity`: `hard`, `soft` or `none`; with `hard`, a pod stays pending
   when no separate Kubernetes node is free) and a PodDisruptionBudget that allows one pod to be down;
-- a readiness probe that passes once the node has found its cluster manager, and a liveness probe that only
-  asks whether the node answers, so a node that waits for a majority is taken out of the service but not
-  restarted;
-- a 60 second grace period, in which the node tells the cluster that it leaves.
+- a startup probe that gives a node one hour to recover its data after a crash (`probes.startup`);
+- a readiness probe on `GET /_quorix/ready` (no authentication, empty body, `200` / `503`) that
+  passes once the node has found its cluster manager and, after a restart, once the open shard
+  copies assigned to it at join time have caught up (skipping closed indices, copies blocked by
+  `allocation.enable: none` or `new_primaries` when not in sync, and replicas under
+  `allocation.enable: primaries` when another node holds the primary; the
+  `quorix.readiness.catch_up_timeout` timer, default `30m`, starts at process startup before the
+  join, and on expiry reports ready as long as the node has joined and logs what is pending), and
+  then stays tied only to knowing the cluster manager so one lost node never drops the others from
+  the Service;
+- a liveness probe on `GET /_quorix/live` (no authentication, empty body), so a node that waits for
+  a majority is taken out of the Service but not restarted;
+- a 10 s pre-drain wait (`shutdown.pre_drain_wait`) after flipping `/_quorix/ready` to `503`, a 30 s
+  HTTP drain (`shutdown.drain_timeout`), and a 105 s `terminationGracePeriodSeconds` that leaves room
+  for leader handover (`5 s`), cluster leave (`10 s`), Raft and transport stop (`20 s`), and flush
+  (`30 s` default headroom; chart minimum is `preDrainWait + drainTimeout + 50` for a cluster or
+  `+ 15` for a single node).
 
-Readiness means "joined", not "green": after a restart the node is ready before its copies are rebuilt.
-Every pod is a voter; use 3 or 5. A single-node release can be raised to three, and the first pod keeps its
+Every pod is a voter; use 3 or 5. `quorix health --joined` stays available for Compose and older
+charts. The chart supports Kubernetes 1.25 and newer (`persistence.retentionPolicy` requires 1.27+
+beta / 1.32+ GA). A single-node release can be raised to three, and the first pod keeps its
 data. Kubernetes does not restart that pod by itself: the new pods are not ready before they have found it,
 and it does not listen for them before it is restarted. So delete it once after the upgrade:
 
@@ -123,8 +140,237 @@ kubectl delete pod quorix-0
 kubectl rollout status statefulset/quorix
 ```
 
-Render and check the chart with `sh deploy/helm/check.sh` (needs only Docker).
+Render and check the chart with `sh deploy/helm/check.sh` (uses `helm` on `PATH` or a pinned Docker image).
 `bash deploy/helm/test-k8s.sh` installs it on a throwaway Kubernetes cluster in Docker.
+
+## Kubernetes in production
+
+Minimum Kubernetes version: **1.25** (`networking.k8s.io/v1` `NetworkPolicy` and `Ingress`,
+`policy/v1` `PodDisruptionBudget`, `fsGroupChangePolicy`). `persistence.retentionPolicy` requires
+Kubernetes 1.27+ (beta, enabled by default) or 1.32+ (GA). Graceful shutdown uses the node setting
+`shutdown.pre_drain_wait` rather than `preStop.sleep`, so it works on every supported Kubernetes
+version without relying on container binaries.
+
+### Complete values example
+
+Create the prerequisites first: a `ReadWriteMany` PVC `quorix-snapshots`, a Secret `quorix-admin`
+with key `password`, a Secret `quorix-ml-key` with key `key`, a CA-backed cert-manager
+`ClusterIssuer` named `quorix-ca` (a CA-backed issuer is needed so the transport Secret includes
+`ca.crt`), and a Secret `quorix-metrics-auth` (in the `monitoring` namespace) for scraping
+`/_prometheus/metrics`.
+
+```yaml
+replicaCount: 3
+clusterName: prod-search
+
+nodeSelector:
+  workload: search
+tolerations:
+  - key: dedicated
+    value: search
+    effect: NoSchedule
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: quorix
+        app.kubernetes.io/instance: quorix
+priorityClassName: prod-stateful
+
+podSecurityContext:
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+resources:
+  requests:
+    cpu: "2"
+    memory: 4Gi
+  limits:
+    memory: 8Gi
+
+persistence:
+  enabled: true
+  storageClass: fast-ssd
+  size: 100Gi
+  retentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+
+snapshot:
+  existingClaim: quorix-snapshots
+  mountPath: /var/lib/quorix/snapshots
+  subPath: prod-search
+
+security:
+  enabled: true
+  transportServerName: quorix-transport
+  adminPasswordSecret:
+    name: quorix-admin
+    key: password
+  certManager:
+    enabled: true
+    issuerRef:
+      name: quorix-ca
+      kind: ClusterIssuer
+    duration: 2160h
+    renewBefore: 360h
+    privateKey:
+      algorithm: ECDSA
+      size: 256
+      rotationPolicy: Always
+
+ml:
+  masterKeySecret:
+    name: quorix-ml-key
+    key: key
+
+extraConfig:
+  quorix.readiness.catch_up_timeout: 30m
+  cluster.routing.allocation.disk.watermark.low: "85%"
+  cluster.routing.allocation.disk.watermark.high: "90%"
+  cluster.routing.allocation.disk.watermark.flood_stage: "95%"
+
+networkPolicy:
+  enabled: true
+  httpFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: app
+  extraIngress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9200
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+    namespace: monitoring
+    interval: 30s
+    scrapeTimeout: 10s
+    scheme: https
+    tlsConfig:
+      ca:
+        secret:
+          name: quorix-ca-public
+          key: ca.crt
+      serverName: quorix.quorix.svc.cluster.local
+    basicAuth:
+      username:
+        name: quorix-metrics-auth
+        key: username
+      password:
+        name: quorix-metrics-auth
+        key: password
+  prometheusRule:
+    enabled: true
+    namespace: monitoring
+
+shutdown:
+  preDrainWaitSeconds: 10
+  drainTimeoutSeconds: 30
+terminationGracePeriodSeconds: 105
+```
+
+When `monitoring.serviceMonitor.enabled=true` and `scheme` is `https`, the chart verifies TLS by
+default using `ca.crt` from the HTTP TLS Secret and the Service DNS name (`<fullname>.<namespace>.svc`);
+set `insecureSkipVerify: true` only if you explicitly want to skip certificate verification. When the
+`ServiceMonitor` lives in a different namespace from Quorix, copy the CA Secret there and set
+`monitoring.serviceMonitor.tlsConfig`. Secret keys (`plugins.ml_commons.master_key` and
+`cluster.remote.<alias>.username|password|api_key|headers|headers.*`) are refused in `extraConfig`
+because ConfigMaps are plain text; pass secrets through `extraEnv`/`extraEnvFrom` from a Secret (or
+`ml.masterKeySecret` for the ML master key).
+
+```bash
+helm install quorix deploy/helm/quorix -n quorix --create-namespace -f values-prod.yaml
+```
+
+The node checks HTTP and transport certificate files every 30 s (check interval) by content,
+detecting Kubernetes symlink rotations, reloads leaf certificates without restarting, and exposes
+remaining lifetime as `quorix_tls_cert_expiry_seconds{cluster,node,listener}`. A broken, unreadable,
+oversized (> 4 MiB), or mismatched file is logged and leaves the active certificate running.
+Rotating or failing to read the CA bundle (`ca.crt`) logs a warning; a new CA requires a rolling
+restart to pick up the new trust root.
+
+### Sizing from measured numbers
+
+Measured with 1.1.0, 15 GB of JSON and a container with 4 CPUs and 6 GB:
+
+- **Process memory:** 0.5 GB at rest and while searching and writing, 1.8 GB at the peak of a fast load. The rest of the
+  container memory limit serves as page cache for segments and doc values.
+- **Disk per full copy:** 9.4 GB for data that 1.1.0 loaded. The same data loaded by 1.0.8 takes 11.8 GB, and up to 17.3 GB until
+  its segments have been merged (`POST /<index>/_forcemerge` gives the space back).
+- **Cluster total:** multiply per-copy disk by `(number_of_replicas + 1)` across data nodes, plus
+  headroom for merges and the `4 MiB` WAL files (with up to `2` retired files per shard copy).
+- **Memory limit:** keep container `limits.memory` above the 1.8 GB peak load per 15 GB-scale
+  shard load plus the page cache headroom you need for working-set queries; leave
+  `resources.requests.memory` close to `limits.memory` for predictable scheduling.
+
+### Upgrade
+
+1. Take a snapshot and verify the repository on every node (see [Backup](#backup)).
+2. Check that `values.schema.json` accepts your values file and that immutable StatefulSet fields
+   (`serviceName`, `podManagementPolicy`, `selector`, `volumeClaimTemplates`) are unchanged:
+   `helm template quorix deploy/helm/quorix -n quorix -f values-prod.yaml`.
+   Because `image.tag` defaults to `Chart.yaml`'s `appVersion` (`1.1.1`) and tags below `1.1.1` do
+   not serve `/_quorix/live` or `/_quorix/ready`, upgrading from `1.0.8` or `1.1.0` with
+   `--reuse-values` refuses the old stored image tag (and for clusters, the old
+   `terminationGracePeriodSeconds: 60`). Pass
+   `--set image.tag=1.1.1 --set terminationGracePeriodSeconds=105` with `--reuse-values`, or use
+   `--reset-then-reuse-values`.
+3. Upgrade one pod at a time with `cluster.updatePartition`:
+   `helm upgrade quorix deploy/helm/quorix -n quorix -f values-prod.yaml --set cluster.updatePartition=3`,
+   then lower to `2`, `1` and `0`. Each pod flips `/_quorix/ready` to `503` on SIGTERM, waits
+   `shutdown.preDrainWaitSeconds`, drains HTTP requests, leaves the cluster, flushes to disk, and
+   after restart stays not ready until the open copies assigned to it at join time are open and in
+   sync (closed indices, copies blocked by `allocation.enable: none` or `new_primaries`, and
+   replicas under `allocation.enable: primaries` are skipped; the
+   `quorix.readiness.catch_up_timeout` timer starts before joining, and on expiry the node reports
+   ready once joined and logs the pending shards).
+
+### Restore
+
+1. To restore one or more indices into the running cluster:
+   `POST /_snapshot/backup/<snapshot>/_restore` with `rename_pattern` / `rename_replacement` (or
+   after deleting conflicting indices).
+2. To restore after a full cluster loss or rollback to an older version: uninstall the release,
+   delete the old `data-*` PVCs so the new nodes start empty, install the target chart version with
+   the same `snapshot.existingClaim`, register the `fs` repository pointing at the existing snapshot
+   directory, and run `POST /_snapshot/backup/<snapshot>/_restore?wait_for_completion=true`.
+
+### Full volume
+
+When a volume fills past `cluster.routing.allocation.disk.watermark.low` / `high` / `flood_stage`,
+stop writes or delete unneeded indices first, and run `POST /<index>/_forcemerge` if 1.0.8 segments
+were unpacked during an upgrade to 1.1.0. To grow storage:
+
+- **StorageClass with `allowVolumeExpansion: true`:** patch each PVC's
+  `spec.resources.requests.storage` to the larger size (for example
+  `kubectl -n quorix patch pvc data-quorix-0 -p '{"spec":{"resources":{"requests":{"storage":"200Gi"}}}}'`),
+  wait for resizing to finish, then keep `persistence.size` updated for future pods. Because
+  StatefulSet `volumeClaimTemplates` is immutable, recreate only the StatefulSet object with
+  `kubectl -n quorix delete statefulset quorix --cascade=orphan` before running `helm upgrade` so
+  existing pods and PVCs remain intact.
+- **StorageClass without expansion:** update `persistence.size` to the larger size first, delete
+  only the StatefulSet object with `kubectl -n quorix delete statefulset quorix --cascade=orphan`
+  (leaving existing pods and PVCs running), and run `helm upgrade` with
+  `cluster.updatePartition` set to `replicaCount` so the StatefulSet is recreated with the larger
+  `volumeClaimTemplates` without restarting pods. Then replace one pod at a time: exclude it with
+  `cluster.routing.allocation.exclude._name`, wait until `_cat/allocation` shows no copies on it
+  and the cluster is `green`, delete the pod (wait for termination) and then its PVC so the
+  StatefulSet provisions the new PVC at the larger size, wait for the pod to become Ready, clear
+  the exclusion, and wait for `green` before moving to the next pod. Never touch a second pod while
+  any copy is missing.
 
 ## Security and TLS
 

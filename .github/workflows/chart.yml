@@ -1,0 +1,74 @@
+name: Publish chart
+
+# Publishes the Helm chart of a release beside its image, as oci://ghcr.io/<owner>/charts/quorix. Runs when a release
+# is published, and by hand for a tag that has none yet. A version that is already there is not replaced.
+on:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v1.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chart
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish and install
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name || github.event.workflow_run.head_branch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Lint and render the chart
+        run: sh deploy/helm/check.sh
+      - name: Install helm
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          curl -fsSL -o helm.tar.gz https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz" | sha256sum -c -
+          tar -xzf helm.tar.gz --strip-components=1 -C bin linux-amd64/helm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          for field in version appVersion; do
+            have=$(awk -v f="$field:" '$1==f{gsub(/"/,"",$2); print $2}' deploy/helm/quorix/Chart.yaml)
+            [ "$have" = "$version" ] || { echo "$field of the chart is $have, the tag is $TAG" >&2; exit 1; }
+          done
+          registry="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if helm show chart "$registry/quorix" --version "$version" > /dev/null 2>&1; then
+            echo "$registry/quorix $version is already published"
+          else
+            helm package deploy/helm/quorix -d "$RUNNER_TEMP/chart"
+            helm push "$RUNNER_TEMP/chart/quorix-$version.tgz" "$registry"
+          fi
+          mkdir -p "$RUNNER_TEMP/pulled"
+          helm pull "$registry/quorix" --version "$version" --untar -d "$RUNNER_TEMP/pulled"
+          # Packaging writes Chart.yaml in another order, so that file is compared as helm reads it.
+          diff -r -x Chart.yaml deploy/helm/quorix "$RUNNER_TEMP/pulled/quorix"
+          diff <(helm show chart deploy/helm/quorix) <(helm show chart "$RUNNER_TEMP/pulled/quorix")
+          helm template quorix "$RUNNER_TEMP/pulled/quorix" --set replicaCount=3 > /dev/null

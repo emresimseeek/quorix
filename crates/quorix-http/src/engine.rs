@@ -3359,6 +3359,16 @@ pub trait SyncMetadataStore: MetadataStore {
     /// Synchronously validates, commits, and returns the deterministic apply outcome.
     fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome>;
 
+    /// Synchronously commits `delta` only when this node leads, refusing instead of forwarding a
+    /// full-document snapshot to another leader. Single-node stores delegate to
+    /// [`Self::apply_delta_sync`].
+    fn apply_delta_sync_local_leader(
+        &self,
+        delta: ClusterStateDelta,
+    ) -> QuorixResult<ApplyOutcome> {
+        self.apply_delta_sync(delta)
+    }
+
     /// Atomically rewrites matching `PutCustom` records in a local metadata WAL file.
     /// Non-local stores return `Ok(0)`.
     fn scrub_custom_records(
@@ -3421,6 +3431,14 @@ impl EngineMetadataStore {
     /// Applies a metadata delta synchronously.
     pub fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome> {
         self.inner.apply_delta_sync(delta)
+    }
+
+    /// Applies a metadata delta synchronously only when this node leads.
+    pub fn apply_delta_sync_local_leader(
+        &self,
+        delta: ClusterStateDelta,
+    ) -> QuorixResult<ApplyOutcome> {
+        self.inner.apply_delta_sync_local_leader(delta)
     }
 
     /// Atomically scrubs matching `PutCustom` records in a local metadata WAL file.
@@ -4078,6 +4096,8 @@ pub struct SingleNodeEngine {
     pub(crate) ml_runtime: Arc<crate::ml_runtime::MlRuntime>,
     pub(crate) sql_ppl_service: Arc<quorix_plugins::quorix_sql_ppl::SqlPplService>,
     pub(crate) plugin_registry: Arc<quorix_plugins::PluginRegistry>,
+    /// Serializes background and test-driven job rounds on this node so two rounds never overlap.
+    pub(crate) job_round_lock: std::sync::Mutex<()>,
     pub(crate) clock: Arc<dyn QuorixClock>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     pub(crate) ism_clock: Arc<crate::ism_live_backend::SingleNodeIsmClock>,
@@ -4787,6 +4807,7 @@ impl SingleNodeEngine {
             },
             sql_ppl_service: Arc::new(quorix_plugins::quorix_sql_ppl::SqlPplService::new()),
             plugin_registry,
+            job_round_lock: std::sync::Mutex::new(()),
             clock,
             #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
             ism_clock,
@@ -24709,13 +24730,16 @@ mod tests {
         assert_eq!(start_b, 0);
 
         populate_and_search(&eng_a, "a");
-        populate_and_search(&eng_b, "b");
         let after_a = exact_fielddata(&br_a);
-        let after_b = exact_fielddata(&br_b);
         assert!(after_a > 0, "node A must bill its own filter/term caches");
+        assert_eq!(exact_fielddata(&br_b), 0, "the work of A is billed to B");
+        populate_and_search(&eng_b, "b");
+        let after_b = exact_fielddata(&br_b);
+        assert!(after_b > 0, "node B must bill its own filter/term caches");
         assert_eq!(
-            after_a, after_b,
-            "two engines in one process must bill their own fielddata breakers independently"
+            exact_fielddata(&br_a),
+            after_a,
+            "the work of B is billed to A"
         );
 
         // Merging retired segments drops their cached filter/request/term-dict entries.

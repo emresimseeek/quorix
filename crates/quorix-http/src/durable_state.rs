@@ -332,12 +332,12 @@ impl SingleNodeEngine {
 
     fn load_plugin_state(&self, state: &quorix_common::ClusterState) -> QuorixResult<()> {
         for (name, raw) in state.custom_entries(KIND_PLUGIN_STATE) {
-            self.plugin_registry.restore_plugin_state(name, raw)?;
+            self.plugin_registry
+                .restore_plugin_state_at(name, raw, Some(state.state_version))?;
         }
         self.plugin_registry
             .set_state_sink(Arc::new(PluginStateWriter {
                 store: Arc::clone(&self.store),
-                own: Arc::clone(&self.follow.own),
             }));
         Ok(())
     }
@@ -345,20 +345,20 @@ impl SingleNodeEngine {
 
 struct PluginStateWriter {
     store: Arc<EngineMetadataStore>,
-    own: Arc<crate::state_follow::OwnWrites>,
 }
 
 impl quorix_plugins::PluginStateSink for PluginStateWriter {
     fn persist(&self, plugin: &str, state: &str) -> QuorixResult<()> {
-        let key = crate::state_follow::custom_key(KIND_PLUGIN_STATE, plugin);
-        self.own.note(&key, Some(state));
+        self.persist_versioned(plugin, state).map(|_| ())
+    }
+
+    fn persist_versioned(&self, plugin: &str, state: &str) -> QuorixResult<Option<u64>> {
         self.store
-            .apply_delta_sync(ClusterStateDelta::PutCustom {
+            .apply_delta_sync_local_leader(ClusterStateDelta::PutCustom {
                 kind: KIND_PLUGIN_STATE.to_owned(),
                 id: plugin.to_owned(),
                 value: state.to_owned(),
             })
-            .map(|_| ())
-            .inspect_err(|_| self.own.forget(&key))
+            .map(|outcome| Some(outcome.state_version))
     }
 }

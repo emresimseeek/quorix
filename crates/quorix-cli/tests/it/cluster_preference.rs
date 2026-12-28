@@ -758,82 +758,68 @@ async fn preference_routes_reads_and_fails_only_local_without_lease() {
         "follower lease must be absent"
     );
 
-    let r_search = cluster
-        .http(
+    // All at once: each of them waits for the lease before it is refused.
+    let (r_search, r_count, r_msearch, r_get, r_mget, r_pit) = tokio::join!(
+        cluster.http(
             no_lease_holder,
             "GET",
             "/orders/_search?preference=_only_local",
             "",
-        )
-        .await;
+        ),
+        cluster.http(
+            no_lease_holder,
+            "GET",
+            "/orders/_count?preference=_only_local",
+            "",
+        ),
+        cluster.http(
+            no_lease_holder,
+            "POST",
+            "/orders/_msearch",
+            "{\"index\":\"orders\",\"preference\":\"_only_local\"}\n{}\n",
+        ),
+        cluster.http(
+            no_lease_holder,
+            "GET",
+            "/orders/_doc/1?preference=_only_local",
+            "",
+        ),
+        cluster.http(
+            no_lease_holder,
+            "POST",
+            "/orders/_mget?preference=_only_local",
+            r#"{"ids":["1"]}"#,
+        ),
+        cluster.http(
+            no_lease_holder,
+            "POST",
+            "/orders/_search/point_in_time?keep_alive=1m&preference=_only_local",
+            "",
+        ),
+    );
     assert_eq!(r_search.status, 503, "search: {}", r_search.body);
     assert!(
         r_search
             .body
             .contains("no_shard_available_action_exception")
     );
-
-    let r_count = cluster
-        .http(
-            no_lease_holder,
-            "GET",
-            "/orders/_count?preference=_only_local",
-            "",
-        )
-        .await;
     assert_eq!(r_count.status, 503, "count: {}", r_count.body);
-
-    let r_msearch = cluster
-        .http(
-            no_lease_holder,
-            "POST",
-            "/orders/_msearch",
-            "{\"index\":\"orders\",\"preference\":\"_only_local\"}\n{}\n",
-        )
-        .await;
     assert_eq!(r_msearch.status, 200, "msearch: {}", r_msearch.body);
     assert_eq!(
         r_msearch.json().expect("json")["responses"][0]["status"],
         503
     );
-
-    let r_get = cluster
-        .http(
-            no_lease_holder,
-            "GET",
-            "/orders/_doc/1?preference=_only_local",
-            "",
-        )
-        .await;
     assert_eq!(r_get.status, 503, "get: {}", r_get.body);
-
-    let r_mget = cluster
-        .http(
-            no_lease_holder,
-            "POST",
-            "/orders/_mget?preference=_only_local",
-            r#"{"ids":["1"]}"#,
-        )
-        .await;
     assert_eq!(r_mget.status, 200, "mget: {}", r_mget.body);
     assert_eq!(
         r_mget.json().expect("json")["docs"][0]["error"]["type"],
         "no_shard_available_action_exception"
     );
-
-    let r_pit = cluster
-        .http(
-            no_lease_holder,
-            "POST",
-            "/orders/_search/point_in_time?keep_alive=1m&preference=_only_local",
-            "",
-        )
-        .await;
     assert_eq!(r_pit.status, 503, "pit: {}", r_pit.body);
 
     cluster.net.lift_all();
     wait_for("follower lease restored", || async {
-        check_lease(follower_core, lease).is_ok()
+        follower_core.is_caught_up() && check_lease(follower_core, lease).is_ok()
     })
     .await;
 
@@ -848,6 +834,32 @@ async fn preference_routes_reads_and_fails_only_local_without_lease() {
         node_delta(&cluster, &before_get, &after_get).is_empty(),
         "no node may run _only_local get when follower lacks lease: {:?}",
         node_delta(&cluster, &before_get, &after_get)
+    );
+
+    // The node that was cut off may have started an election. It has to be over before the next
+    // checks, because without a leader a refusal is right.
+    for index in ["orders", "logs"] {
+        cluster.wait_health(no_lease_holder, index, "green").await;
+    }
+
+    // Right after a break of the network the last contact is too old until the next message of
+    // the leader arrives. `_only_local` waits for it.
+    follower_core
+        .raft
+        .leader_contact_handle()
+        .store(0, Ordering::Release);
+    let r_back = cluster
+        .http(
+            no_lease_holder,
+            "GET",
+            "/orders/_search?preference=_only_local",
+            "",
+        )
+        .await;
+    assert_eq!(
+        r_back.status, 200,
+        "a node whose connection is back must answer _only_local: {}",
+        r_back.body
     );
 
     // When a healthy follower has not yet recorded its first heartbeat (`heard_leader == false`),

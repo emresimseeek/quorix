@@ -396,6 +396,49 @@ pub fn is_certificate_error(err: &io::Error) -> bool {
     err.get_ref().is_some_and(|inner| inner.is::<TlsError>())
 }
 
+/// Parses an X.509 DER `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) UTC value into Unix seconds.
+pub fn parse_asn1_time_utc(tag: u8, bytes: &[u8]) -> Result<i64, &'static str> {
+    let s = std::str::from_utf8(bytes).map_err(|_| "non-UTF8 ASN.1 time")?;
+    if !s.ends_with('Z') {
+        return Err("ASN.1 time must be UTC (ending in Z)");
+    }
+    let digits = |start: usize, end: usize| -> Result<u32, &'static str> {
+        s.get(start..end)
+            .ok_or("truncated ASN.1 time")?
+            .parse::<u32>()
+            .map_err(|_| "invalid digit in ASN.1 time")
+    };
+    let (year, off) = match tag {
+        // RFC 5280 §4.1.2.5.1: UTCTime YY >= 50 means 19YY, otherwise 20YY.
+        0x17 if s.len() == 13 => {
+            let yy = digits(0, 2)?;
+            (i64::from(if yy >= 50 { 1900 + yy } else { 2000 + yy }), 2)
+        }
+        0x18 if s.len() == 15 => (i64::from(digits(0, 4)?), 4),
+        _ => return Err("unsupported ASN.1 time encoding"),
+    };
+    let month = digits(off, off + 2)?;
+    let day = digits(off + 2, off + 4)?;
+    let hour = digits(off + 4, off + 6)?;
+    let minute = digits(off + 6, off + 8)?;
+    let second = digits(off + 8, off + 10)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return Err("ASN.1 time field out of range");
+    }
+    let days = crate::dates::days_from_civil(year, month, day);
+    Ok(
+        days * 86_400
+            + i64::from(hour) * 3_600
+            + i64::from(minute) * 60
+            + i64::from(second.min(59)),
+    )
+}
+
 /// Reads until a newline, `limit` bytes or the end of the stream, and never more than `limit`.
 /// A peer that closes without `close_notify` after data is not an error.
 pub fn read_line_bounded<R: Read>(
@@ -471,6 +514,20 @@ mod tests {
         )
         .expect("read");
         assert_eq!(line.len(), 1024);
+    }
+
+    #[test]
+    fn asn1_time_parses_utc_and_generalized_dates() {
+        assert_eq!(parse_asn1_time_utc(0x17, b"700101000000Z").unwrap(), 0);
+        assert_eq!(
+            parse_asn1_time_utc(0x17, b"280229123045Z").unwrap(),
+            1_835_440_245
+        );
+        assert_eq!(
+            parse_asn1_time_utc(0x18, b"20500101000000Z").unwrap(),
+            2_524_608_000
+        );
+        assert!(parse_asn1_time_utc(0x17, b"260101000000+0000").is_err());
     }
 }
 
