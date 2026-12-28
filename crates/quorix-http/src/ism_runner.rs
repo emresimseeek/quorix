@@ -46,15 +46,12 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
     if !ism.has_native_work() {
         return;
     }
-    let _ = engine.plugin_registry().run_plugin_job_step("ism", || {
-        ism.run_due_at(
-            now_ms,
-            &settings_of(engine),
-            MAX_JOBS_PER_ROUND,
-            ROUND_BUDGET,
-            &|| {
-                let _ = engine.plugin_registry().persist_held_plugin_state("ism");
-            },
-        )
-    });
+    let commit = engine.plugin_registry().commit_gate("ism");
+    let _ = ism.run_due_at_with_commit(
+        now_ms,
+        &settings_of(engine),
+        MAX_JOBS_PER_ROUND,
+        ROUND_BUDGET,
+        &commit,
+    );
 }

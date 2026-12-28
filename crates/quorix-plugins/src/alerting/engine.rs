@@ -783,6 +783,22 @@ struct CommitTarget<'a> {
     runs_key: &'a str,
 }
 
+/// Error returned when a monitor or workflow run cannot complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertingRunError {
+    /// Monitor or workflow does not exist.
+    NotFound(String),
+    /// Definition or slot changed before commit.
+    Conflict(String),
+    /// Leadership or persistence failed.
+    Unavailable(String),
+}
+
+enum AlertingSnapshot {
+    Monitor(Monitor, BTreeMap<String, Option<Monitor>>),
+    Workflow(Workflow, BTreeMap<String, Option<Monitor>>),
+}
+
 #[derive(Default)]
 struct AlertingState {
     monitors: BTreeMap<String, Monitor>,
@@ -795,10 +811,40 @@ struct AlertingState {
     action_last_notification: BTreeMap<(String, String), u64>,
     runs: BTreeMap<String, RunInfo>,
     next_id: u64,
-    next_alert_seq: u64,
 }
 
 impl AlertingState {
+    fn collect_delegates(&self, ids: &[String], out: &mut BTreeMap<String, Option<Monitor>>) {
+        for id in ids {
+            if out.contains_key(id) {
+                continue;
+            }
+            let mon = self.monitors.get(id).cloned();
+            let nested = mon.as_ref().map(|m| m.delegate_monitor_ids.clone());
+            out.insert(id.clone(), mon);
+            if let Some(nested_ids) = nested {
+                self.collect_delegates(&nested_ids, out);
+            }
+        }
+    }
+
+    fn matches_snapshot(&self, snap: &AlertingSnapshot, require_enabled: bool) -> bool {
+        let (root_ok, delegates) = match snap {
+            AlertingSnapshot::Monitor(m, d) => (
+                self.monitors.get(&m.id) == Some(m) && (!require_enabled || m.enabled),
+                d,
+            ),
+            AlertingSnapshot::Workflow(w, d) => (
+                self.workflows.get(&w.id) == Some(w) && (!require_enabled || w.enabled),
+                d,
+            ),
+        };
+        root_ok
+            && delegates
+                .iter()
+                .all(|(id, expected)| self.monitors.get(id) == expected.as_ref())
+    }
+
     fn resources(&self, kind: ResourceKind) -> &BTreeMap<String, StoredResource> {
         match kind {
             ResourceKind::Destination => &self.destinations,
@@ -821,6 +867,8 @@ impl AlertingState {
     }
 }
 
+type RunLockMap = BTreeMap<(bool, String), Arc<tokio::sync::Mutex<()>>>;
+
 /// Alerting execution engine coordinating monitors, workflows, alerts, findings, and sinks.
 pub struct AlertingEngine {
     backend: Arc<dyn AlertingSearchBackend>,
@@ -830,6 +878,7 @@ pub struct AlertingEngine {
     sink: Arc<dyn NotificationSink>,
     bucket_epoch: AtomicU64,
     hooks: std::sync::RwLock<Option<Arc<dyn AlertingScriptHooks>>>,
+    run_locks: Mutex<RunLockMap>,
     state: Mutex<AlertingState>,
 }
 
@@ -864,7 +913,46 @@ impl AlertingEngine {
             sink,
             bucket_epoch: AtomicU64::new(0),
             hooks: std::sync::RwLock::new(None),
+            run_locks: Mutex::new(BTreeMap::new()),
             state: Mutex::new(AlertingState::default()),
+        }
+    }
+
+    /// Acquires the per-monitor/workflow execution lock only if the record exists.
+    /// Always acquire this before the plugin writer gate, never after.
+    pub fn try_run_lock(&self, key: &str, workflow: bool) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        let s = self.lock_state();
+        let exists = if workflow {
+            s.workflows.contains_key(key)
+        } else {
+            s.monitors.contains_key(key)
+        };
+        drop(s);
+        if !exists {
+            return None;
+        }
+        let mut locks = self
+            .run_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(Arc::clone(
+            locks.entry((workflow, key.to_owned())).or_default(),
+        ))
+    }
+
+    /// Removes `key`'s run lock entry when no other task holds a reference to it.
+    pub fn release_run_lock(&self, key: &str, workflow: bool, lock: Arc<tokio::sync::Mutex<()>>) {
+        let map_key = (workflow, key.to_owned());
+        let mut locks = self
+            .run_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(lock);
+        if locks
+            .get(&map_key)
+            .is_some_and(|e| Arc::strong_count(e) == 1)
+        {
+            locks.remove(&map_key);
         }
     }
 
@@ -1479,11 +1567,11 @@ impl AlertingEngine {
         scheduled_slot_ms: u64,
         bucket_epoch: u64,
     ) -> MonitorRunOutcome {
-        let Some(monitor) = self.get_monitor(monitor_id) else {
+        if self.get_monitor(monitor_id).is_none() {
             return MonitorRunOutcome::NotFound(monitor_id.to_owned());
-        };
+        }
         let fence = match self.lock_store.try_acquire_slot(
-            &monitor.id,
+            monitor_id,
             scheduled_slot_ms,
             &self.node_id,
             bucket_epoch,
@@ -1491,25 +1579,17 @@ impl AlertingEngine {
             Ok(fence) => fence,
             Err(rejected) => return MonitorRunOutcome::FenceRejected(rejected),
         };
-        let now = self.clock.now_unix_ms();
-        let eval = self.evaluate_monitor(&monitor, now, 0);
-        let target = CommitTarget {
-            id: &monitor.id,
-            name: &monitor.name,
-            monitor_type: monitor.monitor_type,
-            workflow_id: None,
-            workflow_name: None,
-            creator_username: Some(monitor.creator.principal.username.as_str()),
-            version: monitor.seq_no + 1,
-            keep_unfired: monitor.real.as_ref().is_some_and(|real| {
-                matches!(real.input, super::real::MonitorInput::DocLevel { .. })
-            }),
-            real: monitor.real.is_some(),
-            runs_key: &monitor.id,
-        };
-        let report =
-            self.commit_evaluation(&target, &monitor.triggers, eval, scheduled_slot_ms, now);
-        MonitorRunOutcome::Fenced { fence, report }
+        match self.run_target(
+            monitor_id,
+            false,
+            scheduled_slot_ms,
+            false,
+            false,
+            &crate::router::DirectCommit,
+        ) {
+            Ok(report) => MonitorRunOutcome::Fenced { fence, report },
+            Err(_) => MonitorRunOutcome::NotFound(monitor_id.to_owned()),
+        }
     }
 
     /// Runs a monitor using the current clock-derived interval slot and configured bucket epoch.
@@ -1559,23 +1639,17 @@ impl AlertingEngine {
             Ok(fence) => fence,
             Err(rejected) => return WorkflowRunOutcome::FenceRejected(rejected),
         };
-        let now = self.clock.now_unix_ms();
-        let eval = self.evaluate_workflow(&workflow, now);
-        let target = CommitTarget {
-            id: &workflow.id,
-            name: &workflow.name,
-            monitor_type: MonitorType::Composite,
-            workflow_id: Some(&workflow.id),
-            workflow_name: Some(&workflow.name),
-            creator_username: Some(workflow.creator.principal.username.as_str()),
-            version: workflow.seq_no + 1,
-            keep_unfired: false,
-            real: workflow.real_body.is_some(),
-            runs_key: &workflow.id,
-        };
-        let report =
-            self.commit_evaluation(&target, &workflow.triggers, eval, scheduled_slot_ms, now);
-        WorkflowRunOutcome::Fenced { fence, report }
+        match self.run_target(
+            workflow_id,
+            true,
+            scheduled_slot_ms,
+            false,
+            false,
+            &crate::router::DirectCommit,
+        ) {
+            Ok(report) => WorkflowRunOutcome::Fenced { fence, report },
+            Err(_) => WorkflowRunOutcome::NotFound(workflow_id.to_owned()),
+        }
     }
 
     /// Runs a workflow due at the current clock-derived interval slot.
@@ -1968,14 +2042,82 @@ impl AlertingEngine {
         )
     }
 
-    fn commit_evaluation(
+    fn deliver_notifications(
         &self,
+        jobs: Vec<NotificationJob>,
+        now_ms: u64,
+        report: &mut MonitorRunReport,
+    ) -> Vec<(String, ActionExecutionResult)> {
+        let mut outcomes = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let outcome = self.sink.send(job.payload.clone());
+            report.action_runs.push(ActionRun {
+                trigger_id: job.payload.trigger_id.clone(),
+                action_id: job.action_id.clone(),
+                action_name: job.action_name.clone(),
+                output: outcome
+                    .is_ok()
+                    .then(|| (job.payload.subject.clone(), job.payload.message.clone())),
+                throttled: false,
+                executed_at_ms: now_ms,
+                error: outcome.as_ref().err().cloned(),
+            });
+            let error = outcome.err();
+            if error.is_none() {
+                report.notifications_sent += 1;
+            }
+            outcomes.push((
+                job.alert_id,
+                ActionExecutionResult {
+                    action_id: job.action_id,
+                    action_name: job.action_name,
+                    destination_id: job.destination_id,
+                    idempotency_key: Some(job.payload.idempotency_key),
+                    throttled: false,
+                    success: error.is_none(),
+                    error,
+                    executed_at_ms: now_ms,
+                    throttled_count: 0,
+                },
+            ));
+        }
+        outcomes
+    }
+
+    fn apply_notification_outcomes_locked(
+        state: &mut AlertingState,
+        outcomes: Vec<(String, ActionExecutionResult)>,
+        clear_throttle_at: Option<u64>,
+    ) {
+        for (alert_id, result) in outcomes {
+            if let Some(sent_at) = clear_throttle_at
+                && !result.success
+                && result.error.is_some()
+            {
+                let key = (alert_id.clone(), result.action_id.clone());
+                if state.action_last_notification.get(&key) == Some(&sent_at) {
+                    state.action_last_notification.remove(&key);
+                }
+            }
+            if let Some(alert) = state
+                .alerts
+                .iter_mut()
+                .find(|alert| alert.id == alert_id && alert.state != AlertState::Deleted)
+            {
+                alert.record_result(result);
+            }
+        }
+    }
+
+    fn apply_evaluation_locked(
+        &self,
+        state: &mut AlertingState,
         target: &CommitTarget<'_>,
         triggers: &[Trigger],
         eval: Evaluation,
         scheduled_slot_ms: u64,
         now_ms: u64,
-    ) -> MonitorRunReport {
+    ) -> (MonitorRunReport, Vec<NotificationJob>) {
         let hooks = self.hooks();
         let result_jsons: Vec<JsonValue> = if eval.raw_results.is_empty() {
             eval.search_results
@@ -2009,7 +2151,6 @@ impl AlertingEngine {
         };
 
         if let Some(error) = &eval.error {
-            let mut state = self.lock_state();
             let run = state.runs.entry(target.runs_key.to_owned()).or_default();
             run.last_run_ms = now_ms;
             run.last_error = Some(error.clone());
@@ -2022,7 +2163,6 @@ impl AlertingEngine {
                     report.alerts_error += 1;
                 }
             }
-            // A monitor in the format of OpenSearch shows a failed run as an alert in error.
             for trigger in triggers.iter().filter(|trigger| trigger.raw.is_some()) {
                 let known = state.alerts.iter().any(|alert| {
                     alert_target_matches(alert, target)
@@ -2032,11 +2172,8 @@ impl AlertingEngine {
                 if known {
                     continue;
                 }
-                state.next_alert_seq = state.next_alert_seq.saturating_add(1);
-                let id = super::real::generated_id(&format!(
-                    "alert:{}:{}:{}",
-                    state.next_alert_seq, target.id, now_ms
-                ));
+                let id = quorix_common::IndexUuid::generate(&mut quorix_common::OsRng::new())
+                    .to_string();
                 state.alerts.push(Alert {
                     id,
                     monitor_id: target.id.to_owned(),
@@ -2063,29 +2200,26 @@ impl AlertingEngine {
                 });
                 report.alerts_error += 1;
             }
-            return report;
+            return (report, Vec::new());
         }
 
-        {
-            let mut state = self.lock_state();
-            for finding in &eval.findings {
-                if let Some(existing) = state
-                    .findings
-                    .iter_mut()
-                    .find(|existing| existing.id == finding.id)
-                {
-                    *existing = finding.clone();
-                } else {
-                    state.findings.push(finding.clone());
-                }
+        for finding in &eval.findings {
+            if let Some(existing) = state
+                .findings
+                .iter_mut()
+                .find(|existing| existing.id == finding.id)
+            {
+                *existing = finding.clone();
+            } else {
+                state.findings.push(finding.clone());
             }
-            report.findings_recorded = eval.findings.len();
-            let run = state.runs.entry(target.runs_key.to_owned()).or_default();
-            run.last_run_ms = now_ms;
-            run.last_error = None;
-            if let Some(checkpoints) = &eval.checkpoints {
-                run.checkpoints.clone_from(checkpoints);
-            }
+        }
+        report.findings_recorded = eval.findings.len();
+        let run = state.runs.entry(target.runs_key.to_owned()).or_default();
+        run.last_run_ms = now_ms;
+        run.last_error = None;
+        if let Some(checkpoints) = &eval.checkpoints {
+            run.checkpoints.clone_from(checkpoints);
         }
 
         let fired_keys: BTreeSet<(String, Option<String>)> = eval
@@ -2094,249 +2228,180 @@ impl AlertingEngine {
             .map(|fire| (fire.trigger.id.clone(), fire.bucket_key.clone()))
             .collect();
         let mut notification_jobs = Vec::new();
-        {
-            let mut state = self.lock_state();
-            for alert in &mut state.alerts {
-                if alert_target_matches(alert, target)
-                    && (alert.state == AlertState::Error
-                        || (!target.keep_unfired
-                            && matches!(
-                                alert.state,
-                                AlertState::Active | AlertState::Acknowledged
-                            )))
-                {
-                    let key = (alert.trigger_id.clone(), alert.bucket_key.clone());
-                    if alert.state == AlertState::Error || !fired_keys.contains(&key) {
-                        alert.state = AlertState::Completed;
-                        alert.end_time = Some(now_ms);
-                        report.alerts_completed += 1;
-                    }
-                }
-            }
-            for fire in &eval.fires {
-                let trigger = &fire.trigger;
-                if !triggers.iter().any(|candidate| candidate.id == trigger.id) {
-                    continue;
-                }
-                let created_marker = report.alerts_created;
-                let existing_index = state.alerts.iter().position(|alert| {
-                    alert_target_matches(alert, target)
-                        && alert.trigger_id == trigger.id
-                        && alert.bucket_key == fire.bucket_key
-                        && matches!(alert.state, AlertState::Active | AlertState::Acknowledged)
-                });
-                let alert_index = match existing_index {
-                    Some(index) => {
-                        let alert = &mut state.alerts[index];
-                        alert.severity = trigger.severity;
-                        alert.monitor_name = target.name.to_owned();
-                        alert.trigger_name = trigger.name.clone();
-                        alert.error = None;
-                        for finding_id in &fire.finding_ids {
-                            if !alert.finding_ids.contains(finding_id) {
-                                alert.finding_ids.push(finding_id.clone());
-                            }
-                        }
-                        index
-                    }
-                    None => {
-                        state.next_alert_seq = state.next_alert_seq.saturating_add(1);
-                        let alert_id = if trigger.raw.is_some() {
-                            super::real::generated_id(&format!(
-                                "alert:{}:{}:{}",
-                                state.next_alert_seq, target.id, now_ms
-                            ))
-                        } else {
-                            format!("alert-{:06}", state.next_alert_seq)
-                        };
-                        let alert = Alert {
-                            id: alert_id,
-                            monitor_id: target.id.to_owned(),
-                            monitor_name: target.name.to_owned(),
-                            workflow_id: target.workflow_id.map(str::to_owned),
-                            workflow_name: target.workflow_name.map(str::to_owned),
-                            trigger_id: trigger.id.clone(),
-                            trigger_name: trigger.name.clone(),
-                            bucket_key: fire.bucket_key.clone(),
-                            state: AlertState::Active,
-                            severity: trigger.severity,
-                            start_time: now_ms,
-                            last_notification_time: None,
-                            acknowledged_time: None,
-                            end_time: None,
-                            error: None,
-                            action_execution_results: Vec::new(),
-                            creator_username: target.creator_username.map(str::to_owned),
-                            finding_ids: fire.finding_ids.clone(),
-                            real: trigger.raw.is_some(),
-                            monitor_version: target.version,
-                            related_doc_ids: fire.related_doc_ids.clone(),
-                            agg_content: (trigger.raw.is_some() && fire.bucket.is_some())
-                                .then(|| real_eval::agg_content(trigger, fire.bucket.as_ref())),
-                        };
-                        state.alerts.push(alert);
-                        report.alerts_created += 1;
-                        state.alerts.len() - 1
-                    }
-                };
-                report.alerts_fired += 1;
-                let created_before = created_marker;
-                let alert_id = state.alerts[alert_index].id.clone();
-                let alert_json = if trigger.raw.is_some() {
-                    state.alerts[alert_index].to_real_json()
-                } else {
-                    state.alerts[alert_index].to_json()
-                };
-                let mut context = build_context(
-                    target.id,
-                    target.name,
-                    target.monitor_type,
-                    Some(trigger),
-                    &result_jsons,
-                    eval.period_start_ms,
-                    eval.period_end_ms,
-                    fire.bucket.as_ref(),
-                    fire.document.as_ref(),
-                    Some(&alert_json),
-                );
-                if trigger.raw.is_some() {
-                    real_eval::extend_context(
-                        &mut context,
-                        &alert_json,
-                        report.alerts_created > created_before,
-                    );
-                }
-                let silenced = trigger.raw.is_some()
-                    && state.alerts[alert_index].state == AlertState::Acknowledged;
-                for action in &trigger.actions {
-                    if silenced {
-                        break;
-                    }
-                    let key =
-                        idempotency_key(target.id, &trigger.id, &action.id, scheduled_slot_ms);
-                    let window = action.throttle_window_ms();
-                    let last = state
-                        .action_last_notification
-                        .get(&(alert_id.clone(), action.id.clone()))
-                        .copied();
-                    let throttled = action.throttle_enabled
-                        && window > 0
-                        && last.is_some_and(|last_ms| now_ms.saturating_sub(last_ms) < window);
-                    if throttled {
-                        report.notifications_suppressed += 1;
-                        report.action_runs.push(ActionRun {
-                            trigger_id: trigger.id.clone(),
-                            action_id: action.id.clone(),
-                            action_name: action.name.clone(),
-                            output: None,
-                            throttled: true,
-                            executed_at_ms: now_ms,
-                            error: None,
-                        });
-                        state.alerts[alert_index].record_result(ActionExecutionResult {
-                            action_id: action.id.clone(),
-                            action_name: action.name.clone(),
-                            destination_id: action.destination_id.clone(),
-                            idempotency_key: Some(key),
-                            throttled: true,
-                            success: false,
-                            error: None,
-                            executed_at_ms: now_ms,
-                            throttled_count: 1,
-                        });
-                    } else {
-                        let render = |template: &str| match &hooks {
-                            Some(hooks) if trigger.raw.is_some() => hooks
-                                .render(template, &context)
-                                .unwrap_or_else(|reason| format!("[template error: {reason}]")),
-                            _ => render_mustache(template, &context),
-                        };
-                        let subject = render(&action.subject_template);
-                        let message = render(&action.message_template);
-                        state
-                            .action_last_notification
-                            .insert((alert_id.clone(), action.id.clone()), now_ms);
-                        state.alerts[alert_index].last_notification_time = Some(now_ms);
-                        notification_jobs.push(NotificationJob {
-                            alert_id: alert_id.clone(),
-                            action_id: action.id.clone(),
-                            action_name: action.name.clone(),
-                            destination_id: action.destination_id.clone(),
-                            payload: NotificationPayload {
-                                idempotency_key: key,
-                                monitor_id: target.id.to_owned(),
-                                trigger_id: trigger.id.clone(),
-                                action_id: action.id.clone(),
-                                destination_id: action.destination_id.clone(),
-                                scheduled_slot_ms,
-                                alert_id: alert_id.clone(),
-                                severity: trigger.severity,
-                                subject,
-                                message,
-                                sent_at_ms: now_ms,
-                            },
-                        });
-                    }
+        for alert in &mut state.alerts {
+            if alert_target_matches(alert, target)
+                && (alert.state == AlertState::Error
+                    || (!target.keep_unfired
+                        && matches!(alert.state, AlertState::Active | AlertState::Acknowledged)))
+            {
+                let key = (alert.trigger_id.clone(), alert.bucket_key.clone());
+                if alert.state == AlertState::Error || !fired_keys.contains(&key) {
+                    alert.state = AlertState::Completed;
+                    alert.end_time = Some(now_ms);
+                    report.alerts_completed += 1;
                 }
             }
         }
-
-        for job in notification_jobs {
-            let outcome = self.sink.send(job.payload.clone());
-            report.action_runs.push(ActionRun {
-                trigger_id: job.payload.trigger_id.clone(),
-                action_id: job.action_id.clone(),
-                action_name: job.action_name.clone(),
-                output: outcome
-                    .is_ok()
-                    .then(|| (job.payload.subject.clone(), job.payload.message.clone())),
-                throttled: false,
-                executed_at_ms: now_ms,
-                error: outcome.as_ref().err().cloned(),
+        for fire in &eval.fires {
+            let trigger = &fire.trigger;
+            if !triggers.iter().any(|candidate| candidate.id == trigger.id) {
+                continue;
+            }
+            let created_marker = report.alerts_created;
+            let existing_index = state.alerts.iter().position(|alert| {
+                alert_target_matches(alert, target)
+                    && alert.trigger_id == trigger.id
+                    && alert.bucket_key == fire.bucket_key
+                    && matches!(alert.state, AlertState::Active | AlertState::Acknowledged)
             });
-            let result = match outcome {
-                Ok(()) => {
-                    report.notifications_sent += 1;
-                    ActionExecutionResult {
-                        action_id: job.action_id,
-                        action_name: job.action_name,
-                        destination_id: job.destination_id,
-                        idempotency_key: Some(job.payload.idempotency_key),
-                        throttled: false,
-                        success: true,
+            let alert_index = match existing_index {
+                Some(index) => {
+                    let alert = &mut state.alerts[index];
+                    alert.severity = trigger.severity;
+                    alert.monitor_name = target.name.to_owned();
+                    alert.trigger_name = trigger.name.clone();
+                    alert.error = None;
+                    for finding_id in &fire.finding_ids {
+                        if !alert.finding_ids.contains(finding_id) {
+                            alert.finding_ids.push(finding_id.clone());
+                        }
+                    }
+                    index
+                }
+                None => {
+                    let alert_id =
+                        quorix_common::IndexUuid::generate(&mut quorix_common::OsRng::new())
+                            .to_string();
+                    let alert = Alert {
+                        id: alert_id,
+                        monitor_id: target.id.to_owned(),
+                        monitor_name: target.name.to_owned(),
+                        workflow_id: target.workflow_id.map(str::to_owned),
+                        workflow_name: target.workflow_name.map(str::to_owned),
+                        trigger_id: trigger.id.clone(),
+                        trigger_name: trigger.name.clone(),
+                        bucket_key: fire.bucket_key.clone(),
+                        state: AlertState::Active,
+                        severity: trigger.severity,
+                        start_time: now_ms,
+                        last_notification_time: None,
+                        acknowledged_time: None,
+                        end_time: None,
+                        error: None,
+                        action_execution_results: Vec::new(),
+                        creator_username: target.creator_username.map(str::to_owned),
+                        finding_ids: fire.finding_ids.clone(),
+                        real: trigger.raw.is_some(),
+                        monitor_version: target.version,
+                        related_doc_ids: fire.related_doc_ids.clone(),
+                        agg_content: (trigger.raw.is_some() && fire.bucket.is_some())
+                            .then(|| real_eval::agg_content(trigger, fire.bucket.as_ref())),
+                    };
+                    state.alerts.push(alert);
+                    report.alerts_created += 1;
+                    state.alerts.len() - 1
+                }
+            };
+            report.alerts_fired += 1;
+            let created_before = created_marker;
+            let alert_id = state.alerts[alert_index].id.clone();
+            let alert_json = if trigger.raw.is_some() {
+                state.alerts[alert_index].to_real_json()
+            } else {
+                state.alerts[alert_index].to_json()
+            };
+            let mut context = build_context(
+                target.id,
+                target.name,
+                target.monitor_type,
+                Some(trigger),
+                &result_jsons,
+                eval.period_start_ms,
+                eval.period_end_ms,
+                fire.bucket.as_ref(),
+                fire.document.as_ref(),
+                Some(&alert_json),
+            );
+            if trigger.raw.is_some() {
+                real_eval::extend_context(
+                    &mut context,
+                    &alert_json,
+                    report.alerts_created > created_before,
+                );
+            }
+            let silenced = trigger.raw.is_some()
+                && state.alerts[alert_index].state == AlertState::Acknowledged;
+            for action in &trigger.actions {
+                if silenced {
+                    break;
+                }
+                let key = idempotency_key(target.id, &trigger.id, &action.id, scheduled_slot_ms);
+                let window = action.throttle_window_ms();
+                let last = state
+                    .action_last_notification
+                    .get(&(alert_id.clone(), action.id.clone()))
+                    .copied();
+                let throttled = action.throttle_enabled
+                    && window > 0
+                    && last.is_some_and(|last_ms| now_ms.saturating_sub(last_ms) < window);
+                if throttled {
+                    report.notifications_suppressed += 1;
+                    report.action_runs.push(ActionRun {
+                        trigger_id: trigger.id.clone(),
+                        action_id: action.id.clone(),
+                        action_name: action.name.clone(),
+                        output: None,
+                        throttled: true,
+                        executed_at_ms: now_ms,
+                        error: None,
+                    });
+                    state.alerts[alert_index].record_result(ActionExecutionResult {
+                        action_id: action.id.clone(),
+                        action_name: action.name.clone(),
+                        destination_id: action.destination_id.clone(),
+                        idempotency_key: Some(key),
+                        throttled: true,
+                        success: false,
                         error: None,
                         executed_at_ms: now_ms,
-                        throttled_count: 0,
-                    }
+                        throttled_count: 1,
+                    });
+                } else {
+                    let render = |template: &str| match &hooks {
+                        Some(hooks) if trigger.raw.is_some() => hooks
+                            .render(template, &context)
+                            .unwrap_or_else(|reason| format!("[template error: {reason}]")),
+                        _ => render_mustache(template, &context),
+                    };
+                    let subject = render(&action.subject_template);
+                    let message = render(&action.message_template);
+                    state
+                        .action_last_notification
+                        .insert((alert_id.clone(), action.id.clone()), now_ms);
+                    state.alerts[alert_index].last_notification_time = Some(now_ms);
+                    notification_jobs.push(NotificationJob {
+                        alert_id: alert_id.clone(),
+                        action_id: action.id.clone(),
+                        action_name: action.name.clone(),
+                        destination_id: action.destination_id.clone(),
+                        payload: NotificationPayload {
+                            idempotency_key: key,
+                            monitor_id: target.id.to_owned(),
+                            trigger_id: trigger.id.clone(),
+                            action_id: action.id.clone(),
+                            destination_id: action.destination_id.clone(),
+                            scheduled_slot_ms,
+                            alert_id: alert_id.clone(),
+                            severity: trigger.severity,
+                            subject,
+                            message,
+                            sent_at_ms: now_ms,
+                        },
+                    });
                 }
-                Err(error) => ActionExecutionResult {
-                    action_id: job.action_id,
-                    action_name: job.action_name,
-                    destination_id: job.destination_id,
-                    idempotency_key: Some(job.payload.idempotency_key),
-                    throttled: false,
-                    success: false,
-                    error: Some(error),
-                    executed_at_ms: now_ms,
-                    throttled_count: 0,
-                },
-            };
-            let mut state = self.lock_state();
-            if !result.success && result.error.is_some() {
-                state
-                    .action_last_notification
-                    .remove(&(job.alert_id.clone(), result.action_id.clone()));
-            }
-            if let Some(alert) = state
-                .alerts
-                .iter_mut()
-                .find(|alert| alert.id == job.alert_id)
-            {
-                alert.record_result(result);
             }
         }
-        self.prune_history();
-        report
+        (report, notification_jobs)
     }
 
     /// Post-restore hook invoked after snapshot restore.

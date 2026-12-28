@@ -2,8 +2,9 @@
 //! node needs to run them when they are due, and the documents of alerts and runs.
 
 use super::{
-    ActionExecutionResult, AggOutcome, Alert, AlertState, AlertingEngine, CommitTarget, Evaluation,
-    Finding, MonitorRunReport, SearchRequest, TriggerFire, TriggerOutcome,
+    ActionExecutionResult, AggOutcome, Alert, AlertState, AlertingEngine, AlertingRunError,
+    AlertingSnapshot, AlertingState, CommitTarget, Evaluation, Finding, MonitorRunReport,
+    SearchRequest, TriggerFire, TriggerOutcome, alert_target_matches,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -187,60 +188,352 @@ impl AlertingEngine {
         entries
     }
 
-    /// Runs a monitor for a slot of its schedule and remembers the slot. The node that calls it is
-    /// the only one that runs scheduled jobs, so no slot fence is taken.
+    /// Three-phase execution shared by scheduled runs and manual `_execute`:
+    /// (a) evaluate outside the gate,
+    /// (b) build one immutable plan (alerts with final random IDs, messages, throttles) under
+    ///     `read_under_gate` without exporting or persisting,
+    /// (c) send webhooks outside the gate,
+    /// (d) apply that exact plan once under `commit`, merging only concurrent acks/deletes,
+    ///     outcomes, slot, and history pruning.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_three_phase(
+        &self,
+        snap: &AlertingSnapshot,
+        target: &CommitTarget<'_>,
+        triggers: &[Trigger],
+        eval: Evaluation,
+        slot_ms: u64,
+        now: u64,
+        require_enabled: bool,
+        check_slot: bool,
+        commit: &dyn crate::router::CommitGate,
+    ) -> Result<MonitorRunReport, AlertingRunError> {
+        let can_commit = |state: &AlertingState| {
+            state.matches_snapshot(snap, require_enabled)
+                && !(check_slot
+                    && state
+                        .runs
+                        .get(target.runs_key)
+                        .and_then(|r| r.last_slot_ms)
+                        .is_some_and(|last| slot_ms <= last))
+        };
+        let mut plan = None;
+        commit
+            .read_under_gate(Box::new(|| {
+                let state = self.lock_state();
+                if !can_commit(&state) {
+                    return;
+                }
+                let baseline_alerts: Vec<Alert> = state
+                    .alerts
+                    .iter()
+                    .filter(|a| alert_target_matches(a, target))
+                    .cloned()
+                    .collect();
+                let target_ids: BTreeSet<&str> =
+                    baseline_alerts.iter().map(|a| a.id.as_str()).collect();
+                let baseline_run = state.runs.get(target.runs_key).cloned();
+                let mut temp = AlertingState {
+                    alerts: baseline_alerts.clone(),
+                    action_last_notification: state
+                        .action_last_notification
+                        .iter()
+                        .filter(|((aid, _), _)| target_ids.contains(aid.as_str()))
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect(),
+                    ..AlertingState::default()
+                };
+                if let Some(ref r) = baseline_run {
+                    temp.runs.insert(target.runs_key.to_owned(), r.clone());
+                }
+                let (report, jobs) =
+                    self.apply_evaluation_locked(&mut temp, target, triggers, eval, slot_ms, now);
+                plan = Some((baseline_alerts, baseline_run, temp, report, jobs));
+            }))
+            .map_err(|err| AlertingRunError::Unavailable(err.to_string()))?;
+        let Some((baseline_alerts, baseline_run, mut temp, mut report, jobs)) = plan else {
+            return Err(AlertingRunError::Conflict(format!(
+                "alerting target [{}] changed or slot already served",
+                target.id
+            )));
+        };
+        let planned_run = temp.runs.remove(target.runs_key);
+        let outcomes = if jobs.is_empty() {
+            Vec::new()
+        } else {
+            self.deliver_notifications(jobs, now, &mut report)
+        };
+        let saved = commit
+            .commit(Box::new(|| {
+                let mut state = self.lock_state();
+                if !can_commit(&state) || state.runs.get(target.runs_key) != baseline_run.as_ref() {
+                    return false;
+                }
+                // Every present alert must exist in baseline and be compatible (acks/deletes only).
+                let base_by_id: BTreeMap<&str, &Alert> =
+                    baseline_alerts.iter().map(|a| (a.id.as_str(), a)).collect();
+                let cur_target: Vec<&Alert> = state
+                    .alerts
+                    .iter()
+                    .filter(|a| alert_target_matches(a, target))
+                    .collect();
+                if !cur_target.iter().all(|cur| {
+                    base_by_id
+                        .get(cur.id.as_str())
+                        .is_some_and(|base| alert_compatible(cur, base))
+                }) {
+                    return false;
+                }
+                // Missing baseline alerts are allowed only when completed/deleted (pruned at MAX_ALERTS).
+                let cur_ids: BTreeSet<&str> = cur_target.iter().map(|a| a.id.as_str()).collect();
+                if baseline_alerts.iter().any(|base| {
+                    !cur_ids.contains(base.id.as_str())
+                        && !matches!(base.state, AlertState::Completed | AlertState::Deleted)
+                }) {
+                    return false;
+                }
+                // Preserve concurrent ack/delete metadata and do not resurrect pruned alerts.
+                let mut by_id = BTreeMap::new();
+                for mut alert in temp.alerts {
+                    if base_by_id.contains_key(alert.id.as_str())
+                        && !cur_ids.contains(alert.id.as_str())
+                    {
+                        continue;
+                    }
+                    if let Some(cur) = cur_target.iter().find(|c| {
+                        c.id == alert.id
+                            && matches!(c.state, AlertState::Acknowledged | AlertState::Deleted)
+                    }) {
+                        if cur.state == AlertState::Deleted || alert.state == AlertState::Active {
+                            alert.state = cur.state;
+                        }
+                        alert.acknowledged_time = cur.acknowledged_time.or(alert.acknowledged_time);
+                    }
+                    by_id.insert(alert.id.clone(), alert);
+                }
+                // Update existing alerts in place so history order is preserved for pruning.
+                state.alerts.retain_mut(|a| {
+                    if !alert_target_matches(a, target) {
+                        return true;
+                    }
+                    by_id.remove(&a.id).map(|u| *a = u).is_some()
+                });
+                state.alerts.extend(by_id.into_values());
+                for finding in temp.findings {
+                    if let Some(existing) = state.findings.iter_mut().find(|f| f.id == finding.id) {
+                        *existing = finding;
+                    } else {
+                        state.findings.push(finding);
+                    }
+                }
+                for (key, ts) in temp.action_last_notification {
+                    if ts == now {
+                        state.action_last_notification.insert(key, ts);
+                    }
+                }
+                let run = state.runs.entry(target.runs_key.to_owned()).or_default();
+                if let Some(planned) = planned_run {
+                    run.last_run_ms = planned.last_run_ms;
+                    run.last_error = planned.last_error;
+                    if !planned.checkpoints.is_empty() {
+                        run.checkpoints = planned.checkpoints;
+                    }
+                }
+                if check_slot {
+                    run.last_slot_ms = Some(slot_ms);
+                }
+                Self::apply_notification_outcomes_locked(&mut state, outcomes, Some(now));
+                Self::prune_history_locked(&mut state);
+                true
+            }))
+            .map_err(|err| AlertingRunError::Unavailable(err.to_string()))?;
+        if saved {
+            Ok(report)
+        } else {
+            Err(AlertingRunError::Conflict(format!(
+                "alerting target [{}] changed during delivery",
+                target.id
+            )))
+        }
+    }
+
+    pub(super) fn run_target(
+        &self,
+        id: &str,
+        workflow: bool,
+        slot_ms: u64,
+        require_enabled: bool,
+        check_slot: bool,
+        commit: &dyn crate::router::CommitGate,
+    ) -> Result<MonitorRunReport, AlertingRunError> {
+        let now = self.clock.now_unix_ms();
+        let snap = {
+            let s = self.lock_state();
+            let mut d = BTreeMap::new();
+            if workflow {
+                let wf = s
+                    .workflows
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| AlertingRunError::NotFound(id.to_owned()))?;
+                s.collect_delegates(&wf.monitor_ids, &mut d);
+                AlertingSnapshot::Workflow(wf, d)
+            } else {
+                let m = s
+                    .monitors
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| AlertingRunError::NotFound(id.to_owned()))?;
+                if m.monitor_type == MonitorType::Composite {
+                    s.collect_delegates(&m.delegate_monitor_ids, &mut d);
+                }
+                AlertingSnapshot::Monitor(m, d)
+            }
+        };
+        let (enabled, eval) = match &snap {
+            AlertingSnapshot::Workflow(wf, _) => (wf.enabled, self.evaluate_workflow(wf, now)),
+            AlertingSnapshot::Monitor(m, _) => (m.enabled, self.evaluate_monitor(m, now, 0)),
+        };
+        if require_enabled && !enabled {
+            return Err(AlertingRunError::Conflict(format!("[{id}] is disabled")));
+        }
+        let (name, monitor_type, workflow_id, creator, version, keep_unfired, real, triggers) =
+            match &snap {
+                AlertingSnapshot::Workflow(wf, _) => (
+                    &wf.name,
+                    MonitorType::Composite,
+                    Some(wf.id.as_str()),
+                    wf.creator.principal.username.as_str(),
+                    wf.seq_no + 1,
+                    false,
+                    wf.real_body.is_some(),
+                    wf.triggers.as_slice(),
+                ),
+                AlertingSnapshot::Monitor(m, _) => (
+                    &m.name,
+                    m.monitor_type,
+                    None,
+                    m.creator.principal.username.as_str(),
+                    m.seq_no + 1,
+                    m.real
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.input, MonitorInput::DocLevel { .. })),
+                    m.real.is_some(),
+                    m.triggers.as_slice(),
+                ),
+            };
+        let target = CommitTarget {
+            id,
+            name,
+            monitor_type,
+            workflow_id,
+            workflow_name: workflow_id.map(|_| name.as_str()),
+            creator_username: Some(creator),
+            version,
+            keep_unfired,
+            real,
+            runs_key: id,
+        };
+        self.run_three_phase(
+            &snap,
+            &target,
+            triggers,
+            eval,
+            slot_ms,
+            now,
+            require_enabled,
+            check_slot,
+            commit,
+        )
+    }
+
+    fn run_scheduled(
+        &self,
+        id: &str,
+        workflow: bool,
+        slot_ms: u64,
+        commit: &dyn crate::router::CommitGate,
+    ) -> Option<MonitorRunReport> {
+        let lock = self.try_run_lock(id, workflow)?;
+        let Ok(guard) = Arc::clone(&lock).try_lock_owned() else {
+            self.release_run_lock(id, workflow, lock);
+            return None;
+        };
+        let out = self
+            .run_target(id, workflow, slot_ms, true, true, commit)
+            .ok();
+        drop(guard);
+        self.release_run_lock(id, workflow, lock);
+        out
+    }
+
+    /// Runs a monitor for a slot of its schedule under `commit`.
+    #[must_use]
+    pub fn run_scheduled_monitor_with_commit(
+        &self,
+        id: &str,
+        slot_ms: u64,
+        commit: &dyn crate::router::CommitGate,
+    ) -> Option<MonitorRunReport> {
+        self.run_scheduled(id, false, slot_ms, commit)
+    }
+
+    /// Runs a monitor for a slot of its schedule and remembers the slot.
     #[must_use]
     pub fn run_scheduled_monitor(&self, id: &str, slot_ms: u64) -> Option<MonitorRunReport> {
-        let monitor = self.get_monitor(id)?;
-        self.lock_state()
-            .runs
-            .entry(id.to_owned())
-            .or_default()
-            .last_slot_ms = Some(slot_ms);
-        let now = self.clock.now_unix_ms();
-        let eval = self.evaluate_monitor(&monitor, now, 0);
-        let target = CommitTarget {
-            id: &monitor.id,
-            name: &monitor.name,
-            monitor_type: monitor.monitor_type,
-            workflow_id: None,
-            workflow_name: None,
-            creator_username: Some(monitor.creator.principal.username.as_str()),
-            version: monitor.seq_no + 1,
-            keep_unfired: matches!(
-                monitor.real.as_ref().map(|real| &real.input),
-                Some(MonitorInput::DocLevel { .. })
-            ),
-            real: monitor.real.is_some(),
-            runs_key: &monitor.id,
-        };
-        Some(self.commit_evaluation(&target, &monitor.triggers, eval, slot_ms, now))
+        self.run_scheduled(id, false, slot_ms, &crate::router::DirectCommit)
+    }
+
+    /// Runs a workflow for a slot of its schedule under `commit`.
+    #[must_use]
+    pub fn run_scheduled_workflow_with_commit(
+        &self,
+        id: &str,
+        slot_ms: u64,
+        commit: &dyn crate::router::CommitGate,
+    ) -> Option<MonitorRunReport> {
+        self.run_scheduled(id, true, slot_ms, commit)
     }
 
     /// Runs a workflow for a slot of its schedule and remembers the slot.
     #[must_use]
     pub fn run_scheduled_workflow(&self, id: &str, slot_ms: u64) -> Option<MonitorRunReport> {
-        let workflow = self.get_workflow(id)?;
-        self.lock_state()
-            .runs
-            .entry(id.to_owned())
-            .or_default()
-            .last_slot_ms = Some(slot_ms);
-        let now = self.clock.now_unix_ms();
-        let eval = self.evaluate_workflow(&workflow, now);
-        let target = CommitTarget {
-            id: &workflow.id,
-            name: &workflow.name,
-            monitor_type: MonitorType::Composite,
-            workflow_id: Some(&workflow.id),
-            workflow_name: Some(&workflow.name),
-            creator_username: Some(workflow.creator.principal.username.as_str()),
-            version: workflow.seq_no + 1,
-            keep_unfired: false,
-            real: workflow.real_body.is_some(),
-            runs_key: &workflow.id,
-        };
-        Some(self.commit_evaluation(&target, &workflow.triggers, eval, slot_ms, now))
+        self.run_scheduled(id, true, slot_ms, &crate::router::DirectCommit)
+    }
+
+    pub(crate) fn execute_live_slot(
+        &self,
+        id: &str,
+        workflow: bool,
+        scheduled_slot_ms: Option<u64>,
+        commit: &dyn crate::router::CommitGate,
+    ) -> Result<
+        Result<
+            (crate::scheduler::SlotFenceGuard, MonitorRunReport),
+            crate::scheduler::FenceRejected,
+        >,
+        AlertingRunError,
+    > {
+        let interval = {
+            let s = self.lock_state();
+            if workflow {
+                s.workflows.get(id).map(|w| w.schedule_interval_ms)
+            } else {
+                s.monitors.get(id).map(|m| m.schedule_interval_ms)
+            }
+        }
+        .ok_or_else(|| AlertingRunError::NotFound(id.to_owned()))?;
+        let slot_ms = scheduled_slot_ms
+            .unwrap_or_else(|| super::interval_slot(self.clock.now_unix_ms(), interval));
+        match self
+            .lock_store
+            .try_acquire_slot(id, slot_ms, &self.node_id, self.bucket_epoch())
+        {
+            Ok(fence) => self
+                .run_target(id, workflow, slot_ms, false, false, commit)
+                .map(|report| Ok((fence, report))),
+            Err(rejected) => Ok(Err(rejected)),
+        }
     }
 
     /// Evaluates a monitor in the format of OpenSearch without any side effect and returns the
@@ -316,8 +609,7 @@ impl AlertingEngine {
     }
 
     /// Drops the oldest finished alerts and findings beyond the bounds.
-    pub(super) fn prune_history(&self) {
-        let mut state = self.lock_state();
+    pub(super) fn prune_history_locked(state: &mut AlertingState) {
         if state.alerts.len() > MAX_ALERTS {
             let mut excess = state.alerts.len() - MAX_ALERTS;
             state.alerts.retain(|alert| {
@@ -642,6 +934,16 @@ pub(super) fn extend_context(context: &mut JsonValue, alert: &JsonValue, is_new:
         ctx.insert("alerts".to_owned(), list);
         ctx.insert("error".to_owned(), JsonValue::Null);
     }
+}
+
+/// Returns `true` when `cur` equals `base` or only transitioned to `Acknowledged`/`Deleted`.
+fn alert_compatible(cur: &Alert, base: &Alert) -> bool {
+    let mut norm = cur.clone();
+    if matches!(cur.state, AlertState::Acknowledged | AlertState::Deleted) {
+        norm.state = base.state;
+        norm.acknowledged_time = base.acknowledged_time;
+    }
+    norm == *base
 }
 
 /// Buckets of the aggregation at `path` below `aggregations`.

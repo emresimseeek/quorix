@@ -16,7 +16,6 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
         return;
     }
     let host = LiveSmHost::new(Arc::clone(engine));
-    let _ = engine
-        .plugin_registry()
-        .run_plugin_job_step("ism", || jobs.run_due(now_ms, &host));
+    let commit = engine.plugin_registry().commit_gate("ism");
+    let _ = jobs.run_due_with_commit(now_ms, &host, &commit);
 }

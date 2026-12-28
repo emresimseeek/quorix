@@ -281,7 +281,6 @@ impl AlertingEngine {
         }
         let mut root = JsonValue::object();
         root.insert("next_id", JsonValue::u64(state.next_id));
-        root.insert("next_alert_seq", JsonValue::u64(state.next_alert_seq));
         root.insert(
             "alerts",
             JsonValue::Array(state.alerts.iter().map(alert_json).collect()),
@@ -436,9 +435,6 @@ impl AlertingEngine {
         state.findings = findings;
         state.runs = runs;
         state.action_last_notification = throttles;
-        state.next_alert_seq = state
-            .next_alert_seq
-            .max(root.get_u64("next_alert_seq").unwrap_or(0));
         state.monitors = monitors;
         state.workflows = workflows;
         for (kind, map) in resources {

@@ -194,6 +194,25 @@ impl PluginRouter for AdPluginRouter {
             .collect()
     }
 
+    fn mutates_request(&self, req: &PluginRequest) -> bool {
+        let method = req.method.to_ascii_uppercase();
+        if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            return false;
+        }
+        !matches!(
+            parse_operation(&method, &req.path, req),
+            Ok(AdOp::SearchDetectors
+                | AdOp::CountDetectors
+                | AdOp::MatchDetector
+                | AdOp::ValidateDetector(_)
+                | AdOp::SuggestDetector(_)
+                | AdOp::PreviewDetector(_)
+                | AdOp::SearchResults(_)
+                | AdOp::TopAnomalies(_)
+                | AdOp::SearchTasks)
+        )
+    }
+
     fn handle<'a>(
         &'a self,
         req: PluginRequest,

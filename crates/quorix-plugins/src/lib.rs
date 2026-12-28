@@ -169,9 +169,9 @@ pub use quorix_ml;
 pub use quorix_sql_ppl;
 
 pub use router::{
-    OFFICIAL_PLUGIN_COUNT, OPENSEARCH_COMPAT_VERSION, PluginKind, PluginMetadata, PluginRegistry,
-    PluginRequest, PluginResponse, PluginRoute, PluginRouter, PluginStateSink, QUORIX_VERSION,
-    current_thread_holds_any_gate,
+    CommitGate, DirectCommit, OFFICIAL_PLUGIN_COUNT, OPENSEARCH_COMPAT_VERSION, PluginKind,
+    PluginMetadata, PluginRegistry, PluginRequest, PluginResponse, PluginRoute, PluginRouter,
+    PluginStateSink, QUORIX_VERSION, RegistryCommit, current_thread_holds_any_gate,
 };
 pub use scheduler::{
     BucketCoordinator, BucketLeaseConfig, BucketLeaseState, BucketLeaseStore,
