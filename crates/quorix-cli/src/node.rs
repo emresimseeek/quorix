@@ -52,6 +52,7 @@ pub struct QuorixNode {
     readiness_task: Option<tokio::task::JoinHandle<()>>,
     tls_watch_task: Option<tokio::task::JoinHandle<()>>,
     job_runner: Option<quorix_http::job_runner::JobRunner>,
+    resize_reconciler: Option<quorix_http::indices_ops::ResizeReconciler>,
     server_handle: ServerHandle,
     internal_server: Option<ServerHandle>,
     cluster: Option<ClusterRuntime>,
@@ -167,6 +168,7 @@ impl QuorixNode {
             ReactorConfig::default(),
             ReactorConfig::default_blocking_worker_count(),
         )?);
+        let standalone_process_id = IndexUuid::generate(&mut OsRng::new()).to_hyphenated_string();
         let (engine_store, cluster_core) = if config.is_clustered() {
             let parts = boot::open(
                 &config,
@@ -201,7 +203,13 @@ impl QuorixNode {
             );
             let engine_store = EngineMetadataStore::from_local(store);
             SingleNodeEngine::forget_transient_settings(&engine_store)?;
-            register_alone(&engine_store, &config, &node_id, None)?;
+            register_alone(
+                &engine_store,
+                &config,
+                &node_id,
+                None,
+                &standalone_process_id,
+            )?;
             (engine_store, None)
         };
 
@@ -250,6 +258,11 @@ impl QuorixNode {
             None => Arc::new(StandaloneCluster::new(node_id.clone())),
         };
         engine.set_cluster(cluster_service);
+        if let Some(core) = &cluster_core {
+            engine.set_resize_identity(core.node_id.clone(), core.describe().process_id);
+        } else {
+            engine.set_resize_identity(node_id.clone(), standalone_process_id.clone());
+        }
         if let Some(core) = &cluster_core {
             crate::cluster::service::register_repo_verify(core, Arc::clone(&engine));
             crate::cluster::service::register_shard_history(core, Arc::clone(&engine));
@@ -760,7 +773,13 @@ impl QuorixNode {
                 );
             }
         } else {
-            register_alone(&engine_store, &config, &node_id, Some(local_addr))?;
+            register_alone(
+                &engine_store,
+                &config,
+                &node_id,
+                Some(local_addr),
+                &standalone_process_id,
+            )?;
         }
 
         // Start periodic background refresh scheduler (250ms tick).
@@ -837,6 +856,25 @@ impl QuorixNode {
         });
 
         let job_runner = quorix_http::job_runner::spawn_job_runner(Arc::clone(&engine));
+        let resize_reconciler = match &cluster_core {
+            Some(core) => {
+                let c_lead = Arc::clone(core);
+                let c_term = Arc::clone(core);
+                quorix_http::indices_ops::spawn_resize_reconciler(
+                    Arc::clone(&engine),
+                    move || c_lead.is_leader(),
+                    move || {
+                        let c = Arc::clone(&c_term);
+                        async move { c.raft.wait_for_own_term(Duration::from_secs(5)).await }
+                    },
+                )
+            }
+            None => quorix_http::indices_ops::spawn_resize_reconciler(
+                Arc::clone(&engine),
+                || true,
+                || async { true },
+            ),
+        };
 
         Ok(Self {
             config,
@@ -849,6 +887,7 @@ impl QuorixNode {
             readiness_task,
             tls_watch_task,
             job_runner: Some(job_runner),
+            resize_reconciler: Some(resize_reconciler),
             server_handle,
             internal_server,
             cluster,
@@ -969,13 +1008,30 @@ impl QuorixNode {
             let _ = task.await;
         }
 
-        // The job runner writes to indices: it stops before the flush as well.
+        // The job runner and resize reconciler write state: stop both before the flush.
+        if let Some(reconciler) = self.resize_reconciler {
+            reconciler.stop().await;
+        }
         if let Some(runner) = self.job_runner {
             runner.stop().await;
         }
 
         // Flush all open DWPT buffers to durable .qseg + commit_<gen>.qmeta.
         if let Some(engine) = self.engine.as_ref() {
+            // Best-effort AD checkpoint flush before merges stop / indices flush; awaited so the
+            // blocking flush finishes before index flush starts (deadline checked between models).
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let cluster = engine.cluster();
+            if !cluster.is_clustered() || cluster.cluster_manager() == Some(cluster.local_node_id())
+            {
+                let ad_engine = Arc::clone(engine);
+                let _ = tokio::task::spawn_blocking(move || {
+                    quorix_http::detector_jobs::flush_checkpoints_for_shutdown(
+                        &ad_engine, deadline,
+                    );
+                })
+                .await;
+            }
             // Running merges stop and discard their output: the flush below must not wait for them.
             engine.stop_merges();
             let engine = Arc::clone(engine);
@@ -1251,6 +1307,7 @@ fn register_alone(
     config: &NodeConfig,
     node_id: &NodeId,
     http: Option<SocketAddr>,
+    process_id: &str,
 ) -> QuorixResult<()> {
     let known = store.current_state().node(node_id).cloned();
     let http_addr = match http {
@@ -1279,7 +1336,7 @@ fn register_alone(
         attributes,
         present: true,
         placement_version: 0,
-        process_id: String::new(),
+        process_id: process_id.to_owned(),
     };
     if known.is_some_and(|k| k.present && same_description(&k, &node)) {
         return Ok(());

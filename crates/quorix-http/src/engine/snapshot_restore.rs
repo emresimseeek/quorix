@@ -48,7 +48,7 @@ impl SingleNodeEngine {
             // Preserve the snapshot layout verbatim: unsplit snapshots always restore as one unit
             // even if `SPLIT_INDICES_ENABLED` is turned on later.
             let metadata = if split {
-                self.create_split_index_with(name, mapping, settings, primary_terms)?
+                self.create_split_index_with(name, mapping, settings, primary_terms, None, None)?
             } else {
                 self.create_whole_index_with(name, mapping, settings, primary_terms)?
             };
@@ -145,11 +145,13 @@ impl SingleNodeEngine {
 
     /// Creates a split index leniently (for resize targets whose source is already split),
     /// copying routing slots when provided.
-    pub(crate) fn create_split_index_routed_lenient(
+    pub(crate) fn create_split_index_routed_lenient_with_owner(
         &self,
         name: &str,
         body: &[u8],
         routing_num_shards: Option<u32>,
+        target_uuid: Option<IndexUuid>,
+        owner: Option<ResizeOwnerSpec>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         validate_index_name(name)?;
         let mut mapping = parse_create_index_mapping_lenient(name, body)?;
@@ -179,7 +181,7 @@ impl SingleNodeEngine {
             crate::indices_ops::RESIZE_IN_PROGRESS_KEY.to_owned(),
             "true".to_owned(),
         );
-        self.create_split_index_with(name, mapping, settings, Vec::new())
+        self.create_split_index_with(name, mapping, settings, Vec::new(), target_uuid, owner)
     }
 
     /// Decides at proposal time whether a newly created index or backing index should be split.
@@ -238,6 +240,8 @@ impl SingleNodeEngine {
         mapping: IndexMapping,
         settings: IndexSettings,
         primary_terms: Vec<u64>,
+        target_uuid: Option<IndexUuid>,
+        owner: Option<ResizeOwnerSpec>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         crate::index_settings::validate_new_index(name, &mapping, &settings)?;
         if let Some(existing) = self.store.current_state().index_by_name(name) {
@@ -255,15 +259,27 @@ impl SingleNodeEngine {
             &[name],
             u64::from(settings.number_of_shards) * (1 + u64::from(settings.number_of_replicas)),
         )?;
-        let uuid = fresh_uuid();
-        self.store
-            .apply_delta_sync(ClusterStateDelta::CreateSplitIndex {
+        let uuid = target_uuid.unwrap_or_else(fresh_uuid);
+        let delta = if let Some(spec) = owner {
+            ClusterStateDelta::CreateResizeTarget {
+                uuid,
+                name: name.to_owned(),
+                settings,
+                mapping,
+                split: true,
+                owner: spec.into_owner(uuid),
+            }
+        } else {
+            ClusterStateDelta::CreateSplitIndex {
                 uuid,
                 name: name.to_owned(),
                 settings,
                 mapping,
                 primary_terms,
-            })
+            }
+        };
+        self.store
+            .apply_delta_sync(delta)
             .map_err(normalize_mapping_limit_error)?;
         self.apply_cluster_state()?;
         let _ = self.placement();

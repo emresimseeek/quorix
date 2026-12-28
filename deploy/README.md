@@ -31,7 +31,10 @@ and replace nodes, restart them, and what happens when nodes fail.
   no copy on the manager through the same node-to-node requests as a client request. With security on, a
   job acts with the roles of the user who created it, and a job without a user acts as the node itself;
   no client can take that identity. Their definitions and results are part of the cluster state, so every
-  node shows the same, and the next cluster manager continues where the last one stopped.
+  node shows the same, and the next cluster manager continues where the last one stopped; real-time anomaly
+  detectors keep best-effort checkpoints in `.opendistro-anomaly-checkpoints` and replay up to the last `40`
+  completed windows (`64` cap) after a restart or manager change, while interrupted historical analyses end
+  as `STOPPED` as in OpenSearch 3.10.1.
 - **The default is one replica**, so a single node shows `yellow`: the second copy has no node. With three
   nodes it is `green`.
 - **A majority must be reachable.** Nodes with the role `cluster_manager` (the default) vote. The cluster
@@ -532,6 +535,19 @@ let it retry or use several nodes. For an upgrade replace the binary or image be
 A node never gets index files from a node of a newer version. If a node that still runs the old version crashes or
 gets a new copy during the upgrade, that copy waits and the cluster stays `yellow`. `_cat/shards` then shows only
 replicas on nodes with the old version as not started: go on and upgrade one of these nodes next.
+
+### Resize ownership and placement version 5
+
+In this version, `_shrink`, `_split`, and `_clone` record their owner node and process id in the cluster state so a
+stopped or restarted node's unfinished target is removed automatically. The first resize raises the cluster to placement
+version 5 once every Raft member (including absent ones) supports it; after that, a `1.1.2` node can no longer join or
+replay the log. Without running a resize, rollback to `1.1.2` stays possible. Before rolling back to `1.1.2`, let running snapshot management policy snapshots finish; `1.1.2` does not know their stored `pending_name`.
+
+Finish upgrading every node before running a resize: a new node refuses `_shrink`, `_split`, or `_clone` with HTTP
+`503` naming any member still below placement version 5 (instead of falling back to untracked creation). A member that
+is gone for good is removed from the cluster after `index.unassigned.node_left.delayed_timeout`; if it holds the only
+copy of an index, restart it on the new version or delete that index. A resize started through a node that still runs
+`1.1.2` keeps the old behavior without owner tracking.
 
 ### From 1.0.8
 

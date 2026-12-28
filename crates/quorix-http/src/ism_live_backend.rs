@@ -113,6 +113,11 @@ impl SingleNodeIsmBackend {
         self.jobs.get()
     }
 
+    /// The snapshot management engine of this node, once wired.
+    pub fn sm_engine(&self) -> Option<Arc<quorix_plugins::SmEngine>> {
+        self.jobs.get().map(|j| Arc::clone(&j.sm))
+    }
+
     /// Binds this backend to the live engine without creating a strong reference cycle.
     pub fn bind(&self, engine: &Arc<SingleNodeEngine>) {
         let _ = self.engine.set(Arc::downgrade(engine));
@@ -428,6 +433,15 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         crate::job_access::force_merge(&engine, &target, max_num_segments)
     }
 
+    fn check_shrink_ready(&self, _index: &str) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        engine
+            .check_resize_placement_ready()
+            .map_err(|err| err.to_string())
+    }
+
     fn shrink(&self, index: &str, request: &ShrinkRequest) -> Result<String, String> {
         let engine = self
             .engine()
@@ -473,6 +487,9 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             return Ok(new_name);
         }
         check_index(&engine, "indices:admin/create", &new_name)?;
+        engine
+            .ensure_resize_placement_version()
+            .map_err(|err| err.to_string())?;
         engine
             .update_settings(
                 &target,

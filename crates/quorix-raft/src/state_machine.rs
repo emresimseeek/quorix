@@ -102,12 +102,18 @@ fn check_placement_version(version: u32, max_known: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Refuses a replicated delta above `max_known` before it can touch `last_applied_log` or any
-/// later entry.
+/// Refuses an unknown delta or one above `max_known` before it can touch `last_applied_log` or
+/// any later entry.
 fn check_delta_placement_version(payload: &[u8], max_known: u32) -> io::Result<()> {
-    if let Ok(delta) = serde_json::from_slice::<ClusterStateDelta>(payload)
-        && let Some(version) = delta.required_placement_version()
-    {
+    let delta: ClusterStateDelta = serde_json::from_slice(payload).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unknown or invalid ClusterStateDelta payload (stopping before advancing last_applied_log): {err}"
+            ),
+        )
+    })?;
+    if let Some(version) = delta.required_placement_version() {
         check_placement_version(version, max_known)?;
     }
     Ok(())
@@ -741,14 +747,12 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
         state: &mut ClusterState,
         payload: &[u8],
     ) -> io::Result<RaftDeltaReply> {
-        let delta: ClusterStateDelta = match serde_json::from_slice(payload) {
-            Ok(delta) => delta,
-            Err(err) => {
-                return Ok(RaftDeltaReply::from_error(&QuorixError::IllegalArgument {
-                    reason: format!("invalid ClusterStateDelta payload: {err}"),
-                }));
-            }
-        };
+        let delta: ClusterStateDelta = serde_json::from_slice(payload).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown or invalid ClusterStateDelta payload: {err}"),
+            )
+        })?;
         if let Some(version) = delta.required_placement_version()
             && version > self.max_placement_version
         {
@@ -1209,5 +1213,82 @@ mod tests {
         )
         .expect_err("1.0.6 node must refuse v4 snapshot");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn unknown_cluster_state_delta_stops_apply_without_advancing_log() {
+        let storage = Arc::new(SimStorageIo::new());
+        let dir = PathBuf::from("/sm-unknown-delta");
+        storage.create_dir_all(&dir).expect("dir");
+        let mut sm = QuorixRaftStateMachine::open(storage, dir)
+            .await
+            .expect("open state machine");
+        let unknown: EntryResponder<QuorixRaftTypeConfig> = (
+            EntryOf::<QuorixRaftTypeConfig> {
+                log_id: log_id(2),
+                payload: EntryPayload::Normal(RaftCommand::RawMetadata {
+                    op: CLUSTER_STATE_DELTA_OP.to_owned(),
+                    payload: br#"{"FutureDeltaFromNewerVersion":{"x":1}}"#.to_vec(),
+                }),
+            },
+            None,
+        );
+        let entries = VecStream(VecDeque::from([
+            Ok(put_entry(1, "before")),
+            Ok(unknown),
+            Ok(put_entry(3, "after")),
+        ]));
+        let err = sm
+            .apply(entries)
+            .await
+            .expect_err("unknown delta must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            sm.applied_index().await,
+            1,
+            "last_applied_log must not advance past unknown delta"
+        );
+    }
+
+    #[tokio::test]
+    async fn v4_state_machine_refuses_create_resize_target() {
+        let storage = Arc::new(SimStorageIo::new());
+        let dir = PathBuf::from("/sm-v4-refuse-create-resize");
+        storage.create_dir_all(&dir).expect("dir");
+        let mut sm = QuorixRaftStateMachine::open_with_max_placement_version(
+            storage,
+            dir,
+            IndexUuid::from_bytes([0x01; 16]),
+            "test-cluster",
+            quorix_common::HISTORY_PLACEMENT_VERSION,
+        )
+        .await
+        .expect("open v4 state machine");
+        let tgt_uuid = IndexUuid::from_bytes([0x22; 16]);
+        let create = ClusterStateDelta::CreateResizeTarget {
+            uuid: tgt_uuid,
+            name: "tgt".to_owned(),
+            settings: quorix_common::IndexSettings::new(1, 0),
+            mapping: quorix_common::IndexMapping::default(),
+            split: false,
+            owner: quorix_common::ResizeOwner {
+                target_uuid: tgt_uuid,
+                source_uuid: IndexUuid::from_bytes([0x11; 16]),
+                owner_node_id: quorix_common::NodeId::new("a").expect("node"),
+                owner_process_id: "a-1".to_owned(),
+                started_at_ms: 1,
+            },
+        };
+        let entries = VecStream(VecDeque::from([
+            Ok(put_entry(1, "before")),
+            Ok(delta_entry(2, &create)),
+            Ok(put_entry(3, "after")),
+        ]));
+        let err = sm
+            .apply(entries)
+            .await
+            .expect_err("1.1.1 (v4) must refuse CreateResizeTarget requiring v5");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(sm.applied_index().await, 1);
     }
 }

@@ -128,6 +128,8 @@ pub struct ClusterCore {
     pub drop_transient: AtomicBool,
     /// Set when a leader has replicated to this node since the process started.
     pub heard_leader: AtomicBool,
+    /// Counts `NodeReleased` proposals refused with `IllegalArgument` (sole copy still present).
+    pub release_blocked_count: std::sync::atomic::AtomicU64,
     /// Serialises changes of the Raft membership.
     pub membership_lock: tokio::sync::Mutex<()>,
     /// The state directory of the node.
@@ -307,6 +309,7 @@ impl ClusterCore {
             shutting_down: AtomicBool::new(false),
             drop_transient: AtomicBool::new(restarted),
             heard_leader: AtomicBool::new(false),
+            release_blocked_count: std::sync::atomic::AtomicU64::new(0),
             membership_lock: tokio::sync::Mutex::new(()),
             state_dir,
             path_data,

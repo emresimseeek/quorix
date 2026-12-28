@@ -86,6 +86,11 @@ pub const PRIMARY_TERM_PLACEMENT_VERSION: u32 = 3;
 /// [`PRIMARY_TERM_PLACEMENT_VERSION`] so 1.0.6 nodes never see version-4 deltas or fields.
 pub const HISTORY_PLACEMENT_VERSION: u32 = 4;
 
+/// Placement version for tracked resize ownership deltas (`CreateResizeTarget`, `FinishResize`,
+/// `RemoveResizeTarget`) used by `_shrink`, `_split`, and `_clone` (1.1.3+). Raised only at the
+/// first resize once every Raft member reports it, so upgrading alone keeps rollback to 1.1.2 open.
+pub const RESIZE_OWNER_PLACEMENT_VERSION: u32 = 5;
+
 /// Node attribute key advertised by nodes that store ML connector credentials encrypted and
 /// reject legacy plaintext credential records without bumping the cluster placement version.
 pub const ML_ENCRYPTED_CREDENTIALS_ATTR: &str = "ml_encrypted_credentials";
@@ -122,6 +127,24 @@ pub fn node_supports_110_features(node: &ClusterNode) -> bool {
         .is_some_and(|v| v == "true")
 }
 
+/// `ClusterState::custom` kind holding active [`ResizeOwner`] records keyed by target UUID.
+pub const RESIZE_OWNER_CUSTOM_KIND: &str = "resize_owner";
+
+/// Ownership record stored in `ClusterState::custom` under `resize_owner/{target_uuid}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResizeOwner {
+    /// UUID of the target index created by `_shrink`, `_split`, or `_clone`.
+    pub target_uuid: IndexUuid,
+    /// UUID of the source index being copied.
+    pub source_uuid: IndexUuid,
+    /// Node running the copy operation.
+    pub owner_node_id: NodeId,
+    /// Ephemeral process identifier of `owner_node_id` (changes on every restart).
+    pub owner_process_id: String,
+    /// Unix timestamp in milliseconds when the target was created.
+    pub started_at_ms: i64,
+}
+
 /// Switch enabling split-index placement version reporting and per-shard engines for new indices.
 pub const SPLIT_INDICES_ENABLED: bool = true;
 
@@ -129,7 +152,7 @@ pub const SPLIT_INDICES_ENABLED: bool = true;
 #[must_use]
 pub const fn reported_placement_version(split_indices: bool) -> u32 {
     if split_indices {
-        HISTORY_PLACEMENT_VERSION
+        RESIZE_OWNER_PLACEMENT_VERSION
     } else {
         PLACEMENT_VERSION
     }
@@ -2738,7 +2761,7 @@ impl ClusterState {
         if version <= self.placement_version {
             return Ok(self.unchanged_transition(delta));
         }
-        if version > HISTORY_PLACEMENT_VERSION {
+        if version > RESIZE_OWNER_PLACEMENT_VERSION {
             return Err(QuorixError::IllegalArgument {
                 reason: format!("placement version [{version}] is not known to this node"),
             });

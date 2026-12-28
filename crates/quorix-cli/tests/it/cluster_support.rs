@@ -270,10 +270,17 @@ pub struct Net {
 }
 
 impl Net {
-    fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(NetState::default()),
             changes: watch::channel(0).0,
+        })
+    }
+
+    pub fn gate_for(self: &Arc<Self>, me: NodeId) -> Arc<dyn CallGate> {
+        Arc::new(NodeGate {
+            me,
+            net: Arc::clone(self),
         })
     }
 
@@ -554,8 +561,8 @@ impl Cluster {
     /// raises terms, which must not happen in the middle of a test.
     pub async fn wait_formed(&self) {
         let count = self.alive().len();
-        let wanted_placement =
-            quorix_common::reported_placement_version(quorix_common::SPLIT_INDICES_ENABLED);
+        // Auto-raise stops at HISTORY_PLACEMENT_VERSION (4); version 5 is raised only at first resize.
+        let wanted_placement = quorix_common::HISTORY_PLACEMENT_VERSION;
         wait_for("all running nodes present in every state", || async {
             self.alive().iter().all(|via| {
                 let state = self.node(via).cluster_core().expect("core").state();

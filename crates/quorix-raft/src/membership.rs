@@ -226,12 +226,11 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
     }
 
     /// Waits until this leader has applied the first entry of its own term. Raft refuses membership
-    /// changes before that, which is a matter of milliseconds after an election. When leadership is
-    /// lost or the time is over, the change itself reports the reason.
-    async fn wait_for_own_term(&self, timeout: Duration) {
+    /// changes before that, which is a matter of milliseconds after an election. Returns `true`
+    /// only when an entry of this term is applied while this node is still the leader.
+    pub async fn wait_for_own_term(&self, timeout: Duration) -> bool {
         let me = self.node_id();
-        let _ = self
-            .raft()
+        self.raft()
             .wait(Some(timeout))
             .metrics(
                 |m| {
@@ -242,7 +241,8 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
                 },
                 "the leader applied an entry of its own term",
             )
-            .await;
+            .await
+            .is_ok_and(|m| m.current_leader == Some(me))
     }
 
     /// Adds `node_id` as a non-voting learner (a node that is not a cluster manager still needs

@@ -78,7 +78,32 @@ async fn drop_transient_settings(core: &ClusterCore) {
 struct Health {
     failures: u32,
     absent_since: Option<Instant>,
-    release_blocked: bool,
+    /// Signature of `(index_uuid, in_sync)` when `NodeReleased` last returned `IllegalArgument`.
+    /// Cleared automatically when an index is deleted or any copy set changes.
+    release_blocked_sig: Option<u64>,
+}
+
+fn release_blocker_sig(state: &quorix_common::ClusterState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut entries: Vec<(quorix_common::IndexUuid, u32, Vec<&NodeId>)> = state
+        .indices
+        .values()
+        .flat_map(|meta| {
+            meta.unit_allocations().map(move |(unit, alloc)| {
+                let mut copies: Vec<&NodeId> = alloc.in_sync.iter().collect();
+                copies.sort();
+                (meta.uuid, unit, copies)
+            })
+        })
+        .collect();
+    entries.sort_by_key(|(uuid, unit, _)| (*uuid, *unit));
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (uuid, unit, copies) in entries {
+        uuid.hash(&mut hasher);
+        unit.hash(&mut hasher);
+        copies.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Result of one ping.
@@ -148,7 +173,7 @@ async fn follower_checks(core: Arc<ClusterCore>) {
         while let Some(joined) = pings.join_next().await {
             let Ok((node, result)) = joined else { continue };
             let entry = health.entry(node.id.clone()).or_default();
-            handle_result(&core, &node, result, entry).await;
+            let _ = handle_result(&core, &node, result, entry).await;
             if !core.is_leader() {
                 return;
             }
@@ -161,7 +186,7 @@ async fn handle_result(
     node: &Arc<ClusterNode>,
     result: PingResult,
     health: &mut Health,
-) {
+) -> bool {
     let retry_count = core.settings.follower_check.retry_count;
     // A node that was put back to a version without the placement version of the cluster
     // would compute other allocations; it is treated like a node that does not answer.
@@ -179,7 +204,7 @@ async fn handle_result(
         PingResult::Alive(described) => {
             health.failures = 0;
             health.absent_since = None;
-            health.release_blocked = false;
+            health.release_blocked_sig = None;
             if !node.present {
                 core.logger.info(
                     "cluster",
@@ -187,8 +212,9 @@ async fn handle_result(
                     &[("node", node.name.as_str())],
                 );
                 let delta = ClusterStateDelta::NodeJoined { node: *described };
-                if let Err(err) = commit_delta(core, delta).await {
-                    log_failure(core, "node_rejoin_failed", node, &err);
+                match commit_delta(core, delta).await {
+                    Ok(_) => return true,
+                    Err(err) => log_failure(core, "node_rejoin_failed", node, &err),
                 }
             } else if described.placement_version > node.placement_version {
                 // A snapshot of a 1.0.0 node drops the version of a node, and the node itself
@@ -224,18 +250,26 @@ async fn handle_result(
                     )
                     .await
                     {
-                        Ok(_) => health.absent_since = Some(Instant::now()),
+                        Ok(_) => {
+                            health.absent_since = Some(Instant::now());
+                            return true;
+                        }
                         Err(err) => log_failure(core, "node_left_failed", node, &err),
                     }
                 }
             } else {
                 let since = *health.absent_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= core.settings.node_left_delay && !health.release_blocked {
+                let state = core.state();
+                let blocked_same = health
+                    .release_blocked_sig
+                    .is_some_and(|sig| sig == release_blocker_sig(&state));
+                if since.elapsed() >= core.settings.node_left_delay && !blocked_same {
                     release(core, node, health).await;
                 }
             }
         }
     }
+    false
 }
 
 fn log_failure(core: &ClusterCore, event: &str, node: &ClusterNode, err: &QuorixError) {
@@ -249,6 +283,9 @@ fn log_failure(core: &ClusterCore, event: &str, node: &ClusterNode, err: &Quorix
 /// Forgets an absent node so that its copies are placed elsewhere, then removes it from the
 /// Raft group when the group keeps a majority of reachable voters.
 async fn release(core: &Arc<ClusterCore>, node: &Arc<ClusterNode>, health: &mut Health) {
+    // Capture the signature from the state the decision rests on; reading it after the refusal
+    // would miss an index deletion or copy-set change committed in between.
+    let sig_before = release_blocker_sig(&core.state());
     let delta = ClusterStateDelta::NodeReleased {
         node_id: node.id.clone(),
     };
@@ -260,8 +297,10 @@ async fn release(core: &Arc<ClusterCore>, node: &Arc<ClusterNode>, health: &mut 
             core.peers.forget(&node.id);
         }
         Err(err @ QuorixError::IllegalArgument { .. }) => {
-            // The node holds the only in-sync copy of an index; it stays until it returns.
-            health.release_blocked = true;
+            // The node holds the only in-sync copy of an index; re-check once indices or copy
+            // sets change instead of blocking release permanently.
+            health.release_blocked_sig = Some(sig_before);
+            core.release_blocked_count.fetch_add(1, Ordering::Release);
             log_failure(core, "node_release_blocked", node, &err);
         }
         Err(err) => log_failure(core, "node_release_failed", node, &err),
@@ -334,5 +373,52 @@ mod tests {
         // The last voter never goes.
         let single: BTreeSet<u64> = [1].into_iter().collect();
         assert!(!removal_keeps_majority(&single, 1, &up(&[1])));
+    }
+
+    #[test]
+    fn release_blocker_sig_changes_when_blocking_index_is_deleted() {
+        use quorix_common::{
+            ClusterState, IndexAllocation, IndexMapping, IndexSettings, IndexUuid,
+        };
+        let state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        let uuid = IndexUuid::from_bytes([2; 16]);
+        let node_c = NodeId::new("c").expect("node id");
+        let with_idx = state
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "only_c".to_owned(),
+                settings: IndexSettings::new(2, 0),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create")
+            .next_state;
+        let sig_before = release_blocker_sig(&with_idx);
+        // Updating a secondary unit's in-sync set must change the signature.
+        let mut with_unit1 = with_idx.clone();
+        let meta = Arc::make_mut(
+            Arc::make_mut(&mut with_unit1.indices)
+                .get_mut(&uuid)
+                .expect("meta"),
+        );
+        meta.shard_allocations.push(IndexAllocation {
+            in_sync: [node_c].into_iter().collect(),
+            ..IndexAllocation::default()
+        });
+        assert_ne!(
+            sig_before,
+            release_blocker_sig(&with_unit1),
+            "secondary unit copy-set change must invalidate release blocker signature"
+        );
+        let after_del = with_idx
+            .apply_delta_pure(ClusterStateDelta::DeleteIndex { index_uuid: uuid })
+            .expect("delete")
+            .next_state;
+        let sig_after = release_blocker_sig(&after_del);
+        assert_ne!(
+            sig_before, sig_after,
+            "deleting index must clear release_blocked"
+        );
     }
 }

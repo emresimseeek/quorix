@@ -27,6 +27,16 @@ pub(crate) fn finished_signal(id: &str) -> Option<watch::Receiver<bool>> {
         .cloned()
 }
 
+/// OpenSearch task `error` objects omit `root_cause`.
+fn task_error(err: &QuorixError) -> Option<Value> {
+    let envelope = crate::server::err_to_http_envelope(err);
+    let mut value = serde_json::to_value(&envelope.error).ok()?;
+    if let Value::Object(map) = &mut value {
+        map.remove("root_cause");
+    }
+    Some(value)
+}
+
 /// Starts `work` as a task and returns the id of the task. The result of `work` is kept for
 /// `GET _tasks/<id>`.
 pub(crate) fn start(
@@ -36,9 +46,21 @@ pub(crate) fn start(
     targets: Vec<String>,
     work: impl FnOnce() -> QuorixResult<Value> + Send + 'static,
 ) -> String {
+    start_with_cancellable(sec, action, description, targets, true, work)
+}
+
+pub(crate) fn start_with_cancellable(
+    sec: &SecurityContext,
+    action: &str,
+    description: String,
+    targets: Vec<String>,
+    cancellable: bool,
+    work: impl FnOnce() -> QuorixResult<Value> + Send + 'static,
+) -> String {
     let spec = TaskSpec::new(action)
         .with_type(TASK_TYPE_TRANSPORT)
         .with_description(description)
+        .with_cancellable(cancellable)
         .with_target_indices(targets.clone());
     let guard = registry().register(spec, sec);
     let id = guard.task_id().to_owned();
@@ -65,10 +87,7 @@ pub(crate) fn start(
             .unwrap_or(Value::Null);
         let (response, error) = match result {
             Ok(body) => (Some(body), None),
-            Err(err) => {
-                let envelope = crate::server::err_to_http_envelope(&err);
-                (None, serde_json::to_value(&envelope.error).ok())
-            }
+            Err(err) => (None, task_error(&err)),
         };
         store_finished(
             &task_id,
@@ -83,8 +102,8 @@ pub(crate) fn start(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&task_id);
-        let _ = done.send(true);
         drop(guard);
+        let _ = done.send(true);
     });
     id
 }
@@ -102,9 +121,39 @@ where
     F: FnOnce(crate::cluster_service::ConvertProgress) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = QuorixResult<Value>> + Send + 'static,
 {
+    start_async_with_status(sec, action, description, targets, true, move |guard| {
+        let progress: crate::cluster_service::ConvertProgress =
+            Arc::new(move |stage: &str, done_units: u32, total_units: u32| {
+                guard.update_status(quorix_search::TaskStatus {
+                    total: u64::from(total_units),
+                    batches: u64::from(done_units),
+                    requests_per_second: -1.0,
+                    message: Some(stage.to_owned()),
+                    ..quorix_search::TaskStatus::default()
+                });
+            });
+        work(progress)
+    })
+}
+
+/// Starts an async task passing its [`quorix_search::TaskGuard`] so callers can populate exact
+/// status fields. Set `cancellable = false` for non-cancellable admin operations such as resize.
+pub fn start_async_with_status<F, Fut>(
+    sec: &SecurityContext,
+    action: &str,
+    description: String,
+    targets: Vec<String>,
+    cancellable: bool,
+    work: F,
+) -> String
+where
+    F: FnOnce(Arc<quorix_search::TaskGuard>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = QuorixResult<Value>> + Send + 'static,
+{
     let spec = TaskSpec::new(action)
         .with_type(TASK_TYPE_TRANSPORT)
         .with_description(description)
+        .with_cancellable(cancellable)
         .with_target_indices(targets.clone());
     let guard = Arc::new(registry().register(spec, sec));
     let id = guard.task_id().to_owned();
@@ -113,21 +162,11 @@ where
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(id.clone(), signal);
-    let progress_guard = Arc::clone(&guard);
-    let progress: crate::cluster_service::ConvertProgress =
-        Arc::new(move |stage: &str, done_units: u32, total_units: u32| {
-            progress_guard.update_status(quorix_search::TaskStatus {
-                total: u64::from(total_units),
-                batches: u64::from(done_units),
-                requests_per_second: -1.0,
-                message: Some(stage.to_owned()),
-                ..quorix_search::TaskStatus::default()
-            });
-        });
+    let work_guard = Arc::clone(&guard);
     let sec = sec.clone();
     let task_id = id.clone();
     tokio::spawn(async move {
-        let result = work(progress).await;
+        let result = work(work_guard).await;
         let task = registry()
             .get_task(&task_id, true, &sec)
             .ok()
@@ -135,10 +174,7 @@ where
             .unwrap_or(Value::Null);
         let (response, error) = match result {
             Ok(body) => (Some(body), None),
-            Err(err) => {
-                let envelope = crate::server::err_to_http_envelope(&err);
-                (None, serde_json::to_value(&envelope.error).ok())
-            }
+            Err(err) => (None, task_error(&err)),
         };
         store_finished(
             &task_id,
@@ -153,8 +189,8 @@ where
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&task_id);
-        let _ = done.send(true);
         drop(guard);
+        let _ = done.send(true);
     });
     id
 }

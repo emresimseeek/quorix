@@ -313,6 +313,15 @@ pub trait IsmClusterBackend: Send + Sync {
         Ok(())
     }
 
+    /// Checks whether a shrink can start before mutating the source index.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error string when the cluster is not ready to shrink.
+    fn check_shrink_ready(&self, _index: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Shrinks `index`, returning the resulting target index name.
     ///
     /// # Errors

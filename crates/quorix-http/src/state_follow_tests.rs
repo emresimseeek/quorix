@@ -2488,15 +2488,6 @@ fn stale_detector_rounds_do_not_overwrite_recreated_detector() {
                     .expect("start d-hist");
             }
         }
-
-        fn search(
-            &self,
-            _detector_id: Option<&str>,
-            _result_index: Option<&str>,
-            _size: usize,
-        ) -> Option<Vec<AnomalyResultRecord>> {
-            None
-        }
     }
 
     let engine = SingleNodeEngine::new().expect("engine");
@@ -2574,12 +2565,12 @@ fn stale_detector_rounds_do_not_overwrite_recreated_detector() {
     );
 
     let rt_job = ad
-        .realtime_jobs()
+        .realtime_job_snapshots()
         .into_iter()
-        .find(|j| j.detector.detector_id == "d-rt")
+        .find(|j| j.job.detector.detector_id == "d-rt")
         .expect("recreated d-rt");
     assert_eq!(
-        rt_job.last_window_end_ms, None,
+        rt_job.job.last_window_end_ms, None,
         "old realtime round must not advance recreated detector window"
     );
     let hist_new = ad.get_detector("d-hist").expect("recreated d-hist");
@@ -2951,6 +2942,7 @@ fn detector_result_store_uses_deterministic_doc_id() {
     let record = AnomalyResultRecord {
         detector_id: "d1".to_owned(),
         task_id: Some("t1".to_owned()),
+        stream_id: "t1".to_owned(),
         entity: Some("host-a".to_owned()),
         entity_key: None,
         result_index: ".opendistro-anomaly-results".to_owned(),
@@ -2962,6 +2954,8 @@ fn detector_result_store_uses_deterministic_doc_id() {
         feature_values: vec![1.0],
         expected_values: vec![0.5],
         attribution: vec![1.0],
+        feature_meta: Vec::new(),
+        category_fields: Vec::new(),
     };
     store.store(&record);
     store.store(&record);
@@ -2993,15 +2987,6 @@ fn detector_recreated_mid_window_keeps_clean_memory_state() {
     impl AdResultStore for CountStore {
         fn store(&self, _record: &AnomalyResultRecord) {
             self.stored.fetch_add(1, Ordering::AcqRel);
-        }
-
-        fn search(
-            &self,
-            _detector_id: Option<&str>,
-            _result_index: Option<&str>,
-            _size: usize,
-        ) -> Option<Vec<AnomalyResultRecord>> {
-            None
         }
     }
 
@@ -3081,7 +3066,7 @@ fn detector_recreated_mid_window_keeps_clean_memory_state() {
         .expect("create new");
     let new_task = ad.start_detector("d-race", None).expect("start new");
 
-    crate::detector_jobs::run_realtime_for_test(&engine, &ad, &old_jobs[0], anchor + 2 * 60_000);
+    crate::detector_jobs::run_realtime(&engine, &ad, &old_jobs[0], anchor + 2 * 60_000);
     let _ = AdEngine::get_task;
     assert_eq!(
         stored.load(Ordering::Acquire),
@@ -3300,10 +3285,12 @@ fn historical_detector_update_rejects_old_window_and_uses_real_task_id() {
         )
         .expect("start task2");
 
-    let applied = ad.apply_historical_windows_if_matches(
-        "dh",
-        &task1.task_id,
-        &snap1.stamp,
+    let (meta1, models1, _, skipped1) = ad
+        .prepare_batch_models("dh", Some(&task1.task_id), true, &snap1.stamp, &[])
+        .expect("task1 still valid before detector update");
+    let batch1 = ad.score_owned_batch(
+        meta1,
+        models1,
         task1.current_piece_ms,
         60_000,
         120_000,
@@ -3316,15 +3303,16 @@ fn historical_detector_update_rejects_old_window_and_uses_real_task_id() {
                 values: vec![10.0],
             }],
         )],
+        skipped1,
         None,
     );
-    let recs = applied.expect("task1 still valid before detector update");
-    assert_eq!(recs.len(), 1);
+    assert_eq!(batch1.records.len(), 1);
     assert_eq!(
-        recs[0].task_id.as_deref(),
+        batch1.records[0].task_id.as_deref(),
         Some(task1.task_id.as_str()),
         "result must carry real task_id, not latest task"
     );
+    assert!(ad.commit_owned_batch(batch1, None));
     assert_eq!(
         ad.get_task(&task1.task_id).expect("t1").results_written,
         1,
@@ -3336,28 +3324,17 @@ fn historical_detector_update_rejects_old_window_and_uses_real_task_id() {
         "task2 must not receive task1 results"
     );
 
-    // Updating the detector bumps seq_no; a stale snapshot from before the update must be rejected.
+    // Updating a detector while a historical task is running is refused as in OpenSearch 3.10.1;
+    // once stopped, updating bumps seq_no and rejects the stale snapshot.
     let mut updated = ad.get_detector("dh").expect("get");
     updated.description = "v2".to_owned();
-    ad.update_detector("dh", updated).expect("update");
-    let after_update = ad.apply_historical_windows_if_matches(
-        "dh",
-        &task2.task_id,
-        &snap1.stamp,
-        task2.current_piece_ms,
-        60_000,
-        120_000,
-        &[(
-            0,
-            60_000,
-            vec![quorix_plugins::EntityObservation {
-                key: "__single_entity__".to_owned(),
-                display: None,
-                values: vec![20.0],
-            }],
-        )],
-        None,
+    assert_eq!(
+        ad.update_detector("dh", updated.clone()).unwrap_err(),
+        "Historical is running"
     );
+    ad.stop_detector("dh").expect("stop before update");
+    ad.update_detector("dh", updated).expect("update");
+    let after_update = ad.prepare_batch_models("dh", Some(&task2.task_id), true, &snap1.stamp, &[]);
     assert!(
         after_update.is_none(),
         "old historical snapshot must be rejected after detector seq_no update"
@@ -3445,7 +3422,7 @@ fn multi_entity_comma_values_produce_distinct_results_and_model_keys() {
 
     let snaps = ad.realtime_job_snapshots();
     assert_eq!(snaps.len(), 1);
-    crate::detector_jobs::run_realtime_for_test(&engine, &ad, &snaps[0], anchor + 2 * 60_000);
+    crate::detector_jobs::run_realtime(&engine, &ad, &snaps[0], anchor + 2 * 60_000);
     engine
         .refresh_index(".opendistro-anomaly-results")
         .expect("refresh results");

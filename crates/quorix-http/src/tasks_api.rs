@@ -104,11 +104,26 @@ fn node_block(tasks: Map<String, Value>) -> Value {
 
 /// Lists `infos` the way `group_by` asks for.
 fn render(infos: &[TaskInfo], group: TaskGroupBy) -> Value {
+    render_with_status(infos, group, true)
+}
+
+fn task_json(info: &TaskInfo, include_status: bool) -> Value {
+    if include_status {
+        return task_info_json(info);
+    }
+    let mut value = serde_json::to_value(info).unwrap_or(Value::Null);
+    if let Value::Object(map) = &mut value {
+        map.insert("status".to_owned(), Value::Null);
+    }
+    value
+}
+
+fn render_with_status(infos: &[TaskInfo], group: TaskGroupBy, include_status: bool) -> Value {
     match group {
         TaskGroupBy::Nodes => {
             let tasks: Map<String, Value> = infos
                 .iter()
-                .map(|info| (info.task_id(), task_info_json(info)))
+                .map(|info| (info.task_id(), task_json(info, include_status)))
                 .collect();
             let mut nodes = Map::new();
             if !tasks.is_empty() {
@@ -117,7 +132,12 @@ fn render(infos: &[TaskInfo], group: TaskGroupBy) -> Value {
             json!({ "nodes": nodes })
         }
         TaskGroupBy::None => {
-            json!({ "tasks": infos.iter().map(task_info_json).collect::<Vec<_>>() })
+            json!({
+                "tasks": infos
+                    .iter()
+                    .map(|info| task_json(info, include_status))
+                    .collect::<Vec<_>>()
+            })
         }
         TaskGroupBy::Parents => {
             let ids: HashMap<String, usize> = infos
@@ -137,14 +157,15 @@ fn render(infos: &[TaskInfo], group: TaskGroupBy) -> Value {
                 i: usize,
                 infos: &[TaskInfo],
                 children: &HashMap<usize, Vec<usize>>,
+                include_status: bool,
             ) -> Value {
-                let mut value = task_info_json(&infos[i]);
+                let mut value = task_json(&infos[i], include_status);
                 if let (Value::Object(map), Some(kids)) = (&mut value, children.get(&i)) {
                     map.insert(
                         "children".to_owned(),
                         Value::Array(
                             kids.iter()
-                                .map(|k| group_json(*k, infos, children))
+                                .map(|k| group_json(*k, infos, children, include_status))
                                 .collect(),
                         ),
                     );
@@ -153,7 +174,12 @@ fn render(infos: &[TaskInfo], group: TaskGroupBy) -> Value {
             }
             let tasks: Map<String, Value> = roots
                 .into_iter()
-                .map(|i| (infos[i].task_id(), group_json(i, infos, &children)))
+                .map(|i| {
+                    (
+                        infos[i].task_id(),
+                        group_json(i, infos, &children, include_status),
+                    )
+                })
                 .collect();
             json!({ "tasks": tasks })
         }
@@ -304,8 +330,23 @@ pub(crate) async fn get(
     if let Some(value) = kept(sec)? {
         return Ok(value);
     }
+    let current_task = || -> QuorixResult<Option<quorix_search::GetTaskResponse>> {
+        match registry().get_task(&raw, true, sec) {
+            Ok(info) => Ok(Some(info)),
+            Err(QuorixError::ResourceNotFound { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    };
     if let Some(live) = live_task(&raw) {
-        let info = registry().get_task(&raw, true, sec)?;
+        let Some(info) = current_task()? else {
+            return match kept(sec)? {
+                Some(value) => Ok(value),
+                None => Err(not_found(
+                    &raw,
+                    format!("task [{raw}] isn't running and hasn't stored its results"),
+                )),
+            };
+        };
         if !wait {
             return Ok(json!({ "completed": false, "task": task_info_json(&info.task) }));
         }
@@ -317,7 +358,15 @@ pub(crate) async fn get(
         return Ok(json!({ "completed": true, "task": task_info_json(&info.task) }));
     }
     if let Some(mut signal) = crate::admin_task::finished_signal(&raw) {
-        let info = registry().get_task(&raw, true, sec)?;
+        let Some(info) = current_task()? else {
+            return match kept(sec)? {
+                Some(value) => Ok(value),
+                None => Err(not_found(
+                    &raw,
+                    format!("task [{raw}] isn't running and hasn't stored its results"),
+                )),
+            };
+        };
         if wait {
             let _ = tokio::time::timeout(timeout, signal.wait_for(|finished| *finished)).await;
             if let Some(value) = kept(sec)? {
@@ -353,6 +402,22 @@ fn unknown_node(node: &str) -> Value {
     })
 }
 
+/// The answer of a cancel that failed on one node (missing task or non-cancellable task).
+fn task_failure(node: &str, error_type: &str, reason: String) -> Value {
+    json!({
+        "node_failures": [{
+            "type": "failed_node_exception",
+            "reason": format!("Failed node [{node}]"),
+            "node_id": node,
+            "caused_by": {
+                "type": error_type,
+                "reason": reason
+            }
+        }],
+        "nodes": {}
+    })
+}
+
 /// `POST /_tasks/_cancel` and `POST /_tasks/{task_id}/_cancel`.
 pub(crate) fn cancel(ctx: &HttpRequestContext) -> QuorixResult<Value> {
     let params = &ctx.query.extra;
@@ -364,12 +429,31 @@ pub(crate) fn cancel(ctx: &HttpRequestContext) -> QuorixResult<Value> {
             if node != node_id() {
                 return Ok(unknown_node(node));
             }
-            registry().cancel_task(raw, sec).map_err(|err| match err {
-                QuorixError::ResourceNotFound { .. } => {
-                    not_found(raw, format!("task [{raw}] is missing"))
+            if finished_task(raw).is_some() {
+                return Ok(task_failure(
+                    node,
+                    "resource_not_found_exception",
+                    format!("task [{raw}] is not found"),
+                ));
+            }
+            match registry().cancel_task(raw, sec) {
+                Ok(response) => response,
+                Err(QuorixError::ResourceNotFound { .. }) => {
+                    return Ok(task_failure(
+                        node,
+                        "resource_not_found_exception",
+                        format!("task [{raw}] is not found"),
+                    ));
                 }
-                other => other,
-            })?
+                Err(QuorixError::IllegalArgument { .. }) => {
+                    return Ok(task_failure(
+                        node,
+                        "illegal_argument_exception",
+                        format!("task [{raw}] doesn't support cancellation"),
+                    ));
+                }
+                Err(other) => return Err(other),
+            }
         }
         None => registry().cancel_tasks(
             &CancelTasksRequest {
@@ -388,7 +472,8 @@ pub(crate) fn cancel(ctx: &HttpRequestContext) -> QuorixResult<Value> {
         .into_values()
         .flat_map(|node| node.tasks.into_values())
         .collect();
-    Ok(render(&infos, group))
+    // OpenSearch returns `"status": null` on `_cancel` replies.
+    Ok(render_with_status(&infos, group, false))
 }
 
 /// `POST /_reindex/{task_id}/_rethrottle` and the same for the other two operations.

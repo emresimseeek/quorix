@@ -1719,18 +1719,23 @@ async fn resize_bulk_refuses_replaced_target_uuid() {
         200
     );
     let engine = cluster.node("a").engine().expect("engine");
+    let old_uuid = quorix_common::IndexUuid::from_bytes([0x55; 16]);
+    let old_guard = engine.begin_resize(old_uuid);
     let (old_meta, _) = engine
-        .prepare_resize_index(
+        .prepare_resize_index_with_owner(
             "rsrc",
             "rtgt",
             b"{}",
             quorix_http::indices_ops::TransformMode::Clone,
+            Some(old_uuid),
+            None,
         )
         .expect("prepare resize");
-    let old_uuid = old_meta.uuid;
+    assert_eq!(old_meta.uuid, old_uuid);
 
     // Replace the target index under the same name with a new UUID (no write block).
     assert_eq!(cluster.http("a", "DELETE", "/rtgt", "").await.status, 200);
+    drop(old_guard);
     assert_eq!(
         cluster
             .http(
@@ -2220,4 +2225,1614 @@ async fn scripted_update_counter_is_not_retried_single_or_bulk() {
     assert_eq!(after["_source"]["n"], 1, "counter raised twice: {after}");
     assert_eq!(after["_version"], 2, "unexpected version: {after}");
     cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owner_node_killed_during_resize_cleans_up_target() {
+    let mut cluster = Cluster::start("resize-owner-killed").await;
+    assert_eq!(
+        cluster
+            .http(
+                "a",
+                "PUT",
+                "/rsrc_o",
+                r#"{"settings":{"number_of_shards":3,"number_of_replicas":1}}"#,
+            )
+            .await
+            .status,
+        200
+    );
+    wait_for("rsrc_o in sync", || async {
+        let state = cluster.node("a").cluster_core().expect("core").state();
+        state
+            .index_by_name("rsrc_o")
+            .is_some_and(|m| m.unit_allocations().all(|(_, u)| u.in_sync.len() >= 2))
+    })
+    .await;
+    for i in 1..=3 {
+        assert_eq!(
+            cluster
+                .http(
+                    "b",
+                    "PUT",
+                    &format!("/rsrc_o/_doc/{i}?refresh=true"),
+                    &format!(r#"{{"n":{i}}}"#),
+                )
+                .await
+                .status,
+            201
+        );
+    }
+    assert_eq!(
+        cluster
+            .http(
+                "a",
+                "PUT",
+                "/rsrc_o/_settings",
+                r#"{"index.blocks.write":true}"#,
+            )
+            .await
+            .status,
+        200
+    );
+    let leader = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| {
+            let core = cluster.node(n).cluster_core().expect("core");
+            core.leader_id().as_ref() == Some(&core.node_id)
+        })
+        .expect("leader");
+    let survivors: Vec<&'static str> = ["a", "b", "c"]
+        .into_iter()
+        .filter(|n| *n != leader)
+        .collect();
+    for s in &survivors {
+        cluster
+            .net
+            .set(&cluster.id(leader), &cluster.id(s), HTTP_CALLS, Kind::Hold);
+    }
+    let start = cluster
+        .http(
+            leader,
+            "POST",
+            "/rsrc_o/_shrink/rtgt_o?wait_for_completion=false",
+            r#"{"settings":{"index.number_of_shards":1,"index.number_of_replicas":0}}"#,
+        )
+        .await;
+    assert_eq!(start.status, 200, "start shrink: {}", start.body);
+    wait_for(
+        "rtgt_o exists with owner and marker on survivor",
+        || async {
+            let state = cluster
+                .node(survivors[0])
+                .cluster_core()
+                .expect("core")
+                .state();
+            state.index_by_name("rtgt_o").is_some_and(|m| {
+                m.settings.extra.contains_key("__quorix_resize_in_progress")
+                    && state
+                        .custom_value(
+                            quorix_common::RESIZE_OWNER_CUSTOM_KIND,
+                            &m.uuid.to_hyphenated_string(),
+                        )
+                        .is_some()
+            })
+        },
+    )
+    .await;
+    // Wait until the copy request is genuinely held back on a survivor before stopping the owner.
+    let s0 = cluster.id(survivors[0]);
+    let s1 = cluster.id(survivors[1]);
+    tokio::select! {
+        () = cluster.net.wait_held(&s0, HTTP_CALLS) => {}
+        () = cluster.net.wait_held(&s1, HTTP_CALLS) => {}
+    }
+    // Target is visible in _cat/indices while blocked.
+    let cat = cluster
+        .http(survivors[0], "GET", "/_cat/indices/rtgt_o", "")
+        .await;
+    assert_eq!(cat.status, 200, "cat during resize: {}", cat.body);
+
+    // Stop the owner/leader while the copy is still blocked.
+    cluster.stop(leader).await;
+    cluster.net.lift_all();
+    wait_for("new leader removes orphaned rtgt_o", || async {
+        let state = cluster
+            .node(survivors[0])
+            .cluster_core()
+            .expect("core")
+            .state();
+        state.index_by_name("rtgt_o").is_none()
+    })
+    .await;
+
+    // Retrying shrink with the same target name must now succeed.
+    let retry = cluster
+        .http(
+            survivors[0],
+            "POST",
+            "/rsrc_o/_shrink/rtgt_o",
+            r#"{"settings":{"index.number_of_shards":1,"index.number_of_replicas":0}}"#,
+        )
+        .await;
+    assert_eq!(retry.status, 200, "retry shrink: {}", retry.body);
+    wait_for("rtgt_o read block lifted on survivor", || async {
+        let state = cluster
+            .node(survivors[1])
+            .cluster_core()
+            .expect("core")
+            .state();
+        state.index_by_name("rtgt_o").is_some_and(|m| {
+            !m.settings.extra.contains_key("index.blocks.read")
+                && state
+                    .custom_value(
+                        quorix_common::RESIZE_OWNER_CUSTOM_KIND,
+                        &m.uuid.to_hyphenated_string(),
+                    )
+                    .is_none()
+        })
+    })
+    .await;
+    let count = cluster
+        .http(survivors[1], "GET", "/rtgt_o/_count", "")
+        .await
+        .json()
+        .expect("count");
+    assert_eq!(count["count"], 3, "shrunk count: {count}");
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_resize_owner_and_legacy_marker_survive_manager_change() {
+    let mut cluster = Cluster::start("resize-owner-survive").await;
+    cluster.create("a", "src_s", 0).await;
+    cluster.wait_in_sync("src_s", 1).await;
+    assert_eq!(
+        cluster
+            .http(
+                "a",
+                "PUT",
+                "/src_s/_settings",
+                r#"{"index.blocks.write":true}"#,
+            )
+            .await
+            .status,
+        200
+    );
+    let leader = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| {
+            let core = cluster.node(n).cluster_core().expect("core");
+            core.leader_id().as_ref() == Some(&core.node_id)
+        })
+        .expect("leader");
+    let survivors: Vec<&'static str> = ["a", "b", "c"]
+        .into_iter()
+        .filter(|n| *n != leader)
+        .collect();
+    let owner_node = survivors[0];
+    let other_node = survivors[1];
+
+    // Legacy 1.1.1-style target carrying only the marker and no owner record.
+    let legacy_eng = cluster.node(leader).engine().expect("engine");
+    let legacy_uuid = quorix_common::IndexUuid::from_bytes([0x66; 16]);
+    let mut legacy_settings = quorix_common::IndexSettings::new(1, 0);
+    legacy_settings
+        .extra
+        .insert("__quorix_resize_in_progress".to_owned(), "true".to_owned());
+    legacy_settings
+        .extra
+        .insert("index.blocks.write".to_owned(), "true".to_owned());
+    legacy_settings
+        .extra
+        .insert("index.blocks.read".to_owned(), "true".to_owned());
+    legacy_eng
+        .metadata_store()
+        .apply_delta_sync(quorix_common::ClusterStateDelta::CreateIndex {
+            uuid: legacy_uuid,
+            name: "legacy_t".to_owned(),
+            settings: legacy_settings,
+            mapping: quorix_common::IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("inject legacy target");
+    let legacy_meta = legacy_eng
+        .metadata_store()
+        .current_state()
+        .index_by_uuid(&legacy_uuid)
+        .cloned()
+        .expect("legacy meta");
+
+    // Tracked target owned by live survivor `owner_node`.
+    let owner_core = cluster.node(owner_node).cluster_core().expect("core");
+    let owner_eng = cluster.node(owner_node).engine().expect("engine");
+    let src_uuid = owner_eng.get_index_metadata("src_s").expect("src").uuid;
+    let spec = quorix_http::engine::ResizeOwnerSpec {
+        source_uuid: src_uuid,
+        owner_node_id: owner_core.node_id.clone(),
+        owner_process_id: owner_core.describe().process_id,
+        started_at_ms: 1,
+    };
+    // Before the first resize, placement_version stays at 4 so rollback to 1.1.1 remains open.
+    assert_eq!(
+        owner_core.state().placement_version,
+        quorix_common::HISTORY_PLACEMENT_VERSION,
+        "upgrade alone must not raise placement_version past 4"
+    );
+    let live_uuid = quorix_common::IndexUuid::from_bytes([0x67; 16]);
+    let _live_guard = owner_eng.begin_resize(live_uuid);
+    let (live_meta, live_blocks) = owner_eng
+        .prepare_resize_index_with_owner(
+            "src_s",
+            "live_t",
+            b"{}",
+            quorix_http::indices_ops::TransformMode::Clone,
+            Some(live_uuid),
+            Some(spec),
+        )
+        .expect("live prepare");
+    assert_eq!(
+        owner_core.state().placement_version,
+        quorix_common::RESIZE_OWNER_PLACEMENT_VERSION,
+        "first resize raises placement_version to 5 when all members support it"
+    );
+
+    // Stop the old leader; `other_node` or `owner_node` becomes the new leader and runs orphan sweep.
+    cluster.stop(leader).await;
+    wait_for("new leader elected among survivors", || async {
+        survivors.iter().any(|n| {
+            let core = cluster.node(n).cluster_core().expect("core");
+            core.leader_id().as_ref() == Some(&core.node_id)
+        })
+    })
+    .await;
+    // Trigger a state change on the new leader so its sweep runs at least one full round.
+    assert_eq!(
+        cluster
+            .http(other_node, "PUT", "/probe_done", "{}")
+            .await
+            .status,
+        200
+    );
+    let state = cluster
+        .node(other_node)
+        .cluster_core()
+        .expect("core")
+        .state();
+    assert!(
+        state.indices.contains_key(&legacy_meta.uuid),
+        "legacy marker-only target must never be removed"
+    );
+    assert!(
+        state.indices.contains_key(&live_meta.uuid),
+        "live owner target must survive leader change"
+    );
+    assert!(
+        state
+            .custom_value(
+                quorix_common::RESIZE_OWNER_CUSTOM_KIND,
+                &live_meta.uuid.to_hyphenated_string(),
+            )
+            .is_some()
+    );
+
+    // Live owner finishes cleanly after manager change; owner entry is removed.
+    cluster
+        .node(owner_node)
+        .engine()
+        .expect("engine")
+        .finish_resize_blocks_by_uuid(live_meta.uuid, live_blocks)
+        .expect("finish live resize");
+    wait_for("other_node observes cleared resize_owner", || async {
+        let after = cluster
+            .node(other_node)
+            .cluster_core()
+            .expect("core")
+            .state();
+        after.indices.contains_key(&live_meta.uuid)
+            && after
+                .custom_value(
+                    quorix_common::RESIZE_OWNER_CUSTOM_KIND,
+                    &live_meta.uuid.to_hyphenated_string(),
+                )
+                .is_none()
+    })
+    .await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v4_member_refuses_resize_without_creating_target() {
+    let cluster = Cluster::start("resize-v4-refuse").await;
+    cluster.create("a", "src_v4", 0).await;
+    cluster.wait_in_sync("src_v4", 1).await;
+    assert_eq!(
+        cluster
+            .http(
+                "a",
+                "PUT",
+                "/src_v4/_settings",
+                r#"{"index.blocks.write":true}"#
+            )
+            .await
+            .status,
+        200
+    );
+    let leader_name = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| {
+            let core = cluster.node(n).cluster_core().expect("core");
+            core.leader_id().as_ref() == Some(&core.node_id)
+        })
+        .expect("leader");
+    let old_id = quorix_common::NodeId::new("old-v4-node").expect("id");
+    let old_node = quorix_common::ClusterNode {
+        id: old_id.clone(),
+        raft_id: quorix_common::ClusterNode::raft_id_for(&old_id),
+        name: "old-v4-node".to_owned(),
+        control_addr: "127.0.0.1:29999".to_owned(),
+        data_addr: "127.0.0.1:29998".to_owned(),
+        http_addr: "127.0.0.1:29997".to_owned(),
+        roles: vec!["data".to_owned()],
+        version: "1.1.1".to_owned(),
+        attributes: std::collections::BTreeMap::new(),
+        present: false,
+        placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+        process_id: "old-1".to_owned(),
+    };
+    cluster
+        .node(leader_name)
+        .engine()
+        .expect("engine")
+        .metadata_store()
+        .apply_delta_sync(quorix_common::ClusterStateDelta::NodeJoined { node: old_node })
+        .expect("join absent v4 member");
+    let res = cluster
+        .http("a", "POST", "/src_v4/_clone/dst_v4", "{}")
+        .await;
+    assert_eq!(res.status, 503, "expected 503 with v4 member: {}", res.body);
+    assert!(
+        res.body.contains("old-v4-node"),
+        "expected lagging member name in error: {}",
+        res.body
+    );
+    let state = cluster.node("a").cluster_core().expect("core").state();
+    assert!(
+        state.index_by_name("dst_v4").is_none(),
+        "dst_v4 must not be created when v4 member blocks placement version 5"
+    );
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_create_after_timeout_is_removed_by_owner_reconciler() {
+    let cluster = Cluster::start("resize-late-create").await;
+    cluster.create("a", "src_lc", 0).await;
+    cluster.wait_in_sync("src_lc", 1).await;
+    assert_eq!(
+        cluster
+            .http(
+                "a",
+                "PUT",
+                "/src_lc/_settings",
+                r#"{"index.blocks.write":true}"#
+            )
+            .await
+            .status,
+        200
+    );
+    let core_b = cluster.node("b").cluster_core().expect("core b");
+    let eng_b = cluster.node("b").engine().expect("eng b");
+    // Raise to v5 using a real clone so CreateResizeTarget is allowed.
+    let res = cluster
+        .http("a", "POST", "/src_lc/_clone/warm_lc", "{}")
+        .await;
+    assert_eq!(res.status, 200, "warm clone: {}", res.body);
+
+    // Simulate a CreateResizeTarget that committed after the client timed out while owner `b`
+    // stays alive and is NOT running any resize for `tgt_uuid`.
+    let src_uuid = eng_b.get_index_metadata("src_lc").expect("src").uuid;
+    let tgt_uuid = quorix_common::IndexUuid::from_bytes([0x77; 16]);
+    let mut settings = quorix_common::IndexSettings::new(1, 0);
+    settings
+        .extra
+        .insert("__quorix_resize_in_progress".to_owned(), "true".to_owned());
+    settings
+        .extra
+        .insert("index.blocks.write".to_owned(), "true".to_owned());
+    settings
+        .extra
+        .insert("index.blocks.read".to_owned(), "true".to_owned());
+    let delta = quorix_common::ClusterStateDelta::CreateResizeTarget {
+        uuid: tgt_uuid,
+        name: "tgt_lc".to_owned(),
+        settings,
+        mapping: quorix_common::IndexMapping::default(),
+        split: false,
+        owner: quorix_common::ResizeOwner {
+            target_uuid: tgt_uuid,
+            source_uuid: src_uuid,
+            owner_node_id: core_b.node_id.clone(),
+            owner_process_id: core_b.describe().process_id,
+            started_at_ms: 1,
+        },
+    };
+    eng_b
+        .metadata_store()
+        .apply_delta_sync(delta)
+        .expect("inject late create");
+
+    wait_for("owner reconciler removes late_create target", || async {
+        let state = core_b.state();
+        !state.indices.contains_key(&tgt_uuid)
+            && state
+                .custom_value(
+                    quorix_common::RESIZE_OWNER_CUSTOM_KIND,
+                    &tgt_uuid.to_hyphenated_string(),
+                )
+                .is_none()
+    })
+    .await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_node_reopen_removes_unfinished_resize_target() {
+    let dir = TempDir::new("resize-single-reopen");
+    let cfg = || NodeConfig {
+        cluster_name: "standalone-resize".to_owned(),
+        node_name: "solo".to_owned(),
+        http_port: 0,
+        path_data: vec![dir.0.clone()],
+        ..NodeConfig::default()
+    };
+    let node1 = QuorixNode::start(cfg()).await.expect("start solo 1");
+    let eng1 = node1.engine().expect("engine 1");
+    eng1.create_index(
+        "src_sn",
+        br#"{"settings":{"number_of_shards":1,"number_of_replicas":0,"index.blocks.write":true}}"#,
+    )
+    .expect("create src_sn");
+    let tgt_uuid = quorix_common::IndexUuid::from_bytes([0x88; 16]);
+    let guard1 = eng1.begin_resize(tgt_uuid);
+    let (tgt_meta, _blocks) = eng1
+        .prepare_resize_index_with_owner(
+            "src_sn",
+            "dst_sn",
+            b"{}",
+            quorix_http::indices_ops::TransformMode::Clone,
+            Some(tgt_uuid),
+            None,
+        )
+        .expect("prepare dst_sn");
+    assert!(eng1.exists_index("dst_sn"));
+    // Stop node1 while the resize guard is still held, simulating a crash between create and finish.
+    stop(node1).await;
+    drop(guard1);
+
+    let node2 = QuorixNode::start(cfg()).await.expect("start solo 2");
+    let eng2 = node2.engine().expect("engine 2");
+    wait_for("standalone restart removes unfinished dst_sn", || async {
+        let state = eng2.metadata_store().current_state();
+        !state.indices.contains_key(&tgt_meta.uuid)
+            && state
+                .custom_value(
+                    quorix_common::RESIZE_OWNER_CUSTOM_KIND,
+                    &tgt_meta.uuid.to_hyphenated_string(),
+                )
+                .is_none()
+    })
+    .await;
+    stop(node2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_child_kill_9_cleans_up_unfinished_resize_target() {
+    struct KillGuard(std::process::Child);
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = TempDir::new("resize-kill9");
+    let ports_a = Ports {
+        control: crate::cluster_support::reserved_port(),
+        data: crate::cluster_support::reserved_port(),
+    };
+    let ports_b = Ports {
+        control: crate::cluster_support::reserved_port(),
+        data: crate::cluster_support::reserved_port(),
+    };
+    let ports_c = Ports {
+        control: crate::cluster_support::reserved_port(),
+        data: crate::cluster_support::reserved_port(),
+    };
+    let seed_c = format!("127.0.0.1:{}", ports_c.control);
+    let cfg_path = dir.0.join("c.yml");
+    let data_c = dir.0.join("c");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "cluster.name: test-cluster\n\
+node.name: c\n\
+http.port: 0\n\
+transport.port: {}\n\
+transport.control_port: {}\n\
+path.data: {}\n\
+cluster.initial_cluster_manager_nodes: [\"c\"]\n\
+cluster.follower_check.interval: 200ms\n\
+cluster.follower_check.timeout: 500ms\n\
+cluster.follower_check.retry_count: 2\n",
+            ports_c.data,
+            ports_c.control,
+            data_c.display(),
+        ),
+    )
+    .expect("write c.yml");
+    // Start real child `c` first as founding leader so it deterministically owns the HTTP shrink.
+    let (child_c, port_c) = crate::server_process::start(&cfg_path);
+    let mut guard_c = KillGuard(child_c);
+    let addr_c: std::net::SocketAddr = format!("127.0.0.1:{port_c}").parse().expect("addr c");
+    wait_for("child c ready", || async {
+        quorix_cli::http_request(addr_c, "GET", "/_cluster/health", "")
+            .await
+            .is_ok_and(|r| r.status == 200)
+    })
+    .await;
+
+    let net = crate::cluster_support::Net::new();
+    let mut cfg_a = config_with_roles("a", &dir, vec![seed_c.clone()], ports_a, &[]);
+    cfg_a.initial_cluster_manager_nodes = Vec::new();
+    let mut cfg_b = config_with_roles("b", &dir, vec![seed_c.clone()], ports_b, &[]);
+    cfg_b.initial_cluster_manager_nodes = Vec::new();
+    let a = QuorixNode::start(cfg_a).await.expect("start a");
+    let b = QuorixNode::start(cfg_b).await.expect("start b");
+    let id_a = a.cluster_core().expect("core a").node_id.clone();
+    let id_b = b.cluster_core().expect("core b").node_id.clone();
+    let _ = a
+        .cluster_core()
+        .expect("core a")
+        .gate
+        .set(net.gate_for(id_a.clone()));
+    let _ = b
+        .cluster_core()
+        .expect("core b")
+        .gate
+        .set(net.gate_for(id_b.clone()));
+
+    wait_for("3 nodes formed with real child c as leader", || async {
+        formed(&a, 3) && formed(&b, 3)
+    })
+    .await;
+    let id_c = a
+        .cluster_core()
+        .expect("core a")
+        .state()
+        .nodes
+        .values()
+        .find(|n| n.name == "c")
+        .expect("node c")
+        .id
+        .clone();
+    assert_eq!(
+        a.cluster_core().expect("core a").leader_id().as_ref(),
+        Some(&id_c),
+        "real child c must be leader so it owns the resize"
+    );
+
+    assert_eq!(
+        http_request(
+            addr(&a),
+            "PUT",
+            "/ksrc",
+            r#"{"settings":{"number_of_shards":2,"number_of_replicas":1}}"#,
+        )
+        .await
+        .status,
+        200
+    );
+    let green = http_request(
+        addr(&a),
+        "GET",
+        "/_cluster/health/ksrc?wait_for_status=green&timeout=30s",
+        "",
+    )
+    .await;
+    assert_eq!(green.status, 200, "ksrc green: {}", green.body);
+    for i in 0..3 {
+        assert_eq!(
+            http_request(
+                addr(&a),
+                "PUT",
+                &format!("/ksrc/_doc/{i}?refresh=true"),
+                &format!(r#"{{"n":{i}}}"#),
+            )
+            .await
+            .status,
+            201
+        );
+    }
+    assert_eq!(
+        http_request(
+            addr(&a),
+            "PUT",
+            "/ksrc/_settings",
+            r#"{"index.blocks.write":true}"#,
+        )
+        .await
+        .status,
+        200
+    );
+
+    // Hold copy calls from child c to a and b so c cannot finish before SIGKILL.
+    net.set(&id_c, &id_a, HTTP_CALLS, Kind::Hold);
+    net.set(&id_c, &id_b, HTTP_CALLS, Kind::Hold);
+    let start = http_request(
+        addr_c,
+        "POST",
+        "/ksrc/_shrink/ktgt?wait_for_completion=false",
+        r#"{"settings":{"index.number_of_shards":1,"index.number_of_replicas":0}}"#,
+    )
+    .await;
+    assert_eq!(start.status, 200, "start shrink on child c: {}", start.body);
+    let task_id = start.json().expect("task json")["task"]
+        .as_str()
+        .expect("task id")
+        .to_owned();
+    wait_for("ktgt created with owner c in state", || async {
+        let state = a.cluster_core().expect("core a").state();
+        if state.index_by_name("ktgt").is_some_and(|m| {
+            state
+                .custom_value(
+                    quorix_common::RESIZE_OWNER_CUSTOM_KIND,
+                    &m.uuid.to_hyphenated_string(),
+                )
+                .is_some()
+        }) {
+            return true;
+        }
+        let task = http_request(addr_c, "GET", &format!("/_tasks/{task_id}"), "").await;
+        if let Ok(json) = task.json()
+            && json["completed"] == true
+        {
+            panic!("shrink task ended before ktgt owner was seen: {json}");
+        }
+        false
+    })
+    .await;
+    tokio::select! {
+        () = net.wait_held(&id_a, HTTP_CALLS) => {}
+        () = net.wait_held(&id_b, HTTP_CALLS) => {}
+    }
+
+    // Real SIGKILL on child process c.
+    let _ = guard_c.0.kill();
+    let _ = guard_c.0.wait();
+    net.lift_all();
+
+    wait_for(
+        "surviving leader removes orphaned ktgt after SIGKILL",
+        || async {
+            a.cluster_core()
+                .expect("core a")
+                .state()
+                .index_by_name("ktgt")
+                .is_none()
+        },
+    )
+    .await;
+    stop(a).await;
+    stop(b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_resize_refuses_immediately_with_503_when_v4_member_present() {
+    let cluster = Cluster::start("resize-async-v4-refuse").await;
+    cluster.create("a", "src_av4", 0).await;
+    cluster.wait_in_sync("src_av4", 1).await;
+    assert_eq!(
+        cluster
+            .http(
+                "a",
+                "PUT",
+                "/src_av4/_settings",
+                r#"{"index.blocks.write":true}"#
+            )
+            .await
+            .status,
+        200
+    );
+    let leader_name = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| {
+            let core = cluster.node(n).cluster_core().expect("core");
+            core.leader_id().as_ref() == Some(&core.node_id)
+        })
+        .expect("leader");
+    let old_id = quorix_common::NodeId::new("old-async-v4").expect("id");
+    let old_node = quorix_common::ClusterNode {
+        id: old_id.clone(),
+        raft_id: quorix_common::ClusterNode::raft_id_for(&old_id),
+        name: "old-async-v4".to_owned(),
+        control_addr: "127.0.0.1:29996".to_owned(),
+        data_addr: "127.0.0.1:29995".to_owned(),
+        http_addr: "127.0.0.1:29994".to_owned(),
+        roles: vec!["data".to_owned()],
+        version: "1.1.1".to_owned(),
+        attributes: std::collections::BTreeMap::new(),
+        present: false,
+        placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+        process_id: "old-a-1".to_owned(),
+    };
+    cluster
+        .node(leader_name)
+        .engine()
+        .expect("engine")
+        .metadata_store()
+        .apply_delta_sync(quorix_common::ClusterStateDelta::NodeJoined { node: old_node })
+        .expect("join absent v4 member");
+
+    let res = cluster
+        .http(
+            "a",
+            "POST",
+            "/src_av4/_clone/dst_av4?wait_for_completion=false",
+            "{}",
+        )
+        .await;
+    assert_eq!(
+        res.status, 503,
+        "async resize must refuse with 503 before creating task: {}",
+        res.body
+    );
+    assert!(
+        res.body.contains("old-async-v4"),
+        "expected lagging member name: {}",
+        res.body
+    );
+    assert!(
+        cluster
+            .node("a")
+            .cluster_core()
+            .expect("core")
+            .state()
+            .index_by_name("dst_av4")
+            .is_none()
+    );
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ism_shrink_does_not_write_block_source_while_v4_member_present() {
+    let cluster = Cluster::start("resize-ism-v4").await;
+    cluster.create("a", "src_ism", 0).await;
+    cluster.wait_in_sync("src_ism", 1).await;
+    let leader_name = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| {
+            let core = cluster.node(n).cluster_core().expect("core");
+            core.leader_id().as_ref() == Some(&core.node_id)
+        })
+        .expect("leader");
+    let old_id = quorix_common::NodeId::new("old-ism-v4").expect("id");
+    let old_node = quorix_common::ClusterNode {
+        id: old_id.clone(),
+        raft_id: quorix_common::ClusterNode::raft_id_for(&old_id),
+        name: "old-ism-v4".to_owned(),
+        control_addr: "127.0.0.1:29993".to_owned(),
+        data_addr: "127.0.0.1:29992".to_owned(),
+        http_addr: "127.0.0.1:29991".to_owned(),
+        roles: vec!["data".to_owned()],
+        version: "1.1.1".to_owned(),
+        attributes: std::collections::BTreeMap::new(),
+        present: false,
+        placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+        process_id: "old-i-1".to_owned(),
+    };
+    cluster
+        .node(leader_name)
+        .engine()
+        .expect("engine")
+        .metadata_store()
+        .apply_delta_sync(quorix_common::ClusterStateDelta::NodeJoined { node: old_node })
+        .expect("join v4");
+
+    let policy = r#"{
+        "policy": {
+            "description": "shrink test",
+            "default_state": "shrink_state",
+            "states": [{
+                "name": "shrink_state",
+                "actions": [{
+                    "retry": {"count": 1, "backoff": "constant", "delay": "1s"},
+                    "shrink": {
+                        "num_new_shards": 1,
+                        "target_index_name_template": {"source": "{{ctx.index}}_shrunk"}
+                    }
+                }],
+                "transitions": []
+            }]
+        }
+    }"#;
+    assert_eq!(
+        cluster
+            .http("a", "PUT", "/_plugins/_ism/policies/p_shrink", policy)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        cluster
+            .http(
+                "a",
+                "POST",
+                "/_plugins/_ism/add/src_ism",
+                r#"{"policy_id":"p_shrink"}"#,
+            )
+            .await
+            .status,
+        200
+    );
+    let leader_eng = cluster.node(leader_name).engine().expect("eng");
+    let now = quorix_common::QuorixClock::now_unix_ms(&quorix_common::SystemClock::new());
+    // Run ISM rounds (10 min apart to clear the default 5 min job interval) until shrink
+    // evaluates `attempt_move_shards_step` (condition_not_met).
+    for step in 0..5 {
+        quorix_http::job_runner::run_jobs_once(leader_eng, now + step * 600_000);
+    }
+    let explain = cluster
+        .http("a", "GET", "/_plugins/_ism/explain/src_ism", "")
+        .await
+        .body;
+    assert!(
+        explain.contains("requires placement version [5]") || explain.contains("condition_not_met"),
+        "expected ISM shrink to wait at placement version check: {explain}"
+    );
+    let src_meta = leader_eng.get_index_metadata("src_ism").expect("src_ism");
+    assert_ne!(
+        src_meta
+            .settings
+            .extra
+            .get("index.blocks.write")
+            .map(String::as_str),
+        Some("true"),
+        "ISM must NOT put index.blocks.write on source while placement version < 5"
+    );
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gone_v4_member_release_unblocks_after_index_deleted() {
+    let dir = TempDir::new("resize-v4-release");
+    let ports_a = Ports {
+        control: crate::cluster_support::reserved_port(),
+        data: crate::cluster_support::reserved_port(),
+    };
+    let ports_b = Ports {
+        control: crate::cluster_support::reserved_port(),
+        data: crate::cluster_support::reserved_port(),
+    };
+    let ports_c = Ports {
+        control: crate::cluster_support::reserved_port(),
+        data: crate::cluster_support::reserved_port(),
+    };
+    let seed_a = format!("127.0.0.1:{}", ports_a.control);
+    let seed_b = format!("127.0.0.1:{}", ports_b.control);
+    let mut cfg_a = config_with_roles("a", &dir, vec![seed_b.clone()], ports_a, &[]);
+    cfg_a.node_left_delay = Duration::from_millis(200);
+    let mut cfg_b = config_with_roles("b", &dir, vec![seed_a.clone()], ports_b, &[]);
+    cfg_b.node_left_delay = Duration::from_millis(200);
+    let mut cfg_c = config_with_roles("c", &dir, vec![seed_a.clone()], ports_c, &[]);
+    cfg_c.node_left_delay = Duration::from_millis(200);
+
+    let a = QuorixNode::start(cfg_a).await.expect("start a");
+    let b = QuorixNode::start(cfg_b).await.expect("start b");
+    let c = QuorixNode::start(cfg_c).await.expect("start c");
+    wait_cluster_ready(&[&a, &b, &c]).await;
+
+    // Create `only_c` placed strictly on `c`, and `healthy` on `a`/`b`.
+    assert_eq!(
+        http_request(
+            addr(&a),
+            "PUT",
+            "/only_c",
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":0,"index.routing.allocation.include._name":"c"}}"#,
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        http_request(
+            addr(&a),
+            "PUT",
+            "/healthy",
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":0,"index.routing.allocation.exclude._name":"c","index.blocks.write":true}}"#,
+        )
+        .await
+        .status,
+        200
+    );
+    wait_for("only_c in sync on c", || async {
+        let id_c = c.cluster_core().expect("c").node_id.clone();
+        a.cluster_core()
+            .expect("a")
+            .state()
+            .index_by_name("only_c")
+            .is_some_and(|m| m.allocation.in_sync.contains(&id_c))
+    })
+    .await;
+    let id_c = c.cluster_core().expect("c").node_id.clone();
+    let old_c = quorix_common::ClusterNode {
+        placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+        present: false,
+        ..c.cluster_core().expect("c").describe()
+    };
+    stop(c).await;
+    // Wait until `c` is absent and mark it as v4 (simulating a permanently gone 1.1.1 node).
+    wait_for("c marked absent", || async {
+        a.cluster_core()
+            .expect("a")
+            .state()
+            .nodes
+            .get(&id_c)
+            .is_some_and(|n| !n.present)
+    })
+    .await;
+    let leader_node = if a.cluster_core().expect("a").is_leader() {
+        &a
+    } else {
+        &b
+    };
+    leader_node
+        .engine()
+        .expect("eng")
+        .metadata_store()
+        .apply_delta_sync(quorix_common::ClusterStateDelta::NodeJoined { node: old_c })
+        .expect("set c to v4");
+    // Wait until leader has attempted and been blocked from releasing `c`.
+    assert_eq!(
+        http_request(addr(&a), "POST", "/healthy/_clone/healthy_try1", "{}")
+            .await
+            .status,
+        503
+    );
+    // Wait for the leader to actually attempt and be refused releasing `c`.
+    wait_for("leader release of c blocked", || async {
+        leader_node
+            .cluster_core()
+            .expect("leader")
+            .release_blocked_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= 1
+    })
+    .await;
+    assert!(
+        leader_node
+            .cluster_core()
+            .expect("leader")
+            .state()
+            .nodes
+            .contains_key(&id_c),
+        "c must still be blocked while only_c exists"
+    );
+
+    // Follow deploy/README.md: delete the index whose sole copy sat on `c`.
+    assert_eq!(
+        http_request(addr(&a), "DELETE", "/only_c", "").await.status,
+        200
+    );
+    // Same leader must re-evaluate release eligibility and forget `c`.
+    wait_for(
+        "gone v4 member c released after deleting only_c",
+        || async {
+            !leader_node
+                .cluster_core()
+                .expect("leader")
+                .state()
+                .nodes
+                .contains_key(&id_c)
+        },
+    )
+    .await;
+    let ok = http_request(addr(&a), "POST", "/healthy/_clone/healthy_clone", "{}").await;
+    assert_eq!(
+        ok.status, 200,
+        "resize of healthy index must work after deleting blocking index: {}",
+        ok.body
+    );
+    stop(a).await;
+    stop(b).await;
+}
+
+async fn wait_task_batch_waiting(
+    cluster: &Cluster,
+    via: &str,
+    task_id: &str,
+    expected_batches: u64,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let st = cluster
+            .http(via, "GET", &format!("/_tasks/{task_id}"), "")
+            .await;
+        assert_eq!(st.status, 200, "task status: {}", st.body);
+        let v: Value = st.json().expect("json");
+        if v["completed"].as_bool() == Some(true) {
+            panic!("task finished before pausing at batch {expected_batches}: {v}");
+        }
+        let batches = v["task"]["status"]["batches"].as_u64().unwrap_or(0);
+        let until = v["task"]["status"]["throttled_until_millis"]
+            .as_u64()
+            .unwrap_or(0);
+        if batches >= expected_batches && until > 0 {
+            return v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for batch {expected_batches} throttle wait: {v}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_task_done(cluster: &Cluster, via: &str, task_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let st = cluster
+            .http(via, "GET", &format!("/_tasks/{task_id}"), "")
+            .await;
+        assert_eq!(st.status, 200, "task final status: {}", st.body);
+        let v: Value = st.json().expect("json");
+        if v["completed"].as_bool() == Some(true) {
+            return v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for task completion: {v}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+async fn seed_numbered_docs(cluster: &Cluster, via: &str, index: &str, count: usize) {
+    let mut bulk = String::new();
+    for i in 0..count {
+        bulk.push_str(&format!(
+            r#"{{"index":{{"_index":"{index}","_id":"d{i}"}}}}
+{{"n":1,"idx":{i}}}
+"#
+        ));
+    }
+    let r = cluster
+        .http(via, "POST", "/_bulk?refresh=true", &bulk)
+        .await;
+    assert_eq!(r.status, 200, "seed bulk: {}", r.body);
+    let v: Value = r.json().expect("json");
+    assert_eq!(v["errors"], false, "seed bulk errors: {v}");
+}
+
+async fn wait_node_dropped_copy(cluster: &Cluster, node: &str, index: &str) {
+    let nid = cluster.id(node);
+    wait_for(&format!("{node} dropped copy of {index}"), || async {
+        cluster.allocation(node, index).is_some_and(|(_, alloc)| {
+            alloc.primary.as_ref() != Some(&nid)
+                && !alloc.in_sync.contains(&nid)
+                && !alloc.recovering.contains(&nid)
+        })
+    })
+    .await;
+}
+
+async fn wait_replica_node(cluster: &Cluster, index: &str) -> (&'static str, &'static str) {
+    let primary = cluster.wait_in_sync(index, 2).await;
+    let (_, alloc) = cluster.allocation(primary, index).expect("alloc");
+    let primary_id = cluster.id(primary);
+    let replica = alloc
+        .in_sync
+        .iter()
+        .find(|id| **id != primary_id)
+        .map(|id| cluster.name_of(id))
+        .expect("replica");
+    (primary, replica)
+}
+
+async fn reroute_move(cluster: &Cluster, via: &str, index: &str, from: &str, to: &str) {
+    let body = format!(
+        r#"{{"commands":[{{"move":{{"index":"{index}","shard":0,"from_node":"{from}","to_node":"{to}"}}}}]}}"#
+    );
+    let r = cluster.http(via, "POST", "/_cluster/reroute", &body).await;
+    assert_eq!(r.status, 200, "reroute {index} {from}->{to}: {}", r.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_by_query_completes_when_copy_moves_or_replica_drops() {
+    let cluster = Cluster::start("bq-move-ubq").await;
+    let mut failures = Vec::new();
+
+    // Case 1: sole copy moves away mid-task, plus one concurrent update to verify conflict count.
+    let src = "ubq_move";
+    cluster.create("a", src, 0).await;
+    let from = cluster.wait_in_sync(src, 1).await;
+    let to = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| *n != from)
+        .expect("other node");
+    seed_numbered_docs(&cluster, from, src, 6).await;
+
+    let start = cluster
+        .http(
+            from,
+            "POST",
+            &format!(
+                "/{src}/_update_by_query?wait_for_completion=false&scroll_size=2&requests_per_second=0.001&conflicts=proceed&refresh=true"
+            ),
+            r#"{"script":{"source":"ctx._source.n += 1","lang":"painless"}}"#,
+        )
+        .await;
+    assert_eq!(start.status, 200, "ubq move start: {}", start.body);
+    let task_id = start.json().expect("json")["task"]
+        .as_str()
+        .expect("task")
+        .to_owned();
+    wait_task_batch_waiting(&cluster, from, &task_id, 1).await;
+
+    reroute_move(&cluster, to, src, from, to).await;
+    wait_node_dropped_copy(&cluster, from, src).await;
+    cluster.wait_in_sync(src, 1).await;
+
+    // Pick one doc not yet touched by batch 1 and modify it externally to provoke a version conflict.
+    let mut untouched = None;
+    for i in 0..6 {
+        let id = format!("d{i}");
+        let r = cluster
+            .http(to, "GET", &format!("/{src}/_doc/{id}"), "")
+            .await;
+        assert_eq!(r.status, 200, "{id}: {}", r.body);
+        if r.json().expect("json")["_source"]["n"].as_u64() == Some(1) {
+            untouched = Some(id);
+            break;
+        }
+    }
+    let conflict_id = untouched.expect("at least one untouched doc after batch 1");
+    let ext = cluster
+        .http(
+            to,
+            "PUT",
+            &format!("/{src}/_doc/{conflict_id}?refresh=true"),
+            r#"{"n":100,"idx":99}"#,
+        )
+        .await;
+    assert_eq!(ext.status, 200, "external update: {}", ext.body);
+
+    let rt = cluster
+        .http(
+            from,
+            "POST",
+            &format!("/_update_by_query/{task_id}/_rethrottle?requests_per_second=-1"),
+            "",
+        )
+        .await;
+    assert_eq!(rt.status, 200, "rethrottle: {}", rt.body);
+    let done = wait_task_done(&cluster, from, &task_id).await;
+    if done.get("error").is_some()
+        || done["response"]["failures"] != json!([])
+        || done["response"]["updated"].as_u64() != Some(5)
+        || done["response"]["version_conflicts"].as_u64() != Some(1)
+        || done["response"]["batches"].as_u64() != Some(3)
+    {
+        failures.push(format!("ubq move: {done}"));
+    } else {
+        for i in 0..6 {
+            let id = format!("d{i}");
+            let r = cluster
+                .http(to, "GET", &format!("/{src}/_doc/{id}"), "")
+                .await;
+            let got = r.json().expect("json")["_source"]["n"].as_u64();
+            let want = if id == conflict_id { 100 } else { 2 };
+            if got != Some(want) {
+                failures.push(format!("ubq move doc {id}: want n={want}, got {got:?}"));
+            }
+        }
+    }
+
+    // Case 2: started on replica node, replica removed mid-task.
+    let rsrc = "ubq_rep";
+    cluster.create("a", rsrc, 1).await;
+    let (primary, replica) = wait_replica_node(&cluster, rsrc).await;
+    seed_numbered_docs(&cluster, primary, rsrc, 6).await;
+
+    let start = cluster
+        .http(
+            replica,
+            "POST",
+            &format!(
+                "/{rsrc}/_update_by_query?wait_for_completion=false&scroll_size=2&requests_per_second=0.001&refresh=true"
+            ),
+            r#"{"script":{"source":"ctx._source.n += 1","lang":"painless"}}"#,
+        )
+        .await;
+    if start.status != 200 {
+        failures.push(format!(
+            "ubq replica start {}: {}",
+            start.status, start.body
+        ));
+    } else {
+        let task_id = start.json().expect("json")["task"]
+            .as_str()
+            .expect("task")
+            .to_owned();
+        wait_task_batch_waiting(&cluster, replica, &task_id, 1).await;
+        let shrink_rep = cluster
+            .http(
+                primary,
+                "PUT",
+                &format!("/{rsrc}/_settings"),
+                &json!({
+                    "index.number_of_replicas": 0,
+                    "index.routing.allocation.include._name": primary,
+                })
+                .to_string(),
+            )
+            .await;
+        assert_eq!(shrink_rep.status, 200, "{}", shrink_rep.body);
+        wait_node_dropped_copy(&cluster, replica, rsrc).await;
+        let rt = cluster
+            .http(
+                replica,
+                "POST",
+                &format!("/_update_by_query/{task_id}/_rethrottle?requests_per_second=-1"),
+                "",
+            )
+            .await;
+        assert_eq!(rt.status, 200, "rethrottle: {}", rt.body);
+        let done = wait_task_done(&cluster, replica, &task_id).await;
+        if done.get("error").is_some()
+            || done["response"]["failures"] != json!([])
+            || done["response"]["updated"].as_u64() != Some(6)
+            || done["response"]["batches"].as_u64() != Some(3)
+        {
+            failures.push(format!("ubq replica: {done}"));
+        } else {
+            for i in 0..6 {
+                let id = format!("d{i}");
+                let r = cluster
+                    .http(primary, "GET", &format!("/{rsrc}/_doc/{id}"), "")
+                    .await;
+                let got = r.json().expect("json")["_source"]["n"].as_u64();
+                if got != Some(2) {
+                    failures.push(format!("ubq replica doc {id}: want n=2, got {got:?}"));
+                }
+            }
+        }
+    }
+
+    cluster.shutdown().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_by_query_completes_when_copy_moves_or_replica_drops() {
+    let cluster = Cluster::start("bq-move-dbq").await;
+    let mut failures = Vec::new();
+
+    // Case 1: sole copy moves away mid-task.
+    let src = "dbq_move";
+    cluster.create("a", src, 0).await;
+    let from = cluster.wait_in_sync(src, 1).await;
+    let to = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| *n != from)
+        .expect("other node");
+    seed_numbered_docs(&cluster, from, src, 6).await;
+
+    let start = cluster
+        .http(
+            from,
+            "POST",
+            &format!(
+                "/{src}/_delete_by_query?wait_for_completion=false&scroll_size=2&requests_per_second=0.001&refresh=true"
+            ),
+            r#"{"query":{"match_all":{}}}"#,
+        )
+        .await;
+    assert_eq!(start.status, 200, "dbq move start: {}", start.body);
+    let task_id = start.json().expect("json")["task"]
+        .as_str()
+        .expect("task")
+        .to_owned();
+    wait_task_batch_waiting(&cluster, from, &task_id, 1).await;
+
+    reroute_move(&cluster, to, src, from, to).await;
+    wait_node_dropped_copy(&cluster, from, src).await;
+    cluster.wait_in_sync(src, 1).await;
+
+    let rt = cluster
+        .http(
+            from,
+            "POST",
+            &format!("/_delete_by_query/{task_id}/_rethrottle?requests_per_second=-1"),
+            "",
+        )
+        .await;
+    assert_eq!(rt.status, 200, "rethrottle: {}", rt.body);
+    let done = wait_task_done(&cluster, from, &task_id).await;
+    let cnt = cluster
+        .http(to, "GET", &format!("/{src}/_count"), "")
+        .await
+        .json()
+        .expect("json")["count"]
+        .as_u64();
+    if done.get("error").is_some()
+        || done["response"]["failures"] != json!([])
+        || done["response"]["deleted"].as_u64() != Some(6)
+        || done["response"]["batches"].as_u64() != Some(3)
+        || cnt != Some(0)
+    {
+        failures.push(format!("dbq move (count={cnt:?}): {done}"));
+    }
+
+    // Case 2: started on replica node, replica removed mid-task.
+    let rsrc = "dbq_rep";
+    cluster.create("a", rsrc, 1).await;
+    let (primary, replica) = wait_replica_node(&cluster, rsrc).await;
+    seed_numbered_docs(&cluster, primary, rsrc, 6).await;
+
+    let start = cluster
+        .http(
+            replica,
+            "POST",
+            &format!(
+                "/{rsrc}/_delete_by_query?wait_for_completion=false&scroll_size=2&requests_per_second=0.001&refresh=true"
+            ),
+            r#"{"query":{"match_all":{}}}"#,
+        )
+        .await;
+    if start.status != 200 {
+        failures.push(format!(
+            "dbq replica start {}: {}",
+            start.status, start.body
+        ));
+    } else {
+        let task_id = start.json().expect("json")["task"]
+            .as_str()
+            .expect("task")
+            .to_owned();
+        wait_task_batch_waiting(&cluster, replica, &task_id, 1).await;
+        let shrink_rep = cluster
+            .http(
+                primary,
+                "PUT",
+                &format!("/{rsrc}/_settings"),
+                &json!({
+                    "index.number_of_replicas": 0,
+                    "index.routing.allocation.include._name": primary,
+                })
+                .to_string(),
+            )
+            .await;
+        assert_eq!(shrink_rep.status, 200, "{}", shrink_rep.body);
+        wait_node_dropped_copy(&cluster, replica, rsrc).await;
+        let rt = cluster
+            .http(
+                replica,
+                "POST",
+                &format!("/_delete_by_query/{task_id}/_rethrottle?requests_per_second=-1"),
+                "",
+            )
+            .await;
+        assert_eq!(rt.status, 200, "rethrottle: {}", rt.body);
+        let done = wait_task_done(&cluster, replica, &task_id).await;
+        let cnt = cluster
+            .http(primary, "GET", &format!("/{rsrc}/_count"), "")
+            .await
+            .json()
+            .expect("json")["count"]
+            .as_u64();
+        if done.get("error").is_some()
+            || done["response"]["failures"] != json!([])
+            || done["response"]["deleted"].as_u64() != Some(6)
+            || done["response"]["batches"].as_u64() != Some(3)
+            || cnt != Some(0)
+        {
+            failures.push(format!("dbq replica (count={cnt:?}): {done}"));
+        }
+    }
+
+    cluster.shutdown().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reindex_completes_when_copy_moves_or_replica_drops() {
+    let cluster = Cluster::start("bq-move-ri").await;
+    let mut failures = Vec::new();
+
+    // Case 1: sole copies of src and dst move away mid-task.
+    let src = "ri_move_src";
+    let dst = "ri_move_dst";
+    let from = "b";
+    let to = "c";
+    for idx in [src, dst] {
+        let create = json!({
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "index.routing.allocation.include._name": from,
+            }
+        });
+        let r = cluster
+            .http(from, "PUT", &format!("/{idx}"), &create.to_string())
+            .await;
+        assert_eq!(r.status, 200, "create {idx}: {}", r.body);
+        cluster.wait_in_sync(idx, 1).await;
+    }
+    seed_numbered_docs(&cluster, from, src, 6).await;
+
+    let body = json!({
+        "source": {"index": src, "size": 2},
+        "dest": {"index": dst}
+    });
+    let start = cluster
+        .http(
+            from,
+            "POST",
+            "/_reindex?wait_for_completion=false&requests_per_second=0.001&refresh=true",
+            &body.to_string(),
+        )
+        .await;
+    assert_eq!(start.status, 200, "reindex move start: {}", start.body);
+    let task_id = start.json().expect("json")["task"]
+        .as_str()
+        .expect("task")
+        .to_owned();
+    wait_task_batch_waiting(&cluster, from, &task_id, 1).await;
+
+    for idx in [src, dst] {
+        let r = cluster
+            .http(
+                to,
+                "PUT",
+                &format!("/{idx}/_settings"),
+                &json!({"index.routing.allocation.include._name": to}).to_string(),
+            )
+            .await;
+        assert_eq!(r.status, 200, "move include {idx}: {}", r.body);
+        wait_node_dropped_copy(&cluster, from, idx).await;
+        cluster.wait_in_sync(idx, 1).await;
+    }
+
+    let rt = cluster
+        .http(
+            from,
+            "POST",
+            &format!("/_reindex/{task_id}/_rethrottle?requests_per_second=-1"),
+            "",
+        )
+        .await;
+    assert_eq!(rt.status, 200, "rethrottle: {}", rt.body);
+    let done = wait_task_done(&cluster, from, &task_id).await;
+    let cnt = cluster
+        .http(to, "GET", &format!("/{dst}/_count"), "")
+        .await
+        .json()
+        .expect("json")["count"]
+        .as_u64();
+    if done.get("error").is_some()
+        || done["response"]["failures"] != json!([])
+        || done["response"]["created"].as_u64() != Some(6)
+        || done["response"]["batches"].as_u64() != Some(3)
+        || cnt != Some(6)
+    {
+        failures.push(format!("reindex move (count={cnt:?}): {done}"));
+    }
+
+    // Case 2: started on replica node of src (and dst), replicas removed mid-task.
+    let rsrc = "ri_rep_src";
+    let rdst = "ri_rep_dst";
+    cluster.create("a", rsrc, 1).await;
+    let (primary, replica) = wait_replica_node(&cluster, rsrc).await;
+    let create_rdst = json!({
+        "settings": {
+            "number_of_shards": 1,
+            "number_of_replicas": 0,
+            "index.routing.allocation.include._name": primary,
+        }
+    });
+    let r = cluster
+        .http(
+            primary,
+            "PUT",
+            &format!("/{rdst}"),
+            &create_rdst.to_string(),
+        )
+        .await;
+    assert_eq!(r.status, 200, "create rdst: {}", r.body);
+    cluster.wait_in_sync(rdst, 1).await;
+    let r = cluster
+        .http(
+            primary,
+            "PUT",
+            &format!("/{rdst}/_settings"),
+            &json!({
+                "index.routing.allocation.include._name": format!("{primary},{replica}"),
+                "index.number_of_replicas": 1,
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r.status, 200, "add replica rdst: {}", r.body);
+    cluster.wait_in_sync(rdst, 2).await;
+    seed_numbered_docs(&cluster, primary, rsrc, 6).await;
+
+    let body = json!({
+        "source": {"index": rsrc, "size": 2},
+        "dest": {"index": rdst}
+    });
+    let start = cluster
+        .http(
+            replica,
+            "POST",
+            "/_reindex?wait_for_completion=false&requests_per_second=0.001&refresh=true",
+            &body.to_string(),
+        )
+        .await;
+    if start.status != 200 {
+        failures.push(format!(
+            "reindex replica start {}: {}",
+            start.status, start.body
+        ));
+    } else {
+        let task_id = start.json().expect("json")["task"]
+            .as_str()
+            .expect("task")
+            .to_owned();
+        wait_task_batch_waiting(&cluster, replica, &task_id, 1).await;
+        for idx in [rsrc, rdst] {
+            let r = cluster
+                .http(
+                    primary,
+                    "PUT",
+                    &format!("/{idx}/_settings"),
+                    &json!({
+                        "index.number_of_replicas": 0,
+                        "index.routing.allocation.include._name": primary,
+                    })
+                    .to_string(),
+                )
+                .await;
+            assert_eq!(r.status, 200, "drop replica {idx}: {}", r.body);
+            wait_node_dropped_copy(&cluster, replica, idx).await;
+        }
+        let rt = cluster
+            .http(
+                replica,
+                "POST",
+                &format!("/_reindex/{task_id}/_rethrottle?requests_per_second=-1"),
+                "",
+            )
+            .await;
+        assert_eq!(rt.status, 200, "rethrottle: {}", rt.body);
+        let done = wait_task_done(&cluster, replica, &task_id).await;
+        let cnt = cluster
+            .http(primary, "GET", &format!("/{rdst}/_count"), "")
+            .await
+            .json()
+            .expect("json")["count"]
+            .as_u64();
+        if done.get("error").is_some()
+            || done["response"]["failures"] != json!([])
+            || done["response"]["created"].as_u64() != Some(6)
+            || done["response"]["batches"].as_u64() != Some(3)
+            || cnt != Some(6)
+        {
+            failures.push(format!("reindex replica (count={cnt:?}): {done}"));
+        }
+    }
+
+    cluster.shutdown().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

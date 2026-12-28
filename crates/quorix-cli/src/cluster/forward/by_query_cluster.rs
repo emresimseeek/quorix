@@ -763,13 +763,23 @@ impl ForwardingHandler {
 
     /// Copies all live documents from `source` to `target` across the cluster using scroll reads
     /// and sharded bulk writes, preserving `_id`, `_routing`, and raw `_source`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn copy_index_for_resize(
         &self,
         ctx: &HttpRequestContext,
         source: &str,
+        source_uuid: quorix_common::IndexUuid,
         target: &str,
         target_uuid: quorix_common::IndexUuid,
+        status_guard: Option<&Arc<quorix_search::TaskGuard>>,
     ) -> QuorixResult<()> {
+        if self.core.state().index_by_name(source).map(|m| m.uuid) != Some(source_uuid) {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "resize source [{source}] was replaced or deleted before copy started (expected uuid [{source_uuid}])"
+                ),
+            });
+        }
         let base = resize_internal_base(&node_request(
             ctx,
             Self::call_timeout(Instant::now() + READ_WAIT),
@@ -808,12 +818,39 @@ impl ForwardingHandler {
         let mut page = ops
             .scroll_first(source, &source_targets, params, body)
             .await?;
+        if self.core.state().index_by_name(source).map(|m| m.uuid) != Some(source_uuid) {
+            if let Some(sid) = page.scroll_id.take() {
+                ops.scroll_clear(sid).await;
+            }
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "resize source [{source}] was replaced or deleted while opening scroll (expected uuid [{source_uuid}])"
+                ),
+            });
+        }
         let mut scroll_id = page.scroll_id.take();
+        let total_docs = page.total;
+        let mut copied_docs: u64 = 0;
+        let mut batches_done: u64 = 0;
+        let update_status = |stage: &str, created: u64, batches: u64| {
+            if let Some(guard) = status_guard {
+                guard.update_status(quorix_search::TaskStatus {
+                    total: total_docs,
+                    created,
+                    batches,
+                    requests_per_second: -1.0,
+                    message: Some(stage.to_owned()),
+                    ..quorix_search::TaskStatus::default()
+                });
+            }
+        };
+        update_status("copy", 0, 0);
         let result: QuorixResult<()> = async {
             loop {
                 if page.docs.is_empty() {
                     break;
                 }
+                let batch_len = page.docs.len() as u64;
                 let ndjson = build_resize_bulk_ndjson(source, target, &page.docs)?;
                 if !ndjson.is_empty() {
                     let bulk_reply = ops.bulk(BTreeMap::new(), ndjson).await?;
@@ -848,6 +885,9 @@ impl ForwardingHandler {
                             ),
                         });
                     }
+                    copied_docs = copied_docs.saturating_add(batch_len);
+                    batches_done = batches_done.saturating_add(1);
+                    update_status("copy", copied_docs, batches_done);
                 }
                 let Some(ref sid) = scroll_id else {
                     break;
@@ -857,6 +897,7 @@ impl ForwardingHandler {
                     scroll_id = Some(next_id);
                 }
             }
+            update_status("refresh", copied_docs, batches_done);
             ops.refresh(vec![target.to_owned()]).await
         }
         .await;

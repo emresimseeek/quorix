@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `_shrink`, `_split` and `_clone` leave no blocked target index behind when they are interrupted: the cluster knows which node runs
+  the operation and removes the target when that node stops or restarts ([#170](https://github.com/emresimseeek/quorix/issues/170)).
+  Before the first of these operations all nodes need this version; with an older member they answer `503` and name it. After the
+  first one a node with 1.1.2 or older can no longer join, so there is no way back from then on.
+- The tasks of `_shrink`, `_split` and `_clone` report the copied documents and cannot be cancelled, as in OpenSearch.
+- `POST /_tasks/{task_id}/_cancel` answers as OpenSearch: `200` with `node_failures` for tasks that are missing, finished or cannot
+  be cancelled. A cancelled by-query task keeps the waiting time of its finished batches in `throttled_millis`, and the error of a
+  stored task has no `root_cause`.
+- `_update_by_query`, `_delete_by_query` and `_reindex` now always route writes and refreshes to the current primary in a cluster,
+  so a running task finishes correctly when its node holds a replica or its copy moves away during the run.
+- `_rethrottle` now matches OpenSearch: lowering `requests_per_second` leaves the current batch delay running and applies from the
+  next batch, raising or repeating it scales the remaining wait by `old_rate / new_rate`, and `-1` wakes immediately without adding
+  to `throttled_millis`.
+- Anomaly detectors keep their models after a restart and when another node becomes the cluster manager
+  ([#172](https://github.com/emresimseeek/quorix/issues/172)). The models are stored in `.opendistro-anomaly-checkpoints` and
+  deleted with the detector or when they are older than seven days and three intervals; what is missing is learned again from the
+  last 40 windows. A window counts as done when its results are stored, after at most three attempts.
+- A snapshot management policy records `creation.pending_name` before creating a snapshot, so a new cluster manager finishes or
+  checks that snapshot instead of making a second one for the same trigger ([#173](https://github.com/emresimseeek/quorix/issues/173)).
+  A snapshot stuck in `IN_PROGRESS` ends as `TIME_LIMIT_EXCEEDED` after `creation.time_limit` (24 hours when unset).
+
+### Changed
+
+- Updating a detector that runs is refused with `400`, as in OpenSearch. A historical analysis that is interrupted by a restart
+  ends as `STOPPED`, and one whose results cannot be stored as `FAILED`.
+
 ## [1.1.2] - 2026-12-29
 
 Every node of a cluster gives the same answers, and jobs of plugins survive changes and a new cluster manager. The data format stays
@@ -865,14 +893,10 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true` and `fixed_char_length` chunking are refused. A field that is set to `null`, emptied or removed also loses its
   `*_semantic_info`, which OpenSearch keeps.
 - Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)); `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive.
-- Anomaly detectors keep their models in memory only: after a restart, or when another node becomes cluster manager, a detector
-  learns again from new data ([#172](https://github.com/emresimseeek/quorix/issues/172)).
-- If `_split`, `_shrink` or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes;
-  delete it and run the operation again ([#170](https://github.com/emresimseeek/quorix/issues/170)).
+- Targets of `_split`, `_shrink` or `_clone` that 1.1.2 or older left unfinished stay blocked for reads and writes; delete them and
+  run the operation again.
 - Writing into some hundreds of small indices at the same time takes more memory than in OpenSearch (2.6 GB against 1 GB for 200
   indices), and a node with 1 GB can be stopped by it ([#167](https://github.com/emresimseeek/quorix/issues/167)). Use fewer indices or shards, or more memory.
-- When the cluster manager changes while a snapshot management policy is making a snapshot, the policy can make a second one for
-  the same trigger ([#173](https://github.com/emresimseeek/quorix/issues/173)).
 - Error texts differ in places while status and error type are the same. Some faulty requests that OpenSearch answers with
   HTTP 500 get HTTP 400.
 - Scores, distances and the text of `explain` can differ in the last digit.

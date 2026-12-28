@@ -493,6 +493,8 @@ fn next_placement_version(state: &ClusterState) -> Option<u32> {
     let target = if state.placement_version == 0 {
         lowest.min(quorix_common::PLACEMENT_VERSION)
     } else {
+        // Auto-raise stops at HISTORY_PLACEMENT_VERSION (4); RESIZE_OWNER_PLACEMENT_VERSION (5)
+        // is raised only at the first resize so upgrading alone keeps rollback to 1.1.1 open.
         lowest.min(quorix_common::HISTORY_PLACEMENT_VERSION)
     };
     (target > state.placement_version).then_some(target)

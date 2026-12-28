@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use quorix_plugins::{SmEngine, SmHost, SmSnapshotInfo, SnapshotState};
+use quorix_plugins::{SmEngine, SmHost, SmSnapshotInfo};
 
 use crate::engine::SingleNodeEngine;
 
@@ -100,6 +100,19 @@ impl LiveSmHost {
     }
 }
 
+fn to_sm_info(m: quorix_plugins::SnapshotManifest) -> SmSnapshotInfo {
+    SmSnapshotInfo {
+        name: m.snapshot,
+        start_ms: m.start_time_in_millis,
+        state: m.state,
+        sm_policy: m.metadata_json.as_deref().and_then(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .and_then(|v| v.get("sm_policy")?.as_str().map(str::to_owned))
+        }),
+    }
+}
+
 impl SmHost for LiveSmHost {
     fn create_snapshot(
         &self,
@@ -120,6 +133,20 @@ impl SmHost for LiveSmHost {
         )
     }
 
+    fn get_snapshot(&self, repository: &str, name: &str) -> Result<Option<SmSnapshotInfo>, String> {
+        crate::job_user::check_cluster(&self.engine, "cluster:admin/snapshot/get")?;
+        let handle = tokio::runtime::Handle::try_current().map_err(|err| err.to_string())?;
+        match handle.block_on(
+            self.engine
+                .snapshot_engine()
+                .get_snapshots(repository, name),
+        ) {
+            Ok(mut list) => Ok(list.pop().map(to_sm_info)),
+            Err(quorix_plugins::SnapshotError::SnapshotMissing { .. }) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     fn list_snapshots(&self, repository: &str) -> Result<Vec<SmSnapshotInfo>, String> {
         crate::job_user::check_cluster(&self.engine, "cluster:admin/snapshot/get")?;
         let handle = tokio::runtime::Handle::try_current().map_err(|err| err.to_string())?;
@@ -127,22 +154,10 @@ impl SmHost for LiveSmHost {
             .block_on(
                 self.engine
                     .snapshot_engine()
-                    .get_snapshots(repository, "_all"),
+                    .get_snapshots_strict(repository),
             )
             .map_err(|err| err.to_string())?;
-        Ok(manifests
-            .into_iter()
-            .map(|m| SmSnapshotInfo {
-                name: m.snapshot,
-                start_ms: m.start_time_in_millis,
-                in_progress: m.state == SnapshotState::InProgress,
-                sm_policy: m.metadata_json.as_deref().and_then(|raw| {
-                    serde_json::from_str::<serde_json::Value>(raw)
-                        .ok()
-                        .and_then(|v| v.get("sm_policy")?.as_str().map(str::to_owned))
-                }),
-            })
-            .collect())
+        Ok(manifests.into_iter().map(to_sm_info).collect())
     }
 
     fn delete_snapshots(&self, repository: &str, names: &[String]) -> Result<(), String> {

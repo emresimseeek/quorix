@@ -240,9 +240,13 @@ impl RecoveryDriver {
                             break;
                         }
                     }
-                    _ = shutdown.changed() => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
                 }
-                if *shutdown.borrow() {
+                if is_stopping(&shutdown) {
                     break;
                 }
             }
@@ -282,7 +286,7 @@ impl RecoveryDriver {
         tasks: &mut JoinSet<()>,
         shutdown: &watch::Receiver<bool>,
     ) {
-        if *shutdown.borrow() {
+        if is_stopping(shutdown) {
             return;
         }
         for (key, name) in self.candidates().await {
@@ -368,9 +372,18 @@ impl RecoveryDriver {
         shutdown: &mut watch::Receiver<bool>,
     ) -> bool {
         tokio::select! {
-            changed = versions.changed() => changed.is_ok(),
-            changed = kicks.changed() => changed.is_ok(),
-            _ = shutdown.changed() => !*shutdown.borrow(),
+            changed = versions.changed() => changed.is_ok() && !is_stopping(shutdown),
+            changed = kicks.changed() => changed.is_ok() && !is_stopping(shutdown),
+            changed = shutdown.changed() => changed.is_ok() && !*shutdown.borrow(),
+        }
+    }
+
+    /// Waits for the retry backoff, returning `false` when shutdown was signalled or its sender
+    /// dropped (a closed watch channel keeps reporting `changed() == Err` without waiting).
+    async fn wait_retry_backoff(backoff: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+        tokio::select! {
+            () = sleep(backoff) => !is_stopping(shutdown),
+            changed = shutdown.changed() => changed.is_ok() && !*shutdown.borrow(),
         }
     }
 
@@ -385,7 +398,7 @@ impl RecoveryDriver {
         let mut kicks = self.kicks.subscribe();
         let mut backoff = BACKOFF_MIN;
         loop {
-            if *shutdown.borrow() {
+            if is_stopping(&shutdown) {
                 return;
             }
             versions.borrow_and_update();
@@ -450,9 +463,8 @@ impl RecoveryDriver {
                         ],
                     );
                     run.stage(RecoveryStageKind::Queued);
-                    tokio::select! {
-                        () = sleep(backoff) => {}
-                        _ = shutdown.changed() => {}
+                    if !Self::wait_retry_backoff(backoff, &mut shutdown).await {
+                        return;
                     }
                     backoff = next_backoff(backoff);
                 }
@@ -544,7 +556,7 @@ impl RecoveryDriver {
         attempt: &Attempt,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<(), TryEnd> {
-        if *shutdown.borrow() {
+        if is_stopping(shutdown) {
             return Err(TryEnd::Gone);
         }
         let state = self.core.state();
@@ -712,7 +724,7 @@ impl RecoveryDriver {
                     first_error.get_or_insert(blocking_failed(&err));
                 }
             }
-            if *shutdown.borrow() {
+            if is_stopping(shutdown) {
                 running.abort_all();
                 return Err(TryEnd::Gone);
             }
@@ -924,6 +936,10 @@ impl RecoveryDriver {
     }
 }
 
+fn is_stopping(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
 fn lock_target(target: &Mutex<RecoveryTarget>) -> MutexGuard<'_, RecoveryTarget> {
     target.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -931,6 +947,17 @@ fn lock_target(target: &Mutex<RecoveryTarget>) -> MutexGuard<'_, RecoveryTarget>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropped_shutdown_sender_stops_retry_and_wait_immediately() {
+        let (tx, mut rx) = watch::channel(false);
+        drop(tx);
+        assert!(is_stopping(&rx));
+        assert!(!RecoveryDriver::wait_retry_backoff(Duration::from_secs(60), &mut rx).await);
+        let (_vtx, mut vrx) = watch::channel(0u64);
+        let (_ktx, mut krx) = watch::channel(0u64);
+        assert!(!RecoveryDriver::wait_for_change(&mut vrx, &mut krx, &mut rx).await);
+    }
 
     #[test]
     fn the_backoff_doubles_from_one_second_up_to_a_minute() {

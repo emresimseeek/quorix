@@ -1272,13 +1272,22 @@ impl IsmEngine {
                 )),
             },
             IsmAction::Shrink { .. } => match step {
-                "attempt_move_shards_step" => match self.backend.set_read_only(&target, true) {
-                    Ok(()) => Outcome::Completed(
-                        "Successfully initialized moving the shards to a node for a shrink action."
-                            .to_owned(),
-                    ),
-                    Err(err) => fail("Failed to prepare the shrink".to_owned(), err),
-                },
+                "attempt_move_shards_step" => {
+                    if let Err(err) = self.backend.check_shrink_ready(&target) {
+                        return if err.contains("requires placement version [5]") {
+                            Outcome::NotMet(err)
+                        } else {
+                            fail("Failed to prepare the shrink".to_owned(), err)
+                        };
+                    }
+                    match self.backend.set_read_only(&target, true) {
+                        Ok(()) => Outcome::Completed(
+                            "Successfully initialized moving the shards to a node for a shrink action."
+                                .to_owned(),
+                        ),
+                        Err(err) => fail("Failed to prepare the shrink".to_owned(), err),
+                    }
+                }
                 "wait_for_move_shards_step" => {
                     Outcome::Completed("The shards successfully moved to a node.".to_owned())
                 }
@@ -1304,6 +1313,9 @@ impl IsmEngine {
                             Outcome::Completed(format!(
                                 "Shrink started. {new_index} currently being populated."
                             ))
+                        }
+                        Err(err) if err.contains("requires placement version [5]") => {
+                            Outcome::NotMet(err)
                         }
                         Err(err) => Outcome::Failed(err, None),
                     }

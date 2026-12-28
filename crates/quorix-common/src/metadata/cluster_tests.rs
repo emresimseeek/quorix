@@ -6,8 +6,9 @@ use super::{
     ClusterNode, ClusterState, ClusterStateDelta, DataStreamMetadata, HISTORY_PLACEMENT_VERSION,
     IndexAllocation, IndexMapping, IndexMetadata, IndexSettings, IndexSettingsUpdate,
     ML_ENCRYPTED_CREDENTIALS_ATTR, PLACEMENT_VERSION, PRIMARY_TERM_PLACEMENT_VERSION,
-    SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, ShardState, cluster::derive_shards_units,
-    reported_placement_version, should_split_new_index, should_split_new_index_with,
+    RESIZE_OWNER_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, ShardState,
+    cluster::derive_shards_units, reported_placement_version, should_split_new_index,
+    should_split_new_index_with,
 };
 use crate::error::QuorixError;
 use crate::ids::{IndexUuid, NodeId};
@@ -2063,30 +2064,33 @@ fn placement_version_two_waits_for_all_nodes_and_enables_switch() {
     const { assert!(SPLIT_INDICES_ENABLED) };
     assert_eq!(
         reported_placement_version(SPLIT_INDICES_ENABLED),
-        HISTORY_PLACEMENT_VERSION
+        RESIZE_OWNER_PLACEMENT_VERSION
     );
     assert_eq!(reported_placement_version(false), PLACEMENT_VERSION);
-    assert_eq!(reported_placement_version(true), HISTORY_PLACEMENT_VERSION);
+    assert_eq!(
+        reported_placement_version(true),
+        RESIZE_OWNER_PLACEMENT_VERSION
+    );
 
-    // Placement version 5 is rejected so clusters remain readable by 1.0.7 nodes.
-    let mut v4_node = node_v("a", true, HISTORY_PLACEMENT_VERSION);
-    v4_node
+    // Placement version 6 is rejected so clusters only use versions known to this binary.
+    let mut v5_node = node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    v5_node
         .attributes
         .insert(ML_ENCRYPTED_CREDENTIALS_ATTR.to_owned(), "true".to_owned());
-    let mut v4_state = step(&empty(), ClusterStateDelta::NodeJoined { node: v4_node });
+    let mut v5_state = step(&empty(), ClusterStateDelta::NodeJoined { node: v5_node });
     assert!(
-        v4_state
+        v5_state
             .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
                 version: 1,
                 nodes: vec![NodeId::new("a").expect("id")],
             })
             .is_ok()
     );
-    v4_state.placement_version = HISTORY_PLACEMENT_VERSION;
+    v5_state.placement_version = RESIZE_OWNER_PLACEMENT_VERSION;
     assert!(
-        v4_state
+        v5_state
             .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
-                version: HISTORY_PLACEMENT_VERSION + 1,
+                version: RESIZE_OWNER_PLACEMENT_VERSION + 1,
                 nodes: vec![NodeId::new("a").expect("id")],
             })
             .is_err()
@@ -4596,4 +4600,624 @@ fn reroute_batch_is_atomic_single_version_and_gated_on_v4() {
         .expect("u0");
     assert_eq!(after_u0.primary.as_ref(), Some(&spare));
     assert_eq!(after_u0.recovering, vec![spare_replica]);
+}
+
+#[test]
+fn resize_owner_tracks_lifecycle_and_guards_removal_at_apply() {
+    use crate::metadata::cluster::{
+        RESIZE_OWNER_CUSTOM_KIND, RESIZE_OWNER_PLACEMENT_VERSION, ResizeOwner,
+    };
+
+    let mut state = empty();
+    let na = node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    let nb = node_v("b", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: na })
+        .expect("join a")
+        .next_state;
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: nb })
+        .expect("join b")
+        .next_state;
+    state = state
+        .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        })
+        .expect("raise v1")
+        .next_state;
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION),
+        })
+        .expect("rejoin a v5")
+        .next_state;
+    let mut nb_rejoin = node_v("b", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    nb_rejoin.process_id = "b-1".to_owned();
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: nb_rejoin })
+        .expect("rejoin b v5")
+        .next_state;
+    state = state
+        .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: HISTORY_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        })
+        .expect("raise v4")
+        .next_state;
+
+    // Create source and resize target settings.
+    let src_uuid = IndexUuid::from_bytes([10; 16]);
+    let tgt_uuid = IndexUuid::from_bytes([11; 16]);
+    state = state
+        .apply_delta_pure(ClusterStateDelta::CreateIndex {
+            uuid: src_uuid,
+            name: "src".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create src")
+        .next_state;
+    let mut tgt_settings = IndexSettings::new(1, 0);
+    tgt_settings
+        .extra
+        .insert("__quorix_resize_in_progress".to_owned(), "true".to_owned());
+    tgt_settings
+        .extra
+        .insert("index.blocks.write".to_owned(), "true".to_owned());
+    tgt_settings
+        .extra
+        .insert("index.blocks.read".to_owned(), "true".to_owned());
+    let owner = ResizeOwner {
+        target_uuid: tgt_uuid,
+        source_uuid: src_uuid,
+        owner_node_id: nid("b"),
+        owner_process_id: "b-1".to_owned(),
+        started_at_ms: 1234,
+    };
+
+    // Before placement version 5 is raised, CreateResizeTarget is refused.
+    assert!(
+        state
+            .apply_delta_pure(ClusterStateDelta::CreateResizeTarget {
+                uuid: tgt_uuid,
+                name: "tgt".to_owned(),
+                settings: tgt_settings.clone(),
+                mapping: IndexMapping::default(),
+                split: false,
+                owner: owner.clone(),
+            })
+            .is_err()
+    );
+
+    // Raise to placement version 5; from then on a 1.1.1 (v4) node cannot join.
+    state = state
+        .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: RESIZE_OWNER_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        })
+        .expect("raise v5")
+        .next_state;
+    let old_join_err = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node_v("old111join", true, HISTORY_PLACEMENT_VERSION),
+        })
+        .expect_err("1.1.1 node must be refused once placement version is 5");
+    assert!(
+        old_join_err.to_string().contains("placement version"),
+        "expected placement version message: {old_join_err}"
+    );
+    state = state
+        .apply_delta_pure(ClusterStateDelta::CreateResizeTarget {
+            uuid: tgt_uuid,
+            name: "tgt".to_owned(),
+            settings: tgt_settings.clone(),
+            mapping: IndexMapping::default(),
+            split: false,
+            owner: owner.clone(),
+        })
+        .expect("create target")
+        .next_state;
+    assert!(
+        state
+            .custom_value(RESIZE_OWNER_CUSTOM_KIND, &tgt_uuid.to_hyphenated_string())
+            .is_some()
+    );
+
+    // Direct PutCustom / DeleteCustom for resize_owner must be rejected.
+    assert!(
+        state
+            .apply_delta_pure(ClusterStateDelta::PutCustom {
+                kind: RESIZE_OWNER_CUSTOM_KIND.to_owned(),
+                id: tgt_uuid.to_hyphenated_string(),
+                value: "{}".to_owned(),
+            })
+            .is_err()
+    );
+    assert!(
+        state
+            .apply_delta_pure(ClusterStateDelta::DeleteCustom {
+                kind: RESIZE_OWNER_CUSTOM_KIND.to_owned(),
+                id: tgt_uuid.to_hyphenated_string(),
+            })
+            .is_err()
+    );
+
+    // While owner node `b` with process `b-1` is alive, orphan sweep (require_owner_absent=true)
+    // is refused, while owner self-cleanup (require_owner_absent=false) succeeds conditionally.
+    let remove_orphan = ClusterStateDelta::RemoveResizeTarget {
+        target_uuid: tgt_uuid,
+        owner_node_id: nid("b"),
+        owner_process_id: "b-1".to_owned(),
+        require_owner_absent: true,
+    };
+    let remove_self = ClusterStateDelta::RemoveResizeTarget {
+        target_uuid: tgt_uuid,
+        owner_node_id: nid("b"),
+        owner_process_id: "b-1".to_owned(),
+        require_owner_absent: false,
+    };
+    assert!(state.apply_delta_pure(remove_orphan.clone()).is_err());
+    let self_removed = state
+        .apply_delta_pure(remove_self.clone())
+        .expect("owner self-cleanup removes unfinished target")
+        .next_state;
+    assert!(!self_removed.indices.contains_key(&tgt_uuid));
+    assert!(
+        self_removed
+            .custom_value(RESIZE_OWNER_CUSTOM_KIND, &tgt_uuid.to_hyphenated_string())
+            .is_none()
+    );
+
+    // Race: operation finishes first -> both orphan and self-cleanup removals are refused.
+    let finish_update = IndexSettingsUpdate::default()
+        .remove_extra("__quorix_resize_in_progress")
+        .remove_extra("index.blocks.write");
+    let finished = state
+        .apply_delta_pure(ClusterStateDelta::FinishResize {
+            target_uuid: tgt_uuid,
+            update: finish_update,
+        })
+        .expect("finish")
+        .next_state;
+    assert!(
+        finished
+            .custom_value(RESIZE_OWNER_CUSTOM_KIND, &tgt_uuid.to_hyphenated_string())
+            .is_none()
+    );
+    assert!(finished.apply_delta_pure(remove_orphan.clone()).is_err());
+    assert!(finished.apply_delta_pure(remove_self).is_err());
+    assert!(finished.indices.contains_key(&tgt_uuid));
+
+    // Owner returns with the same process id -> removal is refused.
+    let mut b_same = node_v("b", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    b_same.process_id = "b-1".to_owned();
+    let returned_same = state
+        .apply_delta_pure(ClusterStateDelta::NodeLeft { node_id: nid("b") })
+        .expect("leave b")
+        .next_state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: b_same })
+        .expect("rejoin b-1")
+        .next_state;
+    assert!(
+        returned_same
+            .apply_delta_pure(remove_orphan.clone())
+            .is_err(),
+        "owner returning with same process_id must keep target"
+    );
+
+    // Owner restarted with a new process id -> removal deletes the orphan and clears owner.
+    let mut b_restarted = node_v("b", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    b_restarted.process_id = "b-2".to_owned();
+    let after_restart = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: b_restarted })
+        .expect("rejoin b-2")
+        .next_state;
+    let removed = after_restart
+        .apply_delta_pure(remove_orphan.clone())
+        .expect("remove orphan after restart")
+        .next_state;
+    assert!(!removed.indices.contains_key(&tgt_uuid));
+    assert!(
+        removed
+            .custom_value(RESIZE_OWNER_CUSTOM_KIND, &tgt_uuid.to_hyphenated_string())
+            .is_none()
+    );
+    // Repeating removal is refused.
+    assert!(removed.apply_delta_pure(remove_orphan.clone()).is_err());
+
+    // Legacy target with only marker and no owner entry is never removed.
+    let legacy_uuid = IndexUuid::from_bytes([12; 16]);
+    let legacy_state = state
+        .apply_delta_pure(ClusterStateDelta::CreateIndex {
+            uuid: legacy_uuid,
+            name: "legacy".to_owned(),
+            settings: tgt_settings,
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create legacy")
+        .next_state;
+    assert!(
+        legacy_state
+            .apply_delta_pure(ClusterStateDelta::RemoveResizeTarget {
+                target_uuid: legacy_uuid,
+                owner_node_id: nid("b"),
+                owner_process_id: "b-1".to_owned(),
+                require_owner_absent: true,
+            })
+            .is_err()
+    );
+
+    // Owner left -> removal succeeds.
+    let after_left = state
+        .apply_delta_pure(ClusterStateDelta::NodeLeft { node_id: nid("b") })
+        .expect("leave b")
+        .next_state;
+    let removed_left = after_left
+        .apply_delta_pure(remove_orphan)
+        .expect("remove after leave")
+        .next_state;
+    assert!(!removed_left.indices.contains_key(&tgt_uuid));
+
+    // Absent 1.1.1 (v4) Raft member blocks raising placement version to 5.
+    let pre_v5 = empty()
+        .apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION),
+        })
+        .expect("join a")
+        .next_state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node_v("old111", true, HISTORY_PLACEMENT_VERSION),
+        })
+        .expect("join old")
+        .next_state
+        .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("old111")],
+        })
+        .expect("raise v1")
+        .next_state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION),
+        })
+        .expect("rejoin a v5")
+        .next_state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node_v("old111", true, HISTORY_PLACEMENT_VERSION),
+        })
+        .expect("rejoin old v4")
+        .next_state
+        .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: HISTORY_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("old111")],
+        })
+        .expect("raise v4")
+        .next_state
+        .apply_delta_pure(ClusterStateDelta::NodeLeft {
+            node_id: nid("old111"),
+        })
+        .expect("old111 absent")
+        .next_state;
+    assert!(
+        pre_v5
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: RESIZE_OWNER_PLACEMENT_VERSION,
+                nodes: vec![nid("a"), nid("old111")],
+            })
+            .is_err(),
+        "raise to v5 must be refused while an absent Raft member still reports v4"
+    );
+}
+
+#[test]
+fn resize_owner_blocks_settings_edits_and_cleans_up_on_alias_remove_and_guards_removal() {
+    use crate::metadata::cluster::{
+        RESIZE_OWNER_CUSTOM_KIND, RESIZE_OWNER_PLACEMENT_VERSION, ResizeOwner,
+    };
+    use crate::metadata::templates::AliasAction;
+
+    let mut state = empty();
+    let na = node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    let nb = node_v("b", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: na })
+        .expect("join a")
+        .next_state;
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: nb })
+        .expect("join b")
+        .next_state;
+    let src_uuid = IndexUuid::from_bytes([20; 16]);
+    let tgt_uuid = IndexUuid::from_bytes([21; 16]);
+    state = state
+        .apply_delta_pure(ClusterStateDelta::CreateIndex {
+            uuid: src_uuid,
+            name: "src2".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create src2")
+        .next_state;
+    let mut tgt_settings = IndexSettings::new(1, 0);
+    tgt_settings
+        .extra
+        .insert("__quorix_resize_in_progress".to_owned(), "true".to_owned());
+    tgt_settings
+        .extra
+        .insert("index.blocks.write".to_owned(), "true".to_owned());
+    tgt_settings
+        .extra
+        .insert("index.blocks.read".to_owned(), "true".to_owned());
+    let owner = ResizeOwner {
+        target_uuid: tgt_uuid,
+        source_uuid: src_uuid,
+        owner_node_id: nid("b"),
+        owner_process_id: "b-1".to_owned(),
+        started_at_ms: 1,
+    };
+    state = state
+        .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        })
+        .expect("raise v1")
+        .next_state;
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION),
+        })
+        .expect("rejoin a v5")
+        .next_state;
+    let mut nb_rejoin = node_v("b", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    nb_rejoin.process_id = "b-1".to_owned();
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: nb_rejoin })
+        .expect("rejoin b v5")
+        .next_state;
+    state = state
+        .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: RESIZE_OWNER_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        })
+        .expect("raise v5")
+        .next_state;
+    state = state
+        .apply_delta_pure(ClusterStateDelta::CreateResizeTarget {
+            uuid: tgt_uuid,
+            name: "tgt2".to_owned(),
+            settings: tgt_settings,
+            mapping: IndexMapping::default(),
+            split: false,
+            owner,
+        })
+        .expect("create tgt2")
+        .next_state;
+
+    // Blocker 3: UpdateSettings must refuse clearing resize blocks/marker while owned.
+    for key in [
+        "index.blocks.write",
+        "index.blocks.read",
+        "__quorix_resize_in_progress",
+    ] {
+        assert!(
+            state
+                .apply_delta_pure(ClusterStateDelta::UpdateSettings {
+                    index_uuid: tgt_uuid,
+                    update: IndexSettingsUpdate::default().remove_extra(key),
+                })
+                .is_err(),
+            "UpdateSettings must refuse removing {key} while owned"
+        );
+    }
+
+    // Should 7: AliasAction::RemoveIndex removes the target AND clears its owner entry.
+    let after_alias_rm = state
+        .apply_delta_pure(ClusterStateDelta::UpdateAliases {
+            actions: vec![AliasAction::RemoveIndex {
+                index: "tgt2".to_owned(),
+            }],
+        })
+        .expect("alias remove index")
+        .next_state;
+    assert!(!after_alias_rm.indices.contains_key(&tgt_uuid));
+    assert!(
+        after_alias_rm
+            .custom_value(RESIZE_OWNER_CUSTOM_KIND, &tgt_uuid.to_hyphenated_string())
+            .is_none(),
+        "AliasAction::RemoveIndex must clear resize_owner"
+    );
+
+    // Should 5: FinishResize refuses if source index disappeared.
+    let no_src = state
+        .apply_delta_pure(ClusterStateDelta::DeleteIndex {
+            index_uuid: src_uuid,
+        })
+        .expect("delete src2")
+        .next_state;
+    assert!(
+        no_src
+            .apply_delta_pure(ClusterStateDelta::FinishResize {
+                target_uuid: tgt_uuid,
+                update: IndexSettingsUpdate::default()
+                    .remove_extra("__quorix_resize_in_progress")
+                    .remove_extra("index.blocks.write")
+                    .remove_extra("index.blocks.read"),
+            })
+            .is_err(),
+        "FinishResize must refuse when source_uuid is gone"
+    );
+
+    // Blocker 1: RemoveResizeTarget refuses if marker or blocks are missing.
+    let left_state = state
+        .apply_delta_pure(ClusterStateDelta::NodeLeft { node_id: nid("b") })
+        .expect("leave b")
+        .next_state;
+    let mut stripped = left_state.clone();
+    let mut indices = (*stripped.indices).clone();
+    let mut meta = (**indices.get(&tgt_uuid).expect("tgt")).clone();
+    meta.settings.extra.remove("index.blocks.read");
+    indices.insert(tgt_uuid, std::sync::Arc::new(meta));
+    stripped.indices = std::sync::Arc::new(indices);
+    assert!(
+        stripped
+            .apply_delta_pure(ClusterStateDelta::RemoveResizeTarget {
+                target_uuid: tgt_uuid,
+                owner_node_id: nid("b"),
+                owner_process_id: "b-1".to_owned(),
+                require_owner_absent: true,
+            })
+            .is_err(),
+        "RemoveResizeTarget must refuse when index.blocks.read is missing"
+    );
+}
+
+#[test]
+fn finish_resize_without_owner_entry_refuses_and_changes_nothing() {
+    let mut state = empty();
+    let uuid = IndexUuid::from_bytes([30; 16]);
+    let mut settings = IndexSettings::new(1, 0);
+    settings
+        .extra
+        .insert("index.blocks.write".to_owned(), "true".to_owned());
+    state = state
+        .apply_delta_pure(ClusterStateDelta::CreateIndex {
+            uuid,
+            name: "done_idx".to_owned(),
+            settings,
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create index")
+        .next_state;
+
+    let finish = ClusterStateDelta::FinishResize {
+        target_uuid: uuid,
+        update: IndexSettingsUpdate::default().remove_extra("index.blocks.write"),
+    };
+    assert!(
+        !finish.is_repeat_safe(),
+        "FinishResize must not be repeat-safe"
+    );
+    let err = state
+        .apply_delta_pure(finish)
+        .expect_err("FinishResize without owner entry must refuse");
+    assert!(
+        err.to_string().contains("already ended"),
+        "expected 'already ended', got: {err}"
+    );
+    assert_eq!(
+        state.indices[&uuid]
+            .settings
+            .extra
+            .get("index.blocks.write")
+            .map(String::as_str),
+        Some("true"),
+        "user write block must stay untouched"
+    );
+}
+
+#[test]
+fn create_resize_target_refuses_when_owner_presence_is_not_applied() {
+    use crate::metadata::cluster::{RESIZE_OWNER_PLACEMENT_VERSION, ResizeOwner};
+
+    let mut state = empty();
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION),
+        })
+        .expect("join a")
+        .next_state
+        .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: PLACEMENT_VERSION,
+            nodes: vec![nid("a")],
+        })
+        .expect("raise v1")
+        .next_state;
+    let mut a_v5 = node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION);
+    a_v5.process_id = "a-1".to_owned();
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: a_v5 })
+        .expect("rejoin a-1")
+        .next_state
+        .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: RESIZE_OWNER_PLACEMENT_VERSION,
+            nodes: vec![nid("a")],
+        })
+        .expect("raise v5")
+        .next_state;
+
+    let src_uuid = IndexUuid::from_bytes([40; 16]);
+    let tgt_uuid = IndexUuid::from_bytes([41; 16]);
+    state = state
+        .apply_delta_pure(ClusterStateDelta::CreateIndex {
+            uuid: src_uuid,
+            name: "src_p".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create src")
+        .next_state;
+    let mut tgt_settings = IndexSettings::new(1, 0);
+    tgt_settings
+        .extra
+        .insert("__quorix_resize_in_progress".to_owned(), "true".to_owned());
+    tgt_settings
+        .extra
+        .insert("index.blocks.write".to_owned(), "true".to_owned());
+    tgt_settings
+        .extra
+        .insert("index.blocks.read".to_owned(), "true".to_owned());
+
+    // Wrong process id must be refused with ServiceUnavailable (retryable).
+    let wrong_pid = ClusterStateDelta::CreateResizeTarget {
+        uuid: tgt_uuid,
+        name: "tgt_p1".to_owned(),
+        settings: tgt_settings.clone(),
+        mapping: IndexMapping::default(),
+        split: false,
+        owner: ResizeOwner {
+            target_uuid: tgt_uuid,
+            source_uuid: src_uuid,
+            owner_node_id: nid("a"),
+            owner_process_id: "a-2".to_owned(),
+            started_at_ms: 1,
+        },
+    };
+    let err = state
+        .apply_delta_pure(wrong_pid)
+        .expect_err("wrong owner process_id must be refused");
+    assert_eq!(err.status_code(), 503, "expected retryable 503, got: {err}");
+
+    // Absent owner node must be refused with ServiceUnavailable.
+    let absent_state = state
+        .apply_delta_pure(ClusterStateDelta::NodeLeft { node_id: nid("a") })
+        .expect("leave a")
+        .next_state;
+    let absent_owner = ClusterStateDelta::CreateResizeTarget {
+        uuid: tgt_uuid,
+        name: "tgt_p2".to_owned(),
+        settings: tgt_settings,
+        mapping: IndexMapping::default(),
+        split: false,
+        owner: ResizeOwner {
+            target_uuid: tgt_uuid,
+            source_uuid: src_uuid,
+            owner_node_id: nid("a"),
+            owner_process_id: "a-1".to_owned(),
+            started_at_ms: 1,
+        },
+    };
+    let err = absent_state
+        .apply_delta_pure(absent_owner)
+        .expect_err("absent owner node must be refused");
+    assert_eq!(err.status_code(), 503, "expected retryable 503, got: {err}");
 }

@@ -377,7 +377,7 @@ fn status_map(
     map.insert("throttled_millis".to_owned(), json!(snap.throttled_millis));
     map.insert(
         "requests_per_second".to_owned(),
-        float_value(if snap.requests_per_second <= 0.0 {
+        float_value(if canceled.is_some() || snap.requests_per_second <= 0.0 {
             -1.0
         } else {
             snap.requests_per_second
@@ -388,7 +388,11 @@ fn status_map(
     }
     map.insert(
         "throttled_until_millis".to_owned(),
-        json!(snap.throttled_until_millis),
+        json!(if canceled.is_some() {
+            0
+        } else {
+            snap.throttled_until_millis
+        }),
     );
     if let Some(slices) = slices {
         map.insert("slices".to_owned(), Value::Array(slices));
@@ -2838,7 +2842,6 @@ fn drain_pages(
         failures: Vec::new(),
         dest_indices: BTreeSet::new(),
     };
-    let mut last_requests = 0usize;
     let mut first = true;
     let mut prefetched: Option<Page> = None;
     loop {
@@ -2846,30 +2849,8 @@ fn drain_pages(
             break;
         }
         let page = if let Some(next) = prefetched.take() {
-            // In cluster mode, page N+1 was already fetched with `base + extra_keep_alive`
-            // before sleeping so the scroll context stays alive during throttling.
-            if handle
-                .block_on(
-                    worker
-                        .throttle
-                        .acquire_batch(last_requests as u64, &worker.cancel),
-                )
-                .is_err()
-            {
-                break;
-            }
             next
         } else {
-            if handle
-                .block_on(
-                    worker
-                        .throttle
-                        .acquire_batch(last_requests as u64, &worker.cancel),
-                )
-                .is_err()
-            {
-                break;
-            }
             match pager.next_page(first, Duration::ZERO) {
                 Ok(page) => page,
                 Err(QuorixError::TaskCancelled { .. }) => break,
@@ -2988,24 +2969,26 @@ fn drain_pages(
             }
         }
         outcome.dest_indices.append(&mut batch.dest_indices);
-        last_requests = batch.requests;
+        let batch_requests = batch.requests as u64;
         if !batch.failures.is_empty() {
             outcome.failures = batch.failures;
             break;
         }
-        if let Some(limit) = max_docs
-            && worker.successfully_processed() >= limit
-        {
-            break;
-        }
-        if exhausted {
+        let reached_limit = max_docs.is_some_and(|limit| worker.successfully_processed() >= limit);
+        if exhausted || reached_limit {
+            let _ = handle.block_on(
+                worker
+                    .throttle
+                    .wait_after_batch(batch_requests, &worker.cancel),
+            );
             break;
         }
         if cluster.is_some() {
             if worker.cancel.is_cancelled() {
                 break;
             }
-            let extra_keep_alive = worker.throttle.wait_time_for(last_requests as u64);
+            // Fetch page N+1 with extra keep-alive before sleeping so the scroll stays alive.
+            let extra_keep_alive = worker.throttle.wait_time_for(batch_requests);
             let next = match pager.next_page(false, extra_keep_alive) {
                 Ok(page) => page,
                 Err(QuorixError::TaskCancelled { .. }) => break,
@@ -3016,6 +2999,16 @@ fn drain_pages(
                 break;
             }
             prefetched = Some(next);
+        }
+        if handle
+            .block_on(
+                worker
+                    .throttle
+                    .wait_after_batch(batch_requests, &worker.cancel),
+            )
+            .is_err()
+        {
+            break;
         }
     }
     Ok(outcome)
@@ -3551,10 +3544,79 @@ impl Run {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
-        let _ = self.live.done.send(true);
+        let done = self.live.done.clone();
         drop(self.guard);
+        let _ = done.send(true);
         result
     }
+}
+
+/// Runs a local `_delete_by_query` synchronously through the existing by-query engine
+/// (conditional version deletes, conflict counting, refresh, and failure reporting).
+pub(crate) fn run_delete(
+    engine: &Arc<SingleNodeEngine>,
+    expression: &str,
+    body: &str,
+    max_docs: usize,
+    sec: &SecurityContext,
+) -> Result<Value, String> {
+    let plan = Plan {
+        kind: Kind::Delete,
+        description: format!("delete-by-query [{expression}]"),
+        target_indices: vec![expression.to_owned()],
+        source_expr: expression.to_owned(),
+        ignore_unavailable: false,
+        allow_no_indices: true,
+        search_body: body.as_bytes().to_vec(),
+        search_params: BTreeMap::new(),
+        batch_size: DEFAULT_BATCH_SIZE.min(max_docs.max(1)),
+        max_docs: (max_docs > 0).then_some(max_docs as u64),
+        abort_on_conflict: false,
+        refresh: true,
+        slices: SlicesRequest::Count(1),
+        requests_per_second: -1.0,
+        script: None,
+        dest: None,
+        pipeline: None,
+        wait_for_completion: true,
+        wait_for_active_shards: None,
+        write_timeout: None,
+        remote: None,
+        remote_source: None,
+    };
+    let run = Run::register(engine, sec, plan, None);
+    let outcome = match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            h.block_on(run.drive(false))
+        }
+        _ => std::thread::scope(|s| {
+            s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| internal(e.to_string()))?
+                    .block_on(run.drive(false))
+            })
+            .join()
+            .unwrap_or_else(|_| Err(internal("delete_by_query thread panicked")))
+        }),
+    }
+    .map_err(|e| e.to_string())?;
+    if !outcome.status.is_success() {
+        return Err(outcome.body.to_string());
+    }
+    let failures = outcome
+        .body
+        .get("failures")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if failures > 0 {
+        return Err(format!(
+            "delete_by_query had {failures} failure(s): {}",
+            outcome.body
+        ));
+    }
+    Ok(outcome.body)
 }
 
 /// Handles `_reindex`, `_update_by_query` and `_delete_by_query`.

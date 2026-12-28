@@ -4378,6 +4378,32 @@ fn item_op(meta: &crate::sax::BulkActionMeta<'_>) -> BulkOp {
     }
 }
 
+pub(crate) fn run_bulk(
+    engine: &SingleNodeEngine,
+    payload: &Bytes,
+    timeout: Option<std::time::Duration>,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<u8>> {
+    let empty_ids = BTreeSet::new();
+    execute_bulk(
+        engine,
+        payload,
+        None,
+        None,
+        None,
+        RefreshPolicy::None,
+        false,
+        None,
+        timeout,
+        sec,
+        &SourceFilter::None,
+        false,
+        false,
+        None,
+        &empty_ids,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_bulk(
     engine: &SingleNodeEngine,

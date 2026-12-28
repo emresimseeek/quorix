@@ -47,9 +47,10 @@ mod tests;
 pub use cluster::{
     COMPAT_108_ATTR, COMPAT_110_ATTR, ClusterNode, CopyMove, HISTORY_PLACEMENT_VERSION,
     IndexAllocation, MAX_CLUSTER_NODES, ML_ENCRYPTED_CREDENTIALS_ATTR, PLACEMENT_VERSION,
-    PRIMARY_TERM_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED,
-    node_supports_108_features, node_supports_110_features, node_supports_encrypted_ml_credentials,
-    reported_placement_version, should_split_new_index, should_split_new_index_with,
+    PRIMARY_TERM_PLACEMENT_VERSION, RESIZE_OWNER_CUSTOM_KIND, RESIZE_OWNER_PLACEMENT_VERSION,
+    ResizeOwner, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, node_supports_108_features,
+    node_supports_110_features, node_supports_encrypted_ml_credentials, reported_placement_version,
+    should_split_new_index, should_split_new_index_with,
 };
 pub use local_wal::{LocalWalMetadataStore, WalRecoveryStats};
 pub use state::{

@@ -89,14 +89,17 @@ pub use notifications::{
 
 #[cfg(feature = "plugin-ad")]
 pub use ad::{
-    AD_API_OPERATIONS, AdEngine, AdJson, AdPluginRouter, AdResultStore, AdStats, AdTask,
-    AnomalyDetector, AnomalyResult, AnomalyResultRecord, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
-    DEFAULT_MAX_HOT_ENTITIES, DEFAULT_MAX_STORED_RESULTS, DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES,
-    DEFAULT_NUM_TREES, DEFAULT_SAMPLE_SIZE, DEFAULT_SHINGLE_SIZE, DetectionDateRange,
-    DetectorRunStamp, DetectorType, EntityObservation, FeatureAttribute, HistoricalJobSnapshot,
-    HistoricalWindow, ImputationMethod, MultiEntityCache, RandomCutForest, RcfConfig, RctNode,
-    RctTree, RealtimeJob, RealtimeJobSnapshot, SplitMix64, TaskState, detector_job_id,
-    parse_detector_json, validate_detector,
+    AD_API_OPERATIONS, AdCheckpointStore, AdEngine, AdJson, AdPluginRouter, AdResultStore, AdStats,
+    AdTask, AnomalyDetector, AnomalyResult, AnomalyResultRecord, CHECKPOINT_MAGIC,
+    CHECKPOINT_SCHEMA_VERSION, CHECKPOINT_VERSION, CHECKPOINT_WRITE_BATCH, CheckpointSaveOutcome,
+    CheckpointWriteItem, DEFAULT_CHECKPOINT_INTERVAL_MS, DEFAULT_MAX_HOT_ENTITIES,
+    DEFAULT_MAX_STORED_RESULTS, DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES, DEFAULT_NUM_TREES,
+    DEFAULT_SAMPLE_SIZE, DEFAULT_SHINGLE_SIZE, DetectionDateRange, DetectorRunStamp, DetectorType,
+    EntityObservation, FeatureAttribute, HistoricalJobSnapshot, HistoricalWindow, ImputationMethod,
+    LoadedCheckpoint, MAX_REALTIME_LAG_WINDOWS, MAX_REPLAY_WINDOWS, MultiEntityCache,
+    PreparedEntity, RandomCutForest, RcfConfig, RctNode, RctTree, RealtimeJob, RealtimeJobSnapshot,
+    SplitMix64, TaskState, config_fingerprint, detector_job_id, deterministic_checkpoint_id,
+    hash_id_parts, parse_detector_json, replay_window_count, validate_detector,
 };
 
 #[cfg(feature = "plugin-ltr")]

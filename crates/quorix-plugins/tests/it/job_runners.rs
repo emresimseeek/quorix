@@ -12,7 +12,7 @@ use quorix_common::{NodeId, QuorixClock, SimClock};
 use quorix_plugins::scheduler::{InMemoryJobLockStore, JobLockStore};
 use quorix_plugins::{
     InMemoryIsmCluster, IsmClusterBackend, IsmEngine, IsmRunSettings, JsonValue, SmEngine, SmHost,
-    SmPolicy, SmSnapshotInfo, cron_next_after_ms, parse_json, parse_policy_json,
+    SmPolicy, SmSnapshotInfo, SnapshotState, cron_next_after_ms, parse_json, parse_policy_json,
 };
 
 const START: u64 = 1_700_000_000_000;
@@ -228,7 +228,7 @@ impl SmHost for StubHost {
             .map(|(name, start)| SmSnapshotInfo {
                 name: name.clone(),
                 start_ms: *start,
-                in_progress: false,
+                state: SnapshotState::Success,
                 sm_policy: None,
             })
             .collect())
@@ -476,7 +476,7 @@ fn sm_deletion_failure_backs_off_limits_to_three_and_survives_reload() {
                 .map(|(name, start)| SmSnapshotInfo {
                     name: name.clone(),
                     start_ms: *start,
-                    in_progress: false,
+                    state: SnapshotState::Success,
                     sm_policy: Some("pdel".to_owned()),
                 })
                 .collect())
@@ -591,7 +591,7 @@ fn sm_policy_stopped_during_creation_makes_no_deletion() {
                 .map(|(name, start)| SmSnapshotInfo {
                     name: name.clone(),
                     start_ms: *start,
-                    in_progress: false,
+                    state: SnapshotState::Success,
                     sm_policy: None,
                 })
                 .collect())
@@ -1820,7 +1820,7 @@ fn sm_retention_ignores_foreign_prefix_snapshots() {
             self.snapshots.lock().expect("lock").push(SmSnapshotInfo {
                 name: name.to_owned(),
                 start_ms: START,
-                in_progress: false,
+                state: SnapshotState::Success,
                 sm_policy,
             });
             Ok(())
@@ -1871,7 +1871,7 @@ fn sm_retention_ignores_foreign_prefix_snapshots() {
     let snap = |name: &str, start_ms: u64, sm_policy: Option<&str>| SmSnapshotInfo {
         name: name.to_owned(),
         start_ms,
-        in_progress: false,
+        state: SnapshotState::Success,
         sm_policy: sm_policy.map(str::to_owned),
     };
     let host = MetaHost {
@@ -1979,4 +1979,309 @@ fn sm_retention_ignores_foreign_prefix_snapshots() {
     let parsed_meta: serde_json::Value = serde_json::from_str(&raw_meta).expect("meta json");
     assert_eq!(parsed_meta["env"], "prod");
     assert_eq!(parsed_meta["sm_policy"], "meta");
+}
+
+#[test]
+fn sm_pending_name_recovery_time_limit_and_partial_delete() {
+    struct MockHost {
+        snaps: Mutex<Vec<SmSnapshotInfo>>,
+        created: Mutex<Vec<String>>,
+        deleted: Mutex<Vec<String>>,
+        list_err: Mutex<Option<String>>,
+        fail_delete_removing: Mutex<Option<Vec<String>>>,
+    }
+    impl SmHost for MockHost {
+        fn create_snapshot(
+            &self,
+            _r: &str,
+            n: &str,
+            _i: &str,
+            _g: bool,
+            _m: Option<&str>,
+        ) -> Result<(), String> {
+            self.created.lock().expect("lock").push(n.to_owned());
+            self.snaps.lock().expect("lock").push(SmSnapshotInfo {
+                name: n.to_owned(),
+                start_ms: START,
+                state: SnapshotState::Success,
+                sm_policy: Some("ps".to_owned()),
+            });
+            Ok(())
+        }
+        fn get_snapshot(&self, _r: &str, name: &str) -> Result<Option<SmSnapshotInfo>, String> {
+            Ok(self
+                .snaps
+                .lock()
+                .expect("lock")
+                .iter()
+                .find(|s| s.name == name)
+                .cloned())
+        }
+        fn list_snapshots(&self, _r: &str) -> Result<Vec<SmSnapshotInfo>, String> {
+            if let Some(err) = self.list_err.lock().expect("lock").clone() {
+                return Err(err);
+            }
+            Ok(self.snaps.lock().expect("lock").clone())
+        }
+        fn delete_snapshots(&self, _r: &str, names: &[String]) -> Result<(), String> {
+            self.deleted
+                .lock()
+                .expect("lock")
+                .extend(names.iter().cloned());
+            if let Some(rem) = self.fail_delete_removing.lock().expect("lock").take() {
+                self.snaps
+                    .lock()
+                    .expect("lock")
+                    .retain(|s| !rem.contains(&s.name));
+                return Err("partial delete failure".to_owned());
+            }
+            self.snaps
+                .lock()
+                .expect("lock")
+                .retain(|s| !names.contains(&s.name));
+            Ok(())
+        }
+        fn zone_offset_ms(&self, _z: &str, _t: u64) -> Option<i64> {
+            Some(0)
+        }
+    }
+
+    let snap =
+        |name: &str, start_ms: u64, state: SnapshotState, owner: Option<&str>| SmSnapshotInfo {
+            name: name.to_owned(),
+            start_ms,
+            state,
+            sm_policy: owner.map(str::to_owned),
+        };
+    let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(START));
+    let engine = SmEngine::new(
+        Arc::clone(&clock),
+        Arc::new(InMemoryJobLockStore::new(Arc::clone(&clock))) as Arc<dyn JobLockStore>,
+        NodeId::new("node-a").expect("node id"),
+    );
+    let body = br#"{"creation":{"time_limit":"5m","schedule":{"cron":{"expression":"0 0 1 1 *","timezone":"UTC"}}},
+        "deletion":{"schedule":{"cron":{"expression":"0 * * * *","timezone":"UTC"}},
+                    "condition":{"max_count":1,"min_count":1}},
+        "snapshot_config":{"repository":"repo","indices":"m-*"}}"#;
+    engine
+        .create_policy(SmPolicy::from_json("ps", body, START).expect("policy"))
+        .expect("create");
+
+    // 1) 1.1.1 state without pending_name loads; idle export omits pending_name.
+    let exported = engine.export_state();
+    assert!(!exported.contains("\"pending_name\""));
+    let mut base: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    let trigger = 1_700_006_400_000u64;
+    base["policies"][0]["rt"]["creation"]["trigger_ms"] = serde_json::json!(trigger);
+    base["policies"][0]["rt"]["deletion"]["trigger_ms"] = serde_json::json!(trigger);
+
+    // 2) Targeted lookup adopts Partial even when list_snapshots fails on corrupt foreign manifest.
+    let mut s = base.clone();
+    s["policies"][0]["rt"]["creation"]["pending_name"] = serde_json::json!("ps-part");
+    engine.import_state(&s.to_string()).unwrap();
+    let host = MockHost {
+        snaps: Mutex::new(vec![snap(
+            "ps-part",
+            trigger,
+            SnapshotState::InProgress,
+            Some("ps"),
+        )]),
+        created: Mutex::new(Vec::new()),
+        deleted: Mutex::new(Vec::new()),
+        list_err: Mutex::new(Some("corrupt foreign manifest".to_owned())),
+        fail_delete_removing: Mutex::new(None),
+    };
+    engine.run_due(trigger + MINUTE, &host);
+    assert!(host.created.lock().expect("lock").is_empty());
+    host.snaps.lock().expect("lock")[0].state = SnapshotState::Partial;
+    engine.run_due(trigger + 2 * MINUTE, &host);
+    assert!(host.created.lock().expect("lock").is_empty());
+    let done: serde_json::Value = serde_json::from_str(&engine.export_state()).unwrap();
+    assert_eq!(
+        done["policies"][0]["rt"]["creation"]["latest"]["status"],
+        "PARTIAL"
+    );
+    assert!(
+        done["policies"][0]["rt"]["creation"]
+            .get("pending_name")
+            .is_none()
+    );
+
+    // 3) Failed manifest is terminal for the trigger: no second snapshot name is created.
+    let mut s = base.clone();
+    s["policies"][0]["rt"]["creation"]["pending_name"] = serde_json::json!("ps-failed");
+    engine.import_state(&s.to_string()).unwrap();
+    *host.snaps.lock().expect("lock") = vec![snap(
+        "ps-failed",
+        trigger,
+        SnapshotState::Failed,
+        Some("ps"),
+    )];
+    engine.run_due(trigger + MINUTE, &host);
+    assert!(host.created.lock().expect("lock").is_empty());
+    let failed: serde_json::Value = serde_json::from_str(&engine.export_state()).unwrap();
+    assert_eq!(
+        failed["policies"][0]["rt"]["creation"]["latest"]["status"],
+        "FAILED"
+    );
+    assert!(
+        failed["policies"][0]["rt"]["creation"]
+            .get("pending_name")
+            .is_none()
+    );
+    assert!(
+        failed["policies"][0]["rt"]["creation"]["trigger_ms"]
+            .as_u64()
+            .unwrap()
+            > trigger
+    );
+
+    // 4) Foreign sm_policy on claimed name is rejected, not adopted.
+    let mut s = base.clone();
+    s["policies"][0]["rt"]["creation"]["pending_name"] = serde_json::json!("ps-stolen");
+    engine.import_state(&s.to_string()).unwrap();
+    *host.snaps.lock().expect("lock") = vec![snap(
+        "ps-stolen",
+        trigger,
+        SnapshotState::Success,
+        Some("other"),
+    )];
+    engine.run_due(trigger, &host);
+    let rej: serde_json::Value = serde_json::from_str(&engine.export_state()).unwrap();
+    assert_eq!(
+        rej["policies"][0]["rt"]["creation"]["latest"]["status"],
+        "FAILED"
+    );
+    assert!(rej["policies"][0]["history"].as_array().unwrap().is_empty());
+
+    // 5) Missing claimed name retries with the EXACT same name.
+    let mut s = base.clone();
+    s["policies"][0]["rt"]["creation"]["pending_name"] = serde_json::json!("ps-retry");
+    engine.import_state(&s.to_string()).unwrap();
+    host.snaps.lock().expect("lock").clear();
+    engine.run_due(trigger, &host);
+    assert_eq!(*host.created.lock().expect("lock"), vec!["ps-retry"]);
+
+    // 6) InProgress exceeds creation.time_limit -> TIME_LIMIT_EXCEEDED and clears pending_name.
+    let mut s = base.clone();
+    s["policies"][0]["rt"]["creation"]["pending_name"] = serde_json::json!("ps-slow");
+    engine.import_state(&s.to_string()).unwrap();
+    *host.snaps.lock().expect("lock") = vec![snap(
+        "ps-slow",
+        trigger,
+        SnapshotState::InProgress,
+        Some("ps"),
+    )];
+    engine.run_due(trigger + 6 * MINUTE, &host);
+    let to: serde_json::Value = serde_json::from_str(&engine.export_state()).unwrap();
+    assert_eq!(
+        to["policies"][0]["rt"]["creation"]["latest"]["status"],
+        "TIME_LIMIT_EXCEEDED"
+    );
+    assert!(
+        to["policies"][0]["rt"]["creation"]
+            .get("pending_name")
+            .is_none()
+    );
+
+    // 7) Without creation.time_limit, default 24h upper bound prevents standing still forever.
+    let no_limit =
+        br#"{"creation":{"schedule":{"cron":{"expression":"0 0 1 1 *","timezone":"UTC"}}},
+        "snapshot_config":{"repository":"repo","indices":"m-*"}}"#;
+    engine
+        .create_policy(SmPolicy::from_json("pn", no_limit, START).expect("pn"))
+        .expect("create pn");
+    let mut ns: serde_json::Value = serde_json::from_str(&engine.export_state()).unwrap();
+    for p in ns["policies"].as_array_mut().unwrap() {
+        if p["name"] == "pn" {
+            p["rt"]["creation"]["trigger_ms"] = serde_json::json!(trigger);
+            p["rt"]["creation"]["pending_name"] = serde_json::json!("pn-stuck");
+        }
+    }
+    engine.import_state(&ns.to_string()).unwrap();
+    *host.snaps.lock().expect("lock") = vec![snap(
+        "pn-stuck",
+        trigger,
+        SnapshotState::InProgress,
+        Some("pn"),
+    )];
+    engine.run_due(trigger + 23 * 3_600_000, &host);
+    let wait23: serde_json::Value = serde_json::from_str(&engine.export_state()).unwrap();
+    let pn23 = wait23["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "pn")
+        .unwrap();
+    assert_eq!(pn23["rt"]["creation"]["pending_name"], "pn-stuck");
+    engine.run_due(trigger + 24 * 3_600_000, &host);
+    let stop24: serde_json::Value = serde_json::from_str(&engine.export_state()).unwrap();
+    let pn24 = stop24["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "pn")
+        .unwrap();
+    assert_eq!(
+        pn24["rt"]["creation"]["latest"]["status"],
+        "TIME_LIMIT_EXCEEDED"
+    );
+    assert!(pn24["rt"]["creation"].get("pending_name").is_none());
+
+    // 8) Policy update clears pending_name and schedules strictly after the change.
+    let mut s = base.clone();
+    s["policies"][0]["rt"]["creation"]["pending_name"] = serde_json::json!("ps-drop");
+    engine.import_state(&s.to_string()).unwrap();
+    let cur = engine.get_policy("ps").unwrap();
+    engine
+        .put_policy_checked(cur.clone(), cur.seq_no, cur.primary_term)
+        .unwrap();
+    host.created.lock().expect("lock").clear();
+    let after_upd = trigger + 10_000;
+    engine.run_due(after_upd, &host);
+    assert!(host.created.lock().expect("lock").is_empty());
+    let fresh: serde_json::Value = serde_json::from_str(&engine.export_state()).unwrap();
+    assert!(
+        fresh["policies"][0]["rt"]["creation"]
+            .get("pending_name")
+            .is_none()
+    );
+    assert!(
+        fresh["policies"][0]["rt"]["creation"]["trigger_ms"]
+            .as_u64()
+            .unwrap()
+            > after_upd
+    );
+
+    // 9) Deletion has no claim; partial failure relists, prunes history, and counts confirmed deletes.
+    let mut s = base;
+    s["policies"][0]["history"] = serde_json::json!([
+        ["ps-a", trigger - 30_000],
+        ["ps-b", trigger - 20_000],
+        ["ps-c", trigger - 10_000]
+    ]);
+    s["policies"][0]["rt"]["creation"]["trigger_ms"] = serde_json::json!(trigger + 86_400_000);
+    engine.import_state(&s.to_string()).unwrap();
+    *host.list_err.lock().expect("lock") = None;
+    *host.snaps.lock().expect("lock") = vec![
+        snap("ps-a", trigger - 30_000, SnapshotState::Success, Some("ps")),
+        snap("ps-b", trigger - 20_000, SnapshotState::Success, Some("ps")),
+        snap("ps-c", trigger - 10_000, SnapshotState::Success, Some("ps")),
+    ];
+    *host.fail_delete_removing.lock().expect("lock") = Some(vec!["ps-a".to_owned()]);
+    engine.run_due(trigger, &host);
+    let del_after: serde_json::Value = serde_json::from_str(&engine.export_state()).unwrap();
+    assert_eq!(del_after["policies"][0]["deleted_count"], 1);
+    assert_eq!(
+        del_after["policies"][0]["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        del_after["policies"][0]["rt"]["deletion"]
+            .get("pending_name")
+            .is_none()
+    );
 }

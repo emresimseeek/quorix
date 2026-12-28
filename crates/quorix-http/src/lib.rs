@@ -66,7 +66,9 @@ pub mod core_extra_handler;
 pub mod core_handler;
 pub mod data_stream_handler;
 mod derived_overlay;
-mod detector_jobs;
+pub mod detector_jobs;
+#[cfg(all(test, any(feature = "all-plugins", feature = "plugin-ad")))]
+mod detector_v2_tests;
 mod doc_checks;
 mod doc_reads;
 mod docvalue_wildcards;

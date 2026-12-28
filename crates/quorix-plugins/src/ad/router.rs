@@ -11,8 +11,8 @@ use super::detector::{
 };
 use super::json::{AdJson, parse_json_body};
 use crate::router::{
-    OPENSEARCH_COMPAT_VERSION, PluginKind, PluginMetadata, PluginRequest, PluginResponse,
-    PluginRoute, PluginRouter,
+    CommitGate, DirectCommit, OPENSEARCH_COMPAT_VERSION, PluginKind, PluginMetadata, PluginRequest,
+    PluginResponse, PluginRoute, PluginRouter,
 };
 
 /// What a search over all result indices names.
@@ -130,6 +130,7 @@ fn operation_id(method: &str, path: &str) -> String {
 /// Compiled-in Anomaly Detection [`PluginRouter`] implementation.
 pub struct AdPluginRouter {
     engine: Arc<AdEngine>,
+    commit: std::sync::OnceLock<Arc<dyn CommitGate>>,
 }
 
 impl std::fmt::Debug for AdPluginRouter {
@@ -151,7 +152,15 @@ impl AdPluginRouter {
     /// Creates an Anomaly Detection router backed by `engine`.
     #[must_use]
     pub fn new(engine: Arc<AdEngine>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            commit: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Sets the [`CommitGate`] used around ungated `_stop` and `DELETE` state flips.
+    pub fn set_commit_gate(&self, gate: Arc<dyn CommitGate>) {
+        let _ = self.commit.set(gate);
     }
 
     /// Returns the underlying [`AdEngine`].
@@ -209,7 +218,9 @@ impl PluginRouter for AdPluginRouter {
                 | AdOp::PreviewDetector(_)
                 | AdOp::SearchResults(_)
                 | AdOp::TopAnomalies(_)
-                | AdOp::SearchTasks)
+                | AdOp::SearchTasks
+                | AdOp::StopDetector(_)
+                | AdOp::DeleteDetector(_))
         )
     }
 
@@ -218,7 +229,62 @@ impl PluginRouter for AdPluginRouter {
         req: PluginRequest,
         sec: &'a SecurityContext,
     ) -> BoxFuture<'a, Result<PluginResponse, QuorixError>> {
-        Box::pin(async move { Ok(self.dispatch_request(req, sec)) })
+        Box::pin(async move {
+            let method = req.method.to_ascii_uppercase();
+            let path = req.path.trim_end_matches('/');
+            if let Ok(op) = parse_operation(&method, path, &req)
+                && matches!(op, AdOp::StopDetector(_) | AdOp::DeleteDetector(_))
+            {
+                if let Err(reason) = authorize(sec, false) {
+                    return Ok(error_response(403, "security_exception", &reason));
+                }
+                let gate: &dyn CommitGate = self.commit.get().map_or(&DirectCommit, |g| g.as_ref());
+                let (id, is_stop) = match op {
+                    AdOp::StopDetector(id) => (id, true),
+                    AdOp::DeleteDetector(id) => (id, false),
+                    _ => unreachable!(),
+                };
+                // Flip state under the writer gate, then run best-effort checkpoint I/O outside.
+                let mut res = Err("detector operation skipped".to_owned());
+                let committed = gate.commit(Box::new(|| {
+                    res = if is_stop {
+                        self.engine.stop_detector(&id)
+                    } else {
+                        self.engine.delete_detector(&id)
+                    };
+                    res.is_ok()
+                }));
+                if let Err(err) = committed {
+                    return Ok(error_response(
+                        503,
+                        "service_unavailable_exception",
+                        &err.to_string(),
+                    ));
+                }
+                return Ok(match res {
+                    Ok(det) if is_stop => {
+                        self.engine.flush_checkpoints(
+                            Some(&id),
+                            1,
+                            std::time::Instant::now() + std::time::Duration::from_secs(5),
+                        );
+                        let mut resp = AdJson::object();
+                        resp.insert("_id", AdJson::string(det.detector_id));
+                        resp.insert("running", AdJson::Bool(det.running));
+                        json_response(200, &resp)
+                    }
+                    Ok(removed) => {
+                        self.engine.delete_detector_checkpoints(&id);
+                        let mut obj = AdJson::object();
+                        obj.insert("_id", AdJson::string(removed.detector_id));
+                        obj.insert("result", AdJson::string("deleted"));
+                        json_response(200, &obj)
+                    }
+                    Err(e) => error_response(404, "resource_not_found_exception", &e),
+                });
+            }
+            Ok(self.dispatch_request(req, sec))
+        })
     }
 
     fn post_restore_hook<'a>(
@@ -319,6 +385,9 @@ impl AdPluginRouter {
             Ok(updated) => json_response(200, &updated.to_envelope_json()),
             Err(e) if e.contains("Can't find detector") => {
                 error_response(404, "resource_not_found_exception", &e)
+            }
+            Err(e) if e.starts_with("Job is running:") || e == "Historical is running" => {
+                error_response(400, "status_exception", &e)
             }
             Err(e) => error_response(400, "illegal_argument_exception", &e),
         }
@@ -525,11 +594,9 @@ impl AdPluginRouter {
                 &format!("Can't find detector with id: {detector_id}"),
             );
         };
-        let latest = self
-            .engine
-            .list_tasks()
-            .into_iter()
-            .find(|task| task.detector_id == detector_id && task.is_latest);
+        let latest = self.engine.list_tasks().into_iter().find(|task| {
+            task.detector_id == detector_id && task.is_latest && task.detection_date_range.is_none()
+        });
         let updates = self.engine.detector_total_updates(detector_id).unwrap_or(0);
         // A detector that was trained once, or that already scored something, is running.
         let scored = || {
@@ -578,6 +645,21 @@ impl AdPluginRouter {
             && let Some(error) = latest.and_then(|task| task.error)
         {
             resp.insert("error", AdJson::string(error));
+        }
+        let (last_cp_time, last_cp_error, refused) =
+            self.engine.detector_checkpoint_status(detector_id);
+        if (want("checkpoint") || want("state"))
+            && let Some(ts) = last_cp_time
+        {
+            resp.insert("last_checkpoint_time", AdJson::u64(ts));
+        }
+        if (want("checkpoint") || want("error"))
+            && let Some(err) = last_cp_error
+        {
+            resp.insert("last_checkpoint_error", AdJson::string(err));
+        }
+        if (want("checkpoint") || want("error")) && refused > 0 {
+            resp.insert("skipped_entities_count", AdJson::u64(refused));
         }
         if !wanted.is_empty() {
             if wanted.contains(&"init_progress") && det.running {
