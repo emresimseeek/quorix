@@ -2381,8 +2381,8 @@ impl SingleNodeEngine {
                     .iter()
                     .map(|s| u64::from(s.doc_count))
                     .sum::<u64>();
-                size_in_bytes = size_in_bytes.saturating_add(state.store_size_bytes);
-                unit_bytes.insert(shard.key.shard, state.store_size_bytes);
+                size_in_bytes = size_in_bytes.saturating_add(state.store_size_bytes());
+                unit_bytes.insert(shard.key.shard, state.store_size_bytes());
                 closed |= is_index_closed(&state.metadata);
             }
             out.push(IndexRecoveryInfo {
@@ -2420,7 +2420,7 @@ impl SingleNodeEngine {
             let mut size_in_bytes = 0u64;
             for shard in units {
                 let state = Self::lock(&shard);
-                size_in_bytes = size_in_bytes.saturating_add(state.store_size_bytes);
+                size_in_bytes = size_in_bytes.saturating_add(state.store_size_bytes());
             }
             out.push(IndexUpgradeInfo {
                 index: index_name,
@@ -2446,7 +2446,7 @@ impl SingleNodeEngine {
             let mut doc_count = 0u64;
             for shard in &units {
                 let state = Self::lock(shard);
-                store_size_bytes = store_size_bytes.saturating_add(state.store_size_bytes);
+                store_size_bytes = store_size_bytes.saturating_add(state.store_size_bytes());
                 doc_count += state
                     .segments
                     .iter()

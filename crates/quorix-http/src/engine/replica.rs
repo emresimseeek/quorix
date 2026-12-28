@@ -1125,11 +1125,6 @@ impl SingleNodeEngine {
         }
         let needs_compaction = {
             let mut state = Self::lock(shard);
-            if flushed {
-                // Recompute from live registered + unregistered segments so an intervening
-                // refresh cannot cause an auto-flushed segment to be counted twice.
-                Self::recompute_store_size_bytes(&mut state);
-            }
             let mut indexed = 0u64;
             let mut deleted = 0u64;
             for done in sorted {
