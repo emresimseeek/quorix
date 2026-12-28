@@ -48,6 +48,7 @@ wasmtime = { workspace = true, optional = true, default-features = false, featur
 ] }
 quorix-common.workspace = true
 quorix-storage.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread"] }
 quorix-index.workspace = true
 quorix-search.workspace = true
 quorix-raft.workspace = true

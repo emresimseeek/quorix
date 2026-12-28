@@ -88,7 +88,7 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    pub(super) fn shard_by_key(&self, key: ShardKey) -> QuorixResult<Arc<IndexShard>> {
+    pub(crate) fn shard_by_key(&self, key: ShardKey) -> QuorixResult<Arc<IndexShard>> {
         self.indices
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -1133,11 +1133,10 @@ impl SingleNodeEngine {
                     forget_pending(&mut state, &vmap, &done.id, done.seq_no);
                 } else {
                     indexed += 1;
-                    let current = vmap.get(&done.id).is_some_and(|entry| {
-                        !entry.deleted
-                            && entry.segment_ulid.is_none()
-                            && u64::try_from(entry.seq_no.as_i64()).ok() == Some(done.seq_no)
-                    });
+                    let current = i64::try_from(done.seq_no)
+                        .ok()
+                        .and_then(|s| SeqNo::from_raw(s).ok())
+                        .is_some_and(|s| vmap.is_unflushed_at(&done.id, s));
                     if current && let Some(source) = &done.source {
                         state.pending.insert(
                             done.id.clone(),
@@ -1335,7 +1334,7 @@ impl SingleNodeEngine {
             }
             OpKind::Delete => {
                 let previous_version = vmap
-                    .get(&op.id)
+                    .get_or_published(&op.id)
                     .map_or(0, |entry| entry.version)
                     .max(seg_entry.map_or(0, |(_, _, version, _)| version));
                 let segment_location = seg_entry.map(|(ulid, doc_id, _, _)| (ulid, doc_id));
@@ -1403,10 +1402,7 @@ pub(super) fn wal_entry(op: &ReplicatedOp) -> WalBatchEntry {
 /// Drops the real-time `_source` of a document that the operation `seq_no` deleted. Batches run at
 /// the same time and settle in any order: a newer write of the document keeps its source.
 fn forget_pending(state: &mut ShardState, vmap: &LiveVersionMap, id: &str, seq_no: u64) {
-    let written_again = vmap.get(id).is_some_and(|entry| {
-        !entry.deleted && u64::try_from(entry.seq_no.as_i64()).is_ok_and(|seq| seq > seq_no)
-    });
-    if !written_again {
+    if !vmap.has_newer_live_write(id, seq_no) {
         state.pending.remove(id);
     }
 }

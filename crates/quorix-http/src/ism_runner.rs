@@ -46,16 +46,15 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
     if !ism.has_native_work() {
         return;
     }
-    let report = ism.run_due_at(
-        now_ms,
-        &settings_of(engine),
-        MAX_JOBS_PER_ROUND,
-        ROUND_BUDGET,
-        &|| {
-            let _ = engine.plugin_registry().persist_all_plugin_state();
-        },
-    );
-    if report.changed {
-        let _ = engine.plugin_registry().persist_all_plugin_state();
-    }
+    let _ = engine.plugin_registry().run_plugin_job_step("ism", || {
+        ism.run_due_at(
+            now_ms,
+            &settings_of(engine),
+            MAX_JOBS_PER_ROUND,
+            ROUND_BUDGET,
+            &|| {
+                let _ = engine.plugin_registry().persist_held_plugin_state("ism");
+            },
+        )
+    });
 }

@@ -134,12 +134,48 @@ pub fn path_with_id(
     Some(out)
 }
 
-/// Whether the body of an update may run twice: JSON without a script.
+/// Whether the body of an update may run twice: JSON without a top-level `script`.
 #[must_use]
 pub fn update_repeats(body: &[u8]) -> bool {
+    if body.trim_ascii_start().first() != Some(&b'{') {
+        return false;
+    }
+    if body.windows(2).any(|w| w == b"\\u") {
+        // Rare path: parse JSON so escaped keys like "\u0073cript" cannot bypass the check.
+        return matches!(
+            serde_json::from_slice::<serde_json::Value>(body),
+            Ok(serde_json::Value::Object(map)) if !map.contains_key("script")
+        );
+    }
     let key = b"\"script\"";
-    body.trim_ascii_start().first() == Some(&b'{')
-        && !body.windows(key.len()).any(|part| part == key)
+    !body.windows(key.len()).any(|part| part == key)
+}
+
+/// Appends `if_seq_no` and `if_primary_term` preconditions to `path_and_query`, replacing any
+/// existing values.
+#[must_use]
+pub fn path_with_if_seq_no(path_and_query: &str, seq_no: i64, primary_term: u64) -> String {
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
+    let mut out = path.to_owned();
+    let mut separator = '?';
+    for pair in query.split('&').filter(|pair| {
+        !pair.is_empty()
+            && !matches!(
+                pair.split('=').next(),
+                Some("if_seq_no" | "if_primary_term")
+            )
+    }) {
+        out.push(separator);
+        out.push_str(pair);
+        separator = '&';
+    }
+    out.push(separator);
+    out.push_str(&format!(
+        "if_seq_no={seq_no}&if_primary_term={primary_term}"
+    ));
+    out
 }
 
 /// The answer to a repeated write of a new document whose first try had arrived: for the client
@@ -215,6 +251,17 @@ mod tests {
             br#"{"script":{"source":"ctx._source.n++"}}"#
         ));
         assert!(!update_repeats(&[0xa1, 0x66]));
+    }
+
+    #[test]
+    fn escaped_script_update_runs_once() {
+        assert!(!update_repeats(
+            br#"{"\u0073cript":{"source":"ctx._source.n++"}}"#
+        ));
+        assert!(!update_repeats(
+            br#"{"\u0073\u0063ript":"ctx._source.n++"}"#
+        ));
+        assert!(update_repeats(br#"{"doc":{"msg":"caf\u00e9"}}"#));
     }
 
     #[test]

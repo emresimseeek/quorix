@@ -65,8 +65,23 @@ impl TransformEngine {
             self.backend
                 .remove_checkpoint(&transform_checkpoint_key(old));
         }
+        let mut generations = BTreeMap::new();
+        for (id, job) in &jobs {
+            let keep = state
+                .jobs
+                .get(id)
+                .is_some_and(|old| old.metadata_id == job.metadata_id && job.seq_no >= old.seq_no);
+            let generation = if keep && let Some(gen_id) = state.job_generations.get(id).copied() {
+                gen_id
+            } else {
+                state.next_generation = state.next_generation.wrapping_add(1).max(1);
+                state.next_generation
+            };
+            generations.insert(id.clone(), generation);
+        }
         state.checkpoints.clear();
         state.jobs = jobs;
+        state.job_generations = generations;
         for (id, checkpoint) in checkpoints {
             self.save_checkpoint(&mut state, &id, checkpoint);
         }

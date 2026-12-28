@@ -244,7 +244,7 @@ impl QuorixNode {
             indexing_buf,
             Some(persistence_dyn),
         )?;
-        engine.set_breakers(breakers.clone());
+        engine.try_set_breakers(breakers.clone())?;
         let cluster_service: Arc<dyn ClusterService> = match &cluster_core {
             Some(core) => Arc::new(CoreClusterService::new(Arc::clone(core))),
             None => Arc::new(StandaloneCluster::new(node_id.clone())),
@@ -550,7 +550,7 @@ impl QuorixNode {
         let server = QuorixHttpServer::bind(http_cfg, breakers.clone())
             .await?
             .with_metrics(Arc::clone(&http_metrics))
-            .with_observability_engine(Arc::clone(&engine))
+            .with_observability_engine(Arc::clone(&engine))?
             .with_readiness_flag(Arc::clone(&ready_flag))
             .with_security_mode(security_mode)
             .with_security_store(Arc::clone(engine.security_config_store()));
@@ -707,7 +707,7 @@ impl QuorixNode {
             let internal = QuorixHttpServer::bind(internal_cfg, breakers)
                 .await?
                 .with_node_identity_secret(&secret)
-                .with_observability_engine(Arc::clone(&engine))
+                .with_observability_engine(Arc::clone(&engine))?
                 .with_security_mode(security_mode)
                 .with_security_store(Arc::clone(engine.security_config_store()));
             let _ = core
@@ -996,8 +996,24 @@ impl QuorixNode {
                 if !cluster.is_clustered()
                     || cluster.cluster_manager() == Some(cluster.local_node_id())
                 {
-                    match engine.plugin_registry().persist_all_plugin_state() {
+                    let reg = Arc::clone(engine.plugin_registry());
+                    let res = tokio::task::spawn_blocking(move || {
+                        reg.persist_all_plugin_state_with_timeout(Duration::from_secs(5))
+                    })
+                    .await
+                    .map_err(|err| QuorixError::Internal {
+                        reason: format!("persist_all_plugin_state join error: {err}"),
+                        caused_by: None,
+                    })?;
+                    match res {
                         Ok(()) | Err(QuorixError::NotLeader { .. }) => {}
+                        Err(QuorixError::Timeout { reason }) => {
+                            self.logger.warn(
+                                "quorix-cli",
+                                "plugin_state_shutdown_persist_skipped",
+                                &[("reason", &reason)],
+                            );
+                        }
                         Err(err) => return Err(err),
                     }
                 }

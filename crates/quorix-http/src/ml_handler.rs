@@ -328,10 +328,12 @@ impl MlHttpState {
     }
 
     /// Writes the state through `persist` when it changed since the last durable write; on
-    /// failure the previous durable state is restored and the error returned.
+    /// failure reloads from `committed` (or the previous baseline when absent) and returns the
+    /// error.
     pub(crate) fn persist_if_changed(
         &self,
         persist: impl FnOnce(String) -> QuorixResult<()>,
+        committed: impl FnOnce() -> Option<String>,
     ) -> QuorixResult<()> {
         let current = self.export_json();
         let previous = self
@@ -346,8 +348,10 @@ impl MlHttpState {
             return Ok(());
         }
         if let Err(err) = persist(current.clone()) {
-            let _ = self.import_json(&baseline);
-            *self.durable_last.lock().unwrap_or_else(|p| p.into_inner()) = previous;
+            let reload = committed().unwrap_or(baseline);
+            if self.import_json(&reload).is_ok() {
+                *self.durable_last.lock().unwrap_or_else(|p| p.into_inner()) = Some(reload);
+            }
             return Err(err);
         }
         *self.durable_last.lock().unwrap_or_else(|p| p.into_inner()) = Some(current);
@@ -887,15 +891,11 @@ pub fn dispatch_ml(
     if !op.starts_with("ml.") {
         return None;
     }
-    let result = handle_ml(engine, info, ctx, op);
-    if result.is_ok()
-        && !matches!(ctx.method.as_str(), "GET" | "HEAD")
-        && is_mutating_ml_op(op)
-        && let Err(err) = engine.persist_ml_state()
-    {
-        return Some(Err(err));
+    let mutating = !matches!(ctx.method.as_str(), "GET" | "HEAD") && is_mutating_ml_op(op);
+    if !mutating {
+        return Some(handle_ml(engine, info, ctx, op));
     }
-    Some(result)
+    Some(engine.run_ml_write(|| handle_ml(engine, info, ctx, op)))
 }
 
 /// Async variant of [`dispatch_ml`] that awaits remote `_predict` requests directly on the HTTP

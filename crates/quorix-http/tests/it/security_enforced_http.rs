@@ -124,6 +124,7 @@ async fn enforced_security_requires_verified_basic_credentials_and_admin_rbac() 
     .expect("bind")
     .with_security_store(Arc::clone(&store))
     .with_observability_engine(Arc::clone(&engine))
+    .expect("bind breakers")
     .with_bearer_token(
         "static-bearer-token",
         "token-admin",
@@ -331,7 +332,8 @@ impl SecuredServer {
         .await
         .expect("bind")
         .with_security_store(Arc::clone(&store))
-        .with_observability_engine(engine);
+        .with_observability_engine(engine)
+        .expect("bind breakers");
         let addr = server.local_addr();
         Self {
             addr,

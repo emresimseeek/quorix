@@ -52,10 +52,11 @@ pub use auth_pool::{
     DEFAULT_AUTH_POOL_THREADS,
 };
 pub use config_store::{
-    DEFAULT_PRINCIPAL, INITIAL_ADMIN_USER, JsonPatchError, MIN_INITIAL_ADMIN_PASSWORD_LEN,
-    SECURITY_CONFIG_COLLECTION_KINDS, SECURITY_CONFIG_RESOURCE_KINDS, SecurityAuditCallback,
-    SecurityAuditEvent, SecurityConfigError, SecurityConfigMutation, SecurityConfigPersistenceHook,
-    SecurityConfigStore, SecurityMutationOutcome, SecurityStatePersister, apply_json_patch,
+    CommittedSecurityEntry, CommittedSecurityState, DEFAULT_PRINCIPAL, INITIAL_ADMIN_USER,
+    JsonPatchError, MIN_INITIAL_ADMIN_PASSWORD_LEN, SECURITY_CONFIG_COLLECTION_KINDS,
+    SECURITY_CONFIG_RESOURCE_KINDS, SecurityAuditCallback, SecurityAuditEvent, SecurityConfigError,
+    SecurityConfigMutation, SecurityConfigPersistenceHook, SecurityConfigStore,
+    SecurityMutationOutcome, SecurityStatePersister, SecurityStateSink, apply_json_patch,
     canonical_resource_kind, is_collection_kind, validate_initial_admin_password,
 };
 pub use dls::{

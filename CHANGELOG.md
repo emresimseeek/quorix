@@ -9,12 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Writes with an ingest pipeline into an index that does not exist yet (request pipeline, item pipeline, template
+  `default_pipeline`/`final_pipeline`, pipelines that change `_index` or `_routing`, and data streams) now create the
+  target index and succeed on every node of a cluster ([#162](https://github.com/emresimseeek/quorix/issues/162)).
+- Closing and opening an index now work on every node of a cluster, including nodes without a copy of the index;
+  closing refreshes the holders first, and subsequent `_refresh`, `_search`, `_count`, `msearch_template`, and by-query
+  requests answer `400 index_closed_exception` with the index name across nodes
+  ([#163](https://github.com/emresimseeek/quorix/issues/163)).
+- Cloning, splitting, or shrinking an index through a follower node now runs on the cluster manager so it sees
+  `index.blocks.write=true` immediately without reading stale cluster state.
+- `_bulk` now matches OpenSearch 3.10.1 when an item names an invalid index (only that item fails with `400`), when the
+  body omits the trailing newline (`400` on every node), when a `delete` uses an external version on a missing index
+  (creates the index and returns `404 not_found` with `errors: false`, and bulk items omit `root_cause` while `not_found`
+  deletes do not flip `errors` to `true`), when document JSON is broken
+  (`mapper_parsing_exception: failed to parse`), and when `require_alias=true` is used with a `delete` on a real index
+  ([#164](https://github.com/emresimseeek/quorix/issues/164)).
+- `_delete_by_query`, `_update_by_query`, and `_reindex` now retry bulk writes refused with `429` (including
+  `index.blocks.read_only_allow_delete`) up to 10 times with exponential backoff up to 10 seconds per retry on both
+  single-node and cluster paths ([#165](https://github.com/emresimseeek/quorix/issues/165)).
+- Writes reaching the primary node itself (and cluster-manager writes or `_bulk` items refused before execution) now
+  wait for a new cluster manager or primary until `timeout` instead of failing immediately with `503`
+  ([#168](https://github.com/emresimseeek/quorix/issues/168)).
+- Restoring an index from a snapshot or recovering it from files now preserves its checkpoint so restarting the primary
+  keeps equal in-sync replicas instead of re-copying them (including indices restored by 1.1.0 and 1.1.1)
+  ([#169](https://github.com/emresimseeek/quorix/issues/169)).
+- Shrinking a multi-shard index through a `cluster_manager`-only node now scopes rollup planning to the scrolled
+  indices instead of failing with `404 search_context_missing_exception`.
 - The store size of an index counts every segment that is on the disk, also after a refresh or write that failed
   ([#148](https://github.com/emresimseeek/quorix/issues/148)). `_stats` and `_cat/indices` showed too little until the next refresh that succeeded,
   and a rollover by size could come late.
+- Settings of SQL and PPL that are set through `_plugins/_query/settings` are kept after a restart and are the same on every
+  node ([#171](https://github.com/emresimseeek/quorix/issues/171)).
+- The state of transforms, rollups, monitors and index policies ends the same on every node when two jobs finish at nearly the
+  same time or the cluster manager changes, and an object whose creation was acknowledged is no longer replaced by an older
+  state ([#153](https://github.com/emresimseeek/quorix/issues/153)). Complete upgrading all cluster nodes before modifying
+  scheduled jobs or security settings.
 
 ### Changed
 
+- Loading needs about 40 % less memory at its peak: documents leave the memory as soon as the segment they are in is on the disk,
+  and not at the end of the refresh.
 - A `pinned` query inside another query, such as `bool`, looks up its ids once per segment instead of once per 1,024 documents
   ([#151](https://github.com/emresimseeek/quorix/issues/151)).
 
@@ -808,8 +842,14 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true` and `fixed_char_length` chunking are refused. A field that is set to `null`, emptied or removed also loses its
   `*_semantic_info`, which OpenSearch keeps.
 - Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)); `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive.
+- Anomaly detectors keep their models in memory only: after a restart, or when another node becomes cluster manager, a detector
+  learns again from new data ([#172](https://github.com/emresimseeek/quorix/issues/172)).
 - If `_split`, `_shrink` or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes;
-  delete it and run the operation again.
+  delete it and run the operation again ([#170](https://github.com/emresimseeek/quorix/issues/170)).
+- Writing into some hundreds of small indices at the same time can take more memory than a node with 1 GB has, and the node is
+  stopped ([#167](https://github.com/emresimseeek/quorix/issues/167)). Use fewer indices or shards, or more memory.
+- When the cluster manager changes while a snapshot management policy is making a snapshot, the policy can make a second one for
+  the same trigger ([#173](https://github.com/emresimseeek/quorix/issues/173)).
 - Error texts differ in places while status and error type are the same. Some faulty requests that OpenSearch answers with
   HTTP 500 get HTTP 400.
 - Scores, distances and the text of `explain` can differ in the last digit.
@@ -817,7 +857,8 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - A `hybrid` query with `explain: true` keeps the unmutated fused scores, while OpenSearch 3.10.1 alters scores during normalization because `MinMaxScoreNormalizationTechnique.explain()` mutates hit scores before `normalizeScores()` runs.
 - `icu_tokenizer` and `thai` use the ICU4X dictionaries instead of OpenSearch's ICU4J and JDK dictionaries, so word splits can still differ inside Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text (for example halfwidth voiced katakana `ｶﾞｷﾞ`, Thai words with `ๆ` or `ฯ`, and unknown Thai consonant runs such as `ฟฟฟฟฟ`). Token types, offsets, positions, and non-dictionary boundaries match OpenSearch 3.10.1.
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/emresimseeek/quorix/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/emresimseeek/quorix/compare/v1.0.8...v1.1.0
 [1.0.8]: https://github.com/emresimseeek/quorix/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/emresimseeek/quorix/compare/v1.0.6...v1.0.7

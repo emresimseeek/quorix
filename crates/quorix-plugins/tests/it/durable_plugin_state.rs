@@ -380,3 +380,602 @@ fn unreadable_ism_and_sm_policies_are_kept_raw_and_fail_only_on_use() {
         assert!(sm.export_state().contains("missing repo"));
     });
 }
+
+#[test]
+fn failed_plugin_commit_does_not_roll_back_concurrent_acknowledged_write() {
+    use std::sync::{Condvar, mpsc};
+    use std::time::Duration;
+
+    struct GatedSink {
+        entered: mpsc::Sender<()>,
+        release: (Mutex<bool>, Condvar),
+        committed: Mutex<(u64, Option<String>)>,
+        fail_first: Mutex<bool>,
+    }
+
+    impl PluginStateSink for GatedSink {
+        fn persist(&self, plugin: &str, state: &str) -> Result<(), quorix_common::QuorixError> {
+            self.persist_versioned(plugin, state).map(|_| ())
+        }
+
+        fn persist_versioned(
+            &self,
+            _plugin: &str,
+            state: &str,
+        ) -> Result<Option<u64>, quorix_common::QuorixError> {
+            let mut fail_first = self.fail_first.lock().unwrap();
+            if *fail_first {
+                *fail_first = false;
+                drop(fail_first);
+                let _ = self.entered.send(());
+                let (lock, cv) = &self.release;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+                return Err(quorix_common::QuorixError::NotLeader {
+                    leader_raft_id: None,
+                    leader_control_addr: None,
+                    reason: "leadership changed".to_owned(),
+                });
+            }
+            drop(fail_first);
+            let mut guard = self.committed.lock().unwrap();
+            guard.0 += 1;
+            guard.1 = Some(state.to_owned());
+            Ok(Some(guard.0))
+        }
+
+        fn committed_snapshot(&self, _plugin: &str) -> Option<(u64, Option<String>)> {
+            Some(self.committed.lock().unwrap().clone())
+        }
+    }
+
+    let registry = Arc::new(PluginRegistry::new());
+    let ism = IsmPluginRouter::new(IsmEngine::in_memory_default());
+    let engine = ism.engine();
+    registry.register(Arc::new(ism));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let sink = Arc::new(GatedSink {
+        entered: entered_tx,
+        release: (Mutex::new(false), Condvar::new()),
+        committed: Mutex::new((0, None)),
+        fail_first: Mutex::new(true),
+    });
+    registry.set_state_sink(Arc::clone(&sink) as Arc<dyn PluginStateSink>);
+
+    let reg_a = Arc::clone(&registry);
+    let handle_a = std::thread::spawn(move || {
+        block_on(async move {
+            reg_a
+                .dispatch(
+                    request("PUT", "/_plugins/_ism/policies/p1", POLICY),
+                    &SecurityContext::unrestricted(),
+                )
+                .await
+                .unwrap()
+        })
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("request A entered persist");
+
+    let reg_b = Arc::clone(&registry);
+    let handle_b = std::thread::spawn(move || {
+        block_on(async move {
+            reg_b
+                .dispatch(
+                    request("PUT", "/_plugins/_ism/policies/p2", POLICY),
+                    &SecurityContext::unrestricted(),
+                )
+                .await
+                .unwrap()
+        })
+    });
+    assert!(
+        registry.wait_for_gate_waiter("ism", 1, Duration::from_secs(5)),
+        "request B must be waiting at the ism gate before releasing A"
+    );
+    {
+        let (lock, cv) = &sink.release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    assert!(handle_a.join().expect("thread A").is_err());
+    let res_b = handle_b.join().expect("thread B");
+    assert!(res_b.is_ok(), "request B must succeed: {res_b:?}");
+
+    let ids: Vec<String> = engine
+        .list_policies()
+        .into_iter()
+        .map(|p| p.policy_id)
+        .collect();
+    assert_eq!(ids, vec!["p2".to_owned()], "p2 must remain in memory");
+    let committed = sink
+        .committed
+        .lock()
+        .unwrap()
+        .1
+        .clone()
+        .expect("p2 committed");
+    assert!(
+        committed.contains("\"p2\"") && !committed.contains("\"p1\""),
+        "committed state must hold p2 and not p1: {committed}"
+    );
+}
+
+#[test]
+fn slow_commit_does_not_block_other_plugin_timeout_fences_and_jobs_share_gate() {
+    use std::sync::{Condvar, mpsc};
+    use std::time::Duration;
+
+    struct MultiSink {
+        ism_entered: mpsc::Sender<()>,
+        ism_release: (Mutex<bool>, Condvar),
+        block_ism: Mutex<bool>,
+        fail_timeout: Mutex<bool>,
+        fences: Mutex<u64>,
+        committed: Mutex<std::collections::BTreeMap<String, (u64, String)>>,
+        next_ver: Mutex<u64>,
+    }
+
+    impl PluginStateSink for MultiSink {
+        fn persist(&self, plugin: &str, state: &str) -> Result<(), quorix_common::QuorixError> {
+            self.persist_versioned(plugin, state).map(|_| ())
+        }
+
+        fn persist_versioned(
+            &self,
+            plugin: &str,
+            state: &str,
+        ) -> Result<Option<u64>, quorix_common::QuorixError> {
+            if plugin == "ism" {
+                let mut block = self.block_ism.lock().unwrap();
+                if *block {
+                    *block = false;
+                    drop(block);
+                    let _ = self.ism_entered.send(());
+                    let (lock, cv) = &self.ism_release;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                }
+                let mut timeout = self.fail_timeout.lock().unwrap();
+                if *timeout {
+                    *timeout = false;
+                    return Err(quorix_common::QuorixError::Timeout {
+                        reason: "outcome unknown".to_owned(),
+                    });
+                }
+            }
+            let mut ver = self.next_ver.lock().unwrap();
+            *ver += 1;
+            let state_version = *ver;
+            self.committed
+                .lock()
+                .unwrap()
+                .insert(plugin.to_owned(), (state_version, state.to_owned()));
+            Ok(Some(state_version))
+        }
+
+        fn leader_fence(&self) -> Result<(), quorix_common::QuorixError> {
+            *self.fences.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn committed_snapshot(&self, plugin: &str) -> Option<(u64, Option<String>)> {
+            let map = self.committed.lock().unwrap();
+            map.get(plugin).map(|(v, s)| (*v, Some(s.clone())))
+        }
+    }
+
+    let registry = Arc::new(PluginRegistry::new());
+    let ism = IsmPluginRouter::new(IsmEngine::in_memory_default());
+    let ism_engine = ism.engine();
+    let rollups = quorix_plugins::RollupsTransformsPluginRouter::in_memory_default();
+    registry.register(Arc::new(ism));
+    registry.register(Arc::new(rollups));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let sink = Arc::new(MultiSink {
+        ism_entered: entered_tx,
+        ism_release: (Mutex::new(false), Condvar::new()),
+        block_ism: Mutex::new(true),
+        fail_timeout: Mutex::new(false),
+        fences: Mutex::new(0),
+        committed: Mutex::new(std::collections::BTreeMap::new()),
+        next_ver: Mutex::new(0),
+    });
+    registry.set_state_sink(Arc::clone(&sink) as Arc<dyn PluginStateSink>);
+
+    // Block plugin `ism` inside persist_versioned.
+    let reg_ism = Arc::clone(&registry);
+    let ism_handle = std::thread::spawn(move || {
+        block_on(async move {
+            reg_ism
+                .dispatch(
+                    request("PUT", "/_plugins/_ism/policies/p1", POLICY),
+                    &SecurityContext::unrestricted(),
+                )
+                .await
+                .unwrap()
+        })
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ism entered persist");
+
+    // Unrelated plugin `rollup` commits while `ism` is blocked.
+    let t_body = r#"{"transform":{"description":"d","source_index":"s","target_index":"t","schedule":{"interval":{"period":1,"unit":"Minutes"}},"enabled":false,"continuous":false,"page_size":100,"data_selection_query":{"match_all":{}},"groups":[{"terms":{"source_field":"h.keyword","target_field":"h"}}],"aggregations":[{"sum":{"source_field":"v","target_field":"total"}}]}}"#;
+    let rollup_res = block_on(async {
+        registry
+            .dispatch(
+                request("PUT", "/_plugins/_transform/t1", t_body),
+                &SecurityContext::unrestricted(),
+            )
+            .await
+            .unwrap()
+    });
+    assert!(rollup_res.is_ok(), "rollup must not wait on ism commit");
+
+    {
+        let (lock, cv) = &sink.ism_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert!(ism_handle.join().expect("ism thread").is_ok());
+
+    // Job step persists under the `ism` gate before releasing it, and re-entrant follow defers.
+    registry
+        .run_plugin_job_step("ism", || {
+            let deferred = registry
+                .restore_plugin_state_at_or_defer("ism", "{}", Some(99))
+                .expect("defer ok");
+            assert!(
+                !deferred,
+                "re-entrant follow must defer instead of blocking"
+            );
+            let policy = quorix_plugins::ism::engine::parse_policy_json(
+                POLICY.as_bytes(),
+                Some("job-p1"),
+                0,
+            )
+            .expect("parse policy");
+            ism_engine
+                .create_policy("job-p1", policy)
+                .expect("create job-p1");
+        })
+        .expect("job step ok");
+    let committed_after_job = sink
+        .committed
+        .lock()
+        .unwrap()
+        .get("ism")
+        .expect("ism committed")
+        .1
+        .clone();
+    assert!(committed_after_job.contains("\"job-p1\""));
+
+    // Unknown commit outcome sets needs_fence; next writer fences before committing.
+    *sink.fail_timeout.lock().unwrap() = true;
+    let err = block_on(async {
+        registry
+            .dispatch(
+                request("PUT", "/_plugins/_ism/policies/p2", POLICY),
+                &SecurityContext::unrestricted(),
+            )
+            .await
+            .unwrap()
+    })
+    .expect_err("timeout must error");
+    assert!(matches!(
+        err,
+        quorix_common::QuorixError::ServiceUnavailable { .. }
+    ));
+    assert_eq!(err.status_code(), 503);
+    assert_eq!(*sink.fences.lock().unwrap(), 0);
+    // Job progress written before the failed HTTP commit must survive rollback.
+    assert!(
+        ism_engine
+            .list_policies()
+            .iter()
+            .any(|p| p.policy_id == "job-p1")
+    );
+
+    let after = block_on(async {
+        registry
+            .dispatch(
+                request("PUT", "/_plugins/_ism/policies/p3", POLICY),
+                &SecurityContext::unrestricted(),
+            )
+            .await
+            .unwrap()
+    });
+    assert!(after.is_ok());
+    assert_eq!(*sink.fences.lock().unwrap(), 1);
+}
+
+#[test]
+fn plugin_leader_stamp_equal_value_version_and_bounded_persist_all() {
+    use quorix_common::LeaderStamp;
+    use quorix_plugins::PluginRouter;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct StampedSink {
+        stamp: LeaderStamp,
+        seen_stamp: Mutex<Option<LeaderStamp>>,
+        reject_not_leader: Mutex<bool>,
+        fail_timeout: Mutex<bool>,
+        fences: Mutex<u64>,
+        committed: Mutex<(u64, Option<String>)>,
+    }
+
+    impl PluginStateSink for StampedSink {
+        fn persist(&self, _plugin: &str, _state: &str) -> Result<(), QuorixError> {
+            panic!("must call persist_versioned_with_leader");
+        }
+
+        fn persist_versioned_with_leader(
+            &self,
+            _plugin: &str,
+            state: &str,
+            expected_leader: Option<LeaderStamp>,
+        ) -> Result<Option<u64>, QuorixError> {
+            *self.seen_stamp.lock().unwrap() = expected_leader;
+            if *self.reject_not_leader.lock().unwrap() {
+                return Err(QuorixError::NotLeader {
+                    leader_raft_id: Some(self.stamp.node_id),
+                    leader_control_addr: None,
+                    reason: "term changed".to_owned(),
+                });
+            }
+            if *self.fail_timeout.lock().unwrap() {
+                *self.fail_timeout.lock().unwrap() = false;
+                return Err(QuorixError::Timeout {
+                    reason: "simulated timeout".to_owned(),
+                });
+            }
+            let mut committed = self.committed.lock().unwrap();
+            committed.0 += 1;
+            committed.1 = Some(state.to_owned());
+            Ok(Some(committed.0))
+        }
+
+        fn wait_caught_up_stamp(&self) -> Result<Option<LeaderStamp>, QuorixError> {
+            Ok(Some(self.stamp))
+        }
+
+        fn leader_fence(&self) -> Result<(), QuorixError> {
+            *self.fences.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn committed_snapshot(&self, _plugin: &str) -> Option<(u64, Option<String>)> {
+            Some(self.committed.lock().unwrap().clone())
+        }
+    }
+
+    let policy_with = |desc: &str| {
+        format!(
+            r#"{{"policy":{{"description":"{desc}","default_state":"init","states":[{{"name":"init","actions":[],"transitions":[]}}]}}}}"#
+        )
+    };
+    let make_state = |desc: &str| {
+        let reg = IsmPluginRouter::new(IsmEngine::in_memory_default());
+        let parsed = quorix_plugins::ism::engine::parse_policy_json(
+            policy_with(desc).as_bytes(),
+            Some("p1"),
+            0,
+        )
+        .expect("parse");
+        reg.engine().create_policy("p1", parsed).expect("create");
+        reg.export_state().expect("export")
+    };
+    let state_v1 = make_state("v1");
+    let state_v2 = make_state("v2");
+
+    let stamp = LeaderStamp {
+        term: 4,
+        node_id: 1,
+    };
+    let sink = Arc::new(StampedSink {
+        stamp,
+        seen_stamp: Mutex::new(None),
+        reject_not_leader: Mutex::new(false),
+        fail_timeout: Mutex::new(false),
+        fences: Mutex::new(0),
+        committed: Mutex::new((1, Some(state_v1.clone()))),
+    });
+
+    let registry = Arc::new(PluginRegistry::new());
+    let ism = IsmPluginRouter::new(IsmEngine::in_memory_default());
+    let engine = ism.engine();
+    registry.register(Arc::new(ism));
+    registry.set_state_sink(Arc::clone(&sink) as Arc<dyn PluginStateSink>);
+
+    // Equal-value v3 advances version so delayed v2 cannot overwrite v3.
+    registry
+        .restore_plugin_state_at("ism", &state_v1, Some(1))
+        .expect("v1");
+    registry
+        .restore_plugin_state_at("ism", &state_v1, Some(3))
+        .expect("v3 equal to v1");
+    registry
+        .restore_plugin_state_at("ism", &state_v2, Some(2))
+        .expect("ignore stale v2");
+    assert_eq!(engine.get_policy("p1").expect("p1").description, "v1");
+
+    // Stale term rejection forwards LeaderStamp and does not arm needs_fence.
+    *sink.reject_not_leader.lock().unwrap() = true;
+    let err = block_on(async {
+        registry
+            .dispatch(
+                request("PUT", "/_plugins/_ism/policies/p2", POLICY),
+                &SecurityContext::unrestricted(),
+            )
+            .await
+            .unwrap()
+    })
+    .expect_err("not leader must fail");
+    assert!(matches!(err, QuorixError::NotLeader { .. }));
+    assert_eq!(*sink.seen_stamp.lock().unwrap(), Some(stamp));
+    assert!(engine.get_policy("p2").is_none());
+    *sink.reject_not_leader.lock().unwrap() = false;
+    assert_eq!(*sink.fences.lock().unwrap(), 0);
+
+    // Bounded persist_all times out instead of hanging while a job holds the gate.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let reg_holder = Arc::clone(&registry);
+    let holder = std::thread::spawn(move || {
+        reg_holder
+            .run_plugin_job_step("ism", || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            })
+            .expect("holder ok");
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("holder acquired gate");
+    let timeout_err = registry
+        .persist_all_plugin_state_with_timeout(Duration::from_millis(50))
+        .expect_err("must time out while gate is held");
+    assert!(matches!(
+        timeout_err,
+        QuorixError::ServiceUnavailable { .. }
+    ));
+    let _ = release_tx.send(());
+    holder.join().expect("join holder");
+
+    // After an unknown commit error, bounded persist_all runs leader_fence before persisting.
+    *sink.fail_timeout.lock().unwrap() = true;
+    let err = block_on(async {
+        registry
+            .dispatch(
+                request("PUT", "/_plugins/_ism/policies/p3", POLICY),
+                &SecurityContext::unrestricted(),
+            )
+            .await
+            .unwrap()
+    })
+    .expect_err("timeout error");
+    assert!(matches!(err, QuorixError::ServiceUnavailable { .. }));
+    assert_eq!(*sink.fences.lock().unwrap(), 0);
+
+    registry
+        .persist_all_plugin_state_with_timeout(Duration::from_secs(2))
+        .expect("fenced persist_all");
+    assert_eq!(*sink.fences.lock().unwrap(), 1);
+}
+
+#[test]
+fn persist_all_plugin_state_with_timeout_passes_shared_deadline_to_sink() {
+    struct DeadlineSink {
+        seen_deadlines: Mutex<Vec<std::time::Instant>>,
+    }
+
+    impl PluginStateSink for DeadlineSink {
+        fn persist(&self, _plugin: &str, _state: &str) -> Result<(), QuorixError> {
+            Ok(())
+        }
+
+        fn wait_caught_up_stamp_until(
+            &self,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<Option<quorix_common::LeaderStamp>, QuorixError> {
+            self.seen_deadlines
+                .lock()
+                .unwrap()
+                .push(deadline.expect("bounded persist must pass deadline to catch-up"));
+            Ok(None)
+        }
+
+        fn leader_fence_until(
+            &self,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), QuorixError> {
+            self.seen_deadlines
+                .lock()
+                .unwrap()
+                .push(deadline.expect("bounded persist must pass deadline to fence"));
+            Ok(())
+        }
+
+        fn persist_versioned_with_leader_until(
+            &self,
+            _plugin: &str,
+            _state: &str,
+            _expected_leader: Option<quorix_common::LeaderStamp>,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<Option<u64>, QuorixError> {
+            self.seen_deadlines
+                .lock()
+                .unwrap()
+                .push(deadline.expect("bounded persist must pass deadline to write"));
+            Ok(Some(2))
+        }
+    }
+
+    let sink = Arc::new(DeadlineSink {
+        seen_deadlines: Mutex::new(Vec::new()),
+    });
+    let registry = PluginRegistry::new();
+    let ism = IsmPluginRouter::new(IsmEngine::in_memory_default());
+    let engine = ism.engine();
+    registry.register(Arc::new(ism));
+    registry.set_state_sink(Arc::clone(&sink) as Arc<dyn PluginStateSink>);
+    let policy =
+        quorix_plugins::ism::engine::parse_policy_json(POLICY.as_bytes(), Some("p-deadline"), 0)
+            .expect("parse policy");
+    engine
+        .create_policy("p-deadline", policy)
+        .expect("create policy");
+
+    let before = std::time::Instant::now();
+    registry
+        .persist_all_plugin_state_with_timeout(std::time::Duration::from_secs(3))
+        .expect("persist_all ok");
+    let after = std::time::Instant::now();
+    let seen = sink.seen_deadlines.lock().unwrap();
+    assert!(
+        seen.len() >= 2,
+        "expected catch-up and write to receive the shared deadline, got {seen:?}"
+    );
+    let first = seen[0];
+    assert!(
+        seen.iter().all(|d| *d == first),
+        "all steps must share one deadline: {seen:?}"
+    );
+    assert!(first >= before + std::time::Duration::from_secs(3));
+    assert!(first <= after + std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn io_commit_error_returns_503_service_unavailable() {
+    let registry = PluginRegistry::new();
+    let ism = IsmPluginRouter::new(IsmEngine::in_memory_default());
+    registry.register(Arc::new(ism));
+    let sink = Arc::new(RecordingSink {
+        fail: Mutex::new(true),
+        writes: Mutex::new(Vec::new()),
+    });
+    registry.set_state_sink(Arc::clone(&sink) as Arc<dyn PluginStateSink>);
+    let err = block_on(async {
+        registry
+            .dispatch(
+                request("PUT", "/_plugins/_ism/policies/p-io", POLICY),
+                &SecurityContext::unrestricted(),
+            )
+            .await
+            .unwrap()
+    })
+    .expect_err("io failure must error");
+    assert_eq!(
+        err.status_code(),
+        503,
+        "unknown Io outcome must return 503, got {err:?}"
+    );
+}

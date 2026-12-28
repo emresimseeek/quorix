@@ -66,24 +66,18 @@ pub fn spawn(
             }
             // Scrub legacy plaintext ML connector credentials from Raft state once leader, then
             // snapshot and purge the local Raft log once the clean state is committed.
-            let legacy_ml_sanitized = state
+            let has_legacy_ml = state
                 .custom_value("ml_state", "all")
-                .and_then(quorix_http::ml_handler::strip_legacy_ml_credentials_json);
-            if let Some(sanitized) = legacy_ml_sanitized {
+                .and_then(quorix_http::ml_handler::strip_legacy_ml_credentials_json)
+                .is_some();
+            if has_legacy_ml {
                 saw_legacy_ml = true;
                 sealed_ml_scrub.store(false, Ordering::Release);
                 if core.is_leader() {
-                    let raft = Arc::clone(&core.raft);
+                    let port = Arc::clone(&engine);
                     let logger = core.logger.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = raft
-                            .apply_delta(quorix_common::ClusterStateDelta::PutCustom {
-                                kind: "ml_state".to_owned(),
-                                id: "all".to_owned(),
-                                value: sanitized,
-                            })
-                            .await
-                        {
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(err) = port.scrub_legacy_ml_credentials() {
                             logger.warn(
                                 "cluster",
                                 "ml_state_scrub_failed",

@@ -282,7 +282,7 @@ struct NodeByQuery {
     runner: ForwardingHandler,
     base: NodeHttpRequest,
     sec: SecurityContext,
-    for_resize_copy: bool,
+    resize_copy_target: Option<quorix_common::IndexUuid>,
 }
 
 fn resize_internal_base(base: &NodeHttpRequest) -> NodeHttpRequest {
@@ -574,27 +574,55 @@ impl ClusterByQuery for NodeByQuery {
             let query_require_alias =
                 params.get("require_alias").map(String::as_str) == Some("true");
             let query_pipeline = params.get("pipeline").map(String::as_str);
-            let mut creates: Vec<&str> = actions
-                .iter()
-                .zip(&denied)
-                .filter(|(a, err)| {
-                    if err.is_some() || !matches!(a.op, "index" | "create") {
-                        return false;
+            let mut any_missing_with_pipeline = false;
+            let mut creates: Vec<&str> = Vec::new();
+            {
+                let state = self.runner.core.state();
+                let mut pipe_cache: BTreeMap<(&str, Option<String>), bool> = BTreeMap::new();
+                for (a, err) in actions.iter().zip(&denied) {
+                    if err.is_some() {
+                        continue;
                     }
+                    let Some(name) = a.index.as_deref() else {
+                        continue;
+                    };
                     let line = text.get(a.line.clone()).unwrap_or("");
-                    let req_alias = bulk::action_bool_value(line, a.op, "require_alias")
-                        .unwrap_or(query_require_alias);
-                    if req_alias {
-                        return false;
+                    if matches!(a.op, "index" | "create") {
+                        let is_missing = super::placement::write_index_ref(&state, name).is_none();
+                        let line_pipeline = bulk::action_meta_value(line, a.op, "pipeline");
+                        let eff_pipeline = line_pipeline.as_deref().or(query_pipeline);
+                        let has_pipe = if is_missing {
+                            *pipe_cache
+                                .entry((name, eff_pipeline.map(str::to_owned)))
+                                .or_insert_with(|| {
+                                    let (init, fin) = self
+                                        .runner
+                                        .engine
+                                        .resolve_ingest_pipelines(name, eff_pipeline);
+                                    init.is_some() || fin.is_some()
+                                })
+                        } else {
+                            false
+                        };
+                        if has_pipe {
+                            any_missing_with_pipeline = true;
+                            continue;
+                        }
+                        let req_alias = bulk::action_bool_value(line, a.op, "require_alias")
+                            .unwrap_or(query_require_alias);
+                        if !req_alias && is_missing {
+                            creates.push(name);
+                        }
+                    } else if bulk::action_is_external_delete(line, a.op)
+                        && super::placement::write_index_ref(&state, name).is_none()
+                    {
+                        creates.push(name);
                     }
-                    let line_pipeline = bulk::action_meta_value(line, a.op, "pipeline");
-                    let eff_pipeline = line_pipeline.as_deref().or(query_pipeline);
-                    eff_pipeline.is_none_or(|p| p == "_none")
-                })
-                .filter_map(|(a, _)| a.index.as_deref())
-                .collect();
+                }
+            }
             creates.sort_unstable();
             creates.dedup();
+            let mut create_failures: BTreeMap<String, (u16, String)> = BTreeMap::new();
             for name in creates {
                 if let Some(resp) = self
                     .runner
@@ -602,7 +630,9 @@ impl ClusterByQuery for NodeByQuery {
                     .await
                 {
                     let (parts, body) = resp.into_parts();
-                    return Err(parse_error_bytes(parts.status.as_u16(), &body.into_bytes()));
+                    let err_json =
+                        super::error_json_of(&String::from_utf8_lossy(&body.into_bytes()));
+                    create_failures.insert(name.to_owned(), (parts.status.as_u16(), err_json));
                 }
             }
             let query = encode_query(&params);
@@ -615,16 +645,27 @@ impl ClusterByQuery for NodeByQuery {
                 format!("/_bulk?{query}")
             };
             bulk_base.headers = clean_headers(&self.base, Some("application/x-ndjson"));
-            if self.for_resize_copy {
+            if let Some(target_uuid) = self.resize_copy_target {
                 bulk_base
                     .headers
-                    .push((RESIZE_COPY_HEADER.to_owned(), "1".to_owned()));
+                    .push((RESIZE_COPY_HEADER.to_owned(), target_uuid.to_string()));
             }
             bulk_base.body = Default::default();
-            let answer = if any_split || any_denied {
+            let answer = if any_split
+                || any_denied
+                || any_missing_with_pipeline
+                || !create_failures.is_empty()
+            {
                 self.runner
                     .bulk_split_sharded_with_base(
-                        &bulk_base, query_opt, &self.sec, &raw_body, text, &actions, denied,
+                        &bulk_base,
+                        query_opt,
+                        &self.sec,
+                        &raw_body,
+                        text,
+                        &actions,
+                        denied,
+                        &create_failures,
                         deadline,
                     )
                     .await
@@ -702,7 +743,7 @@ impl ForwardingHandler {
             runner,
             base,
             sec: ctx.security_context.clone(),
-            for_resize_copy: false,
+            resize_copy_target: None,
         });
         match quorix_http::by_query::handle_with_cluster(&self.engine, ctx, kind, ops).await {
             Ok((status, value)) => to_response(
@@ -727,6 +768,7 @@ impl ForwardingHandler {
         ctx: &HttpRequestContext,
         source: &str,
         target: &str,
+        target_uuid: quorix_common::IndexUuid,
     ) -> QuorixResult<()> {
         let base = resize_internal_base(&node_request(
             ctx,
@@ -743,7 +785,7 @@ impl ForwardingHandler {
             runner,
             base,
             sec: SecurityContext::unrestricted(),
-            for_resize_copy: true,
+            resize_copy_target: Some(target_uuid),
         };
         ops.refresh(vec![source.to_owned()]).await?;
         let mut params = BTreeMap::new();

@@ -107,6 +107,44 @@ pub fn line_as_index(line: &str, index: Option<&str>) -> Option<String> {
     Some(line.replacen("\"create\"", "\"index\"", 1))
 }
 
+/// Rewrites an `index` action line as `create` so retrying a generated-id bulk write after an
+/// unclear outcome never overwrites an existing document.
+#[must_use]
+pub fn line_as_create(line: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let obj = value.as_object_mut()?;
+    let mut meta = obj.remove("index")?;
+    if let Some(m) = meta.as_object_mut() {
+        m.remove("op_type");
+    }
+    obj.insert("create".to_owned(), meta);
+    let mut encoded = serde_json::to_string(&value).ok()?;
+    encoded.push('\n');
+    Some(encoded)
+}
+
+/// Like [`line_as_index`], and adds `if_seq_no` / `if_primary_term` so a conditional repeat of a
+/// generated-id write never overwrites a concurrent update.
+#[must_use]
+pub fn line_as_index_conditional(
+    line: &str,
+    index: Option<&str>,
+    seq_no: i64,
+    primary_term: u64,
+) -> Option<String> {
+    let base = line_as_index(line, index)?;
+    let mut value: serde_json::Value = serde_json::from_str(&base).ok()?;
+    let obj = value.get_mut("index")?.as_object_mut()?;
+    obj.insert("if_seq_no".to_owned(), serde_json::json!(seq_no));
+    obj.insert(
+        "if_primary_term".to_owned(),
+        serde_json::json!(primary_term),
+    );
+    let mut encoded = serde_json::to_string(&value).ok()?;
+    encoded.push('\n');
+    Some(encoded)
+}
+
 const OPS: [&str; 4] = ["index", "create", "update", "delete"];
 
 fn first_key(line: &str) -> Option<&str> {
@@ -215,6 +253,18 @@ pub fn action_meta_value(line: &str, op: &str, key: &str) -> Option<String> {
         serde_json::Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+/// Like [`action_meta_value`], reading from `"create"` when an `index` line was rewritten with
+/// [`line_as_create`] for a retry after an unclear outcome.
+#[must_use]
+pub fn line_meta_value(line: &str, op: &str, key: &str) -> Option<String> {
+    let eff_op = if op == "index" && first_key(line) == Some("create") {
+        "create"
+    } else {
+        op
+    };
+    action_meta_value(line, eff_op, key)
 }
 
 /// Returns a rewritten action line (with trailing newline) updating `_index`, `_id`, and
@@ -575,6 +625,33 @@ pub fn parse_answer(text: &str) -> Option<BulkAnswer<'_>> {
     Some(BulkAnswer { took, items })
 }
 
+/// `true` when a bulk `delete` action specifies an external version and therefore auto-creates a
+/// missing index in OpenSearch.
+#[must_use]
+pub fn action_is_external_delete(line: &str, op: &str) -> bool {
+    op == "delete"
+        && action_meta_value(line, op, "version").is_some()
+        && matches!(
+            action_meta_value(line, op, "version_type").as_deref(),
+            Some("external" | "external_gt" | "external_gte")
+        )
+}
+
+/// An item for an action that failed before execution, preserving a raw JSON `error` object.
+#[must_use]
+pub fn failed_item_raw(action: &Action, id: Option<&str>, status: u16, error_json: &str) -> String {
+    let index = action.index.as_deref().unwrap_or("");
+    let id_json = match id {
+        Some(id) => json_string(id),
+        None => "null".to_owned(),
+    };
+    format!(
+        "{{\"{}\":{{\"_index\":{},\"_id\":{id_json},\"status\":{status},\"error\":{error_json}}}}}",
+        action.op,
+        json_string(index),
+    )
+}
+
 /// An item for an action whose request failed as a whole.
 #[must_use]
 pub fn failed_item(action: &Action, status: u16, error_type: &str, reason: &str) -> String {
@@ -625,38 +702,23 @@ pub fn merge(took: u64, items: &[String]) -> String {
 }
 
 fn item_failed(item: &str) -> bool {
+    // OpenSearch marks a bulk response as `errors: true` when any item carries an `error` object,
+    // not for a `delete` returning `status: 404` with `result: "not_found"`.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(item)
+        && let Some(op_obj) = value
+            .as_object()
+            .and_then(|map| map.values().next())
+            .and_then(serde_json::Value::as_object)
+    {
+        return op_obj.contains_key("error");
+    }
     item_status(item).is_some_and(|status| status >= 300)
 }
 
-/// `if_seq_no` precondition of a bulk action line, when present.
+/// Whether a bulk action line carries an `if_seq_no` precondition.
 #[must_use]
-pub fn if_seq_no_of(line: &str) -> Option<i64> {
-    let rest = line.split_once("\"if_seq_no\"")?.1;
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
-    let digits: String = rest
-        .chars()
-        .enumerate()
-        .take_while(|&(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
-        .map(|(_, c)| c)
-        .collect();
-    digits.parse::<i64>().ok()
-}
-
-/// Returns `true` when a 409/404 reply to a retried `if_seq_no` write may have been caused by
-/// the unclear first attempt succeeding (`current == sent_seq_no + 1`, or current seq_no absent).
-#[must_use]
-pub fn conflict_may_be_own_write(sent_seq_no: i64, item: &str) -> bool {
-    const MARK: &str = "current document has seqNo [";
-    let Some((_, rest)) = item.split_once(MARK) else {
-        return true;
-    };
-    let Some((raw, _)) = rest.split_once(']') else {
-        return true;
-    };
-    let Ok(current) = raw.trim().parse::<i64>() else {
-        return true;
-    };
-    current == sent_seq_no.saturating_add(1)
+pub fn has_if_seq_no(line: &str) -> bool {
+    line.contains("\"if_seq_no\"")
 }
 
 /// Status of one item of a bulk answer.
@@ -952,23 +1014,10 @@ mod tests {
     }
 
     #[test]
-    fn unclear_if_seq_no_conflict_checks_current_seq_no() {
-        assert_eq!(
-            if_seq_no_of(r#"{"index":{"_index":"a","_id":"1","if_seq_no":7,"if_primary_term":2}}"#),
-            Some(7)
-        );
-        assert_eq!(if_seq_no_of(r#"{"index":{"_index":"a","_id":"1"}}"#), None);
-        assert!(conflict_may_be_own_write(
-            7,
-            r#"{"index":{"status":409,"error":{"reason":"[1]: version conflict, required seqNo [7], primary term [2]. current document has seqNo [8] and primary term [2]"}}}"#
+    fn bulk_action_line_detects_if_seq_no() {
+        assert!(has_if_seq_no(
+            r#"{"index":{"_index":"a","_id":"1","if_seq_no":7,"if_primary_term":2}}"#
         ));
-        assert!(!conflict_may_be_own_write(
-            7,
-            r#"{"index":{"status":409,"error":{"reason":"[1]: version conflict, required seqNo [7], primary term [2]. current document has seqNo [9] and primary term [2]"}}}"#
-        ));
-        assert!(conflict_may_be_own_write(
-            7,
-            r#"{"delete":{"status":404,"error":{"reason":"not found"}}}"#
-        ));
+        assert!(!has_if_seq_no(r#"{"index":{"_index":"a","_id":"1"}}"#));
     }
 }

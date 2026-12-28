@@ -409,3 +409,83 @@ async fn join_goes_through_while_a_follower_is_cut_off() {
         node.0.raft().shutdown().await.expect("shutdown");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn stale_leader_stamp_is_rejected_after_re_election_without_append() {
+    use quorix_common::{ClusterStateDelta, LeaderStamp};
+
+    let (router, nodes, _) = boot_three_node_cluster(uuid_from_u64(0xFA05), "aba-fence").await;
+    let node_a = Arc::clone(&nodes[0].0);
+    let node_b = Arc::clone(&nodes[1].0);
+    wait_caught_up(&nodes, &node_a).await;
+
+    let stamp_t1 = {
+        let m = node_a.raft().metrics().borrow_watched().clone();
+        assert!(m.vote.is_committed(), "committed vote");
+        let leader = m.vote.leader_id();
+        assert_eq!(leader.node_id, node_a.node_id());
+        LeaderStamp {
+            term: leader.term,
+            node_id: node_a.node_id(),
+        }
+    };
+
+    // Node B takes over and commits a change in a higher term.
+    router.isolate(node_a.node_id());
+    let_lease_run_out().await;
+    elect(&node_b).await;
+    node_b
+        .apply_delta(ClusterStateDelta::PutCustom {
+            kind: "plugin_state".to_owned(),
+            id: "ism".to_owned(),
+            value: "from-b".to_owned(),
+        })
+        .await
+        .expect("b commit");
+    wait_applied(nodes.iter().skip(1).map(|n| &n.0), last_log_index(&node_b)).await;
+
+    // Node A reconnects, catches up, and regains leadership in an even higher term (A -> B -> A).
+    router.recover();
+    wait_follows(&node_a, node_b.node_id()).await;
+    wait_caught_up(&nodes, &node_b).await;
+    router.isolate(node_b.node_id());
+    let_lease_run_out().await;
+    elect(&node_a).await;
+    router.recover();
+    wait_caught_up(&nodes, &node_a).await;
+
+    let term_t3 = {
+        let m = node_a.raft().metrics().borrow_watched().clone();
+        assert!(m.vote.is_committed(), "t3 vote committed");
+        m.vote.leader_id().term
+    };
+    assert!(term_t3 > stamp_t1.term);
+    let log_before = last_log_index(&node_a);
+
+    let err = node_a
+        .apply_delta_for_leader(
+            ClusterStateDelta::PutCustom {
+                kind: "plugin_state".to_owned(),
+                id: "ism".to_owned(),
+                value: "stale-from-a".to_owned(),
+            },
+            Some(stamp_t1),
+        )
+        .await
+        .expect_err("stale term stamp must be rejected before append");
+    assert!(matches!(err, QuorixError::NotLeader { .. }), "{err:?}");
+    assert_eq!(
+        last_log_index(&node_a),
+        log_before,
+        "rejected write must append nothing to the Raft log"
+    );
+    assert_eq!(
+        node_a.current_state().custom_value("plugin_state", "ism"),
+        Some("from-b")
+    );
+    assert_all_states_equal(&nodes);
+
+    for node in nodes {
+        node.0.raft().shutdown().await.expect("shutdown");
+    }
+}

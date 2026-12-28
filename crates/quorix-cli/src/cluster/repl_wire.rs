@@ -424,6 +424,9 @@ pub struct CheckpointsReply {
     /// Why there is no answer.
     #[prost(message, optional, tag = "5")]
     pub fault: Option<Fault>,
+    /// Lineage history id of this copy (`0` when unknown).
+    #[prost(uint64, tag = "6")]
+    pub history_id: u64,
 }
 answer_with_fault!(CheckpointsReply);
 

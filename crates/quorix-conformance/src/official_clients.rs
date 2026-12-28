@@ -1885,7 +1885,8 @@ async fn start_rbac_and_flood_server(
     .await
     .map_err(|e| e.to_string())?
     .with_observability_security(ObservabilitySecurityPolicy::enforced_roles_header())
-    .with_observability_engine(Arc::clone(&engine));
+    .with_observability_engine(Arc::clone(&engine))
+    .map_err(|e| e.to_string())?;
     let addr = server.local_addr();
     let handler = Arc::new(UnifiedHttpHandler::new(Arc::clone(&engine), handshake));
     let shutdown = ShutdownHandle::new();

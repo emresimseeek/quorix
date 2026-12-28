@@ -38,14 +38,13 @@ pub(crate) fn run_due(_engine: &Arc<SingleNodeEngine>, _now_ms: u64) {}
 /// Runs the detectors that are due at `now_ms`.
 #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
 pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
-    use crate::alerting_jobs::{flush_dirty, is_leader, run_bounded};
-    flush_dirty(engine);
+    use crate::alerting_jobs::{is_leader, run_bounded};
     let hooks = engine.job_hooks();
     let Some(ad) = hooks.ad() else {
         return;
     };
-    let realtime = ad.realtime_jobs();
-    let historical = ad.historical_jobs();
+    let realtime = ad.realtime_job_snapshots();
+    let historical = ad.historical_job_snapshots();
     if (realtime.is_empty() && historical.is_empty()) || !is_leader(engine) {
         return;
     }
@@ -63,26 +62,25 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
             Box::new(move || purge_old_results(&engine, now_ms)),
         ));
     }
-    for job in realtime {
+    for snapshot in realtime {
         let engine = Arc::clone(engine);
         let ad = Arc::clone(ad);
-        let key = format!("ad:{}", job.detector.detector_id);
+        let key = format!("ad:{}", snapshot.job.detector.detector_id);
         jobs.push((
             key,
-            Box::new(move || run_realtime(&engine, &ad, &job, now_ms)),
+            Box::new(move || run_realtime(&engine, &ad, &snapshot, now_ms)),
         ));
     }
-    for (task, detector) in historical {
+    for snapshot in historical {
         let engine = Arc::clone(engine);
         let ad = Arc::clone(ad);
-        let key = format!("adh:{}", task.task_id);
+        let key = format!("adh:{}", snapshot.task.task_id);
         jobs.push((
             key,
-            Box::new(move || run_historical(&engine, &ad, &task, &detector)),
+            Box::new(move || run_historical(&engine, &ad, &snapshot)),
         ));
     }
     run_bounded(hooks, jobs);
-    flush_dirty(engine);
 }
 
 /// Deletes results older than the retention period from the default result index.
@@ -129,14 +127,24 @@ fn purge_old_results(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
     }
 }
 
+#[cfg(all(test, any(feature = "all-plugins", feature = "plugin-ad")))]
+pub(crate) fn run_realtime_for_test(
+    engine: &Arc<SingleNodeEngine>,
+    ad: &Arc<quorix_plugins::AdEngine>,
+    snapshot: &quorix_plugins::RealtimeJobSnapshot,
+    now_ms: u64,
+) {
+    run_realtime(engine, ad, snapshot, now_ms);
+}
+
 #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
 fn run_realtime(
     engine: &Arc<SingleNodeEngine>,
     ad: &Arc<quorix_plugins::AdEngine>,
-    job: &quorix_plugins::RealtimeJob,
+    snapshot: &quorix_plugins::RealtimeJobSnapshot,
     now_ms: u64,
 ) {
-    let detector = &job.detector;
+    let detector = &snapshot.job.detector;
     let interval = detector.detection_interval_minutes.max(1) * 60_000;
     let delay = detector.window_delay_minutes * 60_000;
     let anchor = detector.enabled_time_ms.unwrap_or(now_ms);
@@ -145,59 +153,95 @@ fn run_realtime(
         return;
     }
     let end = anchor + (reference - anchor) / interval * interval;
-    if job.last_window_end_ms.is_some_and(|last| last >= end) {
+    if snapshot
+        .job
+        .last_window_end_ms
+        .is_some_and(|last| last >= end)
+    {
         return;
     }
-    let outcome = process_window(engine, ad, detector, end - interval, end);
-    // A failed window is not repeated; the next interval is a fresh attempt.
-    ad.record_window_end(&detector.detector_id, end);
-    ad.note_task_error(&detector.detector_id, outcome.err());
+    let observations = collect_window_observations(engine, detector, end - interval, end);
+    // Check the stamp and apply model state, counters, results, and checkpoint together under
+    // the plugin gate so a concurrent recreation is never touched.
+    let applied = engine
+        .plugin_registry()
+        .run_plugin_job_step("anomaly-detection", || {
+            let obs_ref = observations
+                .as_ref()
+                .map(Vec::as_slice)
+                .map_err(String::as_str);
+            ad.apply_realtime_window_if_matches(
+                &detector.detector_id,
+                &snapshot.stamp,
+                end - interval,
+                end,
+                obs_ref,
+            )
+        });
+    if let Ok(Some(records)) = applied {
+        ad.store_results(&records);
+    }
 }
 
 #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
 fn run_historical(
     engine: &Arc<SingleNodeEngine>,
     ad: &Arc<quorix_plugins::AdEngine>,
-    task: &quorix_plugins::AdTask,
-    detector: &quorix_plugins::AnomalyDetector,
+    snapshot: &quorix_plugins::HistoricalJobSnapshot,
 ) {
-    use quorix_plugins::TaskState;
+    let task = &snapshot.task;
+    let detector = &snapshot.detector;
     let Some(range) = task.detection_date_range else {
         return;
     };
+    let start_cursor = task.current_piece_ms;
     let interval = detector.detection_interval_minutes.max(1) * 60_000;
-    let mut cursor = task.current_piece_ms.unwrap_or(range.start_time_ms);
+    let mut cursor = start_cursor.unwrap_or(range.start_time_ms);
+    let mut windows = Vec::new();
+    let mut query_error = None;
     for _ in 0..MAX_HISTORICAL_WINDOWS {
-        if cursor >= range.end_time_ms
-            || ad
-                .get_task(&task.task_id)
-                .is_none_or(|current| current.state != TaskState::Running)
-        {
+        if cursor >= range.end_time_ms {
             break;
         }
         let end = (cursor + interval).min(range.end_time_ms);
-        if let Err(error) = process_window(engine, ad, detector, cursor, end) {
-            ad.finish_task(&task.task_id, TaskState::Failed, Some(error));
-            return;
+        match collect_window_observations(engine, detector, cursor, end) {
+            Ok(obs) => {
+                windows.push((cursor, end, obs));
+                cursor = end;
+            }
+            Err(error) => {
+                query_error = Some(error);
+                break;
+            }
         }
-        cursor = end;
     }
-    if cursor >= range.end_time_ms {
-        ad.finish_task(&task.task_id, TaskState::Finished, None);
-    } else {
-        ad.set_task_progress(&task.task_id, cursor);
+    let applied = engine
+        .plugin_registry()
+        .run_plugin_job_step("anomaly-detection", || {
+            ad.apply_historical_windows_if_matches(
+                &detector.detector_id,
+                &task.task_id,
+                &snapshot.stamp,
+                start_cursor,
+                cursor,
+                range.end_time_ms,
+                &windows,
+                query_error,
+            )
+        });
+    if let Ok(Some(records)) = applied {
+        ad.store_results(&records);
     }
 }
 
-/// Aggregates the features of one window and feeds them to the detector.
+/// Aggregates the features of one window without mutating detector state.
 #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
-fn process_window(
+fn collect_window_observations(
     engine: &Arc<SingleNodeEngine>,
-    ad: &Arc<quorix_plugins::AdEngine>,
     detector: &quorix_plugins::AnomalyDetector,
     start_ms: u64,
     end_ms: u64,
-) -> Result<(), String> {
+) -> Result<Vec<quorix_plugins::EntityObservation>, String> {
     use serde_json::{Map, Value, json};
     let features: Vec<_> = detector
         .features
@@ -269,8 +313,8 @@ fn process_window(
         &sec,
     )?;
     let aggregations = response.get("aggregations").cloned().unwrap_or(Value::Null);
-    let mut first_error = None;
-    let mut score = |entity: Option<String>, scope: &Value| {
+    let mut observations = Vec::new();
+    let mut collect = |key: String, display: Option<String>, scope: &Value| {
         let values: Vec<Option<f64>> = names
             .iter()
             .map(|name| aggregate_value(scope.get(name)))
@@ -279,15 +323,11 @@ fn process_window(
             return;
         }
         let values: Vec<f64> = values.into_iter().map(|v| v.unwrap_or(0.0)).collect();
-        if let Err(error) = ad.ingest_window(
-            &detector.detector_id,
-            entity.as_deref(),
-            start_ms,
-            end_ms,
-            &values,
-        ) {
-            first_error.get_or_insert(error);
-        }
+        observations.push(quorix_plugins::EntityObservation {
+            key,
+            display,
+            values,
+        });
     };
     if categorized {
         let buckets = aggregations
@@ -295,26 +335,30 @@ fn process_window(
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice);
         for bucket in buckets {
-            let key = bucket
+            let (key, display) = bucket
                 .get("key")
                 .and_then(Value::as_object)
                 .map(|object| {
-                    object
+                    let typed_values: Vec<Value> = object.values().cloned().collect();
+                    let key =
+                        serde_json::to_string(&Value::Array(typed_values)).unwrap_or_default();
+                    let display = object
                         .values()
                         .map(|value| match value {
                             Value::String(text) => text.clone(),
                             other => other.to_string(),
                         })
                         .collect::<Vec<_>>()
-                        .join(",")
+                        .join(",");
+                    (key, display)
                 })
-                .unwrap_or_default();
-            score(Some(key), bucket);
+                .unwrap_or_else(|| ("[]".to_owned(), String::new()));
+            collect(key, Some(display), bucket);
         }
     } else {
-        score(None, &aggregations);
+        collect("__single_entity__".to_owned(), None, &aggregations);
     }
-    first_error.map_or(Ok(()), Err)
+    Ok(observations)
 }
 
 /// The number that an aggregation result stands for.
@@ -344,6 +388,55 @@ impl IndexResultStore {
 }
 
 #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
+fn deterministic_result_id(record: &quorix_plugins::AnomalyResultRecord) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0100_0000_01b3);
+            h2 = h2
+                .rotate_left(7)
+                .wrapping_add(u64::from(b))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        // Separator prevents boundary collisions across fields.
+        h1 ^= 0xff;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2
+            .rotate_left(13)
+            .wrapping_add(0xff)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    };
+    mix(record.detector_id.as_bytes());
+    mix(record.task_id.as_deref().unwrap_or("rt").as_bytes());
+    mix(record
+        .entity_key
+        .as_deref()
+        .or(record.entity.as_deref())
+        .unwrap_or("")
+        .as_bytes());
+    mix(&record.data_start_time_ms.to_be_bytes());
+    mix(&record.data_end_time_ms.to_be_bytes());
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&h1.to_be_bytes());
+    bytes[8..].copy_from_slice(&h2.to_be_bytes());
+    let mut out = String::with_capacity(22);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        let symbols = chunk.len() + 1;
+        for i in 0..symbols {
+            out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
+}
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
 impl quorix_plugins::AdResultStore for IndexResultStore {
     fn store(&self, record: &quorix_plugins::AnomalyResultRecord) {
         let Some(engine) = self.hooks.upgrade().and_then(|hooks| hooks.engine()) else {
@@ -353,9 +446,10 @@ impl quorix_plugins::AdResultStore for IndexResultStore {
             return;
         };
         let source = ad.result_document(record);
+        let id = deterministic_result_id(record);
         let _ = engine.index_doc(
             &record.result_index,
-            None,
+            Some(&id),
             source.to_json_string().as_bytes(),
             &crate::engine::WriteOptions::default(),
         );
@@ -427,6 +521,7 @@ impl quorix_plugins::AdResultStore for IndexResultStore {
                         .collect::<Vec<_>>()
                         .join(",")
                 }),
+                entity_key: None,
                 result_index: hit
                     .get("_index")
                     .and_then(Value::as_str)

@@ -4681,6 +4681,7 @@ dependencies = [
  "quorix-storage",
  "regex",
  "serde_json",
+ "tokio",
  "wasmtime",
 ]
 

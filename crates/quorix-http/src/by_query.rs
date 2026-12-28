@@ -85,7 +85,8 @@ const AUTO_SLICE_CEILING: usize = 20;
 const DEFAULT_BATCH_SIZE: usize = 1000;
 const MAX_BULK_RETRIES: usize = 10;
 const BULK_RETRY_BASE_MS: u64 = 50;
-const BULK_RETRY_MAX_MS: u64 = 1000;
+// Match OpenSearch's multi-second backoff window so a temporary 429 block clears before giving up.
+const BULK_RETRY_MAX_MS: u64 = 10_000;
 /// Upper bound on one cross-node `_bulk` request body (always allows at least one document).
 const MAX_CLUSTER_BULK_BYTES: usize = 10 * 1024 * 1024;
 
@@ -2262,7 +2263,8 @@ impl Writer<'_> {
         id: Option<&str>,
         batch: &mut BatchResult,
         is_delete: bool,
-    ) {
+        retry_429: bool,
+    ) -> bool {
         let c = &self.worker.counters;
         match result {
             Ok(out) => {
@@ -2274,16 +2276,21 @@ impl Writer<'_> {
                 } else {
                     c.updated.fetch_add(1, Ordering::Relaxed);
                 }
+                false
             }
             Err(err) => {
                 let item = failure(index, id, &err);
+                if item.1 == 429 && retry_429 {
+                    return true;
+                }
                 if item.1 == 409 {
                     c.version_conflicts.fetch_add(1, Ordering::Relaxed);
                     if !self.plan.abort_on_conflict {
-                        return;
+                        return false;
                     }
                 }
                 batch.failures.push(item);
+                false
             }
         }
     }
@@ -2292,7 +2299,15 @@ impl Writer<'_> {
         crate::access::check_write_index(self.engine, self.sec, index)
     }
 
-    fn write_doc(&mut self, doc: &SourceDoc, batch: &mut BatchResult) -> QuorixResult<()> {
+    /// Writes `doc` into `batch`. Returns `Ok(true)` when the write was refused with HTTP 429 and
+    /// `retry_429` is enabled so the caller retries it after backoff.
+    fn write_doc(
+        &mut self,
+        doc: &SourceDoc,
+        batch: &mut BatchResult,
+        retry_429: bool,
+        count_request: bool,
+    ) -> QuorixResult<bool> {
         let source = match (&doc.source, self.plan.kind) {
             (Some(bytes), _) => bytes.clone(),
             (None, Kind::Delete) => Vec::new(),
@@ -2304,14 +2319,22 @@ impl Writer<'_> {
             }
         };
         match self.plan.kind {
-            Kind::Delete => self.delete_doc(doc, batch),
-            Kind::Update => self.update_doc(doc, source, batch),
-            Kind::Reindex => self.reindex_doc(doc, source, batch),
+            Kind::Delete => self.delete_doc(doc, batch, retry_429, count_request),
+            Kind::Update => self.update_doc(doc, source, batch, retry_429, count_request),
+            Kind::Reindex => self.reindex_doc(doc, source, batch, retry_429, count_request),
         }
     }
 
-    fn delete_doc(&self, doc: &SourceDoc, batch: &mut BatchResult) -> QuorixResult<()> {
-        batch.requests += 1;
+    fn delete_doc(
+        &self,
+        doc: &SourceDoc,
+        batch: &mut BatchResult,
+        retry_429: bool,
+        count_request: bool,
+    ) -> QuorixResult<bool> {
+        if count_request {
+            batch.requests += 1;
+        }
         let opts = WriteOptions {
             if_seq_no: doc.seq_no,
             if_primary_term: doc.seq_no.and(doc.primary_term),
@@ -2325,8 +2348,7 @@ impl Writer<'_> {
         let result = self
             .engine
             .delete_doc_in_batch(&doc.index, &doc.id, &opts, &mut batch.writes);
-        self.record(result, &doc.index, Some(&doc.id), batch, true);
-        Ok(())
+        Ok(self.record(result, &doc.index, Some(&doc.id), batch, true, retry_429))
     }
 
     fn update_doc(
@@ -2334,7 +2356,9 @@ impl Writer<'_> {
         doc: &SourceDoc,
         mut source: Vec<u8>,
         batch: &mut BatchResult,
-    ) -> QuorixResult<()> {
+        retry_429: bool,
+        count_request: bool,
+    ) -> QuorixResult<bool> {
         let mut delete = false;
         if let Some(mutator) = self.mutator.as_mut() {
             let mutation = mutator.apply_by_query(&quorix_query::ByQueryDoc {
@@ -2361,20 +2385,21 @@ impl Writer<'_> {
             match mutation.op {
                 CtxOp::Noop => {
                     self.worker.counters.noops.fetch_add(1, Ordering::Relaxed);
-                    return Ok(());
+                    return Ok(false);
                 }
                 CtxOp::Delete => delete = true,
                 CtxOp::Index => source = mutation.source,
             }
         }
-        batch.requests += 1;
+        if count_request {
+            batch.requests += 1;
+        }
         if delete {
             let opts = update_delete_opts(doc, self.plan, self.sec);
             let result =
                 self.engine
                     .delete_doc_in_batch(&doc.index, &doc.id, &opts, &mut batch.writes);
-            self.record(result, &doc.index, Some(&doc.id), batch, true);
-            return Ok(());
+            return Ok(self.record(result, &doc.index, Some(&doc.id), batch, true, retry_429));
         }
         let opts = WriteOptions {
             if_seq_no: doc.seq_no,
@@ -2394,8 +2419,7 @@ impl Writer<'_> {
             &opts,
             &mut batch.writes,
         );
-        self.record(result, &doc.index, Some(&doc.id), batch, false);
-        Ok(())
+        Ok(self.record(result, &doc.index, Some(&doc.id), batch, false, retry_429))
     }
 
     fn reindex_doc(
@@ -2403,7 +2427,9 @@ impl Writer<'_> {
         doc: &SourceDoc,
         mut source: Vec<u8>,
         batch: &mut BatchResult,
-    ) -> QuorixResult<()> {
+        retry_429: bool,
+        count_request: bool,
+    ) -> QuorixResult<bool> {
         let Some(dest) = self.plan.dest.as_ref() else {
             return Err(internal("reindex without destination"));
         };
@@ -2442,19 +2468,21 @@ impl Writer<'_> {
             match mutation.op {
                 CtxOp::Noop => {
                     self.worker.counters.noops.fetch_add(1, Ordering::Relaxed);
-                    return Ok(());
+                    return Ok(false);
                 }
                 CtxOp::Delete => delete = true,
                 CtxOp::Index => source = mutation.source,
             }
         }
-        batch.requests += 1;
+        if count_request {
+            batch.requests += 1;
+        }
         if index != dest.index
             && let Err(err) = self.check_destination(&index)
         {
             let item = failure(&index, id.as_deref(), &err);
             batch.failures.push(item);
-            return Ok(());
+            return Ok(false);
         }
         if delete {
             let opts = WriteOptions {
@@ -2472,8 +2500,7 @@ impl Writer<'_> {
                     .delete_doc_in_batch(&index, id, &opts, &mut batch.writes),
                 None => Err(illegal("delete requires an id")),
             };
-            self.record(result, &index, id.as_deref(), batch, true);
-            return Ok(());
+            return Ok(self.record(result, &index, id.as_deref(), batch, true, retry_429));
         }
         let mut opts = WriteOptions {
             create_only: dest.create,
@@ -2502,8 +2529,7 @@ impl Writer<'_> {
             &opts,
             &mut batch.writes,
         );
-        self.record(result, &index, id.as_deref(), batch, false);
-        Ok(())
+        Ok(self.record(result, &index, id.as_deref(), batch, false, retry_429))
     }
 }
 
@@ -2912,33 +2938,53 @@ fn drain_pages(
             }
             written?;
         } else {
-            let page_timeout = plan
-                .write_timeout
-                .unwrap_or(crate::active_shards::DEFAULT_WRITE_TIMEOUT);
-            batch.writes.deadline = Some(std::time::Instant::now() + page_timeout);
-            batch.writes.timeout = plan.write_timeout;
-            for doc in &page.docs[..take] {
-                if worker.cancel.is_cancelled() {
+            let mut todo: Vec<&SourceDoc> = page.docs[..take].iter().collect();
+            let mut attempt = 0usize;
+            loop {
+                let retry_429 = attempt < MAX_BULK_RETRIES && !worker.cancel.is_cancelled();
+                let mut next_retry: Vec<&SourceDoc> = Vec::new();
+                let page_timeout = plan
+                    .write_timeout
+                    .unwrap_or(crate::active_shards::DEFAULT_WRITE_TIMEOUT);
+                batch.writes.deadline = Some(std::time::Instant::now() + page_timeout);
+                batch.writes.timeout = plan.write_timeout;
+                for doc in todo {
+                    if worker.cancel.is_cancelled() {
+                        break;
+                    }
+                    match writer.write_doc(doc, &mut batch, retry_429, attempt == 0) {
+                        Ok(true) => next_retry.push(doc),
+                        Ok(false) => {}
+                        Err(err) => {
+                            written = Err(err);
+                            break;
+                        }
+                    }
+                }
+                // One write of the log per page attempt, as for `_bulk`. Also after an error:
+                // the documents before it are written. Include any partial flushes made while
+                // releasing permits to wait on another shard.
+                let mut flushes = std::mem::take(&mut batch.writes.flushes);
+                flushes.push(engine.flush_wal_batch(std::mem::take(&mut batch.writes))?);
+                written?;
+                written = Ok(());
+                for flushed in flushes {
+                    if let Some(err) = flushed.wal_errors.into_values().next() {
+                        return Err(err);
+                    }
+                    for ack in flushed.acks.into_values() {
+                        ack?;
+                    }
+                }
+                if next_retry.is_empty() || !retry_429 || worker.cancel.is_cancelled() {
                     break;
                 }
-                written = writer.write_doc(doc, &mut batch);
-                if written.is_err() {
+                worker.counters.bulk_retries.fetch_add(1, Ordering::Relaxed);
+                if wait_retry_backoff(handle, &worker.cancel, attempt) {
                     break;
                 }
-            }
-            // One write of the log per page, as for `_bulk`. Also after an error: the documents
-            // before it are written. Include any partial flushes made while releasing permits to
-            // wait on another shard.
-            let mut flushes = std::mem::take(&mut batch.writes.flushes);
-            flushes.push(engine.flush_wal_batch(std::mem::take(&mut batch.writes))?);
-            written?;
-            for flushed in flushes {
-                if let Some(err) = flushed.wal_errors.into_values().next() {
-                    return Err(err);
-                }
-                for ack in flushed.acks.into_values() {
-                    ack?;
-                }
+                todo = next_retry;
+                attempt += 1;
             }
         }
         outcome.dest_indices.append(&mut batch.dest_indices);

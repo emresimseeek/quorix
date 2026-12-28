@@ -115,7 +115,8 @@ async fn prometheus_metrics_exports_live_families_and_openmetrics() {
     .await
     .expect("bind")
     .with_metrics(metrics)
-    .with_observability_engine(Arc::clone(&engine));
+    .with_observability_engine(Arc::clone(&engine))
+    .expect("bind breakers");
     let addr = server.local_addr();
     let handle = server.start(handler);
 
@@ -386,6 +387,7 @@ async fn pprof_and_metrics_rbac_plus_live_svg_flamegraph_under_load() {
     .await
     .expect("bind")
     .with_observability_engine(Arc::clone(&engine))
+    .expect("bind breakers")
     .with_observability_security(ObservabilitySecurityPolicy::enforced_roles_header());
     let addr = server.local_addr();
     let handle = server.start(handler);

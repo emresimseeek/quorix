@@ -4,6 +4,7 @@
 const MAX_DOC_ID_BYTES: usize = 512;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,7 +20,7 @@ use crate::dwpt::buffer::{DwptBuffer, DwptDocument, TextFieldOptions};
 use crate::dwpt::flush::{DwptFlushSink, FlushedSegmentInfo, QsegFlushSink};
 use crate::dwpt::version_map::{
     ConcurrencyCheck, DEFAULT_VERSION_MAP_SHARDS, DeleteOpResult, DocOpType, IndexResultKind,
-    LiveVersionMap, Presence,
+    LiveVersionEntry, LiveVersionMap, Presence,
 };
 use crate::id_index::{DEFAULT_DOC_LOCK_STRIPES, DocIdLockTable, FlakeId, FlakeIdGenerator};
 use crate::qseg::MAX_QSEG_DOC_COUNT;
@@ -30,8 +31,17 @@ pub const DEFAULT_FLUSH_THRESHOLD_RATIO: f64 = 0.80;
 /// Default upper bound on active per-thread DWPT buffers when not overridden.
 pub const DEFAULT_MAX_ACTIVE_DWPTS: usize = 8;
 
-/// Smallest DWPT buffer that a flush requested by the node budget alone may seal (`256 KiB`).
+/// Smallest DWPT buffer a soft node-budget flush (`>= flush_threshold`) may seal (`256 KiB`).
 const NODE_FLUSH_MIN_BYTES: usize = 256 * 1024;
+
+/// Smallest DWPT buffer a hard node-budget flush (`>= limit`) may seal (`64 KiB`), so many small
+/// indices written together still flush instead of exceeding the node limit while avoiding
+/// one-document segments.
+const NODE_HARD_FLUSH_MIN_BYTES: usize = 64 * 1024;
+
+/// Minimum `write_gen` gap before a quiet pool stops raising the node-wide largest-pool target,
+/// preventing an idle large pool from blocking active small pools from draining the budget.
+const IDLE_POOL_GEN_WINDOW: u64 = 4_096;
 
 /// Maximum documents indexed during one DWPT checkout inside [`DwptBatch`].
 const BATCH_MAX_DOCS: usize = 64;
@@ -56,6 +66,10 @@ pub struct NodeWriteBudget {
     flush_threshold: usize,
     buffered: AtomicUsize,
     active: AtomicUsize,
+    write_gen: AtomicU64,
+    /// Per-pool `(active_bytes, last_write_gen)` used to flush the largest active pools first
+    /// once `active` reaches `flush_threshold`.
+    pools: Mutex<HashMap<u64, (usize, u64)>>,
 }
 
 impl NodeWriteBudget {
@@ -68,6 +82,8 @@ impl NodeWriteBudget {
             flush_threshold: ((limit as f64) * DEFAULT_FLUSH_THRESHOLD_RATIO) as usize,
             buffered: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
+            write_gen: AtomicU64::new(0),
+            pools: Mutex::new(HashMap::new()),
         })
     }
 
@@ -94,6 +110,15 @@ impl NodeWriteBudget {
         self.buffered() >= self.flush_threshold
     }
 
+    fn min_flush_floor(&self, over_hard_limit: bool) -> usize {
+        let base = if over_hard_limit {
+            NODE_HARD_FLUSH_MIN_BYTES
+        } else {
+            NODE_FLUSH_MIN_BYTES
+        };
+        base.min((self.limit / 16).max(1))
+    }
+
     fn adjust(&self, previous: usize, current: usize) {
         if current >= previous {
             self.buffered
@@ -104,12 +129,65 @@ impl NodeWriteBudget {
         }
     }
 
-    fn adjust_active(&self, previous: usize, current: usize) {
-        if current >= previous {
-            self.active.fetch_add(current - previous, Ordering::AcqRel);
+    fn adjust_active(&self, pool_id: u64, previous: usize, current: usize) {
+        let new_total = if current >= previous {
+            self.active
+                .fetch_add(current - previous, Ordering::AcqRel)
+                .saturating_add(current - previous)
         } else {
-            self.active.fetch_sub(previous - current, Ordering::AcqRel);
+            self.active
+                .fetch_sub(previous - current, Ordering::AcqRel)
+                .saturating_sub(previous - current)
+        };
+        let bucket = (self.limit / 64).clamp(1, NODE_HARD_FLUSH_MIN_BYTES);
+        let crossed_bucket = current / bucket != previous / bucket;
+        if (current == 0 && previous != 0) || crossed_bucket || new_total >= self.flush_threshold {
+            let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+            if current == 0 {
+                pools.remove(&pool_id);
+            } else {
+                let write_gen = if current > previous {
+                    self.write_gen.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    self.write_gen.load(Ordering::Relaxed)
+                };
+                pools.insert(pool_id, (current, write_gen));
+            }
         }
+    }
+
+    fn should_flush_pool(&self, pool_id: u64, pool_active: usize, extra_active: usize) -> bool {
+        let node_active = self.active().saturating_add(extra_active);
+        if node_active < self.flush_threshold {
+            return false;
+        }
+        let over_hard_limit = node_active >= self.limit;
+        let floor = self.min_flush_floor(over_hard_limit);
+        if pool_active < floor {
+            return false;
+        }
+        let now_gen = self.write_gen.load(Ordering::Relaxed);
+        let largest = {
+            let pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+            let window = (pools.len() as u64)
+                .saturating_mul(16)
+                .max(IDLE_POOL_GEN_WINDOW);
+            let mut best = pool_active;
+            for (&pid, &(active, last_gen)) in pools.iter() {
+                if pid == pool_id {
+                    continue;
+                }
+                // Ignore pools that stopped receiving writes so active small pools still drain
+                // the node total instead of stalling behind an idle large pool.
+                if now_gen.saturating_sub(last_gen) <= window && active > best {
+                    best = active;
+                }
+            }
+            best
+        };
+        // Flush pools within 2x of the largest active pool first; once only small pools remain,
+        // `largest` drops with them so they flush down to `floor`.
+        pool_active >= (largest / 2).max(floor)
     }
 }
 
@@ -359,6 +437,19 @@ pub struct ReplicatedStamp {
     pub seq_no: SeqNo,
     /// Version assigned by the primary; `None` when the log did not keep it.
     pub version: Option<u64>,
+}
+
+/// Authoritative outcome of [`DwptPool::resolve_realtime_read`].
+#[derive(Debug, Clone)]
+pub enum ResolvedRealtimeRead<T> {
+    /// Document is absent or deleted under its stripe lock.
+    Missing,
+    /// Document is live and located in a flushed or published segment.
+    Located(LiveVersionEntry),
+    /// Document is live and unflushed, served from the caller's pending overlay.
+    Pending(LiveVersionEntry, T),
+    /// Document is live and unflushed, read directly from an idle DWPT buffer.
+    Inline(LiveVersionEntry, Vec<u8>),
 }
 
 /// Snapshot telemetry for a [`DwptPool`].
@@ -833,7 +924,8 @@ impl DwptPool {
         if active >= self.flush_threshold_bytes {
             own
         } else if let Some(budget) = &self.config.node_budget {
-            own.min((budget.limit() / 16).max(1))
+            let over_hard = budget.active() >= budget.limit();
+            own.min(budget.min_flush_floor(over_hard))
         } else {
             own.min(NODE_FLUSH_MIN_BYTES)
         }
@@ -903,11 +995,25 @@ impl DwptPool {
     /// sealed buffer retained after a failed flush, waiting briefly if a writer holds a buffer
     /// checked out or a flush is in flight.
     ///
-    /// Returns `None` once the entry is no longer an unflushed live write at `seq_no` (for
-    /// example after a flush attached it to a segment) so the caller can re-check the version map.
+    /// Returns `None` once the entry is no longer an unflushed live write at `seq_no` or when
+    /// `deadline` passes.
     #[must_use]
     pub fn read_unflushed_source(&self, id: &str, seq_no: SeqNo) -> Option<Vec<u8>> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        self.read_unflushed_source_until(
+            id,
+            seq_no,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+    }
+
+    /// Like [`Self::read_unflushed_source`], bounded by caller-supplied `deadline`.
+    #[must_use]
+    pub fn read_unflushed_source_until(
+        &self,
+        id: &str,
+        seq_no: SeqNo,
+        deadline: std::time::Instant,
+    ) -> Option<Vec<u8>> {
         let mut state = self
             .pool_state
             .lock()
@@ -941,15 +1047,94 @@ impl DwptPool {
                     }
                 }
             }
-            let still_unflushed = self.live_version_map.get(id).is_some_and(|entry| {
-                !entry.deleted && entry.segment_ulid.is_none() && entry.seq_no == seq_no
-            });
+            let still_unflushed = self.live_version_map.is_unflushed_at(id, seq_no);
             if !still_unflushed || !any_busy {
                 return None;
             }
             let now = std::time::Instant::now();
             if now >= deadline {
                 return None;
+            }
+            let wait = (deadline - now).min(std::time::Duration::from_millis(5));
+            let (next, _) = self
+                .pool_cv
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+    }
+
+    /// Resolves a realtime read for `id` under the exclusion of `pool_state` and the id's
+    /// `LiveVersionMap` stripe read lock, bounded by `deadline`. Never returns a false `Missing`
+    /// while a flush, retirement, or overwrite races: timeouts and vanished buffers return `Err`.
+    pub fn resolve_realtime_read<T>(
+        &self,
+        id: &str,
+        deadline: std::time::Instant,
+        pending_lookup: impl Fn(SeqNo) -> Option<T>,
+    ) -> QuorixResult<ResolvedRealtimeRead<T>> {
+        let mut state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            let mut any_busy = state.in_flight_flushes > 0;
+            for slot in &state.slots {
+                if matches!(slot, DwptSlot::CheckedOut) {
+                    any_busy = true;
+                    break;
+                }
+            }
+            let resolved = self.live_version_map.with_entry_locked(id, |opt_entry| {
+                let Some(entry) = opt_entry else {
+                    return Some(ResolvedRealtimeRead::Missing);
+                };
+                if entry.deleted {
+                    return Some(ResolvedRealtimeRead::Missing);
+                }
+                if entry.segment_ulid.is_some() {
+                    return Some(ResolvedRealtimeRead::Located(entry));
+                }
+                if let Some(pending) = pending_lookup(entry.seq_no) {
+                    return Some(ResolvedRealtimeRead::Pending(entry, pending));
+                }
+                for slot in &state.slots {
+                    if let DwptSlot::Idle(buf) = slot {
+                        for (doc_id_str, buf_entry) in buf.primary_ids().iter().rev() {
+                            if buf_entry.seq_no == entry.seq_no
+                                && doc_id_str == id
+                                && let Some(raw) = buf.stored_sources().raw_source(buf_entry.doc_id)
+                            {
+                                return Some(ResolvedRealtimeRead::Inline(entry, raw.to_vec()));
+                            }
+                        }
+                    }
+                }
+                for buf in state.failed_sealed.iter().rev() {
+                    for (doc_id_str, buf_entry) in buf.primary_ids().iter().rev() {
+                        if buf_entry.seq_no == entry.seq_no
+                            && doc_id_str == id
+                            && let Some(raw) = buf.stored_sources().raw_source(buf_entry.doc_id)
+                        {
+                            return Some(ResolvedRealtimeRead::Inline(entry, raw.to_vec()));
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(done) = resolved {
+                return Ok(done);
+            }
+            if !any_busy {
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: format!("unflushed source for [{id}] is unavailable"),
+                });
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: format!("timed out waiting for realtime read of [{id}]"),
+                });
             }
             let wait = (deadline - now).min(std::time::Duration::from_millis(5));
             let (next, _) = self
@@ -1836,14 +2021,26 @@ impl DwptPool {
                     return Err(err);
                 }
             };
-            let flushed_docs: Vec<(String, SeqNo, u32)> = guard
-                .buffer()
-                .primary_ids()
-                .iter()
-                .map(|(id, entry)| (id.clone(), entry.seq_no, entry.doc_id))
-                .collect();
-            self.live_version_map
-                .attach_flushed_segment(info.segment_ulid, &flushed_docs);
+            let primary_ids = guard.buffer().primary_ids();
+            let cap = primary_ids
+                .len()
+                .min(crate::dwpt::version_map::FLUSH_DOC_BATCH);
+            let mut batch_docs = Vec::with_capacity(cap);
+            let mut batch_hashes = Vec::with_capacity(cap);
+            for chunk in primary_ids.chunks(crate::dwpt::version_map::FLUSH_DOC_BATCH) {
+                batch_docs.clear();
+                batch_hashes.clear();
+                for (id, entry) in chunk {
+                    batch_docs.push((id.as_str(), entry.seq_no, entry.doc_id));
+                    batch_hashes.push(crate::id_index::hash_doc_id(id));
+                }
+                self.live_version_map.attach_flushed_refs_with_hashes(
+                    info.segment_ulid,
+                    &batch_docs,
+                    &batch_hashes,
+                    false,
+                );
+            }
             guard.finish();
             flushed.push(info);
         }
@@ -1996,25 +2193,87 @@ impl DwptPool {
                 return Err(err);
             }
         };
-        let flushed_docs: Vec<(String, SeqNo, u32)> = {
-            let raw = guard
-                .buffer()
-                .primary_ids()
-                .iter()
-                .map(|(id, entry)| (id.clone(), entry.seq_no, entry.doc_id));
-            match &info.doc_remap {
-                Some(remap) => raw
-                    .filter_map(|(id, seq_no, doc_id)| {
-                        let doc_id = remap.get(doc_id as usize).copied().unwrap_or(doc_id);
-                        (doc_id != crate::merge::DELETED_DOC_ID).then_some((id, seq_no, doc_id))
-                    })
-                    .collect(),
-                None => raw.collect(),
+        let primary_ids = guard.buffer().primary_ids();
+        let remap = info.doc_remap.as_deref();
+        let batch_size = crate::dwpt::version_map::FLUSH_DOC_BATCH;
+        let cap = primary_ids.len().min(batch_size);
+        let mut batch_docs: Vec<(&str, SeqNo, u32)> = Vec::with_capacity(cap);
+        let mut batch_hashes: Vec<u64> = Vec::with_capacity(cap);
+        if primary_ids.len() <= batch_size {
+            for (id, entry) in primary_ids {
+                let doc_id = match remap {
+                    Some(map) => map
+                        .get(entry.doc_id as usize)
+                        .copied()
+                        .unwrap_or(entry.doc_id),
+                    None => entry.doc_id,
+                };
+                if doc_id != crate::merge::DELETED_DOC_ID {
+                    batch_docs.push((id.as_str(), entry.seq_no, doc_id));
+                    batch_hashes.push(crate::id_index::hash_doc_id(id));
+                }
             }
-        };
-        self.live_version_map
-            .attach_flushed_segment(info.segment_ulid, &flushed_docs);
-        self.flush_sink.segment_attached(info.segment_ulid);
+            self.live_version_map.attach_flushed_refs_with_hashes(
+                info.segment_ulid,
+                &batch_docs,
+                &batch_hashes,
+                true,
+            );
+            self.flush_sink.segment_attached_streaming(
+                info.segment_ulid,
+                &mut |emit| emit(&batch_docs, &batch_hashes),
+                Some(&batch_hashes),
+            );
+        } else {
+            for chunk in primary_ids.chunks(batch_size) {
+                batch_docs.clear();
+                batch_hashes.clear();
+                for (id, entry) in chunk {
+                    let doc_id = match remap {
+                        Some(map) => map
+                            .get(entry.doc_id as usize)
+                            .copied()
+                            .unwrap_or(entry.doc_id),
+                        None => entry.doc_id,
+                    };
+                    if doc_id != crate::merge::DELETED_DOC_ID {
+                        batch_docs.push((id.as_str(), entry.seq_no, doc_id));
+                        batch_hashes.push(crate::id_index::hash_doc_id(id));
+                    }
+                }
+                self.live_version_map.attach_flushed_refs_with_hashes(
+                    info.segment_ulid,
+                    &batch_docs,
+                    &batch_hashes,
+                    false,
+                );
+            }
+            self.live_version_map.bump_nrt_generation();
+            self.flush_sink.segment_attached_streaming(
+                info.segment_ulid,
+                &mut |emit| {
+                    for chunk in primary_ids.chunks(batch_size) {
+                        batch_docs.clear();
+                        batch_hashes.clear();
+                        for (id, entry) in chunk {
+                            let doc_id = match remap {
+                                Some(map) => map
+                                    .get(entry.doc_id as usize)
+                                    .copied()
+                                    .unwrap_or(entry.doc_id),
+                                None => entry.doc_id,
+                            };
+                            if doc_id != crate::merge::DELETED_DOC_ID {
+                                batch_docs.push((id.as_str(), entry.seq_no, doc_id));
+                                batch_hashes.push(crate::id_index::hash_doc_id(id));
+                            }
+                        }
+                        emit(&batch_docs, &batch_hashes);
+                    }
+                },
+                None,
+            );
+        }
         guard.finish();
         Ok(info)
     }
@@ -2401,7 +2660,7 @@ impl DwptPool {
     fn report_to_node_budget(&self, active: usize, total: usize) {
         if let Some(budget) = &self.config.node_budget {
             let prev_active = self.node_reported_active.swap(active, Ordering::AcqRel);
-            budget.adjust_active(prev_active, active);
+            budget.adjust_active(self.pool_id, prev_active, active);
             let previous = self.node_reported_bytes.swap(total, Ordering::AcqRel);
             budget.adjust(previous, total);
         }
@@ -2421,11 +2680,7 @@ impl DwptPool {
                 .active_buffered_bytes
                 .load(Ordering::Acquire)
                 .saturating_add(extra_active);
-            let min_pool_active = (budget.limit() / 16)
-                .min(self.flush_threshold_bytes / 2)
-                .max(1);
-            budget.active().saturating_add(extra_active) >= budget.flush_threshold
-                && active >= min_pool_active
+            budget.should_flush_pool(self.pool_id, active, extra_active)
         })
     }
 }
@@ -2910,6 +3165,69 @@ mod tests {
             "the node budget must make the pool flush"
         );
         assert!(budget.buffered() < 4 * budget.limit());
+    }
+
+    #[test]
+    fn node_budget_flushes_largest_pools_first_then_small_pools() {
+        let budget = NodeWriteBudget::new(10 * 1024 * 1024);
+        let (large, _sink_l) = pool_with_budget("large", &budget, 64 * 1024 * 1024);
+        while large.active_buffered_bytes() < 4 * 1024 * 1024 {
+            index_filler(&large, "l-grow", 128 * 1024);
+        }
+        assert!(
+            large.active_buffered_bytes() < 8 * 1024 * 1024,
+            "large pool ({}) must stay below 80% node flush threshold before smalls arrive",
+            large.active_buffered_bytes()
+        );
+        assert_eq!(large.stats().auto_flushes, 0);
+        let mut smalls = Vec::new();
+        for p in 0..64 {
+            if budget.active() > budget.limit() {
+                break;
+            }
+            let (small, sink) = pool_with_budget(&format!("s-{p}"), &budget, 64 * 1024 * 1024);
+            index_filler(&small, "d-0", 128 * 1024);
+            smalls.push((small, sink));
+        }
+        assert!(budget.active() > budget.limit(), "budget must be exceeded");
+        for (small, _) in &smalls {
+            assert_eq!(
+                small.stats().auto_flushes,
+                0,
+                "small pools must not flush while a much larger pool exists"
+            );
+        }
+        // Writing to the large pool triggers its flush first.
+        index_filler(&large, "l-trigger", 128 * 1024);
+        assert!(
+            large.stats().auto_flushes > 0,
+            "largest pool must flush when node budget is exceeded"
+        );
+        drop(large);
+
+        // With only small pools left (all below old `limit / 16 = 640 KiB`), pushing past the
+        // node limit must flush small pools down to the floor so active bytes stay bounded.
+        for round in 0..3 {
+            for p in 0..40 {
+                if smalls.len() <= p {
+                    let (small, sink) =
+                        pool_with_budget(&format!("s-{p}"), &budget, 64 * 1024 * 1024);
+                    smalls.push((small, sink));
+                }
+                index_filler(&smalls[p].0, &format!("r{round}-d"), 150 * 1024);
+            }
+        }
+        let small_flushes: u64 = smalls.iter().map(|(p, _)| p.stats().auto_flushes).sum();
+        assert!(
+            small_flushes > 0,
+            "small pools must flush once only small pools remain and node budget is exceeded"
+        );
+        assert!(
+            budget.active() < budget.limit() * 2,
+            "active bytes ({}) must stay bounded near limit ({})",
+            budget.active(),
+            budget.limit()
+        );
     }
 
     #[test]
@@ -3736,5 +4054,59 @@ mod tests {
         let (flushed, _) = pool.refresh_with_cut().expect("recovery refresh");
         assert_eq!(flushed.len(), 2);
         assert!(!pool.has_unflushed_documents());
+    }
+
+    #[test]
+    fn resolve_realtime_read_serves_failed_sealed_and_errors_on_timeout() {
+        let cfg = DwptPoolConfig::new("logs", ShardId::new(0), 32 * 1024 * 1024)
+            .with_max_active_dwpts(1)
+            .with_doc_lock_stripes(64)
+            .with_version_map_shards(16);
+        let sink = ToggleFailSink::new(true);
+        let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let pool = DwptPool::with_clock_and_rng(
+            cfg,
+            Arc::clone(&sink) as Arc<dyn DwptFlushSink>,
+            clock,
+            Box::new(SimRng::from_seed(73)),
+            Box::new(SimRng::from_seed(74)),
+        )
+        .expect("pool");
+        let doc = pool
+            .index_document(&user_doc("kept", br#"{"n":42}"#))
+            .expect("index");
+        assert!(pool.flush_largest().is_err());
+
+        // Document sits only in `failed_sealed`; locked read must return Inline, not Missing.
+        match pool
+            .resolve_realtime_read::<()>(
+                "kept",
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                |_| None,
+            )
+            .expect("resolve from failed_sealed")
+        {
+            ResolvedRealtimeRead::Inline(entry, raw) => {
+                assert_eq!(entry.seq_no, doc.seq_no);
+                assert_eq!(raw, br#"{"n":42}"#);
+            }
+            other => panic!("expected Inline from failed_sealed, got {other:?}"),
+        }
+
+        // With an already-expired deadline and an in-flight flush while source is absent from
+        // idle/`failed_sealed` buffers, locked read must return Err rather than false Missing.
+        {
+            let mut st = pool.pool_state.lock().unwrap_or_else(|p| p.into_inner());
+            st.failed_sealed.clear();
+            st.in_flight_flushes = 1;
+        }
+        let err = pool
+            .resolve_realtime_read::<()>("kept", std::time::Instant::now(), |_| None)
+            .expect_err("expired deadline must error, not return Missing");
+        assert!(matches!(err, QuorixError::ServiceUnavailable { .. }));
+        {
+            let mut st = pool.pool_state.lock().unwrap_or_else(|p| p.into_inner());
+            st.in_flight_flushes = 0;
+        }
     }
 }

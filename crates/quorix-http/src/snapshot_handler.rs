@@ -197,26 +197,6 @@ async fn verify_all_nodes(
     Ok(RepositoryVerifyResult { nodes: verified })
 }
 
-fn restore_previous_repo(
-    snap_engine: &quorix_plugins::SnapshotEngine,
-    repo_name: &str,
-    previous: Option<quorix_plugins::snapshot::repo::SnapshotRepository>,
-) {
-    match previous {
-        Some(prev) => {
-            snap_engine.repositories().register_with_store(
-                &prev.name,
-                prev.repo_type,
-                prev.settings.clone(),
-                Arc::clone(&prev.store),
-            );
-        }
-        None => {
-            let _ = snap_engine.repositories().delete(repo_name);
-        }
-    }
-}
-
 /// Dispatches all 16 `snapshot.*` OpenAPI routes matched by the router.
 /// Returns `None` if `ctx` does not belong to the `snapshot` namespace.
 pub async fn dispatch_snapshot(
@@ -300,7 +280,23 @@ pub async fn dispatch_snapshot(
                 ))));
             };
             let verify = flag(ctx, "verify", true);
-            let previous = snap_engine.repositories().get(repo_name).ok();
+            let key = crate::state_follow::custom_key(
+                crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+                repo_name,
+            );
+            let gate = engine.follow.custom_gates.acquire_async(&key).await;
+            let stamp = match engine.prepare_custom_key_and_follow(
+                &gate,
+                crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+                repo_name,
+                |raw| {
+                    engine.apply_snapshot_repo_raw(repo_name, raw);
+                    Ok(())
+                },
+            ) {
+                Ok(stamp) => stamp,
+                Err(err) => return Some(Err(err)),
+            };
             match snap_engine
                 .repositories()
                 .create_from_json(repo_name, &ctx.effective_body)
@@ -310,20 +306,29 @@ pub async fn dispatch_snapshot(
                     if verify
                         && let Err(err) = verify_all_nodes(engine, repo_name, Some(&body)).await
                     {
-                        restore_previous_repo(snap_engine, repo_name, previous);
+                        let committed = engine.store.current_state();
+                        engine.apply_snapshot_repo_raw(
+                            repo_name,
+                            committed.custom_value(
+                                crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+                                repo_name,
+                            ),
+                        );
                         return Some(Ok(snap_err_resp(&err)));
                     }
-                    match engine.persist_own_custom(
+                    match engine.commit_custom_under_gate(
+                        &gate,
                         crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
                         repo_name,
-                        body,
+                        Some(body),
+                        stamp,
+                        |raw| {
+                            engine.apply_snapshot_repo_raw(repo_name, raw);
+                            Ok(())
+                        },
                     ) {
                         Ok(()) => json_resp(200, "{\"acknowledged\":true}".to_owned()),
-                        Err(err) => {
-                            // Keep memory identical to the durable state.
-                            restore_previous_repo(snap_engine, repo_name, previous);
-                            return Some(Err(err));
-                        }
+                        Err(err) => return Some(Err(err)),
                     }
                 }
                 Err(e) => snap_err_resp(&SnapshotError::Repository(e)),
@@ -335,18 +340,36 @@ pub async fn dispatch_snapshot(
                     "missing repository parameter".to_owned(),
                 ))));
             };
+            let key = crate::state_follow::custom_key(
+                crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+                repo_name,
+            );
+            let gate = engine.follow.custom_gates.acquire_async(&key).await;
+            let stamp = match engine.prepare_custom_key_and_follow(
+                &gate,
+                crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+                repo_name,
+                |raw| {
+                    engine.apply_snapshot_repo_raw(repo_name, raw);
+                    Ok(())
+                },
+            ) {
+                Ok(stamp) => stamp,
+                Err(err) => return Some(Err(err)),
+            };
             match snap_engine.repositories().delete(repo_name) {
-                Ok(prev) => {
-                    if let Err(err) = engine.remove_own_custom(
+                Ok(_prev) => {
+                    if let Err(err) = engine.commit_custom_under_gate(
+                        &gate,
                         crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
                         repo_name,
+                        None,
+                        stamp,
+                        |raw| {
+                            engine.apply_snapshot_repo_raw(repo_name, raw);
+                            Ok(())
+                        },
                     ) {
-                        snap_engine.repositories().register_with_store(
-                            &prev.name,
-                            prev.repo_type,
-                            prev.settings.clone(),
-                            Arc::clone(&prev.store),
-                        );
                         return Some(Err(err));
                     }
                     json_resp(200, "{\"acknowledged\":true}".to_owned())
@@ -358,9 +381,16 @@ pub async fn dispatch_snapshot(
                             .write()
                             .unwrap_or_else(|p| p.into_inner())
                             .remove(repo_name);
-                        if let Err(err) = engine.remove_own_custom(
+                        if let Err(err) = engine.commit_custom_under_gate(
+                            &gate,
                             crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
                             repo_name,
+                            None,
+                            stamp,
+                            |raw| {
+                                engine.apply_snapshot_repo_raw(repo_name, raw);
+                                Ok(())
+                            },
                         ) {
                             return Some(Err(err));
                         }

@@ -10,6 +10,7 @@
 //! settings locks. Code that holds a shard lock must never call the follower.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use quorix_common::{
@@ -27,53 +28,216 @@ use crate::durable_state::{
 use crate::engine::{IndexShard, SingleNodeEngine};
 use crate::knn_handler::KnnModelRecord;
 
-/// Id of the epoch-only security document.
-const SECURITY_EPOCH_ID: &str = "_epoch";
-
 /// Key of a custom document in the cluster state.
 pub(crate) fn custom_key(kind: &str, id: &str) -> String {
     format!("{kind}/{id}")
 }
 
-/// Documents that this node wrote itself and already holds in memory.
+pub(crate) fn is_unknown_commit_error(err: &QuorixError) -> bool {
+    matches!(
+        err,
+        QuorixError::Timeout { .. }
+            | QuorixError::ServiceUnavailable { .. }
+            | QuorixError::Io { .. }
+    )
+}
+
+pub(crate) fn normalize_unknown_commit_error(err: QuorixError) -> QuorixError {
+    match err {
+        QuorixError::Timeout { reason } | QuorixError::Io { reason, .. } => {
+            QuorixError::ServiceUnavailable { reason }
+        }
+        other => other,
+    }
+}
+
+fn lock_tokio_blocking(lock: &Arc<tokio::sync::Mutex<()>>) -> tokio::sync::OwnedMutexGuard<()> {
+    if let Ok(guard) = Arc::clone(lock).try_lock_owned() {
+        return guard;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| Arc::clone(lock).blocking_lock_owned())
+        }
+        _ => Arc::clone(lock).blocking_lock_owned(),
+    }
+}
+
+#[derive(Debug)]
+struct KeyState {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    needs_fence: Arc<AtomicBool>,
+    version: u64,
+    value: Option<String>,
+}
+
+/// Per-key writer and follower gates plus last committed `(state_version, value)` tracking.
 #[derive(Debug, Default)]
-pub(crate) struct OwnWrites(Mutex<BTreeMap<String, Option<String>>>);
+pub(crate) struct CustomKeyGates(Mutex<CustomKeyGatesInner>);
 
-impl OwnWrites {
-    /// Remembers that the document `key` is about to take the value `value` (`None`: removal).
-    pub(crate) fn note(&self, key: &str, value: Option<&str>) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key.to_owned(), value.map(str::to_owned));
+#[derive(Debug, Default)]
+struct CustomKeyGatesInner {
+    safe_follow_version: u64,
+    keys: BTreeMap<String, KeyState>,
+}
+
+/// Held gate for one custom-state key.
+pub(crate) struct KeyGateGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    needs_fence: Arc<AtomicBool>,
+}
+
+impl KeyGateGuard {
+    pub(crate) fn needs_fence(&self) -> bool {
+        self.needs_fence.load(Ordering::Acquire)
     }
 
-    /// Forgets the note of `key`.
-    pub(crate) fn forget(&self, key: &str) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+    pub(crate) fn set_needs_fence(&self, value: bool) {
+        self.needs_fence.store(value, Ordering::Release);
+    }
+}
+
+impl CustomKeyGates {
+    fn handles_for(&self, key: &str) -> (Arc<tokio::sync::Mutex<()>>, Arc<AtomicBool>) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = inner
+            .keys
+            .entry(key.to_owned())
+            .or_insert_with(|| KeyState {
+                lock: Arc::new(tokio::sync::Mutex::new(())),
+                needs_fence: Arc::new(AtomicBool::new(false)),
+                version: 0,
+                value: None,
+            });
+        (Arc::clone(&entry.lock), Arc::clone(&entry.needs_fence))
     }
 
-    /// Whether the change of `key` to `value` is one this node wrote; the note is used up.
-    fn consume(&self, key: &str, value: Option<&str>) -> bool {
-        let mut notes = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if notes
-            .get(key)
-            .is_some_and(|noted| noted.as_deref() == value)
-        {
-            notes.remove(key);
+    pub(crate) fn acquire_blocking(&self, key: &str) -> KeyGateGuard {
+        let (lock, needs_fence) = self.handles_for(key);
+        let guard = lock_tokio_blocking(&lock);
+        KeyGateGuard {
+            _guard: guard,
+            needs_fence,
+        }
+    }
+
+    pub(crate) async fn acquire_async(&self, key: &str) -> KeyGateGuard {
+        let (lock, needs_fence) = self.handles_for(key);
+        let guard = lock.lock_owned().await;
+        KeyGateGuard {
+            _guard: guard,
+            needs_fence,
+        }
+    }
+
+    /// Returns `true` when `incoming` at `version` is stale (`version <= recorded`) or matches
+    /// the recorded value (advancing the recorded version when `version` is higher so older
+    /// snapshots arriving later stay rejected). Must be called while holding the key's gate.
+    pub(crate) fn skip_or_advance(&self, key: &str, version: u64, incoming: Option<&str>) -> bool {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = inner.keys.get_mut(key) else {
+            return false;
+        };
+        if entry.version == 0 {
+            return false;
+        }
+        if version <= entry.version {
+            return true;
+        }
+        if entry.value.as_deref() == incoming {
+            entry.version = version;
             return true;
         }
         false
+    }
+
+    /// Records `value` at `version` for `key`, keeping the highest version seen.
+    pub(crate) fn record_at(&self, key: &str, version: u64, value: Option<&str>) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        match inner.keys.get_mut(key) {
+            Some(entry) if version >= entry.version => {
+                entry.version = version;
+                entry.value = value.map(str::to_owned);
+            }
+            Some(_) => {}
+            None => {
+                inner.keys.insert(
+                    key.to_owned(),
+                    KeyState {
+                        lock: Arc::new(tokio::sync::Mutex::new(())),
+                        needs_fence: Arc::new(AtomicBool::new(false)),
+                        version,
+                        value: value.map(str::to_owned),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Records `value` at `version` unconditionally (used after a fence reload).
+    pub(crate) fn force_record_at(&self, key: &str, version: u64, value: Option<&str>) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = inner
+            .keys
+            .entry(key.to_owned())
+            .or_insert_with(|| KeyState {
+                lock: Arc::new(tokio::sync::Mutex::new(())),
+                needs_fence: Arc::new(AtomicBool::new(false)),
+                version,
+                value: value.map(str::to_owned),
+            });
+        entry.version = version;
+        entry.value = value.map(str::to_owned);
+    }
+
+    /// Removes records for deleted keys once no writer holds or waits on them, no commit fence
+    /// is pending, and the ordered follower has advanced past the deletion version.
+    pub(crate) fn prune_deleted(&self, safe_version: u64) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inner.safe_follow_version = inner.safe_follow_version.max(safe_version);
+        let floor = inner.safe_follow_version;
+        inner.keys.retain(|_, entry| {
+            let removable = entry.value.is_none()
+                && entry.version != 0
+                && entry.version <= floor
+                && !entry.needs_fence.load(Ordering::Acquire)
+                && Arc::strong_count(&entry.lock) == 1
+                && Arc::strong_count(&entry.needs_fence) == 1;
+            !removable
+        });
+    }
+
+    /// Returns keys whose recorded version exceeds `min_version`.
+    pub(crate) fn keys_recorded_above(&self, min_version: u64) -> Vec<String> {
+        let inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .keys
+            .iter()
+            .filter(|(_, entry)| entry.version > min_version)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_key_count(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).keys.len()
     }
 }
 
 /// What the follower remembers between two calls.
 #[derive(Debug, Default)]
 pub(crate) struct FollowState {
-    /// Documents this node wrote itself.
-    pub(crate) own: Arc<OwnWrites>,
+    /// Per-key writer and follower gates for custom-state entries.
+    pub(crate) custom_gates: Arc<CustomKeyGates>,
+    /// Serializes `follow_custom` executions so two callers never diff against the same older
+    /// snapshot and apply out of order.
+    custom_follow_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serialises writers of the settings documents; readers and the follower never take it.
     pub(crate) settings_writer: Mutex<()>,
+    /// Number of times applying a replicated security document failed.
+    security_config_apply_failures: AtomicU64,
+    /// Last epoch millisecond when a security config apply failure was logged.
+    security_config_apply_last_log_ms: AtomicU64,
     applied: Mutex<Applied>,
 }
 
@@ -85,6 +249,8 @@ struct Applied {
     deferred_deletes: BTreeMap<ShardKey, String>,
     /// Whether an empty-primary init or stale-disk check was deferred until catch-up.
     deferred_history_ops: bool,
+    /// Whether a plugin state update was deferred due to a re-entrant held gate.
+    deferred_custom: bool,
     /// State whose custom documents were last followed.
     custom: Option<Arc<ClusterState>>,
     /// Metadata each local shard unit was last checked against, so an unchanged unit costs no lock.
@@ -150,17 +316,24 @@ pub(crate) struct Changes<'a> {
 }
 
 /// Splits the difference of the custom documents of `new` and `prev` by kind.
+///
+/// Any key listed in `extra` (keys whose local recorded version exceeds `prev.state_version`) is
+/// included even when `new` matches `prev`, so a local write followed by a remote state restoring
+/// the previous value is still reconciled.
 fn custom_changes<'a>(
     new: &'a ClusterState,
     prev: Option<&'a ClusterState>,
+    extra: &'a [String],
 ) -> BTreeMap<&'a str, Changes<'a>> {
     let mut out: BTreeMap<&str, Changes<'_>> = BTreeMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for (key, value) in new.custom.iter() {
         let unchanged = prev.is_some_and(|p| p.custom.get(key.as_str()) == Some(value));
         if unchanged {
             continue;
         }
         if let Some((kind, id)) = key.split_once('/') {
+            seen.insert(key.as_str());
             out.entry(kind).or_default().upserts.push((id, value));
         }
     }
@@ -170,8 +343,21 @@ fn custom_changes<'a>(
                 continue;
             }
             if let Some((kind, id)) = key.split_once('/') {
+                seen.insert(key.as_str());
                 out.entry(kind).or_default().removed.push(id);
             }
+        }
+    }
+    for key in extra {
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        let Some((kind, id)) = key.split_once('/') else {
+            continue;
+        };
+        match new.custom.get(key.as_str()) {
+            Some(value) => out.entry(kind).or_default().upserts.push((id, value)),
+            None => out.entry(kind).or_default().removed.push(id),
         }
     }
     for changes in out.values_mut() {
@@ -189,68 +375,139 @@ impl SingleNodeEngine {
     /// first error is returned after every part was tried; a part that failed is tried again by
     /// the next call.
     pub fn apply_cluster_state(&self) -> QuorixResult<()> {
-        let mut applied = self
-            .follow
-            .applied
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let state = self.store.current_state();
-        if let Some(node) = state.node(&self.cluster().local_node_id()) {
-            crate::by_query::register_local_node(node);
-        }
-        let caught_up = self.store.is_caught_up();
-        let indices_same = applied
-            .indices
-            .as_ref()
-            .is_some_and(|prev| Arc::ptr_eq(&prev.indices, &state.indices))
-            && ((applied.deferred_deletes.is_empty() && !applied.deferred_history_ops)
-                || !caught_up);
-        let custom_same = applied
-            .custom
-            .as_ref()
-            .is_some_and(|prev| Arc::ptr_eq(&prev.custom, &state.custom));
-        if indices_same && custom_same {
-            return Ok(());
-        }
-        let mut first_error = None;
-        if !indices_same {
-            let me = self.cluster().local_node_id();
-            let applied = &mut *applied;
-            let mut deferred_history_ops = false;
-            match self.follow_indices(
-                &state,
-                &me,
-                caught_up,
-                &mut applied.synced,
-                &mut applied.histories,
-                &mut applied.deferred_deletes,
-                &mut deferred_history_ops,
-            ) {
-                Ok(()) => {
-                    applied.indices = Some(Arc::clone(&state));
-                    applied.deferred_history_ops = deferred_history_ops;
+        let (custom_same, mut first_error) = {
+            let mut applied = self
+                .follow
+                .applied
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let state = self.store.current_state();
+            if let Some(node) = state.node(&self.cluster().local_node_id()) {
+                crate::by_query::register_local_node(node);
+            }
+            let caught_up = self.store.is_caught_up();
+            let indices_same = applied
+                .indices
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(&prev.indices, &state.indices))
+                && ((applied.deferred_deletes.is_empty() && !applied.deferred_history_ops)
+                    || !caught_up);
+            let custom_same = !applied.deferred_custom
+                && applied
+                    .custom
+                    .as_ref()
+                    .is_some_and(|prev| Arc::ptr_eq(&prev.custom, &state.custom));
+            if indices_same && custom_same {
+                return Ok(());
+            }
+            let mut first_error = None;
+            if !indices_same {
+                let me = self.cluster().local_node_id();
+                let applied = &mut *applied;
+                let mut deferred_history_ops = false;
+                match self.follow_indices(
+                    &state,
+                    &me,
+                    caught_up,
+                    &mut applied.synced,
+                    &mut applied.histories,
+                    &mut applied.deferred_deletes,
+                    &mut deferred_history_ops,
+                ) {
+                    Ok(()) => {
+                        applied.indices = Some(Arc::clone(&state));
+                        applied.deferred_history_ops = deferred_history_ops;
+                    }
+                    Err(err) => first_error = Some(err),
                 }
-                Err(err) => first_error = Some(err),
             }
-        }
+            (custom_same, first_error)
+        };
         if !custom_same {
-            if let Err(err) = self.follow_custom(&state, applied.custom.as_deref()) {
-                first_error.get_or_insert(err);
+            // Re-entrant calls from a thread already holding a plugin gate defer instead of
+            // taking `custom_follow_lock`, preventing deadlock with a follower waiting on that
+            // gate.
+            if quorix_plugins::current_thread_holds_any_gate() {
+                self.follow
+                    .applied
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .deferred_custom = true;
+                return first_error.map_or(Ok(()), Err);
             }
-            applied.custom = Some(state);
+            // Serialize custom follows and re-read `(state, prev_custom)` inside the lock so two
+            // callers never diff against the same older snapshot and apply out of order.
+            // `follow.applied` is released before taking any per-key or per-plugin gate.
+            let _follow_guard = lock_tokio_blocking(&self.follow.custom_follow_lock);
+            let (state, prev_custom, same_now) = {
+                let applied = self
+                    .follow
+                    .applied
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let state = self.store.current_state();
+                let same_now = !applied.deferred_custom
+                    && applied
+                        .custom
+                        .as_ref()
+                        .is_some_and(|prev| Arc::ptr_eq(&prev.custom, &state.custom));
+                (state, applied.custom.clone(), same_now)
+            };
+            if !same_now {
+                let (custom_res, deferred) = self.follow_custom(&state, prev_custom.as_deref());
+                let mut prune_version = None;
+                if let Err(err) = custom_res {
+                    first_error.get_or_insert(err);
+                    let mut applied = self
+                        .follow
+                        .applied
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    applied.deferred_custom = true;
+                } else {
+                    let mut applied = self
+                        .follow
+                        .applied
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if deferred {
+                        applied.deferred_custom = true;
+                    } else if applied
+                        .custom
+                        .as_ref()
+                        .is_none_or(|cur| state.state_version >= cur.state_version)
+                    {
+                        prune_version = Some(state.state_version);
+                        applied.custom = Some(state);
+                        applied.deferred_custom = false;
+                    }
+                }
+                if let Some(safe_version) = prune_version {
+                    self.follow.custom_gates.prune_deleted(safe_version);
+                }
+            }
         }
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Whether the last state application deferred a stale-copy cleanup or empty-primary init
-    /// waiting for catch-up or peer lineage confirmation.
+    /// Whether the last state application deferred a stale-copy cleanup, empty-primary init, or
+    /// re-entrant custom-state follow waiting to be retried.
     #[must_use]
     pub fn has_deferred_history_ops(&self) -> bool {
-        self.follow
+        let applied = self
+            .follow
             .applied
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .deferred_history_ops
+            .unwrap_or_else(|p| p.into_inner());
+        applied.deferred_history_ops || applied.deferred_custom
+    }
+
+    /// Returns how many times applying a replicated security document failed on this node.
+    #[must_use]
+    pub fn security_config_apply_failures(&self) -> u64 {
+        self.follow
+            .security_config_apply_failures
+            .load(Ordering::Relaxed)
     }
 
     /// Reports whether this node holds local data for `shard` of `uuid`, whether it is currently
@@ -397,6 +654,20 @@ impl SingleNodeEngine {
             .unwrap_or_else(|p| p.into_inner())
             .histories
             .insert(key, history_id);
+    }
+
+    /// Returns the lineage `history_id` of the local copy of `key`, when known.
+    #[must_use]
+    pub fn history_id_of(&self, key: ShardKey) -> Option<u64> {
+        let shard = self.shard_by_key(key).ok()?;
+        let applied = self
+            .follow
+            .applied
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.local_history_of(&shard.name, key, true, &applied.histories)
+            .ok()
+            .flatten()
     }
 
     fn local_history_of(
@@ -891,8 +1162,19 @@ impl SingleNodeEngine {
         &self,
         state: &Arc<ClusterState>,
         prev: Option<&ClusterState>,
-    ) -> QuorixResult<()> {
-        let changes = custom_changes(state, prev);
+    ) -> (QuorixResult<()>, bool) {
+        let mut extra = Vec::new();
+        if let Some(prev) = prev {
+            let min_ver = prev.state_version;
+            extra.extend(self.follow.custom_gates.keys_recorded_above(min_ver));
+            for id in self.plugin_registry.plugins_recorded_above(min_ver) {
+                extra.push(custom_key(KIND_PLUGIN_STATE, &id));
+            }
+            for id in self.security_config_store.versioned_keys_above(min_ver) {
+                extra.push(custom_key(KIND_SECURITY, &id));
+            }
+        }
+        let changes = custom_changes(state, prev, &extra);
         let mut first_error: Option<QuorixError> = None;
         let mut keep = |result: QuorixResult<()>| {
             if let Err(err) = result {
@@ -908,13 +1190,17 @@ impl SingleNodeEngine {
             }));
         }
         keep(self.follow_knn_models(of(KIND_KNN_MODEL)));
-        keep(self.follow_ml_state(of(KIND_ML_STATE)));
-        keep(self.follow_security(of(KIND_SECURITY), state.security_epoch));
-        keep(self.follow_plugins(of(KIND_PLUGIN_STATE), state.state_version));
-        keep(self.follow_sql_settings(of(KIND_SQL_SETTINGS)));
-        keep(self.follow_datasources(of(KIND_DATASOURCE)));
-        keep(self.follow_snapshot_repositories(of(KIND_SNAPSHOT_REPOSITORY)));
-        first_error.map_or(Ok(()), Err)
+        keep(self.follow_ml_state(of(KIND_ML_STATE), state.state_version));
+        keep(self.follow_security(of(KIND_SECURITY), state.security_epoch, state.state_version));
+        let mut deferred = false;
+        match self.follow_plugins(of(KIND_PLUGIN_STATE), state.state_version) {
+            Ok(d) => deferred = d,
+            Err(err) => keep(Err(err)),
+        }
+        keep(self.follow_sql_settings(of(KIND_SQL_SETTINGS), state.state_version));
+        keep(self.follow_datasources(of(KIND_DATASOURCE), state.state_version));
+        keep(self.follow_snapshot_repositories(of(KIND_SNAPSHOT_REPOSITORY), state.state_version));
+        (first_error.map_or(Ok(()), Err), deferred)
     }
 
     /// Installs every script and pipeline of `state`, at start.
@@ -923,7 +1209,7 @@ impl SingleNodeEngine {
         state: &ClusterState,
         prev: Option<&ClusterState>,
     ) -> QuorixResult<()> {
-        let changes = custom_changes(state, prev);
+        let changes = custom_changes(state, prev, &[]);
         let empty = Changes::default();
         let of = |kind: &str| changes.get(kind).unwrap_or(&empty);
         self.follow_scripts_and_pipelines(of(KIND_STORED_SCRIPT), of(KIND_SEARCH_PIPELINE))
@@ -1003,7 +1289,7 @@ impl SingleNodeEngine {
         state: &ClusterState,
         prev: Option<&ClusterState>,
     ) -> QuorixResult<()> {
-        let changes = custom_changes(state, prev);
+        let changes = custom_changes(state, prev, &[]);
         let empty = Changes::default();
         self.follow_knn_models(changes.get(KIND_KNN_MODEL).unwrap_or(&empty))
     }
@@ -1040,198 +1326,216 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    fn follow_ml_state(&self, ml: &Changes<'_>) -> QuorixResult<()> {
+    fn follow_ml_state(&self, ml: &Changes<'_>, state_version: u64) -> QuorixResult<()> {
         for (id, raw) in &ml.upserts {
-            let own = self
+            let key = custom_key(KIND_ML_STATE, id);
+            let _gate = self.follow.custom_gates.acquire_blocking(&key);
+            if self
                 .follow
-                .own
-                .consume(&custom_key(KIND_ML_STATE, id), Some(raw));
-            if !own && *id == "all" {
+                .custom_gates
+                .skip_or_advance(&key, state_version, Some(raw))
+            {
+                continue;
+            }
+            if *id == "all" {
                 self.ml_state
                     .import_json(raw)
                     .map_err(|err| corrupt("ML state", id, err))?;
             }
+            self.follow
+                .custom_gates
+                .record_at(&key, state_version, Some(raw));
         }
         Ok(())
     }
 
-    fn follow_security(&self, security: &Changes<'_>, state_epoch: u64) -> QuorixResult<()> {
-        let mut resources = BTreeMap::new();
-        let mut epoch = state_epoch;
-        for (id, raw) in &security.upserts {
+    fn record_security_apply_failure(&self, err: &QuorixError) {
+        const LOG_INTERVAL_MS: u64 = 60_000;
+        let count = self
+            .follow
+            .security_config_apply_failures
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let prev = self
+            .follow
+            .security_config_apply_last_log_ms
+            .load(Ordering::Relaxed);
+        if prev == 0 || now_ms.saturating_sub(prev) >= LOG_INTERVAL_MS {
+            let _ = self
+                .follow
+                .security_config_apply_last_log_ms
+                .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed);
+            eprintln!(
+                "quorix: error: failed to apply replicated security configuration (keeping previous configuration, total failures={count}): {err}"
+            );
+        }
+    }
+
+    fn follow_security(
+        &self,
+        security: &Changes<'_>,
+        state_epoch: u64,
+        state_version: u64,
+    ) -> QuorixResult<()> {
+        if security.upserts.is_empty() && state_epoch == 0 {
+            return Ok(());
+        }
+        let batch = match crate::durable_state::parse_security_entries(
+            security.upserts.iter().copied(),
+            state_version,
+            state_epoch,
+        ) {
+            Ok(batch) => batch,
+            Err(err) => {
+                self.record_security_apply_failure(&err);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.security_config_store.apply_committed_batch(batch) {
+            let wrapped = QuorixError::StorageCorruption {
+                reason: format!("replicated security config is invalid: {err}"),
+                caused_by: None,
+            };
+            self.record_security_apply_failure(&wrapped);
+            return Err(wrapped);
+        }
+        Ok(())
+    }
+
+    fn follow_sql_settings(&self, settings: &Changes<'_>, state_version: u64) -> QuorixResult<()> {
+        for id in &settings.removed {
+            let key = custom_key(KIND_SQL_SETTINGS, id);
+            let _gate = self.follow.custom_gates.acquire_blocking(&key);
             if self
                 .follow
-                .own
-                .consume(&custom_key(KIND_SECURITY, id), Some(raw))
+                .custom_gates
+                .skip_or_advance(&key, state_version, None)
             {
                 continue;
             }
-            let envelope: Value =
-                serde_json::from_str(raw).map_err(|err| corrupt("security config", id, err))?;
-            let doc_epoch = envelope
-                .get("epoch")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| corrupt("security config", id, "missing epoch"))?;
-            epoch = epoch.max(doc_epoch);
-            if *id == SECURITY_EPOCH_ID {
-                continue;
+            if *id == SQL_SETTINGS_ID {
+                self.apply_sql_settings_raw(None)?;
             }
-            let value = envelope
-                .get("value")
-                .cloned()
-                .ok_or_else(|| corrupt("security config", id, "missing value"))?;
-            resources.insert((*id).to_owned(), value);
+            self.follow
+                .custom_gates
+                .record_at(&key, state_version, None);
         }
-        if resources.is_empty() && epoch == 0 {
-            return Ok(());
-        }
-        self.security_config_store
-            .restore_state(resources, epoch)
-            .map_err(|err| QuorixError::StorageCorruption {
-                reason: format!("replicated security config is invalid: {err}"),
-                caused_by: None,
-            })
-    }
-
-    fn follow_sql_settings(&self, settings: &Changes<'_>) -> QuorixResult<()> {
         for (id, raw) in &settings.upserts {
-            let own = self
+            let key = custom_key(KIND_SQL_SETTINGS, id);
+            let _gate = self.follow.custom_gates.acquire_blocking(&key);
+            if self
                 .follow
-                .own
-                .consume(&custom_key(KIND_SQL_SETTINGS, id), Some(raw));
-            if own || *id != SQL_SETTINGS_ID {
+                .custom_gates
+                .skip_or_advance(&key, state_version, Some(raw))
+            {
                 continue;
             }
-            let value: Value =
-                serde_json::from_str(raw).map_err(|err| QuorixError::StorageCorruption {
-                    reason: format!("replicated sql settings are invalid: {err}"),
-                    caused_by: None,
-                })?;
-            let _ = self.sql_ppl_service.update_settings(&value);
+            if *id == SQL_SETTINGS_ID {
+                self.apply_sql_settings_raw(Some(raw))?;
+            }
+            self.follow
+                .custom_gates
+                .record_at(&key, state_version, Some(raw));
         }
         Ok(())
     }
 
     /// Installs the query datasources of `state`, at start.
     pub(crate) fn follow_datasources_of(&self, state: &ClusterState) -> QuorixResult<()> {
-        let changes = custom_changes(state, None);
+        let changes = custom_changes(state, None, &[]);
         let empty = Changes::default();
-        self.follow_datasources(changes.get(KIND_DATASOURCE).unwrap_or(&empty))
+        self.follow_datasources(
+            changes.get(KIND_DATASOURCE).unwrap_or(&empty),
+            state.state_version,
+        )
     }
 
-    fn follow_datasources(&self, sources: &Changes<'_>) -> QuorixResult<()> {
-        let store = &self.sql_ppl_service.datasources;
+    fn follow_datasources(&self, sources: &Changes<'_>, state_version: u64) -> QuorixResult<()> {
         for name in &sources.removed {
-            if !self
+            let key = custom_key(KIND_DATASOURCE, name);
+            let _gate = self.follow.custom_gates.acquire_blocking(&key);
+            if self
                 .follow
-                .own
-                .consume(&custom_key(KIND_DATASOURCE, name), None)
+                .custom_gates
+                .skip_or_advance(&key, state_version, None)
             {
-                store.delete(name);
+                continue;
             }
-            self.unreadable_datasources
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(*name);
+            self.apply_datasource_raw(name, None);
+            self.follow
+                .custom_gates
+                .record_at(&key, state_version, None);
         }
         for (name, raw) in &sources.upserts {
-            let own = self
+            let key = custom_key(KIND_DATASOURCE, name);
+            let _gate = self.follow.custom_gates.acquire_blocking(&key);
+            if self
                 .follow
-                .own
-                .consume(&custom_key(KIND_DATASOURCE, name), Some(raw));
-            if own {
-                self.unreadable_datasources
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(*name);
+                .custom_gates
+                .skip_or_advance(&key, state_version, Some(raw))
+            {
                 continue;
             }
-            let parsed = serde_json::from_str::<Value>(raw)
-                .map_err(|err| err.to_string())
-                .and_then(|value| {
-                    crate::sql_ppl_handler::parse_datasource_record(&value)
-                        .map_err(|err| err.to_string())
-                });
-            match parsed {
-                Ok(record) => {
-                    self.unreadable_datasources
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(*name);
-                    store.upsert(record);
-                }
-                Err(msg) => {
-                    store.delete(name);
-                    eprintln!(
-                        "quorix: warning: query datasource [{name}] cannot be read by this version and was kept raw: {msg}"
-                    );
-                    self.unreadable_datasources
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert((*name).to_owned(), ((*raw).to_owned(), msg));
-                }
-            }
+            self.apply_datasource_raw(name, Some(raw));
+            self.follow
+                .custom_gates
+                .record_at(&key, state_version, Some(raw));
         }
         Ok(())
     }
 
-    fn follow_plugins(&self, plugins: &Changes<'_>, state_version: u64) -> QuorixResult<()> {
+    fn follow_plugins(&self, plugins: &Changes<'_>, state_version: u64) -> QuorixResult<bool> {
+        let mut deferred = false;
         for (name, raw) in &plugins.upserts {
-            // Never skip via `OwnWrites`: an earlier commit seen after a newer local write
-            // would revert memory and cause the newer entry to be skipped. Version tracking inside
-            // `PluginRegistry` ignores stale states without dropping newer updates.
-            self.plugin_registry
-                .restore_plugin_state_at(name, raw, Some(state_version))?;
+            let applied = self.plugin_registry.restore_plugin_state_at_or_defer(
+                name,
+                raw,
+                Some(state_version),
+            )?;
+            if !applied {
+                deferred = true;
+            }
         }
-        Ok(())
+        Ok(deferred)
     }
 
-    fn follow_snapshot_repositories(&self, repositories: &Changes<'_>) -> QuorixResult<()> {
-        let registry = self.snapshot_engine.repositories();
+    fn follow_snapshot_repositories(
+        &self,
+        repositories: &Changes<'_>,
+        state_version: u64,
+    ) -> QuorixResult<()> {
         for name in &repositories.removed {
-            if !self
+            let key = custom_key(KIND_SNAPSHOT_REPOSITORY, name);
+            let _gate = self.follow.custom_gates.acquire_blocking(&key);
+            if self
                 .follow
-                .own
-                .consume(&custom_key(KIND_SNAPSHOT_REPOSITORY, name), None)
+                .custom_gates
+                .skip_or_advance(&key, state_version, None)
             {
-                // A repository that is not registered here is already gone.
-                let _ = registry.delete(name);
+                continue;
             }
-            self.unreadable_snapshot_repos
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(*name);
+            self.apply_snapshot_repo_raw(name, None);
+            self.follow
+                .custom_gates
+                .record_at(&key, state_version, None);
         }
         for (name, raw) in &repositories.upserts {
-            let own = self
+            let key = custom_key(KIND_SNAPSHOT_REPOSITORY, name);
+            let _gate = self.follow.custom_gates.acquire_blocking(&key);
+            if self
                 .follow
-                .own
-                .consume(&custom_key(KIND_SNAPSHOT_REPOSITORY, name), Some(raw));
-            if own {
-                self.unreadable_snapshot_repos
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(*name);
+                .custom_gates
+                .skip_or_advance(&key, state_version, Some(raw))
+            {
                 continue;
             }
-            match registry.create_from_json(name, raw.as_bytes()) {
-                Ok(_) => {
-                    self.unreadable_snapshot_repos
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(*name);
-                }
-                Err(err) => {
-                    let msg = format!("{err:?}");
-                    eprintln!(
-                        "quorix: warning: snapshot repository [{name}] cannot be registered by this version and was kept raw: {msg}"
-                    );
-                    self.unreadable_snapshot_repos
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert((*name).to_owned(), ((*raw).to_owned(), msg));
-                }
-            }
+            self.apply_snapshot_repo_raw(name, Some(raw));
+            self.follow
+                .custom_gates
+                .record_at(&key, state_version, Some(raw));
         }
         Ok(())
     }

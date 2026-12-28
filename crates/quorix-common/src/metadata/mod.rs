@@ -58,9 +58,10 @@ pub use state::{
     DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_TOTAL_FIELDS_LIMIT, DocMappingGroup, DynamicMappingMode,
     DynamicTemplate, FieldMapping, FieldType, IndexMapping, IndexMetadata, IndexSettings,
     IndexSettingsUpdate, JoinConfig, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName,
-    KnnMethodParameters, KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode,
+    KnnMethodParameters, KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode, LeaderStamp,
     MappingGroupRejection, MappingRejectionReason, MappingRootUpdate, PutMappingDelta,
-    ShardRouting, ShardState, StateTransition, stage_mapping_group, validate_alias_name,
+    ShardRouting, ShardState, StateTransition, is_leader_only_custom_kind, stage_mapping_group,
+    validate_alias_name,
 };
 pub use templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DEFAULT_DATA_STREAM_TIMESTAMP_FIELD,

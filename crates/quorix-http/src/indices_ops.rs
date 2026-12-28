@@ -127,19 +127,32 @@ pub(crate) fn has_resize_in_progress(meta: &IndexMetadata) -> bool {
 }
 
 /// Rejects if `meta` is closed or has any write-blocking flag (allowing internal resize copy
-/// writes only while [`RESIZE_IN_PROGRESS_KEY`] is set).
+/// writes only when `meta.uuid` matches `resize_copy_target` and [`RESIZE_IN_PROGRESS_KEY`] is
+/// set).
 pub(crate) fn check_write_allowed_with_resize(
     meta: &IndexMetadata,
-    allow_resize_copy: bool,
+    resize_copy_target: Option<quorix_common::IndexUuid>,
 ) -> QuorixResult<()> {
     check_not_closed(meta)?;
+    if let Some(expected) = resize_copy_target
+        && meta.uuid != expected
+    {
+        return Err(QuorixError::IllegalState {
+            reason: format!(
+                "resize target [{}] was replaced (expected uuid [{expected}], found [{}])",
+                meta.name, meta.uuid
+            ),
+        });
+    }
     if has_index_block(meta, "read_only") {
         return Err(block_error(&meta.name, "5/index read-only"));
     }
     if has_index_block(meta, "read_only_allow_delete") {
         return Err(flood_stage_block_error(&meta.name));
     }
-    if has_index_block(meta, "write") && !(allow_resize_copy && has_resize_in_progress(meta)) {
+    if has_index_block(meta, "write")
+        && !(resize_copy_target.is_some() && has_resize_in_progress(meta))
+    {
         return Err(block_error(&meta.name, "8/index write"));
     }
     Ok(())
@@ -147,7 +160,7 @@ pub(crate) fn check_write_allowed_with_resize(
 
 /// Rejects if `meta` is closed or has any write-blocking flag.
 pub(crate) fn check_write_allowed(meta: &IndexMetadata) -> QuorixResult<()> {
-    check_write_allowed_with_resize(meta, false)
+    check_write_allowed_with_resize(meta, None)
 }
 
 /// Rejects if `meta` has a block that refuses changes of its metadata.
@@ -961,7 +974,14 @@ impl SingleNodeEngine {
             .index_by_name(name)
             .is_some_and(|meta| !is_index_closed(meta));
         if is_open {
-            self.refresh_index(name)?;
+            match self.refresh_index(name) {
+                Ok(()) => {}
+                // In a cluster the primary may live on another node; the HTTP forwarder refreshes
+                // shard holders before sending `_close`, and callers such as snapshot restore or
+                // ISM also invoke close_index directly on the leader.
+                Err(QuorixError::NoLocalCopy { .. }) if self.cluster().is_clustered() => {}
+                Err(err) => return Err(err),
+            }
         }
         let update = IndexSettingsUpdate::default().set_extra(INDEX_STATE_KEY, INDEX_STATE_CLOSED);
         self.update_settings(name, update)?;
@@ -1002,10 +1022,15 @@ impl SingleNodeEngine {
     }
 
     /// Copies every live document from `source` to `target` (both flushed segments and buffered
-    /// unrefreshed docs) and refreshes `target`.
-    fn copy_index_docs(&self, source: &str, target: &str) -> QuorixResult<u64> {
+    /// unrefreshed docs) and refreshes `target`, refusing to write if `target` was replaced.
+    fn copy_index_docs(
+        &self,
+        source: &str,
+        target: &str,
+        target_uuid: quorix_common::IndexUuid,
+    ) -> QuorixResult<u64> {
         let docs = self.collect_index_docs(source)?;
-        self.write_index_docs(target, docs)
+        self.write_index_docs(target, target_uuid, docs)
     }
 
     /// Every live document of `source` across all physical shard units, including buffered ones.
@@ -1045,6 +1070,7 @@ impl SingleNodeEngine {
                 )?;
             }
             let mut state = Self::lock(&src_shard);
+            let vmap = src_shard.pool.live_version_map();
             let mut collected: BTreeMap<String, (Vec<u8>, Option<String>)> = BTreeMap::new();
             for seg in &state.segments {
                 let id_idx = seg.reader.id_primary_index(&sec);
@@ -1053,6 +1079,17 @@ impl SingleNodeEngine {
                     let Ok((id, entry)) = item else {
                         continue;
                     };
+                    // Validate against the authoritative version (map + flushed + published) so
+                    // deleted or superseded documents from out-of-order flushes are skipped.
+                    let Some(live) = vmap.get_or_published(id) else {
+                        continue;
+                    };
+                    if live.deleted
+                        || live.segment_ulid != Some(seg.ulid)
+                        || live.seq_no != entry.seq_no
+                    {
+                        continue;
+                    }
                     pairs.push((id.to_owned(), entry.doc_id));
                 }
                 if pairs.is_empty() {
@@ -1068,9 +1105,9 @@ impl SingleNodeEngine {
                     }
                 }
             }
-            // Overlay auto-flushed segments that no refresh has registered yet, respecting live
-            // version map entries so deleted or superseded documents are not resurrected.
-            let vmap = src_shard.pool.live_version_map();
+            // Overlay auto-flushed segments that no refresh has registered yet, validating each
+            // candidate with `get_or_published` so out-of-order flushes never overwrite a newer
+            // retired version with an older one.
             for (ulid, _, _) in state.sink.unregistered_segments() {
                 let Some(flushed) = state.sink.reader(ulid) else {
                     continue;
@@ -1082,14 +1119,15 @@ impl SingleNodeEngine {
                     let Ok((id, entry)) = item else {
                         continue;
                     };
-                    if let Some(live) = vmap.get(id) {
-                        if live.deleted {
-                            collected.remove(id);
-                            continue;
-                        }
-                        if live.segment_ulid != Some(ulid) {
-                            continue;
-                        }
+                    let Some(live) = vmap.get_or_published(id) else {
+                        continue;
+                    };
+                    if live.deleted {
+                        collected.remove(id);
+                        continue;
+                    }
+                    if live.segment_ulid != Some(ulid) || live.seq_no != entry.seq_no {
+                        continue;
                     }
                     pairs.push((id.to_owned(), entry.doc_id));
                 }
@@ -1107,19 +1145,19 @@ impl SingleNodeEngine {
             }
             // Bulk writes keep unrefreshed sources solely in DWPT buffers until flushed.
             src_shard.pool.collect_unflushed_sources(|id, seq_no, src| {
-                if let Some(entry) = vmap.get(&id)
-                    && !entry.deleted
-                    && entry.segment_ulid.is_none()
-                    && entry.seq_no.as_i64() == seq_no
+                if quorix_common::SeqNo::from_raw(seq_no)
+                    .ok()
+                    .is_some_and(|s| vmap.is_unflushed_at(&id, s))
                 {
                     collected.insert(id, (src, None));
                 }
             });
             // Overlay pending (unrefreshed) live docs (keeping any explicit routing) and remove
             // tombstoned docs per unit so the same `_id` under two routings in different units is
-            // preserved.
+            // preserved. Validate against `get_or_published` so a stale pending entry never
+            // overwrites a newer flushed-and-retired document.
             for (id, pending) in &state.pending {
-                if let Some(entry) = vmap.get(id) {
+                if let Some(entry) = vmap.get_or_published(id) {
                     if entry.deleted {
                         collected.remove(id);
                     } else if entry.seq_no.as_i64() == pending.seq_no {
@@ -1128,11 +1166,6 @@ impl SingleNodeEngine {
                             (pending.source.to_vec(), pending.routing.clone()),
                         );
                     }
-                } else {
-                    collected.insert(
-                        id.clone(),
-                        (pending.source.to_vec(), pending.routing.clone()),
-                    );
                 }
             }
             let _ = &mut state.arena;
@@ -1278,14 +1311,20 @@ impl SingleNodeEngine {
         Ok(total_docs)
     }
 
-    /// Indexes `docs` into `target` and refreshes it.
-    pub(crate) fn write_index_docs(&self, target: &str, docs: Vec<CopiedDoc>) -> QuorixResult<u64> {
+    /// Indexes `docs` into `target` (only while `target` still has `target_uuid`) and refreshes
+    /// it.
+    pub(crate) fn write_index_docs(
+        &self,
+        target: &str,
+        target_uuid: quorix_common::IndexUuid,
+        docs: Vec<CopiedDoc>,
+    ) -> QuorixResult<u64> {
         let count = docs.len() as u64;
         for (id, src, routing) in docs {
             let opts = WriteOptions {
                 refresh: RefreshPolicy::None,
                 routing,
-                allow_resize_copy: true,
+                resize_copy_target: Some(target_uuid),
                 ..WriteOptions::default()
             };
             self.index_doc_canonical_by_name(target, Some(&id), &src, &opts)?;
@@ -1429,10 +1468,10 @@ impl SingleNodeEngine {
     }
 
     /// Lifts the temporary resize marker/blocks and applies the copied write/read-only blocks
-    /// to a resized target index after its documents have been populated.
-    pub fn finish_resize_blocks(
+    /// to the resized target identified by `index_uuid`, checked at apply time.
+    pub fn finish_resize_blocks_by_uuid(
         &self,
-        target: &str,
+        index_uuid: quorix_common::IndexUuid,
         blocks: Vec<(String, String)>,
     ) -> QuorixResult<()> {
         let mut update = IndexSettingsUpdate::default()
@@ -1442,8 +1481,9 @@ impl SingleNodeEngine {
         for (key, value) in blocks {
             update = update.set_extra(key, value);
         }
-        self.update_settings(target, update)?;
-        Ok(())
+        self.store
+            .apply_delta_sync(ClusterStateDelta::UpdateSettings { index_uuid, update })?;
+        self.apply_cluster_state()
     }
 
     fn validate_and_transform_index(
@@ -1464,13 +1504,13 @@ impl SingleNodeEngine {
         let copy_res = if cloned_directly {
             self.clone_units_via_persistence(source, &src_meta, &target_meta)
         } else {
-            self.copy_index_docs(source, target)
+            self.copy_index_docs(source, target, target_meta.uuid)
         };
         if let Err(err) = copy_res {
-            let _ = self.delete_index(target);
+            let _ = self.delete_index_by_uuid(target_meta.uuid);
             return Err(err);
         }
-        self.finish_resize_blocks(target, blocks)?;
+        self.finish_resize_blocks_by_uuid(target_meta.uuid, blocks)?;
         Ok(target_meta)
     }
 
@@ -2514,10 +2554,6 @@ fn mark_resize_in_progress(create_body: Vec<u8>) -> QuorixResult<Vec<u8>> {
         .unwrap_or_else(|| unreachable!("build_resize_create_body always emits settings object"));
     settings.insert("index.blocks.read".to_owned(), Value::Bool(true));
     settings.insert("index.blocks.write".to_owned(), Value::Bool(true));
-    settings.insert(
-        RESIZE_IN_PROGRESS_KEY.to_owned(),
-        Value::String("true".to_owned()),
-    );
     serde_json::to_vec(&value).map_err(|err| QuorixError::Internal {
         reason: format!("failed to encode resize target: {err}"),
         caused_by: None,
@@ -2543,7 +2579,7 @@ mod resize_guard_tests {
         let parsed: serde_json::Value = serde_json::from_slice(&marked).expect("json");
         assert_eq!(parsed["settings"]["index.blocks.read"], true);
         assert_eq!(parsed["settings"]["index.blocks.write"], true);
-        assert_eq!(parsed["settings"][RESIZE_IN_PROGRESS_KEY], "true");
+        assert!(parsed["settings"].get(RESIZE_IN_PROGRESS_KEY).is_none());
 
         let mut settings = IndexSettings::new(2, 0);
         settings
@@ -2566,7 +2602,83 @@ mod resize_guard_tests {
         };
         assert!(check_read_allowed(&meta).is_err());
         assert!(check_write_allowed(&meta).is_err());
-        assert!(check_write_allowed_with_resize(&meta, true).is_ok());
+        assert!(check_write_allowed_with_resize(&meta, Some(meta.uuid)).is_ok());
         assert!(check_delete_index_allowed(&meta).is_ok());
+    }
+
+    #[test]
+    fn resize_finish_and_rollback_check_uuid_at_apply() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index(
+                "src",
+                br#"{"settings":{"number_of_shards":1,"index.blocks.write":true}}"#,
+            )
+            .expect("create src");
+        let (target_meta, blocks) = engine
+            .prepare_resize_index("src", "dst", b"{}", TransformMode::Clone)
+            .expect("prepare");
+        let old_uuid = target_meta.uuid;
+        assert!(
+            engine
+                .get_index_metadata("dst")
+                .expect("dst meta")
+                .settings
+                .extra
+                .contains_key(RESIZE_IN_PROGRESS_KEY)
+        );
+
+        // Simulate deleting the target and recreating a different index under the same name.
+        engine.delete_index_by_uuid(old_uuid).expect("delete old");
+        let recreated = engine
+            .create_index("dst", br#"{"settings":{"index.blocks.write":true}}"#)
+            .expect("recreate");
+        assert_ne!(recreated.uuid, old_uuid);
+
+        assert!(engine.delete_index_by_uuid(old_uuid).is_err());
+        assert!(
+            engine
+                .finish_resize_blocks_by_uuid(old_uuid, blocks)
+                .is_err()
+        );
+        let still_there = engine
+            .get_index_metadata("dst")
+            .expect("recreated survives");
+        assert_eq!(still_there.uuid, recreated.uuid);
+        assert_eq!(
+            still_there
+                .settings
+                .extra
+                .get("index.blocks.write")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn write_index_docs_refuses_replaced_target_uuid() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index("src", br#"{"settings":{"index.blocks.write":true}}"#)
+            .expect("create src");
+        let (old_meta, _) = engine
+            .prepare_resize_index("src", "dst", b"{}", TransformMode::Clone)
+            .expect("prepare");
+        engine
+            .delete_index_by_uuid(old_meta.uuid)
+            .expect("delete old");
+        let recreated = engine.create_index("dst", b"{}").expect("recreate");
+        assert_ne!(recreated.uuid, old_meta.uuid);
+
+        let err = engine
+            .write_index_docs(
+                "dst",
+                old_meta.uuid,
+                vec![("1".to_owned(), br#"{"a":1}"#.to_vec(), None)],
+            )
+            .expect_err("replaced target uuid must be refused");
+        assert!(err.to_string().contains("was replaced"), "{err}");
+        let count = engine.collect_index_docs("dst").expect("docs").len();
+        assert_eq!(count, 0, "replacement index must remain empty");
     }
 }

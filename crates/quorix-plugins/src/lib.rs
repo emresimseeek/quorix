@@ -92,10 +92,11 @@ pub use ad::{
     AD_API_OPERATIONS, AdEngine, AdJson, AdPluginRouter, AdResultStore, AdStats, AdTask,
     AnomalyDetector, AnomalyResult, AnomalyResultRecord, CHECKPOINT_MAGIC, CHECKPOINT_VERSION,
     DEFAULT_MAX_HOT_ENTITIES, DEFAULT_MAX_STORED_RESULTS, DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES,
-    DEFAULT_NUM_TREES, DEFAULT_SAMPLE_SIZE, DEFAULT_SHINGLE_SIZE, DetectionDateRange, DetectorType,
-    FeatureAttribute, ImputationMethod, MultiEntityCache, RandomCutForest, RcfConfig, RctNode,
-    RctTree, RealtimeJob, SplitMix64, TaskState, detector_job_id, parse_detector_json,
-    validate_detector,
+    DEFAULT_NUM_TREES, DEFAULT_SAMPLE_SIZE, DEFAULT_SHINGLE_SIZE, DetectionDateRange,
+    DetectorRunStamp, DetectorType, EntityObservation, FeatureAttribute, HistoricalJobSnapshot,
+    HistoricalWindow, ImputationMethod, MultiEntityCache, RandomCutForest, RcfConfig, RctNode,
+    RctTree, RealtimeJob, RealtimeJobSnapshot, SplitMix64, TaskState, detector_job_id,
+    parse_detector_json, validate_detector,
 };
 
 #[cfg(feature = "plugin-ltr")]
@@ -170,6 +171,7 @@ pub use quorix_sql_ppl;
 pub use router::{
     OFFICIAL_PLUGIN_COUNT, OPENSEARCH_COMPAT_VERSION, PluginKind, PluginMetadata, PluginRegistry,
     PluginRequest, PluginResponse, PluginRoute, PluginRouter, PluginStateSink, QUORIX_VERSION,
+    current_thread_holds_any_gate,
 };
 pub use scheduler::{
     BucketCoordinator, BucketLeaseConfig, BucketLeaseState, BucketLeaseStore,

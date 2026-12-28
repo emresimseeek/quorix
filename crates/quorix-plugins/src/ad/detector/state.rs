@@ -289,6 +289,21 @@ impl AdEngine {
                 )
             })
             .collect();
+        let mut generations = BTreeMap::new();
+        for (id, detector) in &detectors {
+            let keep = inner.detectors.get(id).is_some_and(|old| {
+                old.detector.enabled_time_ms == detector.enabled_time_ms
+                    && detector.seq_no >= old.detector.seq_no
+            });
+            let generation =
+                if keep && let Some(gen_id) = inner.detector_generations.get(id).copied() {
+                    gen_id
+                } else {
+                    inner.next_generation = inner.next_generation.wrapping_add(1).max(1);
+                    inner.next_generation
+                };
+            generations.insert(id.clone(), generation);
+        }
         inner.detectors = detectors
             .into_values()
             .map(|detector| {
@@ -307,6 +322,7 @@ impl AdEngine {
                 )
             })
             .collect();
+        inner.detector_generations = generations;
         inner.tasks = tasks;
         if let Some(scheduler) = &self.scheduler {
             // Jobs registered for detectors that are no longer running (a rolled back start or

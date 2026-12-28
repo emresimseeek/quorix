@@ -356,8 +356,10 @@ pub struct AnomalyResultRecord {
     pub detector_id: String,
     /// Task ID associated with this run.
     pub task_id: Option<String>,
-    /// Optional entity key (for multi-entity detectors).
+    /// Optional entity key (for multi-entity detectors, serialized for clients).
     pub entity: Option<String>,
+    /// Unambiguous key used for deterministic result document IDs (not serialized).
+    pub entity_key: Option<String>,
     /// Result index name.
     pub result_index: String,
     /// Window start timestamp in epoch ms.
@@ -674,8 +676,63 @@ pub struct RealtimeJob {
     pub last_window_end_ms: Option<u64>,
 }
 
+/// One entity observation extracted from a search aggregation bucket.
+#[derive(Debug, Clone)]
+pub struct EntityObservation {
+    /// Unambiguous key used for the RCF model cache and deterministic result document IDs.
+    pub key: String,
+    /// Display value written to the result document's `entity` field (`None` for single-entity).
+    pub display: Option<String>,
+    /// Observed feature values for the window.
+    pub values: Vec<f64>,
+}
+
+/// One historical window `(start_ms, end_ms, observations)`.
+pub type HistoricalWindow = (u64, u64, Vec<EntityObservation>);
+
+/// A real-time detector paired with its run stamp captured under a single lock.
+#[derive(Debug, Clone)]
+pub struct RealtimeJobSnapshot {
+    /// The detector and its last window end.
+    pub job: RealtimeJob,
+    /// Identity and cursor snapshot captured atomically with `job`.
+    pub stamp: DetectorRunStamp,
+}
+
+/// A historical task and detector paired with its run stamp captured under a single lock.
+#[derive(Debug, Clone)]
+pub struct HistoricalJobSnapshot {
+    /// Running historical task.
+    pub task: AdTask,
+    /// Detector configuration.
+    pub detector: AnomalyDetector,
+    /// Identity and cursor snapshot captured atomically with `task` and `detector`.
+    pub stamp: DetectorRunStamp,
+}
+
+/// In-memory identity and cursor snapshot of a detector observed when a job round starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectorRunStamp {
+    /// In-memory generation assigned when the detector was created or replaced.
+    pub generation: u64,
+    /// Optimistic concurrency sequence number.
+    pub seq_no: u64,
+    /// Optimistic concurrency primary term.
+    pub primary_term: u64,
+    /// Timestamp when the real-time detector was last started.
+    pub enabled_time_ms: Option<u64>,
+    /// Last configuration update timestamp.
+    pub last_update_time_ms: u64,
+    /// Latest task ID recorded for this detector.
+    pub latest_task_id: Option<String>,
+    /// End timestamp of the last recorded real-time window.
+    pub last_window_end_ms: Option<u64>,
+}
+
 struct AdEngineInner {
     detectors: BTreeMap<String, DetectorState>,
+    detector_generations: BTreeMap<String, u64>,
+    next_generation: u64,
     tasks: BTreeMap<String, AdTask>,
     results: Vec<AnomalyResultRecord>,
     total_anomalies_detected: u64,
@@ -751,6 +808,8 @@ impl AdEngine {
         Self {
             inner: RwLock::new(AdEngineInner {
                 detectors: BTreeMap::new(),
+                detector_generations: BTreeMap::new(),
+                next_generation: 0,
                 tasks: BTreeMap::new(),
                 results: Vec::new(),
                 total_anomalies_detected: 0,
@@ -823,6 +882,77 @@ impl AdEngine {
             .collect()
     }
 
+    fn detector_stamp_locked(inner: &AdEngineInner, detector_id: &str) -> Option<DetectorRunStamp> {
+        let state = inner.detectors.get(detector_id)?;
+        let generation = inner
+            .detector_generations
+            .get(detector_id)
+            .copied()
+            .unwrap_or(0);
+        let latest_task_id = inner
+            .tasks
+            .values()
+            .find(|t| t.detector_id == detector_id && t.is_latest)
+            .map(|t| t.task_id.clone());
+        Some(DetectorRunStamp {
+            generation,
+            seq_no: state.detector.seq_no,
+            primary_term: state.detector.primary_term,
+            enabled_time_ms: state.detector.enabled_time_ms,
+            last_update_time_ms: state.detector.last_update_time_ms,
+            latest_task_id,
+            last_window_end_ms: state.last_window_end_ms,
+        })
+    }
+
+    /// Running real-time detectors paired with their run stamp from a single lock acquisition.
+    #[must_use]
+    pub fn realtime_job_snapshots(&self) -> Vec<RealtimeJobSnapshot> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .detectors
+            .values()
+            .filter(|state| state.detector.running && state.detector.detection_date_range.is_none())
+            .filter_map(|state| {
+                let stamp = Self::detector_stamp_locked(&inner, &state.detector.detector_id)?;
+                Some(RealtimeJobSnapshot {
+                    job: RealtimeJob {
+                        detector: state.detector.clone(),
+                        last_window_end_ms: state.last_window_end_ms,
+                    },
+                    stamp,
+                })
+            })
+            .collect()
+    }
+
+    /// Running historical tasks paired with their detector and run stamp from a single lock
+    /// acquisition.
+    #[must_use]
+    pub fn historical_job_snapshots(&self) -> Vec<HistoricalJobSnapshot> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .tasks
+            .values()
+            .filter(|task| task.state == TaskState::Running && task.detection_date_range.is_some())
+            .filter_map(|task| {
+                let state = inner.detectors.get(&task.detector_id)?;
+                let stamp = Self::detector_stamp_locked(&inner, &task.detector_id)?;
+                Some(HistoricalJobSnapshot {
+                    task: task.clone(),
+                    detector: state.detector.clone(),
+                    stamp,
+                })
+            })
+            .collect()
+    }
+
     /// Remembers that the detector has seen the data up to `end_ms`.
     pub fn record_window_end(&self, detector_id: &str, end_ms: u64) {
         if let Some(state) = self
@@ -867,7 +997,14 @@ impl AdEngine {
             }
             None => return,
         };
+        // Only stop a detector when this task is still its latest task; an old task from a
+        // deleted detector must not stop a recreated detector sharing the same id.
+        let is_latest_for_detector = inner
+            .tasks
+            .get(task_id)
+            .is_some_and(|task| task.detector_id == detector_id && task.is_latest);
         if state != TaskState::Running
+            && is_latest_for_detector
             && let Some(detector) = inner.detectors.get_mut(&detector_id)
             && detector.detector.detection_date_range.is_some()
         {
@@ -946,6 +1083,9 @@ impl AdEngine {
             self.max_hot_entities,
             Arc::clone(&self.breaker),
         );
+        inner.next_generation = inner.next_generation.wrapping_add(1).max(1);
+        let generation = inner.next_generation;
+        inner.detector_generations.insert(id.clone(), generation);
         inner.detectors.insert(
             id,
             DetectorState {
@@ -955,6 +1095,28 @@ impl AdEngine {
             },
         );
         Ok(detector)
+    }
+
+    /// Returns the in-memory generation assigned when `detector_id` was created or replaced.
+    #[must_use]
+    pub fn detector_generation(&self, detector_id: &str) -> Option<u64> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detector_generations
+            .get(detector_id)
+            .copied()
+    }
+
+    /// Returns the generation, version metadata, latest task ID, and window cursor of
+    /// `detector_id`.
+    #[must_use]
+    pub fn detector_run_stamp(&self, detector_id: &str) -> Option<DetectorRunStamp> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::detector_stamp_locked(&inner, detector_id)
     }
 
     /// Fetches a detector by ID.
@@ -1015,6 +1177,7 @@ impl AdEngine {
             .detectors
             .remove(detector_id)
             .ok_or_else(|| format!("Can't find detector with id: {detector_id}"))?;
+        inner.detector_generations.remove(detector_id);
         if let Some(ref sched) = self.scheduler {
             let mut disabled = JobSpec::new(
                 detector_job_id(detector_id),
@@ -1126,25 +1289,25 @@ impl AdEngine {
         Ok(snapshot)
     }
 
-    /// Ingests one observation window for a detector (optionally scoped to an `entity` key)
-    /// and stores the resulting [`AnomalyResultRecord`].
-    pub fn ingest_window(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_observation_locked(
+        inner: &mut AdEngineInner,
         detector_id: &str,
+        explicit_task_id: Option<&str>,
+        entity_key: Option<&str>,
         entity: Option<&str>,
         data_start_time_ms: u64,
         data_end_time_ms: u64,
         values: &[f64],
     ) -> Result<AnomalyResultRecord, String> {
-        let mut inner = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let latest_task_id = inner
-            .tasks
-            .values()
-            .find(|t| t.detector_id == detector_id && t.is_latest)
-            .map(|t| t.task_id.clone());
+        let task_id = match explicit_task_id {
+            Some(tid) => Some(tid.to_owned()),
+            None => inner
+                .tasks
+                .values()
+                .find(|t| t.detector_id == detector_id && t.is_latest)
+                .map(|t| t.task_id.clone()),
+        };
         let state = inner
             .detectors
             .get_mut(detector_id)
@@ -1155,13 +1318,14 @@ impl AdEngine {
             .result_index
             .clone()
             .unwrap_or_else(|| ".opendistro-anomaly-results".to_owned());
-        let entity_key = entity.unwrap_or("__single_entity__");
-        let res = state.cache.process_entity(entity_key, &rcf_cfg, values)?;
+        let model_key = entity_key.or(entity).unwrap_or("__single_entity__");
+        let res = state.cache.process_entity(model_key, &rcf_cfg, values)?;
 
         let record = AnomalyResultRecord {
             detector_id: detector_id.to_owned(),
-            task_id: latest_task_id.clone(),
+            task_id: task_id.clone(),
             entity: entity.map(str::to_owned),
+            entity_key: entity_key.map(str::to_owned),
             result_index,
             data_start_time_ms,
             data_end_time_ms,
@@ -1177,7 +1341,7 @@ impl AdEngine {
         if res.is_anomaly {
             inner.total_anomalies_detected += 1;
         }
-        if let Some(ref tid) = latest_task_id
+        if let Some(ref tid) = task_id
             && let Some(task) = inner.tasks.get_mut(tid)
         {
             task.results_written += 1;
@@ -1186,11 +1350,232 @@ impl AdEngine {
             inner.results.remove(0);
         }
         inner.results.push(record.clone());
+        Ok(record)
+    }
+
+    /// Writes `records` to the attached [`AdResultStore`], outside the engine lock.
+    pub fn store_results(&self, records: &[AnomalyResultRecord]) {
+        if let Some(store) = self.result_store() {
+            for record in records {
+                store.store(record);
+            }
+        }
+    }
+
+    /// Verifies `stamp` and applies a real-time window's observations, counters, task error, and
+    /// cursor together under one lock acquisition. Returns `None` when the detector changed or
+    /// stopped before the lock was acquired.
+    pub fn apply_realtime_window_if_matches(
+        &self,
+        detector_id: &str,
+        stamp: &DetectorRunStamp,
+        start_ms: u64,
+        end_ms: u64,
+        observations: Result<&[EntityObservation], &str>,
+    ) -> Option<Vec<AnomalyResultRecord>> {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = inner
+            .detectors
+            .get(detector_id)
+            .is_some_and(|s| s.detector.running)
+            && Self::detector_stamp_locked(&inner, detector_id).as_ref() == Some(stamp);
+        if !matches {
+            return None;
+        }
+        let mut records = Vec::new();
+        let mut first_error = None;
+        match observations {
+            Ok(obs) => {
+                for item in obs {
+                    match Self::ingest_observation_locked(
+                        &mut inner,
+                        detector_id,
+                        stamp.latest_task_id.as_deref(),
+                        Some(item.key.as_str()),
+                        item.display.as_deref(),
+                        start_ms,
+                        end_ms,
+                        &item.values,
+                    ) {
+                        Ok(record) => records.push(record),
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                first_error = Some(err.to_owned());
+            }
+        }
+        if let Some(state) = inner.detectors.get_mut(detector_id) {
+            state.last_window_end_ms = Some(end_ms);
+        }
+        if let Some(ref tid) = stamp.latest_task_id {
+            if let Some(task) = inner.tasks.get_mut(tid) {
+                task.error.clone_from(&first_error);
+            }
+        } else {
+            for task in inner.tasks.values_mut() {
+                if task.detector_id == detector_id && task.is_latest {
+                    task.error.clone_from(&first_error);
+                }
+            }
+        }
+        Some(records)
+    }
+
+    /// Verifies `stamp` (generation and detector version) and the historical task cursor, then
+    /// applies collected windows and updates task progress/completion together under one lock
+    /// acquisition, attributing all results and counters to `task_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_historical_windows_if_matches(
+        &self,
+        detector_id: &str,
+        task_id: &str,
+        stamp: &DetectorRunStamp,
+        start_cursor: Option<u64>,
+        next_cursor: u64,
+        end_time_ms: u64,
+        windows: &[HistoricalWindow],
+        query_error: Option<String>,
+    ) -> Option<Vec<AnomalyResultRecord>> {
+        let now = self.now_ms();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let detector_matches = inner.detector_generations.get(detector_id).copied()
+            == Some(stamp.generation)
+            && inner.detectors.get(detector_id).is_some_and(|s| {
+                s.detector.seq_no == stamp.seq_no
+                    && s.detector.primary_term == stamp.primary_term
+                    && s.detector.last_update_time_ms == stamp.last_update_time_ms
+            });
+        let task_matches = inner.tasks.get(task_id).is_some_and(|current| {
+            current.detector_id == detector_id
+                && current.state == TaskState::Running
+                && current.current_piece_ms == start_cursor
+        });
+        if !detector_matches || !task_matches {
+            return None;
+        }
+        let mut records = Vec::new();
+        let mut first_error = query_error;
+        for (start_ms, end_ms, obs) in windows {
+            if first_error.is_some() {
+                break;
+            }
+            for item in obs {
+                match Self::ingest_observation_locked(
+                    &mut inner,
+                    detector_id,
+                    Some(task_id),
+                    Some(item.key.as_str()),
+                    item.display.as_deref(),
+                    *start_ms,
+                    *end_ms,
+                    &item.values,
+                ) {
+                    Ok(record) => records.push(record),
+                    Err(err) => {
+                        first_error = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            Self::finish_task_locked(&mut inner, task_id, TaskState::Failed, Some(error), now);
+        } else if next_cursor >= end_time_ms {
+            Self::finish_task_locked(&mut inner, task_id, TaskState::Finished, None, now);
+        } else if let Some(task) = inner.tasks.get_mut(task_id) {
+            task.current_piece_ms = Some(next_cursor);
+        }
+        Some(records)
+    }
+
+    fn finish_task_locked(
+        inner: &mut AdEngineInner,
+        task_id: &str,
+        state: TaskState,
+        error: Option<String>,
+        now: u64,
+    ) {
+        let detector_id = match inner.tasks.get_mut(task_id) {
+            Some(task) if task.state != TaskState::Running => return,
+            Some(task) => {
+                task.state = state;
+                task.execution_end_time_ms = Some(now);
+                task.error = error;
+                task.detector_id.clone()
+            }
+            None => return,
+        };
+        let is_latest_for_detector = inner
+            .tasks
+            .get(task_id)
+            .is_some_and(|task| task.detector_id == detector_id && task.is_latest);
+        if state != TaskState::Running
+            && is_latest_for_detector
+            && let Some(detector) = inner.detectors.get_mut(&detector_id)
+            && detector.detector.detection_date_range.is_some()
+        {
+            detector.detector.running = false;
+        }
+    }
+
+    fn ingest_window_for_task(
+        &self,
+        detector_id: &str,
+        task_id: Option<&str>,
+        entity: Option<&str>,
+        data_start_time_ms: u64,
+        data_end_time_ms: u64,
+        values: &[f64],
+    ) -> Result<AnomalyResultRecord, String> {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = Self::ingest_observation_locked(
+            &mut inner,
+            detector_id,
+            task_id,
+            None,
+            entity,
+            data_start_time_ms,
+            data_end_time_ms,
+            values,
+        )?;
         drop(inner);
         if let Some(store) = self.result_store() {
             store.store(&record);
         }
         Ok(record)
+    }
+
+    /// Ingests one observation window for a detector (optionally scoped to an `entity` key)
+    /// and stores the resulting [`AnomalyResultRecord`].
+    pub fn ingest_window(
+        &self,
+        detector_id: &str,
+        entity: Option<&str>,
+        data_start_time_ms: u64,
+        data_end_time_ms: u64,
+        values: &[f64],
+    ) -> Result<AnomalyResultRecord, String> {
+        self.ingest_window_for_task(
+            detector_id,
+            None,
+            entity,
+            data_start_time_ms,
+            data_end_time_ms,
+            values,
+        )
     }
 
     /// Runs a historical batch analysis over `(timestamp_ms, entity, values)` points and marks
@@ -1204,8 +1589,9 @@ impl AdEngine {
         let task = self.start_detector(detector_id, Some(date_range))?;
         for (ts, entity, vals) in series {
             if *ts >= date_range.start_time_ms && *ts < date_range.end_time_ms {
-                let _ = self.ingest_window(
+                let _ = self.ingest_window_for_task(
                     detector_id,
+                    Some(&task.task_id),
                     entity.as_deref(),
                     *ts,
                     ts.saturating_add(60_000),

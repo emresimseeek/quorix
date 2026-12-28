@@ -342,10 +342,50 @@ impl serde::Serialize for OrderedJson<'_> {
     }
 }
 
+fn parse_shard_tag(raw: &str) -> Option<u32> {
+    let inner = raw.strip_suffix(']')?;
+    let (_, shard) = inner.rsplit_once('[')?;
+    shard.parse().ok()
+}
+
+fn shard_of_hit(hit: &Value, index: &str, units: Option<&BTreeMap<String, Vec<u32>>>) -> u32 {
+    if let Some(shard) = hit
+        .get("_shard")
+        .and_then(Value::as_str)
+        .and_then(parse_shard_tag)
+    {
+        return shard;
+    }
+    if let Some(list) = units.and_then(|m| m.get(index))
+        && list.len() == 1
+    {
+        return list[0];
+    }
+    0
+}
+
+fn compare_scores_desc(a: Option<f64>, b: Option<f64>) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => match (x.is_nan(), y.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => y.total_cmp(&x),
+        },
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
 /// Merges search answers: hits in the order of the request cut to `window`, the total, the
-/// shard counts, the largest score and the aggregations. `spec` is the `aggs` of the request.
+/// shard counts, the largest score and the aggregations. Ties follow the same order as
+/// `remote_search::merge`: request index order, shard number, then document order inside the
+/// answer.
 pub(super) fn merge_search(
     answers: &[Value],
+    answer_units: &[BTreeMap<String, Vec<u32>>],
+    order: &[String],
     body: &Value,
     query: &str,
     failed: &[Value],
@@ -353,10 +393,25 @@ pub(super) fn merge_search(
 ) -> Result<(Value, BucketOrder), String> {
     let window = window_of(query, body);
     let keys = sort_keys(body);
-    let mut hits: Vec<(usize, &Value)> = Vec::new();
+    let position: BTreeMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(at, name)| (name.as_str(), at))
+        .collect();
+    let mut hits: Vec<(usize, usize, u32, &Value)> = Vec::new();
     for (slot, answer) in answers.iter().enumerate() {
+        let units = answer_units.get(slot);
         if let Some(list) = answer.pointer("/hits/hits").and_then(Value::as_array) {
-            hits.extend(list.iter().map(|hit| (slot, hit)));
+            hits.extend(list.iter().map(|hit| {
+                let index = hit.get("_index").and_then(Value::as_str).unwrap_or("");
+                let idx_pos = if position.is_empty() {
+                    0
+                } else {
+                    position.get(index).copied().unwrap_or(usize::MAX)
+                };
+                let shard = shard_of_hit(hit, index, units);
+                (slot, idx_pos, shard, hit)
+            }));
         }
     }
     let sort_of = |hit: &Value| -> Vec<Value> {
@@ -365,33 +420,22 @@ pub(super) fn merge_search(
             .cloned()
             .unwrap_or_default()
     };
-    hits.sort_by(|(sa, a), (sb, b)| {
+    hits.sort_by(|(sa, ia, sha, a), (sb, ib, shb, b)| {
         let by_sort = if keys.is_empty() {
-            Ordering::Equal
+            compare_scores_desc(score_of(a), score_of(b))
         } else {
             compare_sort(&keys, &sort_of(a), &sort_of(b))
         };
         by_sort
-            .then_with(|| {
-                if keys.is_empty() {
-                    let (x, y) = (score_of(a), score_of(b));
-                    match (x, y) {
-                        (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(Ordering::Equal),
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
-                        (None, None) => Ordering::Equal,
-                    }
-                } else {
-                    Ordering::Equal
-                }
-            })
-            .then(sa.cmp(sb))
+            .then_with(|| ia.cmp(ib))
+            .then_with(|| sha.cmp(shb))
+            .then_with(|| sa.cmp(sb))
     });
     let page: Vec<Value> = hits
         .into_iter()
         .skip(window.from)
         .take(window.size)
-        .map(|(_, hit)| hit.clone())
+        .map(|(_, _, _, hit)| hit.clone())
         .collect();
     let max_score = answers
         .iter()
@@ -1042,12 +1086,13 @@ mod tests {
         let a = answer(3, &[(1.0, 1), (1.0, 4), (1.0, 7)]);
         let b = answer(2, &[(1.0, 2), (1.0, 3)]);
         let body = json!({"sort": [{"n": "asc"}], "from": 1, "size": 3});
-        let (merged, _) = merge_search(&[a.clone(), b.clone()], &body, "", &[], 0).expect("merged");
+        let (merged, _) =
+            merge_search(&[a.clone(), b.clone()], &[], &[], &body, "", &[], 0).expect("merged");
         assert_eq!(ids(&merged), ["2", "3", "4"]);
         assert_eq!(merged["hits"]["total"]["value"], 5);
         assert_eq!(merged["_shards"]["total"], 2);
         let desc = json!({"sort": [{"n": {"order": "desc"}}], "size": 2});
-        let (merged, _) = merge_search(&[a, b], &desc, "", &[], 0).expect("merged");
+        let (merged, _) = merge_search(&[a, b], &[], &[], &desc, "", &[], 0).expect("merged");
         assert_eq!(ids(&merged), ["7", "4"]);
     }
 
@@ -1055,8 +1100,8 @@ mod tests {
     fn without_a_sort_the_score_decides_and_the_url_overrides_the_body() {
         let a = answer(2, &[(3.0, 1), (1.0, 2)]);
         let b = answer(1, &[(2.0, 3)]);
-        let (merged, _) =
-            merge_search(&[a, b], &json!({"size": 10}), "size=2", &[], 0).expect("merged");
+        let (merged, _) = merge_search(&[a, b], &[], &[], &json!({"size": 10}), "size=2", &[], 0)
+            .expect("merged");
         assert_eq!(ids(&merged), ["1", "3"]);
     }
 
@@ -1064,14 +1109,22 @@ mod tests {
     fn the_total_is_capped_unless_it_is_tracked_exactly() {
         let a = answer(9_000, &[]);
         let b = answer(9_000, &[]);
-        let (capped, _) =
-            merge_search(&[a.clone(), b.clone()], &json!({}), "", &[], 0).expect("merged");
+        let (capped, _) = merge_search(&[a.clone(), b.clone()], &[], &[], &json!({}), "", &[], 0)
+            .expect("merged");
         assert_eq!(
             capped["hits"]["total"],
             json!({"value": 10000, "relation": "gte"})
         );
-        let (exact, _) =
-            merge_search(&[a, b], &json!({"track_total_hits": true}), "", &[], 0).expect("merged");
+        let (exact, _) = merge_search(
+            &[a, b],
+            &[],
+            &[],
+            &json!({"track_total_hits": true}),
+            "",
+            &[],
+            0,
+        )
+        .expect("merged");
         assert_eq!(exact["hits"]["total"]["value"], 18_000);
     }
 
@@ -1235,9 +1288,16 @@ mod tests {
                     }
                 }
             });
-            let (merged, bucket_order) =
-                merge_search(&[n1.clone(), n2.clone(), n3.clone()], &body, "", &[], 0)
-                    .expect("merged");
+            let (merged, bucket_order) = merge_search(
+                &[n1.clone(), n2.clone(), n3.clone()],
+                &[],
+                &[],
+                &body,
+                "",
+                &[],
+                0,
+            )
+            .expect("merged");
             let text = bucket_order.to_json_string(&merged);
             let pos = key_positions(&text, &expected);
             assert!(
@@ -1274,9 +1334,16 @@ mod tests {
                     }
                 }
             });
-            let (merged, bucket_order) =
-                merge_search(&[u1.clone(), u2.clone(), u3.clone()], &body, "", &[], 0)
-                    .expect("merged");
+            let (merged, bucket_order) = merge_search(
+                &[u1.clone(), u2.clone(), u3.clone()],
+                &[],
+                &[],
+                &body,
+                "",
+                &[],
+                0,
+            )
+            .expect("merged");
             let text = bucket_order.to_json_string(&merged);
             let expected_tokens: Vec<String> =
                 expected.iter().map(|k| format!("\"key\":{k}")).collect();
@@ -1374,6 +1441,8 @@ mod tests {
         };
         let (merged, _) = merge_search(
             &[answer("a", false), answer("b", false)],
+            &[],
+            &[],
             &json!({"terminate_after": 100}),
             "",
             &[],
@@ -1384,6 +1453,8 @@ mod tests {
 
         let (early, _) = merge_search(
             &[answer("a", false), answer("b", true)],
+            &[],
+            &[],
             &json!({"terminate_after": 1}),
             "",
             &[],
@@ -1391,5 +1462,91 @@ mod tests {
         )
         .expect("merge");
         assert_eq!(early["terminated_early"], json!(true));
+    }
+
+    #[test]
+    fn merge_search_orders_ties_by_shard_not_answer_order() {
+        let hit = |idx: &str, id: &str, sort: Option<Value>, shard_tag: Option<&str>| {
+            let mut h = json!({
+                "_index": idx,
+                "_id": id,
+                "_score": 1.0,
+                "_source": {}
+            });
+            if let Some(s) = sort {
+                h["sort"] = s;
+            }
+            if let Some(tag) = shard_tag {
+                h["_shard"] = json!(tag);
+            }
+            h
+        };
+        let wrap = |hits: Vec<Value>| {
+            json!({
+                "timed_out": false,
+                "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+                "hits": {
+                    "total": {"value": hits.len(), "relation": "eq"},
+                    "max_score": 1.0,
+                    "hits": hits
+                }
+            })
+        };
+        let ids_of = |merged: &Value| -> Vec<String> {
+            merged["hits"]["hits"]
+                .as_array()
+                .expect("hits")
+                .iter()
+                .map(|h| h["_id"].as_str().expect("id").to_owned())
+                .collect()
+        };
+
+        // Shard order beats answer order even when no explicit index order is supplied.
+        let (merged, _) = merge_search(
+            &[
+                wrap(vec![hit("idx", "s2", None, Some("[idx][2]"))]),
+                wrap(vec![hit("idx", "s0", None, Some("[idx][0]"))]),
+            ],
+            &[],
+            &[],
+            &json!({}),
+            "",
+            &[],
+            0,
+        )
+        .expect("merge");
+        assert_eq!(ids_of(&merged), vec!["s0", "s2"]);
+
+        // Request index order beats answer order across equal scores, from/size, sort ties,
+        // search_after, and single-unit part metadata (without _shard tag).
+        let order = vec!["idx_a".to_owned(), "idx_b".to_owned()];
+        let unit_a: BTreeMap<String, Vec<u32>> =
+            [("idx_a".to_owned(), vec![0])].into_iter().collect();
+        let unit_b1: BTreeMap<String, Vec<u32>> =
+            [("idx_b".to_owned(), vec![1])].into_iter().collect();
+        let unit_b0: BTreeMap<String, Vec<u32>> =
+            [("idx_b".to_owned(), vec![0])].into_iter().collect();
+
+        let answers = [
+            wrap(vec![hit("idx_b", "b1", Some(json!(["k"])), None)]),
+            wrap(vec![hit("idx_b", "b0", Some(json!(["k"])), None)]),
+            wrap(vec![hit("idx_a", "a0", Some(json!(["k"])), None)]),
+        ];
+        let units = [unit_b1, unit_b0, unit_a];
+        let (tie_sort, _) = merge_search(
+            &answers,
+            &units,
+            &order,
+            &json!({"sort": [{"tag": "asc"}], "search_after": ["j"], "from": 1, "size": 2}),
+            "",
+            &[],
+            0,
+        )
+        .expect("tie sort");
+        assert_eq!(ids_of(&tie_sort), vec!["b0", "b1"]);
+
+        let (all_score, _) =
+            merge_search(&answers, &units, &order, &json!({}), "", &[], 0).expect("score tie");
+        assert_eq!(ids_of(&all_score), vec!["a0", "b0", "b1"]);
     }
 }

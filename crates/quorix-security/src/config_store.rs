@@ -8,12 +8,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use quorix_common::{ClusterStateDelta, MetadataStore, QuorixError, QuorixResult};
+use quorix_common::{ClusterStateDelta, LeaderStamp, MetadataStore, QuorixError, QuorixResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -199,6 +199,132 @@ pub type SecurityConfigPersistenceHook =
 pub type SecurityStatePersister =
     Arc<dyn Fn(u64, Option<(&str, &Value)>) -> QuorixResult<()> + Send + Sync>;
 
+/// One configuration entry read from the committed metadata store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommittedSecurityEntry {
+    /// Entry id (`_epoch` or canonical resource kind).
+    pub id: String,
+    /// Raw JSON envelope stored in the metadata state.
+    pub raw: String,
+    /// Epoch carried by the envelope.
+    pub doc_epoch: u64,
+    /// Parsed resource object (`None` for the `_epoch` entry).
+    pub value: Option<Value>,
+}
+
+/// Snapshot of committed security configuration entries at one metadata state version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommittedSecurityState {
+    /// Metadata state version carrying this batch.
+    pub state_version: u64,
+    /// Cluster-level epoch field.
+    pub state_epoch: u64,
+    /// Changed or loaded entries.
+    pub entries: Vec<CommittedSecurityEntry>,
+}
+
+/// Durable sink and leader synchronization hooks for [`SecurityConfigStore`].
+pub trait SecurityStateSink: Send + Sync {
+    /// Writes the JSON envelope `raw` for `id` (`_epoch` or canonical resource kind) and returns
+    /// the committed metadata state version when known.
+    fn persist_entry(
+        &self,
+        id: &str,
+        raw: &str,
+        epoch: u64,
+        change: Option<(&str, &Value)>,
+    ) -> QuorixResult<Option<u64>>;
+
+    /// Like [`Self::persist_entry`], refusing before append if the committed leader no longer
+    /// matches `expected_leader`.
+    fn persist_entry_with_leader(
+        &self,
+        id: &str,
+        raw: &str,
+        epoch: u64,
+        change: Option<(&str, &Value)>,
+        _expected_leader: Option<LeaderStamp>,
+    ) -> QuorixResult<Option<u64>> {
+        self.persist_entry(id, raw, epoch, change)
+    }
+
+    /// Waits until committed state on this leader is applied locally.
+    fn wait_caught_up(&self) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    /// Like [`Self::wait_caught_up`], returning the committed leader stamp when known.
+    fn wait_caught_up_stamp(&self) -> QuorixResult<Option<LeaderStamp>> {
+        self.wait_caught_up().map(|()| None)
+    }
+
+    /// Commits a leader-only barrier entry after an unknown commit outcome.
+    fn leader_fence(&self) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    /// Returns all committed entries currently applied in the metadata store.
+    fn committed_batch(&self) -> QuorixResult<Option<CommittedSecurityState>> {
+        Ok(None)
+    }
+}
+
+struct FnStateSink(SecurityStatePersister);
+
+impl SecurityStateSink for FnStateSink {
+    fn persist_entry(
+        &self,
+        _id: &str,
+        _raw: &str,
+        epoch: u64,
+        change: Option<(&str, &Value)>,
+    ) -> QuorixResult<Option<u64>> {
+        (self.0)(epoch, change).map(|()| None)
+    }
+}
+
+const EPOCH_ENTRY_ID: &str = "_epoch";
+
+fn build_envelope_json(epoch: u64, change: Option<(&str, &Value)>) -> (String, String) {
+    let (id, value) = match change {
+        Some((kind, value)) => (kind.to_owned(), value.clone()),
+        None => (EPOCH_ENTRY_ID.to_owned(), Value::Null),
+    };
+    let mut doc = Map::new();
+    doc.insert("epoch".to_owned(), Value::from(epoch));
+    doc.insert("value".to_owned(), value);
+    (id, Value::Object(doc).to_string())
+}
+
+fn is_unknown_commit_error(err: &QuorixError) -> bool {
+    matches!(
+        err,
+        QuorixError::Timeout { .. }
+            | QuorixError::ServiceUnavailable { .. }
+            | QuorixError::Io { .. }
+    )
+}
+
+fn map_store_error(err: QuorixError) -> SecurityConfigError {
+    match err {
+        QuorixError::NotLeader { .. }
+        | QuorixError::ClusterManagerNotDiscovered { .. }
+        | QuorixError::ServiceUnavailable { .. }
+        | QuorixError::Timeout { .. }
+        | QuorixError::Io { .. } => SecurityConfigError::Unavailable(err.to_string()),
+        other => SecurityConfigError::Persistence(other.to_string()),
+    }
+}
+
+struct PreparedMutation {
+    state_update: Option<(String, Value)>,
+    persisted_change: Option<(String, Value)>,
+    next_epoch: u64,
+    event: SecurityAuditEvent,
+    mutation: SecurityConfigMutation,
+    outcome: SecurityMutationOutcome,
+}
+
 /// Result of one committed security configuration mutation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SecurityMutationOutcome {
@@ -238,6 +364,8 @@ pub enum SecurityConfigError {
     PasswordHashing(String),
     /// Persistence hook or metadata store failed.
     Persistence(String),
+    /// The metadata store is temporarily unavailable or leadership changed; safe to retry.
+    Unavailable(String),
     /// Audit logger rejected or failed to durably persist an audit record (fail-closed).
     Audit(AuditError),
 }
@@ -272,6 +400,9 @@ impl SecurityConfigError {
                 reason: reason.clone(),
                 caused_by: None,
             },
+            Self::Unavailable(reason) => QuorixError::ServiceUnavailable {
+                reason: reason.clone(),
+            },
             Self::Audit(err) => err.to_quorix_error(),
         }
     }
@@ -288,6 +419,7 @@ impl fmt::Display for SecurityConfigError {
             Self::InvalidPatch(err) => write!(f, "invalid JSON patch: {err}"),
             Self::PasswordHashing(reason) => write!(f, "password hashing failed: {reason}"),
             Self::Persistence(reason) => write!(f, "security config persistence failed: {reason}"),
+            Self::Unavailable(reason) => write!(f, "security config store unavailable: {reason}"),
             Self::Audit(err) => write!(f, "security audit persistence failed: {err}"),
         }
     }
@@ -443,6 +575,8 @@ fn default_resource_value(kind: &str) -> Value {
 #[derive(Debug, Clone)]
 struct ConfigState {
     resources: BTreeMap<String, Value>,
+    versions: BTreeMap<String, (u64, Option<String>)>,
+    cache_gen: u64,
 }
 
 impl ConfigState {
@@ -455,7 +589,11 @@ impl ConfigState {
             );
         }
         resources.insert("tenancy".to_owned(), default_tenancy_config());
-        Self { resources }
+        Self {
+            resources,
+            versions: BTreeMap::new(),
+            cache_gen: 0,
+        }
     }
 
     fn get(&self, kind: &str) -> Value {
@@ -465,19 +603,30 @@ impl ConfigState {
             .cloned()
             .unwrap_or_else(|| default_resource_value(kind))
     }
+
+    fn get_with_static(&self, kind: &str) -> Value {
+        let mut value = self.get(kind);
+        overlay_static(kind, &mut value);
+        value
+    }
 }
 
 /// Thread-safe atomic OpenSearch security configuration store.
 pub struct SecurityConfigStore {
+    /// Serializes writers and follower updates without blocking reads during commits.
+    writer_lock: Mutex<()>,
+    /// Set after an unknown commit outcome; cleared once a leader fence entry is applied.
+    needs_fence: AtomicBool,
     state: RwLock<ConfigState>,
     security_epoch: AtomicU64,
+    cache_gen: AtomicU64,
     audit_log: Mutex<Vec<SecurityAuditEvent>>,
     audit_callback: RwLock<Option<SecurityAuditCallback>>,
     audit_logger: RwLock<Option<Arc<AuditLogger>>>,
     persistence_hook: RwLock<Option<SecurityConfigPersistenceHook>>,
-    state_persister: RwLock<Option<SecurityStatePersister>>,
+    state_sink: RwLock<Option<Arc<dyn SecurityStateSink>>>,
     metadata_store: RwLock<Option<Arc<dyn MetadataStore>>>,
-    /// Compiled permissions by user, valid for one `security_epoch`.
+    /// Cached entries tagged with `cache_gen`, cleared atomically on every state change.
     access_cache: Mutex<(u64, BTreeMap<String, Arc<UserAccess>>)>,
     cluster_name: RwLock<String>,
 }
@@ -502,13 +651,16 @@ impl SecurityConfigStore {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            writer_lock: Mutex::new(()),
+            needs_fence: AtomicBool::new(false),
             state: RwLock::new(ConfigState::new()),
             security_epoch: AtomicU64::new(0),
+            cache_gen: AtomicU64::new(0),
             audit_log: Mutex::new(Vec::new()),
             audit_callback: RwLock::new(None),
             audit_logger: RwLock::new(None),
             persistence_hook: RwLock::new(None),
-            state_persister: RwLock::new(None),
+            state_sink: RwLock::new(None),
             metadata_store: RwLock::new(None),
             access_cache: Mutex::new((0, BTreeMap::new())),
             cluster_name: RwLock::new(DEFAULT_CLUSTER_NAME.to_owned()),
@@ -633,10 +785,14 @@ impl SecurityConfigStore {
 
     /// Installs or clears the durable state sink (see [`SecurityStatePersister`]).
     pub fn set_state_persister(&self, persister: Option<SecurityStatePersister>) {
-        *self
-            .state_persister
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = persister;
+        self.set_state_sink(
+            persister.map(|p| Arc::new(FnStateSink(p)) as Arc<dyn SecurityStateSink>),
+        );
+    }
+
+    /// Installs or clears the durable state sink with fencing and snapshot hooks.
+    pub fn set_state_sink(&self, sink: Option<Arc<dyn SecurityStateSink>>) {
+        *self.state_sink.write().unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
     /// Replaces the in-memory configuration with previously persisted state.
@@ -648,18 +804,106 @@ impl SecurityConfigStore {
         resources: BTreeMap<String, Value>,
         epoch: u64,
     ) -> Result<(), SecurityConfigError> {
+        let _writer = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        for (kind, value) in resources {
-            let key = canonical_resource_kind(&kind).to_owned();
+        for (kind, value) in &resources {
             if !value.is_object() {
                 return Err(SecurityConfigError::InvalidResource {
                     reason: format!("persisted security resource [{kind}] is not a JSON object"),
                 });
             }
+        }
+        for (kind, value) in resources {
+            let key = canonical_resource_kind(&kind).to_owned();
             state.resources.insert(key, value);
         }
         self.security_epoch.fetch_max(epoch, Ordering::AcqRel);
+        self.bump_cache_gen_locked(&mut state);
         Ok(())
+    }
+
+    /// Checks entry versions, swaps newer entries into memory, records their versions, and
+    /// clears `access_cache` atomically under `writer_lock` and `state.write()`.
+    pub fn apply_committed_batch(
+        &self,
+        batch: CommittedSecurityState,
+    ) -> Result<(), SecurityConfigError> {
+        let _writer = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_committed_batch_unlocked(batch, false)
+    }
+
+    /// Returns canonical resource keys whose recorded version exceeds `min_version`.
+    #[must_use]
+    pub fn versioned_keys_above(&self, min_version: u64) -> Vec<String> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state
+            .versions
+            .iter()
+            .filter(|(_, (ver, _))| *ver > min_version)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn apply_committed_batch_unlocked(
+        &self,
+        batch: CommittedSecurityState,
+        force_reload: bool,
+    ) -> Result<(), SecurityConfigError> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut to_apply = Vec::new();
+        let mut version_only = Vec::new();
+        let mut max_epoch = batch.state_epoch;
+        for entry in batch.entries {
+            let key = canonical_resource_kind(&entry.id).to_owned();
+            if !force_reload && let Some((cur_ver, cur_raw)) = state.versions.get(&key) {
+                if batch.state_version <= *cur_ver {
+                    continue;
+                }
+                if cur_raw.as_deref() == Some(entry.raw.as_str()) {
+                    version_only.push((key, entry.raw));
+                    continue;
+                }
+            }
+            if let Some(ref val) = entry.value
+                && !val.is_object()
+            {
+                return Err(SecurityConfigError::InvalidResource {
+                    reason: format!(
+                        "persisted security resource [{}] is not a JSON object",
+                        entry.id
+                    ),
+                });
+            }
+            max_epoch = max_epoch.max(entry.doc_epoch);
+            to_apply.push((key, entry.raw, entry.value));
+        }
+        let current_epoch = self.security_epoch.load(Ordering::Acquire);
+        if to_apply.is_empty() && version_only.is_empty() && max_epoch <= current_epoch {
+            return Ok(());
+        }
+        for (key, raw) in version_only {
+            state.versions.insert(key, (batch.state_version, Some(raw)));
+        }
+        if to_apply.is_empty() && max_epoch <= current_epoch {
+            return Ok(());
+        }
+        for (key, raw, value) in to_apply {
+            if let Some(val) = value {
+                state.resources.insert(key.clone(), val);
+            }
+            state.versions.insert(key, (batch.state_version, Some(raw)));
+        }
+        self.security_epoch.fetch_max(max_epoch, Ordering::AcqRel);
+        self.bump_cache_gen_locked(&mut state);
+        Ok(())
+    }
+
+    fn bump_cache_gen_locked(&self, state: &mut ConfigState) {
+        let next_gen = state.cache_gen.wrapping_add(1);
+        state.cache_gen = next_gen;
+        self.cache_gen.store(next_gen, Ordering::Release);
+        let mut cache = self.access_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *cache = (next_gen, BTreeMap::new());
     }
 
     /// Builder variant of [`Self::set_persistence_hook`].
@@ -768,8 +1012,13 @@ impl SecurityConfigStore {
 
     /// Evaluator over the built-in and stored roles, action groups and role mappings.
     fn rbac_evaluator(&self) -> RbacEvaluator {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        self.rbac_evaluator_from(&state)
+    }
+
+    fn rbac_evaluator_from(&self, state: &ConfigState) -> RbacEvaluator {
         let mut action_groups = ActionGroupRegistry::with_builtins();
-        if let Some(groups) = self.get_raw("actiongroups").as_object() {
+        if let Some(groups) = state.get_with_static("actiongroups").as_object() {
             for (name, value) in groups {
                 let members = value
                     .get("allowed_actions")
@@ -782,12 +1031,17 @@ impl SecurityConfigStore {
             }
         }
         let mut evaluator = RbacEvaluator::new(action_groups);
-        for (name, value) in self.get_raw("roles").as_object().into_iter().flatten() {
+        for (name, value) in state
+            .get_with_static("roles")
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
             if let Some(role) = parse_role_definition(name, value) {
                 evaluator.add_role(role);
             }
         }
-        if let Some(mappings) = self.get_raw("rolesmapping").as_object() {
+        if let Some(mappings) = state.get_with_static("rolesmapping").as_object() {
             for (role_name, value) in mappings {
                 if let Some(mapping) = parse_role_mapping(role_name, value) {
                     evaluator.add_role_mapping(mapping);
@@ -802,17 +1056,20 @@ impl SecurityConfigStore {
     pub fn access_for(&self, user: UserIdentity, assigned: &[String]) -> Arc<UserAccess> {
         /// Users remembered per version of the configuration.
         const MAX_USERS: usize = 1_000;
-        let epoch = self.current_security_epoch();
+        let current_gen = self.cache_gen.load(Ordering::Acquire);
         let key = format!("{user:?}{assigned:?}");
         {
             let cache = self.access_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if cache.0 == epoch
+            if cache.0 == current_gen
                 && let Some(access) = cache.1.get(&key)
             {
                 return Arc::clone(access);
             }
         }
-        let evaluator = self.rbac_evaluator();
+        let (cache_gen, evaluator) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (state.cache_gen, self.rbac_evaluator_from(&state))
+        };
         let roles: BTreeMap<String, RoleDefinition> = evaluator
             .resolve_roles(&user)
             .into_iter()
@@ -822,10 +1079,12 @@ impl SecurityConfigStore {
         let roles: Vec<RoleDefinition> = roles.into_values().collect();
         let access = Arc::new(UserAccess::new(user, &roles, evaluator.action_groups()));
         let mut cache = self.access_cache.lock().unwrap_or_else(|p| p.into_inner());
-        if cache.0 != epoch || cache.1.len() >= MAX_USERS {
-            *cache = (epoch, BTreeMap::new());
+        if cache.0 == cache_gen {
+            if cache.1.len() >= MAX_USERS {
+                cache.1.clear();
+            }
+            cache.1.insert(key, Arc::clone(&access));
         }
-        cache.1.insert(key, Arc::clone(&access));
         access
     }
 
@@ -866,56 +1125,56 @@ impl SecurityConfigStore {
                 reason: format!("[{kind}] resource id must not be empty"),
             });
         }
-        let mut prepared = prepare_resource_value(kind, value)?;
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut collection = state.get(kind);
-        ensure_mutable(kind, &collection, id)?;
-        let map =
-            collection
-                .as_object_mut()
-                .ok_or_else(|| SecurityConfigError::InvalidResource {
-                    reason: format!("resource kind [{kind}] is not a named collection"),
-                })?;
-        let created = !map.contains_key(id);
-        if let Some(existing) = map.get(id) {
-            keep_password_hash(kind, existing, &mut prepared);
-        }
-        map.insert(id.to_owned(), prepared.clone());
-        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
-        let status = if created { "CREATED" } else { "OK" };
-        let event = SecurityAuditEvent {
-            timestamp_ms: now_epoch_millis(),
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PUT".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: id.to_owned(),
-            status: status.to_owned(),
-        };
-        let mutation = SecurityConfigMutation {
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PUT".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: id.to_owned(),
-            status: status.to_owned(),
-            value: Some(prepared.clone()),
-        };
-        self.persist_before_commit(&mutation)?;
-        self.persist_audit_before_commit(&event)?;
-        self.persist_state_before_commit(
-            next_epoch,
-            Some((canonical_resource_kind(kind), &collection)),
-        )?;
-        let key = canonical_resource_kind(kind).to_owned();
-        state.resources.insert(key, collection);
-        self.security_epoch.store(next_epoch, Ordering::Release);
-        self.record_audit_event(event.clone());
-        Ok(SecurityMutationOutcome {
-            created,
-            security_epoch: next_epoch,
-            value: Some(sanitize_resource(kind, prepared)),
-            audit_event: event,
+        let prepared = prepare_resource_value(kind, value)?;
+        self.commit_change(|state, current_epoch| {
+            let mut collection = state.get(kind);
+            ensure_mutable(kind, &collection, id)?;
+            let mut prepared = prepared.clone();
+            let map =
+                collection
+                    .as_object_mut()
+                    .ok_or_else(|| SecurityConfigError::InvalidResource {
+                        reason: format!("resource kind [{kind}] is not a named collection"),
+                    })?;
+            let created = !map.contains_key(id);
+            if let Some(existing) = map.get(id) {
+                keep_password_hash(kind, existing, &mut prepared);
+            }
+            map.insert(id.to_owned(), prepared.clone());
+            let next_epoch = current_epoch + 1;
+            let status = if created { "CREATED" } else { "OK" };
+            let event = SecurityAuditEvent {
+                timestamp_ms: now_epoch_millis(),
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PUT".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: id.to_owned(),
+                status: status.to_owned(),
+            };
+            let mutation = SecurityConfigMutation {
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PUT".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: id.to_owned(),
+                status: status.to_owned(),
+                value: Some(prepared.clone()),
+            };
+            let key = canonical_resource_kind(kind).to_owned();
+            Ok(PreparedMutation {
+                state_update: Some((key.clone(), collection.clone())),
+                persisted_change: Some((key, collection)),
+                next_epoch,
+                event: event.clone(),
+                mutation,
+                outcome: SecurityMutationOutcome {
+                    created,
+                    security_epoch: next_epoch,
+                    value: Some(sanitize_resource(kind, prepared)),
+                    audit_event: event,
+                },
+            })
         })
     }
 
@@ -926,57 +1185,54 @@ impl SecurityConfigStore {
         id: &str,
         principal: &str,
     ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut collection = state.get(kind);
-        ensure_mutable(kind, &collection, id)?;
-        let map =
-            collection
-                .as_object_mut()
-                .ok_or_else(|| SecurityConfigError::InvalidResource {
-                    reason: format!("resource kind [{kind}] is not a named collection"),
-                })?;
-        let removed = map.remove(id);
-        if removed.is_none() {
-            return Err(SecurityConfigError::NotFound {
+        self.commit_change(|state, current_epoch| {
+            let mut collection = state.get(kind);
+            ensure_mutable(kind, &collection, id)?;
+            let map =
+                collection
+                    .as_object_mut()
+                    .ok_or_else(|| SecurityConfigError::InvalidResource {
+                        reason: format!("resource kind [{kind}] is not a named collection"),
+                    })?;
+            if map.remove(id).is_none() {
+                return Err(SecurityConfigError::NotFound {
+                    resource_kind: kind.to_owned(),
+                    resource_id: id.to_owned(),
+                });
+            }
+            let next_epoch = current_epoch + 1;
+            let event = SecurityAuditEvent {
+                timestamp_ms: now_epoch_millis(),
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "DELETE".to_owned(),
                 resource_kind: kind.to_owned(),
                 resource_id: id.to_owned(),
-            });
-        }
-        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
-        let event = SecurityAuditEvent {
-            timestamp_ms: now_epoch_millis(),
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "DELETE".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: id.to_owned(),
-            status: "OK".to_owned(),
-        };
-        let mutation = SecurityConfigMutation {
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "DELETE".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: id.to_owned(),
-            status: "OK".to_owned(),
-            value: None,
-        };
-        self.persist_before_commit(&mutation)?;
-        self.persist_audit_before_commit(&event)?;
-        self.persist_state_before_commit(
-            next_epoch,
-            Some((canonical_resource_kind(kind), &collection)),
-        )?;
-        state
-            .resources
-            .insert(canonical_resource_kind(kind).to_owned(), collection);
-        self.security_epoch.store(next_epoch, Ordering::Release);
-        self.record_audit_event(event.clone());
-        Ok(SecurityMutationOutcome {
-            created: false,
-            security_epoch: next_epoch,
-            value: None,
-            audit_event: event,
+                status: "OK".to_owned(),
+            };
+            let mutation = SecurityConfigMutation {
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "DELETE".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: id.to_owned(),
+                status: "OK".to_owned(),
+                value: None,
+            };
+            let key = canonical_resource_kind(kind).to_owned();
+            Ok(PreparedMutation {
+                state_update: Some((key.clone(), collection.clone())),
+                persisted_change: Some((key, collection)),
+                next_epoch,
+                event: event.clone(),
+                mutation,
+                outcome: SecurityMutationOutcome {
+                    created: false,
+                    security_epoch: next_epoch,
+                    value: None,
+                    audit_event: event,
+                },
+            })
         })
     }
 
@@ -988,42 +1244,40 @@ impl SecurityConfigStore {
         principal: &str,
     ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
         let prepared = prepare_singleton_value(kind, value)?;
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
-        let event = SecurityAuditEvent {
-            timestamp_ms: now_epoch_millis(),
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PUT".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: "*".to_owned(),
-            status: "OK".to_owned(),
-        };
-        let mutation = SecurityConfigMutation {
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PUT".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: "*".to_owned(),
-            status: "OK".to_owned(),
-            value: Some(prepared.clone()),
-        };
-        self.persist_before_commit(&mutation)?;
-        self.persist_audit_before_commit(&event)?;
-        self.persist_state_before_commit(
-            next_epoch,
-            Some((canonical_resource_kind(kind), &prepared)),
-        )?;
-        state
-            .resources
-            .insert(canonical_resource_kind(kind).to_owned(), prepared.clone());
-        self.security_epoch.store(next_epoch, Ordering::Release);
-        self.record_audit_event(event.clone());
-        Ok(SecurityMutationOutcome {
-            created: false,
-            security_epoch: next_epoch,
-            value: Some(sanitize_resource(kind, prepared)),
-            audit_event: event,
+        self.commit_change(|_state, current_epoch| {
+            let next_epoch = current_epoch + 1;
+            let event = SecurityAuditEvent {
+                timestamp_ms: now_epoch_millis(),
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PUT".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: "*".to_owned(),
+                status: "OK".to_owned(),
+            };
+            let mutation = SecurityConfigMutation {
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PUT".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: "*".to_owned(),
+                status: "OK".to_owned(),
+                value: Some(prepared.clone()),
+            };
+            let key = canonical_resource_kind(kind).to_owned();
+            Ok(PreparedMutation {
+                state_update: Some((key.clone(), prepared.clone())),
+                persisted_change: Some((key, prepared.clone())),
+                next_epoch,
+                event: event.clone(),
+                mutation,
+                outcome: SecurityMutationOutcome {
+                    created: false,
+                    security_epoch: next_epoch,
+                    value: Some(sanitize_resource(kind, prepared.clone())),
+                    audit_event: event,
+                },
+            })
         })
     }
 
@@ -1034,55 +1288,52 @@ impl SecurityConfigStore {
         patch: &Value,
         principal: &str,
     ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let stored = state.get(kind);
-        // The patch addresses what a read returns, static entries included.
-        let mut collection = stored.clone();
-        overlay_static(kind, &mut collection);
-        let mut working = collection.clone();
-        let normalized_patch = normalize_patch_for_kind(kind, patch, &working);
-        apply_json_patch(&mut working, &normalized_patch)?;
-        working = prepare_collection_post_patch(kind, working)?;
-        if let Some(reason) = first_immutable_change(kind, &collection, &working) {
-            return Err(SecurityConfigError::Immutable { reason });
-        }
-        remove_static(kind, &stored, &mut working);
-        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
-        let event = SecurityAuditEvent {
-            timestamp_ms: now_epoch_millis(),
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PATCH".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: "*".to_owned(),
-            status: "OK".to_owned(),
-        };
-        let mutation = SecurityConfigMutation {
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PATCH".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: "*".to_owned(),
-            status: "OK".to_owned(),
-            value: Some(working.clone()),
-        };
-        self.persist_before_commit(&mutation)?;
-        self.persist_audit_before_commit(&event)?;
-        self.persist_state_before_commit(
-            next_epoch,
-            Some((canonical_resource_kind(kind), &working)),
-        )?;
-        collection = working;
-        state
-            .resources
-            .insert(canonical_resource_kind(kind).to_owned(), collection.clone());
-        self.security_epoch.store(next_epoch, Ordering::Release);
-        self.record_audit_event(event.clone());
-        Ok(SecurityMutationOutcome {
-            created: false,
-            security_epoch: next_epoch,
-            value: Some(sanitize_collection(kind, collection)),
-            audit_event: event,
+        self.commit_change(|state, current_epoch| {
+            let stored = state.get(kind);
+            // The patch addresses what a read returns, static entries included.
+            let mut collection = stored.clone();
+            overlay_static(kind, &mut collection);
+            let mut working = collection.clone();
+            let normalized_patch = normalize_patch_for_kind(kind, patch, &working);
+            apply_json_patch(&mut working, &normalized_patch)?;
+            working = prepare_collection_post_patch(kind, working)?;
+            if let Some(reason) = first_immutable_change(kind, &collection, &working) {
+                return Err(SecurityConfigError::Immutable { reason });
+            }
+            remove_static(kind, &stored, &mut working);
+            let next_epoch = current_epoch + 1;
+            let event = SecurityAuditEvent {
+                timestamp_ms: now_epoch_millis(),
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PATCH".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: "*".to_owned(),
+                status: "OK".to_owned(),
+            };
+            let mutation = SecurityConfigMutation {
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PATCH".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: "*".to_owned(),
+                status: "OK".to_owned(),
+                value: Some(working.clone()),
+            };
+            let key = canonical_resource_kind(kind).to_owned();
+            Ok(PreparedMutation {
+                state_update: Some((key.clone(), working.clone())),
+                persisted_change: Some((key, working.clone())),
+                next_epoch,
+                event: event.clone(),
+                mutation,
+                outcome: SecurityMutationOutcome {
+                    created: false,
+                    security_epoch: next_epoch,
+                    value: Some(sanitize_collection(kind, working)),
+                    audit_event: event,
+                },
+            })
         })
     }
 
@@ -1094,63 +1345,62 @@ impl SecurityConfigStore {
         patch: &Value,
         principal: &str,
     ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut collection = state.get(kind);
-        ensure_mutable(kind, &collection, id)?;
-        let map = collection
-            .as_object()
-            .ok_or_else(|| SecurityConfigError::InvalidResource {
-                reason: format!("resource kind [{kind}] is not a named collection"),
-            })?;
-        let Some(existing) = map.get(id).cloned() else {
-            return Err(SecurityConfigError::NotFound {
+        self.commit_change(|state, current_epoch| {
+            let mut collection = state.get(kind);
+            ensure_mutable(kind, &collection, id)?;
+            let map =
+                collection
+                    .as_object()
+                    .ok_or_else(|| SecurityConfigError::InvalidResource {
+                        reason: format!("resource kind [{kind}] is not a named collection"),
+                    })?;
+            let Some(existing) = map.get(id).cloned() else {
+                return Err(SecurityConfigError::NotFound {
+                    resource_kind: kind.to_owned(),
+                    resource_id: id.to_owned(),
+                });
+            };
+            let mut working = existing;
+            let normalized_patch = normalize_patch_for_kind(kind, patch, &working);
+            apply_json_patch(&mut working, &normalized_patch)?;
+            let prepared = prepare_resource_value(kind, working)?;
+            let map = collection
+                .as_object_mut()
+                .expect("collection verified as object above");
+            map.insert(id.to_owned(), prepared.clone());
+            let next_epoch = current_epoch + 1;
+            let event = SecurityAuditEvent {
+                timestamp_ms: now_epoch_millis(),
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PATCH".to_owned(),
                 resource_kind: kind.to_owned(),
                 resource_id: id.to_owned(),
-            });
-        };
-        let mut working = existing;
-        let normalized_patch = normalize_patch_for_kind(kind, patch, &working);
-        apply_json_patch(&mut working, &normalized_patch)?;
-        let prepared = prepare_resource_value(kind, working)?;
-        let map = collection
-            .as_object_mut()
-            .expect("collection verified as object above");
-        map.insert(id.to_owned(), prepared.clone());
-        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
-        let event = SecurityAuditEvent {
-            timestamp_ms: now_epoch_millis(),
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PATCH".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: id.to_owned(),
-            status: "OK".to_owned(),
-        };
-        let mutation = SecurityConfigMutation {
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PATCH".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: id.to_owned(),
-            status: "OK".to_owned(),
-            value: Some(prepared.clone()),
-        };
-        self.persist_before_commit(&mutation)?;
-        self.persist_audit_before_commit(&event)?;
-        self.persist_state_before_commit(
-            next_epoch,
-            Some((canonical_resource_kind(kind), &collection)),
-        )?;
-        state
-            .resources
-            .insert(canonical_resource_kind(kind).to_owned(), collection);
-        self.security_epoch.store(next_epoch, Ordering::Release);
-        self.record_audit_event(event.clone());
-        Ok(SecurityMutationOutcome {
-            created: false,
-            security_epoch: next_epoch,
-            value: Some(sanitize_resource(kind, prepared)),
-            audit_event: event,
+                status: "OK".to_owned(),
+            };
+            let mutation = SecurityConfigMutation {
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PATCH".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: id.to_owned(),
+                status: "OK".to_owned(),
+                value: Some(prepared.clone()),
+            };
+            let key = canonical_resource_kind(kind).to_owned();
+            Ok(PreparedMutation {
+                state_update: Some((key.clone(), collection.clone())),
+                persisted_change: Some((key, collection)),
+                next_epoch,
+                event: event.clone(),
+                mutation,
+                outcome: SecurityMutationOutcome {
+                    created: false,
+                    security_epoch: next_epoch,
+                    value: Some(sanitize_resource(kind, prepared)),
+                    audit_event: event,
+                },
+            })
         })
     }
 
@@ -1161,45 +1411,43 @@ impl SecurityConfigStore {
         patch: &Value,
         principal: &str,
     ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut working = state.get(kind);
-        apply_json_patch(&mut working, patch)?;
-        working = prepare_singleton_value(kind, working)?;
-        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
-        let event = SecurityAuditEvent {
-            timestamp_ms: now_epoch_millis(),
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PATCH".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: "*".to_owned(),
-            status: "OK".to_owned(),
-        };
-        let mutation = SecurityConfigMutation {
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: "PATCH".to_owned(),
-            resource_kind: kind.to_owned(),
-            resource_id: "*".to_owned(),
-            status: "OK".to_owned(),
-            value: Some(working.clone()),
-        };
-        self.persist_before_commit(&mutation)?;
-        self.persist_audit_before_commit(&event)?;
-        self.persist_state_before_commit(
-            next_epoch,
-            Some((canonical_resource_kind(kind), &working)),
-        )?;
-        state
-            .resources
-            .insert(canonical_resource_kind(kind).to_owned(), working.clone());
-        self.security_epoch.store(next_epoch, Ordering::Release);
-        self.record_audit_event(event.clone());
-        Ok(SecurityMutationOutcome {
-            created: false,
-            security_epoch: next_epoch,
-            value: Some(sanitize_collection(kind, working)),
-            audit_event: event,
+        self.commit_change(|state, current_epoch| {
+            let mut working = state.get(kind);
+            apply_json_patch(&mut working, patch)?;
+            working = prepare_singleton_value(kind, working)?;
+            let next_epoch = current_epoch + 1;
+            let event = SecurityAuditEvent {
+                timestamp_ms: now_epoch_millis(),
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PATCH".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: "*".to_owned(),
+                status: "OK".to_owned(),
+            };
+            let mutation = SecurityConfigMutation {
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: "PATCH".to_owned(),
+                resource_kind: kind.to_owned(),
+                resource_id: "*".to_owned(),
+                status: "OK".to_owned(),
+                value: Some(working.clone()),
+            };
+            let key = canonical_resource_kind(kind).to_owned();
+            Ok(PreparedMutation {
+                state_update: Some((key.clone(), working.clone())),
+                persisted_change: Some((key, working.clone())),
+                next_epoch,
+                event: event.clone(),
+                mutation,
+                outcome: SecurityMutationOutcome {
+                    created: false,
+                    security_epoch: next_epoch,
+                    value: Some(sanitize_collection(kind, working)),
+                    audit_event: event,
+                },
+            })
         })
     }
 
@@ -1213,37 +1461,135 @@ impl SecurityConfigStore {
         resource_id: &str,
         status: &str,
     ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
-        let _state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let next_epoch = self.security_epoch.load(Ordering::Acquire) + 1;
-        let event = SecurityAuditEvent {
-            timestamp_ms: now_epoch_millis(),
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: action.to_owned(),
-            resource_kind: resource_kind.to_owned(),
-            resource_id: resource_id.to_owned(),
-            status: status.to_owned(),
-        };
-        let mutation = SecurityConfigMutation {
-            security_epoch: next_epoch,
-            principal: principal.to_owned(),
-            action: action.to_owned(),
-            resource_kind: resource_kind.to_owned(),
-            resource_id: resource_id.to_owned(),
-            status: status.to_owned(),
-            value: None,
-        };
-        self.persist_before_commit(&mutation)?;
-        self.persist_audit_before_commit(&event)?;
-        self.persist_state_before_commit(next_epoch, None)?;
-        self.security_epoch.store(next_epoch, Ordering::Release);
-        self.record_audit_event(event.clone());
-        Ok(SecurityMutationOutcome {
-            created: false,
-            security_epoch: next_epoch,
-            value: None,
-            audit_event: event,
+        self.commit_change(|_state, current_epoch| {
+            let next_epoch = current_epoch + 1;
+            let event = SecurityAuditEvent {
+                timestamp_ms: now_epoch_millis(),
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: action.to_owned(),
+                resource_kind: resource_kind.to_owned(),
+                resource_id: resource_id.to_owned(),
+                status: status.to_owned(),
+            };
+            let mutation = SecurityConfigMutation {
+                security_epoch: next_epoch,
+                principal: principal.to_owned(),
+                action: action.to_owned(),
+                resource_kind: resource_kind.to_owned(),
+                resource_id: resource_id.to_owned(),
+                status: status.to_owned(),
+                value: None,
+            };
+            Ok(PreparedMutation {
+                state_update: None,
+                persisted_change: None,
+                next_epoch,
+                event: event.clone(),
+                mutation,
+                outcome: SecurityMutationOutcome {
+                    created: false,
+                    security_epoch: next_epoch,
+                    value: None,
+                    audit_event: event,
+                },
+            })
         })
+    }
+
+    /// Serializes writers under `writer_lock`, syncs committed state, prepares under a brief read
+    /// lock, persists without holding `state`, and swaps + clears caches under a brief write lock.
+    fn commit_change(
+        &self,
+        prepare: impl FnOnce(&ConfigState, u64) -> Result<PreparedMutation, SecurityConfigError>,
+    ) -> Result<SecurityMutationOutcome, SecurityConfigError> {
+        let _writer = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let sink = self
+            .state_sink
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let leader_stamp = if let Some(ref sink) = sink {
+            let mut force_reload = false;
+            if self.needs_fence.load(Ordering::Acquire) {
+                sink.leader_fence().map_err(map_store_error)?;
+                self.needs_fence.store(false, Ordering::Release);
+                force_reload = true;
+            }
+            let stamp = sink.wait_caught_up_stamp().map_err(map_store_error)?;
+            if let Some(batch) = sink.committed_batch().map_err(map_store_error)? {
+                self.apply_committed_batch_unlocked(batch, force_reload)?;
+            }
+            stamp
+        } else {
+            None
+        };
+        let prepared = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let current_epoch = self.security_epoch.load(Ordering::Acquire);
+            prepare(&state, current_epoch)?
+        };
+        self.persist_before_commit(&prepared.mutation)?;
+        if sink.is_none() {
+            self.persist_audit_before_commit(&prepared.event)?;
+        }
+        let committed_entry = if let Some(ref sink) = sink {
+            let change_ref = prepared
+                .persisted_change
+                .as_ref()
+                .map(|(k, v)| (k.as_str(), v));
+            let (entry_id, raw) = build_envelope_json(prepared.next_epoch, change_ref);
+            match sink.persist_entry_with_leader(
+                &entry_id,
+                &raw,
+                prepared.next_epoch,
+                change_ref,
+                leader_stamp,
+            ) {
+                Ok(version) => version.map(|ver| (entry_id, ver, raw)),
+                Err(err) => {
+                    let unknown = is_unknown_commit_error(&err);
+                    if unknown {
+                        self.needs_fence.store(true, Ordering::Release);
+                    }
+                    let outcome_event = SecurityAuditEvent {
+                        security_epoch: self.security_epoch.load(Ordering::Acquire),
+                        status: if unknown { "UNKNOWN" } else { "REJECTED" }.to_owned(),
+                        ..prepared.event.clone()
+                    };
+                    if let Err(audit_err) = self.persist_audit_before_commit(&outcome_event) {
+                        eprintln!(
+                            "quorix: warning: failed to write audit outcome after proposal error: {audit_err}"
+                        );
+                    }
+                    self.record_audit_event(outcome_event);
+                    return Err(map_store_error(err));
+                }
+            }
+        } else {
+            None
+        };
+        {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if let Some((key, value)) = prepared.state_update {
+                state.resources.insert(key, value);
+            }
+            if let Some((entry_id, ver, raw)) = committed_entry {
+                state.versions.insert(entry_id, (ver, Some(raw)));
+            }
+            self.security_epoch
+                .fetch_max(prepared.next_epoch, Ordering::AcqRel);
+            self.bump_cache_gen_locked(&mut state);
+        }
+        if sink.is_some()
+            && let Err(audit_err) = self.persist_audit_before_commit(&prepared.event)
+        {
+            eprintln!(
+                "quorix: warning: failed to write audit outcome after committed proposal: {audit_err}"
+            );
+        }
+        self.record_audit_event(prepared.event);
+        Ok(prepared.outcome)
     }
 
     /// Returns `true` when the `internalusers` collection holds no user.
@@ -1304,23 +1650,6 @@ impl SecurityConfigStore {
             principal,
         )?;
         Ok(true)
-    }
-
-    fn persist_state_before_commit(
-        &self,
-        epoch: u64,
-        change: Option<(&str, &Value)>,
-    ) -> Result<(), SecurityConfigError> {
-        let persister = self
-            .state_persister
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(persister) = persister {
-            persister(epoch, change)
-                .map_err(|err| SecurityConfigError::Persistence(err.to_string()))?;
-        }
-        Ok(())
     }
 
     fn persist_before_commit(
@@ -2116,5 +2445,402 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(persisted.lock().unwrap().as_slice(), &[1]);
         assert_eq!(store.get_collection("allowlist")["enabled"], true);
+    }
+
+    #[test]
+    fn reads_continue_during_commit_stale_batch_is_ignored_and_timeout_requires_fence() {
+        use std::sync::Condvar;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct GateSink {
+            entered: mpsc::Sender<()>,
+            release: (Mutex<bool>, Condvar),
+            next_version: Mutex<u64>,
+            fail_timeout: Mutex<bool>,
+            fences: Mutex<u64>,
+            committed: Mutex<Option<CommittedSecurityState>>,
+        }
+
+        impl SecurityStateSink for GateSink {
+            fn persist_entry(
+                &self,
+                id: &str,
+                raw: &str,
+                epoch: u64,
+                change: Option<(&str, &Value)>,
+            ) -> QuorixResult<Option<u64>> {
+                let mut fail = self.fail_timeout.lock().unwrap();
+                if *fail {
+                    *fail = false;
+                    return Err(QuorixError::Timeout {
+                        reason: "commit outcome unknown".to_owned(),
+                    });
+                }
+                drop(fail);
+                let _ = self.entered.send(());
+                let (lock, cv) = &self.release;
+                let mut go = lock.lock().unwrap();
+                while !*go {
+                    go = cv.wait(go).unwrap();
+                }
+                drop(go);
+                let mut ver = self.next_version.lock().unwrap();
+                *ver += 1;
+                let state_version = *ver;
+                *self.committed.lock().unwrap() = Some(CommittedSecurityState {
+                    state_version,
+                    state_epoch: epoch,
+                    entries: vec![CommittedSecurityEntry {
+                        id: id.to_owned(),
+                        raw: raw.to_owned(),
+                        doc_epoch: epoch,
+                        value: change.map(|(_, v)| v.clone()),
+                    }],
+                });
+                Ok(Some(state_version))
+            }
+
+            fn leader_fence(&self) -> QuorixResult<()> {
+                *self.fences.lock().unwrap() += 1;
+                Ok(())
+            }
+
+            fn committed_batch(&self) -> QuorixResult<Option<CommittedSecurityState>> {
+                Ok(self.committed.lock().unwrap().clone())
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let sink = Arc::new(GateSink {
+            entered: entered_tx,
+            release: (Mutex::new(false), Condvar::new()),
+            next_version: Mutex::new(0),
+            fail_timeout: Mutex::new(false),
+            fences: Mutex::new(0),
+            committed: Mutex::new(None),
+        });
+        let store = Arc::new(SecurityConfigStore::new());
+        store.set_state_sink(Some(Arc::clone(&sink) as Arc<dyn SecurityStateSink>));
+
+        let writer_store = Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            writer_store.upsert_resource("roles", "r1", json!({"description": "v1"}), "admin")
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer entered persist");
+
+        // Reads proceed while the writer is blocked in persist_entry.
+        assert!(store.get_raw("roles").get("r1").is_none());
+        let _ = store.access_for(UserIdentity::new("alice"), &[]);
+
+        {
+            let (lock, cv) = &sink.release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        handle.join().expect("join writer").expect("commit v1");
+        assert_eq!(store.get_raw("roles")["r1"]["description"], "v1");
+
+        // Commit v2 and verify a delayed v1 batch cannot revert it or clear v2 state.
+        store
+            .upsert_resource("roles", "r1", json!({"description": "v2"}), "admin")
+            .expect("commit v2");
+        store
+            .apply_committed_batch(CommittedSecurityState {
+                state_version: 1,
+                state_epoch: 1,
+                entries: vec![CommittedSecurityEntry {
+                    id: "roles".to_owned(),
+                    raw: r#"{"epoch":1,"value":{"r1":{"description":"v1"}}}"#.to_owned(),
+                    doc_epoch: 1,
+                    value: Some(json!({"r1": {"description": "v1"}})),
+                }],
+            })
+            .expect("ignore stale v1");
+        assert_eq!(store.get_raw("roles")["r1"]["description"], "v2");
+
+        // Unknown commit outcome returns Unavailable (503) and fences before the next write.
+        *sink.fail_timeout.lock().unwrap() = true;
+        let err = store
+            .upsert_resource("roles", "r1", json!({"description": "v3"}), "admin")
+            .expect_err("timeout error");
+        assert!(matches!(err, SecurityConfigError::Unavailable(_)));
+        assert_eq!(err.to_quorix_error().status_code(), 503);
+        assert_eq!(*sink.fences.lock().unwrap(), 0);
+        assert_eq!(store.get_raw("roles")["r1"]["description"], "v2");
+
+        store
+            .upsert_resource("roles", "r1", json!({"description": "v4"}), "admin")
+            .expect("commit after fence");
+        assert_eq!(*sink.fences.lock().unwrap(), 1);
+        assert_eq!(store.get_raw("roles")["r1"]["description"], "v4");
+    }
+
+    #[test]
+    fn delayed_lower_version_batch_cannot_revert_equal_value_newer_batch() {
+        let store = SecurityConfigStore::new();
+        let raw_v1 = r#"{"epoch":1,"value":{"r1":{"description":"v1"}}}"#.to_owned();
+        let raw_v2 = r#"{"epoch":1,"value":{"r1":{"description":"v2"}}}"#.to_owned();
+
+        store
+            .apply_committed_batch(CommittedSecurityState {
+                state_version: 1,
+                state_epoch: 1,
+                entries: vec![CommittedSecurityEntry {
+                    id: "roles".to_owned(),
+                    raw: raw_v1.clone(),
+                    doc_epoch: 1,
+                    value: Some(json!({"r1": {"description": "v1"}})),
+                }],
+            })
+            .expect("apply v1");
+        assert_eq!(store.get_raw("roles")["r1"]["description"], "v1");
+
+        // Version 3 carries the same value as version 1 (for example after version 2 changed it
+        // and version 3 restored it). Version 2 arriving late must still be rejected.
+        store
+            .apply_committed_batch(CommittedSecurityState {
+                state_version: 3,
+                state_epoch: 1,
+                entries: vec![CommittedSecurityEntry {
+                    id: "roles".to_owned(),
+                    raw: raw_v1,
+                    doc_epoch: 1,
+                    value: Some(json!({"r1": {"description": "v1"}})),
+                }],
+            })
+            .expect("apply v3");
+
+        store
+            .apply_committed_batch(CommittedSecurityState {
+                state_version: 2,
+                state_epoch: 1,
+                entries: vec![CommittedSecurityEntry {
+                    id: "roles".to_owned(),
+                    raw: raw_v2,
+                    doc_epoch: 1,
+                    value: Some(json!({"r1": {"description": "v2"}})),
+                }],
+            })
+            .expect("ignore stale v2");
+        assert_eq!(store.get_raw("roles")["r1"]["description"], "v1");
+    }
+
+    #[test]
+    fn stale_leader_stamp_refuses_write_without_mutating_state() {
+        struct StampedSink {
+            stamp: LeaderStamp,
+            seen_stamp: Mutex<Option<LeaderStamp>>,
+            fences: Mutex<u64>,
+            reject: bool,
+        }
+
+        impl SecurityStateSink for StampedSink {
+            fn persist_entry(
+                &self,
+                _id: &str,
+                _raw: &str,
+                _epoch: u64,
+                _change: Option<(&str, &Value)>,
+            ) -> QuorixResult<Option<u64>> {
+                panic!("must call persist_entry_with_leader");
+            }
+
+            fn persist_entry_with_leader(
+                &self,
+                _id: &str,
+                _raw: &str,
+                _epoch: u64,
+                _change: Option<(&str, &Value)>,
+                expected_leader: Option<LeaderStamp>,
+            ) -> QuorixResult<Option<u64>> {
+                *self.seen_stamp.lock().unwrap() = expected_leader;
+                if self.reject {
+                    return Err(QuorixError::NotLeader {
+                        leader_raft_id: Some(self.stamp.node_id),
+                        leader_control_addr: None,
+                        reason: "term changed".to_owned(),
+                    });
+                }
+                Ok(Some(2))
+            }
+
+            fn wait_caught_up_stamp(&self) -> QuorixResult<Option<LeaderStamp>> {
+                Ok(Some(self.stamp))
+            }
+
+            fn leader_fence(&self) -> QuorixResult<()> {
+                *self.fences.lock().unwrap() += 1;
+                Ok(())
+            }
+        }
+
+        let stamp = LeaderStamp {
+            term: 3,
+            node_id: 1,
+        };
+        let sink = Arc::new(StampedSink {
+            stamp,
+            seen_stamp: Mutex::new(None),
+            fences: Mutex::new(0),
+            reject: true,
+        });
+        let store = SecurityConfigStore::new();
+        store.set_state_sink(Some(Arc::clone(&sink) as Arc<dyn SecurityStateSink>));
+
+        let err = store
+            .upsert_resource("roles", "r1", json!({"description": "stale"}), "admin")
+            .expect_err("not leader must fail");
+        assert!(matches!(err, SecurityConfigError::Unavailable(_)));
+        assert_eq!(*sink.seen_stamp.lock().unwrap(), Some(stamp));
+        assert!(store.get_raw("roles").get("r1").is_none());
+        assert!(!store.needs_fence.load(Ordering::Acquire));
+        assert_eq!(*sink.fences.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn audit_event_records_outcome_after_state_sink_proposal() {
+        use crate::audit::{AuditLogger, AuditLoggerConfig, AuditRecord, AuditSink};
+
+        struct RecordingSink {
+            events: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        impl AuditSink for RecordingSink {
+            fn write_event(&self, record: &AuditRecord) -> Result<(), AuditError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(("audit".to_owned(), record.status.clone()));
+                Ok(())
+            }
+        }
+
+        struct OutcomeSink {
+            events: Arc<Mutex<Vec<(String, String)>>>,
+            outcome: Mutex<Option<QuorixError>>,
+        }
+
+        impl SecurityStateSink for OutcomeSink {
+            fn persist_entry(
+                &self,
+                _id: &str,
+                _raw: &str,
+                _epoch: u64,
+                _change: Option<(&str, &Value)>,
+            ) -> QuorixResult<Option<u64>> {
+                let err = self.outcome.lock().unwrap().take();
+                let tag = match &err {
+                    None => "commit_ok",
+                    Some(QuorixError::NotLeader { .. }) => "commit_rejected",
+                    Some(_) => "commit_unknown",
+                };
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(("sink".to_owned(), tag.to_owned()));
+                match err {
+                    None => Ok(Some(1)),
+                    Some(e) => Err(e),
+                }
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let logger = Arc::new(AuditLogger::with_config(
+            Arc::new(RecordingSink {
+                events: Arc::clone(&events),
+            }),
+            AuditLoggerConfig::default(),
+        ));
+        let sink = Arc::new(OutcomeSink {
+            events: Arc::clone(&events),
+            outcome: Mutex::new(Some(QuorixError::NotLeader {
+                leader_raft_id: Some(2),
+                leader_control_addr: None,
+                reason: "lost lead".to_owned(),
+            })),
+        });
+        let store = SecurityConfigStore::new().with_audit_logger(logger);
+        store.set_state_sink(Some(Arc::clone(&sink) as Arc<dyn SecurityStateSink>));
+
+        // Rejected proposal must be audited AFTER sink returns, with REJECTED status.
+        assert!(
+            store
+                .upsert_resource("roles", "r1", json!({"description": "v1"}), "admin")
+                .is_err()
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ("sink".to_owned(), "commit_rejected".to_owned()),
+                ("audit".to_owned(), "REJECTED".to_owned()),
+            ]
+        );
+
+        // Unknown outcome must be audited AFTER sink returns, with UNKNOWN status.
+        events.lock().unwrap().clear();
+        *sink.outcome.lock().unwrap() = Some(QuorixError::Timeout {
+            reason: "timeout".to_owned(),
+        });
+        assert!(
+            store
+                .upsert_resource("roles", "r1", json!({"description": "v2"}), "admin")
+                .is_err()
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ("sink".to_owned(), "commit_unknown".to_owned()),
+                ("audit".to_owned(), "UNKNOWN".to_owned()),
+            ]
+        );
+
+        // Committed proposal must be audited AFTER sink returns, with CREATED status.
+        events.lock().unwrap().clear();
+        *sink.outcome.lock().unwrap() = None;
+        store
+            .upsert_resource("roles", "r1", json!({"description": "v3"}), "admin")
+            .expect("commit ok");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ("sink".to_owned(), "commit_ok".to_owned()),
+                ("audit".to_owned(), "CREATED".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn io_commit_error_returns_503_unavailable() {
+        struct IoFailSink;
+
+        impl SecurityStateSink for IoFailSink {
+            fn persist_entry(
+                &self,
+                _id: &str,
+                _raw: &str,
+                _epoch: u64,
+                _change: Option<(&str, &Value)>,
+            ) -> QuorixResult<Option<u64>> {
+                Err(QuorixError::Io {
+                    reason: "disk interrupted".to_owned(),
+                    caused_by: None,
+                })
+            }
+        }
+
+        let store = SecurityConfigStore::new();
+        store.set_state_sink(Some(Arc::new(IoFailSink)));
+        let err = store
+            .upsert_resource("roles", "r1", json!({"description": "v1"}), "admin")
+            .expect_err("io error must fail");
+        assert_eq!(
+            err.to_quorix_error().status_code(),
+            503,
+            "unknown Io outcome must return 503, got {err:?}"
+        );
     }
 }

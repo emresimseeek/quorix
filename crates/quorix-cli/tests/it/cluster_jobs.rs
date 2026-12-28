@@ -1523,3 +1523,122 @@ async fn stale_non_leader_plugin_write_cannot_overwrite_manager_transform_or_pol
 
     s.cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_custom_state_deltas_are_refused_with_409() {
+    use quorix_common::{ClusterStateDelta, MetadataStore};
+    use quorix_raft::DeltaForwarder;
+
+    let s = setup("peer-custom-409").await;
+    let transform_body = json!({"transform": {
+        "description": "d", "source_index": s.index, "target_index": "dst2",
+        "schedule": {"interval": {"period": 1, "unit": "Minutes"}},
+        "enabled": false, "continuous": false, "page_size": 100,
+        "data_selection_query": {"match_all": {}},
+        "groups": [{"terms": {"source_field": "host.keyword", "target_field": "host"}}],
+        "aggregations": [{"sum": {"source_field": "v", "target_field": "total"}}]}}
+    );
+    s.ok(s.manager, "PUT", "/_plugins/_transform/t2", transform_body)
+        .await;
+    wait_for("t2 everywhere", || async {
+        s.everywhere("GET", "/_plugins/_transform/t2", &Value::Null)
+            .await
+            .iter()
+            .all(|(st, _)| *st == 200)
+    })
+    .await;
+
+    let holder_core = s
+        .cluster
+        .node(s.holder)
+        .cluster_core()
+        .expect("holder core");
+    let leader_core = s
+        .cluster
+        .node(s.manager)
+        .cluster_core()
+        .expect("manager core");
+    let leader_raft_id = leader_core.raft_id;
+    let leader_ctrl = leader_core.describe().control_addr;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+
+    for (kind, id) in [
+        ("plugin_state", "rollup"),
+        ("ml_state", "all"),
+        ("security", "roles"),
+        ("sql_settings", "settings"),
+        ("query_datasource", "ds1"),
+        ("snapshot_repository", "repo1"),
+    ] {
+        let put = holder_core
+            .forwarder
+            .forward(
+                leader_raft_id,
+                Some(&leader_ctrl),
+                ClusterStateDelta::PutCustom {
+                    kind: kind.to_owned(),
+                    id: id.to_owned(),
+                    value: "{}".to_owned(),
+                },
+                deadline,
+            )
+            .await;
+        assert!(
+            matches!(put, Err(quorix_common::QuorixError::VersionConflict { .. })),
+            "put {kind}/{id} must return 409 VersionConflict, got {put:?}"
+        );
+        assert_eq!(
+            put.unwrap_err().status_code(),
+            409,
+            "put {kind}/{id} must never map to 500"
+        );
+        let del = holder_core
+            .forwarder
+            .forward(
+                leader_raft_id,
+                Some(&leader_ctrl),
+                ClusterStateDelta::DeleteCustom {
+                    kind: kind.to_owned(),
+                    id: id.to_owned(),
+                },
+                deadline,
+            )
+            .await;
+        assert!(
+            matches!(del, Err(quorix_common::QuorixError::VersionConflict { .. })),
+            "delete {kind}/{id} must return 409 VersionConflict, got {del:?}"
+        );
+        assert_eq!(
+            del.unwrap_err().status_code(),
+            409,
+            "delete {kind}/{id} must never map to 500"
+        );
+    }
+
+    // Verify leader_fence commits cleanly without modifying the committed plugin document.
+    let before_custom = leader_core
+        .raft
+        .current_state()
+        .custom_value("plugin_state", "rollup")
+        .map(str::to_owned);
+    leader_core
+        .raft
+        .leader_fence()
+        .await
+        .expect("leader_fence succeeds");
+    let after_custom = leader_core
+        .raft
+        .current_state()
+        .custom_value("plugin_state", "rollup")
+        .map(str::to_owned);
+    assert_eq!(after_custom, before_custom);
+
+    for (status, _) in s
+        .everywhere("GET", "/_plugins/_transform/t2", &Value::Null)
+        .await
+    {
+        assert_eq!(status, 200, "t2 must remain present on every node");
+    }
+
+    s.cluster.shutdown().await;
+}

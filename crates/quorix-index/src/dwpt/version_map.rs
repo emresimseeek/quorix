@@ -27,9 +27,10 @@
 //! - [`SegmentSwap::relocate_entries`]: moves entries from merged-away segments to the merged one.
 //!
 //! Readers of the previous state: `validate_write`, `commit_write*`, `delete*`,
-//! `delete_version_if_sequenced`, `apply_replicated_delete` and [`LiveVersionMap::get_or_published`] (map entry
-//! first, published lookup on a miss), and the plain [`LiveVersionMap::get`] (map only, the
-//! unpublished window).
+//! `delete_version_if_sequenced`, `apply_replicated_delete` and [`LiveVersionMap::get_or_published`]
+//! (map entry first, published lookup on a miss). The raw map-only `get` is private so no caller
+//! can mistake a miss for absence; use [`Self::is_unflushed_at`], [`Self::has_newer_live_write`] or
+//! [`Self::live_len_excluding`] for map-only checks.
 //!
 //! ## Invariants
 //!
@@ -65,6 +66,9 @@ use crate::id_index::{IdIndexError, hash_doc_id};
 
 /// Default number of cache-line-isolated `RwLock` shards inside [`LiveVersionMap`].
 pub const DEFAULT_VERSION_MAP_SHARDS: usize = 64;
+
+/// Maximum number of documents buffered in temporary vectors during flush attach/retire.
+pub const FLUSH_DOC_BATCH: usize = 2_048;
 
 /// Maximum permitted shard count inside [`LiveVersionMap`].
 pub const MAX_VERSION_MAP_SHARDS: usize = 1024;
@@ -527,9 +531,9 @@ impl LiveVersionMap {
         self.shards.len()
     }
 
-    /// Looks up the map entry for `id` (including delete tombstones). The map only knows the
-    /// documents that are not yet published, so a miss does not mean the document does not exist;
-    /// see [`Self::get_or_published`].
+    /// Looks up the map entry for `id` (including delete tombstones). Restricted to unit tests so
+    /// production code always goes through [`Self::get_or_published`].
+    #[cfg(test)]
     #[must_use]
     pub fn get(&self, id: &str) -> Option<LiveVersionEntry> {
         let idx = self.shard_index(id);
@@ -538,6 +542,68 @@ impl LiveVersionMap {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get(id).copied()
+    }
+
+    /// Returns `true` when `id` is tracked as a live, not-yet-flushed entry at `seq_no`.
+    /// Never consults the published lookup: a flushed-and-retired entry returns `false`.
+    #[must_use]
+    pub fn is_unflushed_at(&self, id: &str, seq_no: SeqNo) -> bool {
+        let idx = self.shard_index(id);
+        let guard = self.shards[idx]
+            .0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .live
+            .get(id)
+            .is_some_and(|entry| entry.segment_ulid.is_none() && entry.seq_no == seq_no)
+    }
+
+    /// Returns `true` when `id` has a live entry in the map with a sequence number above `seq_no`.
+    /// Never consults the published lookup (already-flushed entries are absent from `pending`).
+    #[must_use]
+    pub fn has_newer_live_write(&self, id: &str, seq_no: u64) -> bool {
+        let idx = self.shard_index(id);
+        let guard = self.shards[idx]
+            .0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .live
+            .get(id)
+            .is_some_and(|entry| u64::try_from(entry.seq_no.as_i64()).is_ok_and(|s| s > seq_no))
+    }
+
+    /// Runs `f` with the authoritative version of `id` (map entry, or published lookup on a miss)
+    /// while holding the id's stripe read lock, so no flush attachment, retirement, overwrite, or
+    /// delete of `id` can race with `f`.
+    pub fn with_entry_locked<R>(
+        &self,
+        id: &str,
+        f: impl FnOnce(Option<LiveVersionEntry>) -> R,
+    ) -> R {
+        let hash = hash_doc_id(id);
+        let guard = self.shards[self.stripe_for_hash(hash)]
+            .0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = self.previous_state(&guard, id, hash, Presence::Unknown);
+        f(entry)
+    }
+
+    /// Acquires read locks on every stripe in ascending order so callers can read segment
+    /// snapshots alongside live entry counts without racing a concurrent retirement.
+    pub fn with_locked_counts<R>(&self, f: impl FnOnce(VersionMapCounts<'_>) -> R) -> R {
+        let mut guards = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            guards.push(
+                shard
+                    .0
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+        }
+        f(VersionMapCounts { guards })
     }
 
     /// Looks up the latest version of `id`: the map entry if there is one, otherwise the live
@@ -579,6 +645,26 @@ impl LiveVersionMap {
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .live_len()
+            })
+            .sum()
+    }
+
+    /// Returns the number of live entries that are not located in a segment matching `exclude`.
+    /// Used by rollover counting to avoid double-counting flushed segments between registration
+    /// and retirement.
+    #[must_use]
+    pub fn live_len_excluding(&self, exclude: impl Fn(SegmentUlid) -> bool) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .0
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .live
+                    .values()
+                    .filter(|entry| entry.segment_ulid.is_none_or(|ulid| !exclude(ulid)))
+                    .count()
             })
             .sum()
     }
@@ -1363,7 +1449,18 @@ impl LiveVersionMap {
         segment_ulid: SegmentUlid,
         doc_id: u32,
     ) -> bool {
-        let idx = self.shard_index(id);
+        self.attach_flushed_location_with_hash(id, hash_doc_id(id), seq_no, segment_ulid, doc_id)
+    }
+
+    fn attach_flushed_location_with_hash(
+        &self,
+        id: &str,
+        hash: u64,
+        seq_no: SeqNo,
+        segment_ulid: SegmentUlid,
+        doc_id: u32,
+    ) -> bool {
+        let idx = self.stripe_for_hash(hash);
         let mut guard = self.shards[idx]
             .0
             .write()
@@ -1403,6 +1500,175 @@ impl LiveVersionMap {
         }
         self.bump_nrt_generation();
         live
+    }
+
+    /// Like [`Self::attach_flushed_segment`], reusing precomputed `XXH3-64` hashes.
+    pub fn attach_flushed_segment_with_hashes(
+        &self,
+        segment_ulid: SegmentUlid,
+        docs: &[(String, SeqNo, u32)],
+        hashes: &[u64],
+    ) -> usize {
+        let mut live = 0usize;
+        for ((id, seq_no, doc_id), &hash) in docs.iter().zip(hashes.iter()) {
+            if self.attach_flushed_location_with_hash(id, hash, *seq_no, segment_ulid, *doc_id) {
+                live += 1;
+            }
+        }
+        self.bump_nrt_generation();
+        live
+    }
+
+    /// Attaches borrowed `(id, seq_no, doc_id)` entries reusing precomputed `XXH3-64` hashes.
+    pub fn attach_flushed_refs_with_hashes(
+        &self,
+        segment_ulid: SegmentUlid,
+        docs: &[(&str, SeqNo, u32)],
+        hashes: &[u64],
+        bump_generation: bool,
+    ) -> usize {
+        let mut live = 0usize;
+        for (&(id, seq_no, doc_id), &hash) in docs.iter().zip(hashes.iter()) {
+            if self.attach_flushed_location_with_hash(id, hash, seq_no, segment_ulid, doc_id) {
+                live += 1;
+            }
+        }
+        if bump_generation {
+            self.bump_nrt_generation();
+        }
+        live
+    }
+
+    /// Drops live entries belonging to `segment_ulid` using the flushed segment's own document
+    /// list and precomputed hashes in bounded batches instead of scanning every stripe of the map
+    /// or allocating a vector proportional to segment size.
+    pub fn retire_segment_docs(
+        &self,
+        segment_ulid: SegmentUlid,
+        docs: &[(String, SeqNo, u32)],
+        hashes: &[u64],
+    ) -> usize {
+        if self.published.get().is_none() || docs.is_empty() || docs.len() != hashes.len() {
+            return 0;
+        }
+        let stripe_count = self.shards.len();
+        let mut counts = vec![0usize; stripe_count];
+        let mut offsets = vec![0usize; stripe_count + 1];
+        let mut cursor = vec![0usize; stripe_count];
+        let mut grouped = Vec::with_capacity(docs.len().min(FLUSH_DOC_BATCH));
+        let mut refs = Vec::with_capacity(docs.len().min(FLUSH_DOC_BATCH));
+        let mut dropped = 0usize;
+        for (doc_chunk, hash_chunk) in docs
+            .chunks(FLUSH_DOC_BATCH)
+            .zip(hashes.chunks(FLUSH_DOC_BATCH))
+        {
+            refs.clear();
+            refs.extend(
+                doc_chunk
+                    .iter()
+                    .map(|(id, seq_no, doc_id)| (id.as_str(), *seq_no, *doc_id)),
+            );
+            dropped += self.retire_segment_batch(
+                segment_ulid,
+                &refs,
+                hash_chunk,
+                &mut counts,
+                &mut offsets,
+                &mut cursor,
+                &mut grouped,
+            );
+        }
+        dropped
+    }
+
+    /// Borrowed variant of [`Self::retire_segment_docs`], processing in bounded batches.
+    pub fn retire_segment_doc_refs(
+        &self,
+        segment_ulid: SegmentUlid,
+        docs: &[(&str, SeqNo, u32)],
+        hashes: &[u64],
+    ) -> usize {
+        if self.published.get().is_none() || docs.is_empty() || docs.len() != hashes.len() {
+            return 0;
+        }
+        let stripe_count = self.shards.len();
+        let mut counts = vec![0usize; stripe_count];
+        let mut offsets = vec![0usize; stripe_count + 1];
+        let mut cursor = vec![0usize; stripe_count];
+        let mut grouped = Vec::with_capacity(docs.len().min(FLUSH_DOC_BATCH));
+        let mut dropped = 0usize;
+        for (doc_chunk, hash_chunk) in docs
+            .chunks(FLUSH_DOC_BATCH)
+            .zip(hashes.chunks(FLUSH_DOC_BATCH))
+        {
+            dropped += self.retire_segment_batch(
+                segment_ulid,
+                doc_chunk,
+                hash_chunk,
+                &mut counts,
+                &mut offsets,
+                &mut cursor,
+                &mut grouped,
+            );
+        }
+        dropped
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retire_segment_batch(
+        &self,
+        segment_ulid: SegmentUlid,
+        docs: &[(&str, SeqNo, u32)],
+        hashes: &[u64],
+        counts: &mut [usize],
+        offsets: &mut [usize],
+        cursor: &mut [usize],
+        grouped: &mut Vec<u32>,
+    ) -> usize {
+        let stripe_count = self.shards.len();
+        counts.fill(0);
+        for &hash in hashes {
+            counts[self.stripe_for_hash(hash)] += 1;
+        }
+        offsets[0] = 0;
+        for s in 0..stripe_count {
+            offsets[s + 1] = offsets[s] + counts[s];
+        }
+        cursor.copy_from_slice(&offsets[..stripe_count]);
+        grouped.clear();
+        grouped.resize(docs.len(), 0);
+        for (idx, &hash) in hashes.iter().enumerate() {
+            let s = self.stripe_for_hash(hash);
+            grouped[cursor[s]] = idx as u32;
+            cursor[s] += 1;
+        }
+        let mut dropped = 0usize;
+        for stripe in 0..stripe_count {
+            let start = offsets[stripe];
+            let end = offsets[stripe + 1];
+            if start == end {
+                continue;
+            }
+            let mut table = self.shards[stripe]
+                .0
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let live = &mut table.live;
+            for &raw_idx in &grouped[start..end] {
+                let (id, seq_no, _) = docs[raw_idx as usize];
+                let should_drop = live
+                    .get(id)
+                    .is_some_and(|e| e.segment_ulid == Some(segment_ulid) && e.seq_no == seq_no);
+                if should_drop && live.remove(id).is_some() {
+                    dropped += 1;
+                }
+            }
+            let target = RETAINED_STRIPE_CAPACITY.max(live.len().saturating_mul(2));
+            if live.capacity() > target.saturating_mul(2) {
+                live.shrink_to(target);
+            }
+        }
+        dropped
     }
 
     #[inline]
@@ -1911,6 +2177,29 @@ impl LiveVersionMap {
         };
 
         Ok((next_version, result_kind))
+    }
+}
+
+/// All stripes of a [`LiveVersionMap`] read-locked together so segment counts and live entry
+/// counts are observed consistently without racing a concurrent retirement.
+pub struct VersionMapCounts<'a> {
+    guards: Vec<std::sync::RwLockReadGuard<'a, VersionTable>>,
+}
+
+impl VersionMapCounts<'_> {
+    /// Number of live entries not located in any segment matching `exclude`.
+    #[must_use]
+    pub fn live_len_excluding(&self, exclude: impl Fn(SegmentUlid) -> bool) -> usize {
+        self.guards
+            .iter()
+            .map(|guard| {
+                guard
+                    .live
+                    .values()
+                    .filter(|entry| entry.segment_ulid.is_none_or(|ulid| !exclude(ulid)))
+                    .count()
+            })
+            .sum()
     }
 }
 
@@ -2818,5 +3107,108 @@ mod tests {
         assert_eq!(map.mark_seq_no_completed(s1), SeqNo::NO_OPS_PERFORMED);
         assert_eq!(map.mark_seq_no_completed(s0), s2);
         assert_eq!(map.local_checkpoint(), s2);
+    }
+
+    #[test]
+    fn retire_segment_docs_drops_only_matching_entries() {
+        let (map, published) = bounded_map();
+        let seg_a = SegmentUlid::from_bytes([0x11; 16]);
+        let seg_b = SegmentUlid::from_bytes([0x22; 16]);
+        let c1 = index_and_complete(&map, "keep-old-seq");
+        let c2 = index_and_complete(&map, "retire-me");
+        let c3 = index_and_complete(&map, "other-seg");
+        let c4 = index_and_complete(&map, "deleted-me");
+        assert!(map.attach_flushed_location("keep-old-seq", c1.seq_no, seg_a, 0));
+        assert!(map.attach_flushed_location("retire-me", c2.seq_no, seg_a, 1));
+        assert!(map.attach_flushed_location("other-seg", c3.seq_no, seg_b, 0));
+        assert!(map.attach_flushed_location("deleted-me", c4.seq_no, seg_a, 2));
+        // Overwrite `keep-old-seq` and delete `deleted-me` before retiring `seg_a`.
+        let c1_new = index_and_complete(&map, "keep-old-seq");
+        map.delete("deleted-me", PrimaryTerm::INITIAL, ConcurrencyCheck::None)
+            .expect("delete");
+        published.put("retire-me", c2.seq_no.as_i64(), c2.version, seg_a, 1);
+        let docs = vec![
+            ("keep-old-seq".to_owned(), c1.seq_no, 0),
+            ("retire-me".to_owned(), c2.seq_no, 1),
+            ("deleted-me".to_owned(), c4.seq_no, 2),
+        ];
+        let hashes: Vec<u64> = docs.iter().map(|(id, _, _)| hash_doc_id(id)).collect();
+        assert_eq!(map.retire_segment_docs(seg_a, &docs, &hashes), 1);
+        assert!(map.get("retire-me").is_none());
+        assert_eq!(
+            map.get("keep-old-seq").expect("overwritten").seq_no,
+            c1_new.seq_no
+        );
+        assert_eq!(
+            map.get("other-seg").expect("other segment").segment_ulid,
+            Some(seg_b)
+        );
+        assert!(map.get("deleted-me").expect("tombstone").deleted);
+    }
+
+    #[test]
+    fn with_locked_counts_excludes_retire_until_released() {
+        let (map, published) = bounded_map();
+        let map = std::sync::Arc::new(map);
+        let seg = SegmentUlid::from_bytes([0x33; 16]);
+        let c = index_and_complete(&map, "x");
+        assert!(map.attach_flushed_location("x", c.seq_no, seg, 0));
+        published.put("x", c.seq_no.as_i64(), c.version, seg, 0);
+        let docs = vec![("x".to_owned(), c.seq_no, 0)];
+        let hashes = vec![hash_doc_id("x")];
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let retired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let map_bg = std::sync::Arc::clone(&map);
+        let started_bg = std::sync::Arc::clone(&started);
+        let retired_bg = std::sync::Arc::clone(&retired);
+        let (seen_before, handle) = map.with_locked_counts(|counts| {
+            let stripe = &map.shards[map.stripe_for_hash(hash_doc_id("x"))].0;
+            assert!(
+                stripe.try_write().is_err(),
+                "with_locked_counts must hold the stripe read lock"
+            );
+            let handle = std::thread::spawn(move || {
+                started_bg.store(true, Ordering::Release);
+                let n = map_bg.retire_segment_docs(seg, &docs, &hashes);
+                retired_bg.store(true, Ordering::Release);
+                n
+            });
+            let mut spins = 0u32;
+            while !started.load(Ordering::Acquire) && spins < 100_000 {
+                std::thread::yield_now();
+                spins += 1;
+            }
+            assert!(started.load(Ordering::Acquire), "worker never started");
+            std::thread::yield_now();
+            // `retire_segment_docs` cannot acquire the stripe write lock while we hold read locks.
+            let live = counts.live_len_excluding(|_| false);
+            assert!(!retired.load(Ordering::Acquire));
+            (live, handle)
+        });
+        assert_eq!(seen_before, 1);
+        assert_eq!(handle.join().expect("join"), 1);
+    }
+
+    #[test]
+    fn retire_segment_docs_handles_multiple_bounded_batches() {
+        let (map, published) = bounded_map();
+        let seg = SegmentUlid::from_bytes([0x44; 16]);
+        let count = FLUSH_DOC_BATCH * 2 + 17;
+        let mut docs = Vec::with_capacity(count);
+        let mut hashes = Vec::with_capacity(count);
+        for i in 0..count {
+            let id = format!("b-{i}");
+            let c = index_and_complete(&map, &id);
+            assert!(map.attach_flushed_location(&id, c.seq_no, seg, i as u32));
+            published.put(&id, c.seq_no.as_i64(), c.version, seg, i as u32);
+            hashes.push(hash_doc_id(&id));
+            docs.push((id, c.seq_no, i as u32));
+        }
+        // Overwrite one document in the second batch so retire must leave it intact.
+        let keep_id = format!("b-{}", FLUSH_DOC_BATCH + 3);
+        let _keep = index_and_complete(&map, &keep_id);
+        assert_eq!(map.retire_segment_docs(seg, &docs, &hashes), count - 1);
+        assert_eq!(map.len(), 1);
+        assert!(map.get(&keep_id).is_some());
     }
 }

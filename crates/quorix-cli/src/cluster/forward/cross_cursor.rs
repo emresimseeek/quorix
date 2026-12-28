@@ -1045,8 +1045,15 @@ impl ForwardingHandler {
         };
         let cursor = self.decode_id(id).ok_or_else(missing)?;
         let params = scroll_plan_params(&cursor.q);
-        let mut plan = plan(&self.engine, None, &cursor.o, cursor.b.as_bytes(), &params)
-            .ok_or_else(missing)?;
+        let expr = (!cursor.o.is_empty()).then(|| cursor.o.join(","));
+        let mut plan = plan(
+            &self.engine,
+            expr.as_deref(),
+            &cursor.o,
+            cursor.b.as_bytes(),
+            &params,
+        )
+        .ok_or_else(missing)?;
         plan.count_every_hit();
         let deadline = started + READ_WAIT;
         let mut base = base.clone();
