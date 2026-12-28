@@ -70,5 +70,8 @@ mimalloc = { workspace = true, optional = true }
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { workspace = true, optional = true }
 
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+
 [lints]
 workspace = true

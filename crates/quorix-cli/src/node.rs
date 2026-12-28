@@ -30,7 +30,7 @@ use crate::cluster::repl_rpc::Replication;
 use crate::cluster::runtime::ClusterRuntime;
 use crate::cluster::service::CoreClusterService;
 use crate::cluster::state_loop::StateListener;
-use crate::config::{HotReloadableTlsConfig, NodeConfig, format_bytes, metadata_state_dir};
+use crate::config::{NodeConfig, format_bytes, metadata_state_dir};
 use crate::logging::NodeLogger;
 use crate::storage_backend::{DEFAULT_WAL_SEGMENT_BYTES, DiskNodePersistence};
 
@@ -48,6 +48,9 @@ pub struct QuorixNode {
     persistence: Option<Arc<DiskNodePersistence>>,
     refresh_cancel: Option<tokio::sync::watch::Sender<bool>>,
     refresh_task: Option<tokio::task::JoinHandle<()>>,
+    ready_flag: Arc<quorix_http::ReadinessFlag>,
+    readiness_task: Option<tokio::task::JoinHandle<()>>,
+    tls_watch_task: Option<tokio::task::JoinHandle<()>>,
     job_runner: Option<quorix_http::job_runner::JobRunner>,
     server_handle: ServerHandle,
     internal_server: Option<ServerHandle>,
@@ -93,20 +96,29 @@ impl QuorixNode {
             );
         }
 
-        if let Some(tls_cfg) = config.transport_tls.clone() {
-            let hot_tls = HotReloadableTlsConfig::from_transport_config(tls_cfg)?;
-            logger.info(
-                "quorix-cli",
-                "transport_tls_loaded",
-                &[
-                    ("subject", &hot_tls.http_resolver.current_subject()),
-                    (
-                        "generation",
-                        &hot_tls.http_resolver.generation().to_string(),
-                    ),
-                ],
-            );
-        }
+        // Load transport TLS PEM files once (bounded) so the transport resolver and the file
+        // watcher share the exact same baseline bytes with no gap between startup and polling.
+        let loaded_transport_tls = match config.transport_tls.as_ref() {
+            Some(tls_cfg) => {
+                let (cert, key, ca) = tls_cfg.read_pem_files()?;
+                let quic_tls = tls_cfg.quic_tls_config_from_pem(&cert, &key, &ca)?;
+                let hot = quic_tls.hot_certs();
+                logger.info(
+                    "quorix-cli",
+                    "transport_tls_loaded",
+                    &[
+                        ("subject", &hot.current_subject()),
+                        ("generation", &hot.generation().to_string()),
+                    ],
+                );
+                Some((cert, key, ca, quic_tls))
+            }
+            None => None,
+        };
+        let mut transport_watch_baseline = loaded_transport_tls
+            .as_ref()
+            .map(|(cert, key, ca, _)| (cert.clone(), key.clone(), ca.clone()));
+        let mut preloaded_quic_tls = loaded_transport_tls.map(|(_, _, _, quic_tls)| quic_tls);
 
         // Compute deterministic JVM-less memory budget.
         let total_mem = config
@@ -162,6 +174,7 @@ impl QuorixNode {
                 &state_dir,
                 Arc::clone(&io),
                 cluster_uuid,
+                preloaded_quic_tls.take(),
                 &logger,
             )
             .await?;
@@ -532,12 +545,121 @@ impl QuorixNode {
             Some(core) => ForwardingHandler::new(unified, Arc::clone(core), Arc::clone(&engine)),
             None => unified,
         };
-        let mut server = QuorixHttpServer::bind(http_cfg, breakers.clone())
+        let ready_flag = Arc::new(quorix_http::ReadinessFlag::new(!config.is_clustered()));
+        let http_metrics = Arc::new(quorix_http::metrics_handler::HttpMetrics::new());
+        let server = QuorixHttpServer::bind(http_cfg, breakers.clone())
             .await?
+            .with_metrics(Arc::clone(&http_metrics))
             .with_observability_engine(Arc::clone(&engine))
+            .with_readiness_flag(Arc::clone(&ready_flag))
             .with_security_mode(security_mode)
             .with_security_store(Arc::clone(engine.security_config_store()));
-        server = apply_http_tls(server, &config, &logger)?;
+        let (server_after_tls, http_loaded) = apply_http_tls(server, &config, &logger)?;
+        let mut server = server_after_tls;
+        let mut ssl_state = quorix_http::tls_handler::SecuritySslState::new();
+        let mut tls_watch_targets = Vec::new();
+        if let (Some(loaded), Some(tls)) = (http_loaded, &config.http_tls) {
+            let resolver = loaded.resolver;
+            ssl_state = ssl_state.with_http_resolver(Arc::clone(&resolver));
+            let expiry_resolver = Arc::clone(&resolver);
+            http_metrics.register_cert_expiry(
+                "http",
+                Arc::new(move || expiry_resolver.not_after_unix_secs()),
+            );
+            let reload_resolver = Arc::clone(&resolver);
+            let active_resolver = Arc::clone(&resolver);
+            tls_watch_targets.push(crate::tls_watch::WatchedCertFiles {
+                listener: "http",
+                cert_path: tls.cert_file.clone(),
+                key_path: tls.key_file.clone(),
+                ca_path: tls.ca_file.clone(),
+                initial_cert: loaded.cert_pem,
+                initial_key: loaded.key_pem,
+                initial_ca: loaded.ca_pem,
+                active_state: Arc::new(move || {
+                    (
+                        active_resolver.current_fingerprint(),
+                        active_resolver.generation(),
+                    )
+                }),
+                reload: Arc::new(move |cert_pem, key_pem| {
+                    reload_resolver.reload_from_pem(cert_pem, key_pem)
+                }),
+            });
+        }
+        if let (Some(core), Some(tls), Some((initial_cert, initial_key, initial_ca))) = (
+            &cluster_core,
+            &config.transport_tls,
+            transport_watch_baseline.take(),
+        ) && let Some(hot_certs) = core.transport.hot_certs()
+        {
+            let hot_for_api_reload = Arc::clone(hot_certs);
+            let cert_file = tls.cert_file.clone();
+            let key_file = tls.key_file.clone();
+            let transport_reload_api: quorix_http::tls_handler::TransportReloadCallback =
+                Arc::new(move || {
+                    hot_for_api_reload
+                        .reload_from_files(&cert_file, &key_file)
+                        .map(|r| quorix_security::ReloadCertsReport {
+                            reload_type: "transport".to_owned(),
+                            reloaded_at_ms: r.reloaded_at_ms,
+                            cert_subject: r.cert_subject,
+                            cert_sha256_fingerprint: r.cert_sha256_fingerprint,
+                            generation: r.generation,
+                        })
+                });
+            let hot_for_watch_reload = Arc::clone(hot_certs);
+            let transport_reload_bytes: crate::tls_watch::ReloadFn =
+                Arc::new(move |cert_pem, key_pem| {
+                    hot_for_watch_reload
+                        .reload_from_pem(cert_pem, key_pem)
+                        .map(|r| quorix_security::ReloadCertsReport {
+                            reload_type: "transport".to_owned(),
+                            reloaded_at_ms: r.reloaded_at_ms,
+                            cert_subject: r.cert_subject,
+                            cert_sha256_fingerprint: r.cert_sha256_fingerprint,
+                            generation: r.generation,
+                        })
+                });
+            let hot_for_info = Arc::clone(hot_certs);
+            let transport_info: quorix_http::tls_handler::TransportCertInfoCallback =
+                Arc::new(move || {
+                    let r = hot_for_info.current_report();
+                    quorix_security::ReloadCertsReport {
+                        reload_type: "transport".to_owned(),
+                        reloaded_at_ms: r.reloaded_at_ms,
+                        cert_subject: r.cert_subject,
+                        cert_sha256_fingerprint: r.cert_sha256_fingerprint,
+                        generation: r.generation,
+                    }
+                });
+            ssl_state =
+                ssl_state.with_transport_callbacks(transport_reload_api, Some(transport_info));
+            let hot_for_expiry = Arc::clone(hot_certs);
+            http_metrics.register_cert_expiry(
+                "transport",
+                Arc::new(move || hot_for_expiry.not_after_unix_secs()),
+            );
+            let hot_for_active = Arc::clone(hot_certs);
+            tls_watch_targets.push(crate::tls_watch::WatchedCertFiles {
+                listener: "transport",
+                cert_path: tls.cert_file.clone(),
+                key_path: tls.key_file.clone(),
+                ca_path: tls.ca_file.clone(),
+                initial_cert,
+                initial_key,
+                initial_ca: Some(initial_ca),
+                active_state: Arc::new(move || {
+                    (
+                        hot_for_active.current_fingerprint(),
+                        hot_for_active.generation(),
+                    )
+                }),
+                reload: transport_reload_bytes,
+            });
+        }
+        server = server.with_ssl_state(Arc::new(ssl_state));
+        let tls_watch_task = crate::tls_watch::spawn(tls_watch_targets, logger.clone());
         if let Some(ref endpoint) = config.otlp_endpoint {
             let tracer = Arc::new(OtlpTracer::start(endpoint, &config.node_name)?);
             server = server.with_otlp_tracer(tracer);
@@ -567,6 +689,7 @@ impl QuorixNode {
         // this process can reach; they carry the credentials of the original request.
         let mut internal_server = None;
         let mut cluster = None;
+        let mut readiness_task = None;
         if let Some(core) = &cluster_core {
             let internal_cfg = HttpServerConfig::default()
                 .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -622,6 +745,13 @@ impl QuorixNode {
             );
             runtime.adopt(replication.start(runtime.stop_signal())?);
             cluster = Some(runtime);
+            readiness_task = Some(crate::cluster::readiness::spawn(
+                Arc::clone(core),
+                Arc::clone(&engine),
+                Arc::clone(&ready_flag),
+                config.readiness_catch_up_timeout,
+                logger.clone(),
+            ));
             if config.security_enabled {
                 crate::cluster::admin_bootstrap::spawn(
                     Arc::clone(&engine),
@@ -715,6 +845,9 @@ impl QuorixNode {
             persistence: Some(persistence),
             refresh_cancel: Some(refresh_cancel),
             refresh_task: Some(refresh_task),
+            ready_flag,
+            readiness_task,
+            tls_watch_task,
             job_runner: Some(job_runner),
             server_handle,
             internal_server,
@@ -753,14 +886,36 @@ impl QuorixNode {
     /// 2. Flushes all open DWPT buffers to immutable `.qseg` bundles + `commit_<gen>.qmeta` + `fsync(dir)`.
     /// 3. Cleanly shuts down all per-shard WAL writer tasks.
     pub async fn shutdown_gracefully(self, drain_timeout: Duration) -> QuorixResult<()> {
+        self.ready_flag.stop();
+        if let Some(task) = self.readiness_task {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = self.tls_watch_task {
+            task.abort();
+            let _ = task.await;
+        }
+        if !self.config.shutdown_pre_drain_wait.is_zero() {
+            self.logger.info(
+                "quorix-cli",
+                "shutdown_pre_drain_wait",
+                &[(
+                    "wait_ms",
+                    &self.config.shutdown_pre_drain_wait.as_millis().to_string(),
+                )],
+            );
+            tokio::time::sleep(self.config.shutdown_pre_drain_wait).await;
+        }
         self.logger.info(
             "quorix-cli",
             "shutdown_drain_start",
             &[("timeout_ms", &drain_timeout.as_millis().to_string())],
         );
 
+        let drain_deadline = tokio::time::Instant::now() + drain_timeout;
         self.server_handle.shutdown_handle().shutdown();
-        match tokio::time::timeout(drain_timeout, self.server_handle.shutdown_and_wait()).await {
+        match tokio::time::timeout_at(drain_deadline, self.server_handle.shutdown_and_wait()).await
+        {
             Ok(Ok(())) => {
                 self.logger
                     .info("quorix-cli", "http_drained", &[("status", "clean")]);
@@ -783,7 +938,23 @@ impl QuorixNode {
 
         if let Some(internal) = self.internal_server {
             internal.shutdown_handle().shutdown();
-            let _ = tokio::time::timeout(drain_timeout, internal.shutdown_and_wait()).await;
+            match tokio::time::timeout_at(drain_deadline, internal.shutdown_and_wait()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    self.logger.warn(
+                        "quorix-cli",
+                        "internal_http_drain_error",
+                        &[("error", &err.to_string())],
+                    );
+                }
+                Err(_) => {
+                    self.logger.warn(
+                        "quorix-cli",
+                        "internal_http_drain_timeout",
+                        &[("timeout_ms", &drain_timeout.as_millis().to_string())],
+                    );
+                }
+            }
         }
         // Tell the cluster that this node goes before the data is flushed.
         if let Some(cluster) = self.cluster.as_ref() {
@@ -818,8 +989,18 @@ impl QuorixNode {
             self.logger
                 .info("quorix-cli", "indices_flushed", &[("status", "durable")]);
             // Capture plugin progress made by background work since the last REST mutation.
+            // Only the cluster manager writes plugin state in a cluster; losing leadership right
+            // before shutdown must not fail shutdown or overwrite the new leader.
             if let Some(engine) = self.engine.as_ref() {
-                engine.plugin_registry().persist_all_plugin_state()?;
+                let cluster = engine.cluster();
+                if !cluster.is_clustered()
+                    || cluster.cluster_manager() == Some(cluster.local_node_id())
+                {
+                    match engine.plugin_registry().persist_all_plugin_state() {
+                        Ok(()) | Err(QuorixError::NotLeader { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
             }
         }
 
@@ -877,14 +1058,25 @@ fn flush_and_split_whole_copy(
     Ok(())
 }
 
+pub(crate) struct LoadedHttpTls {
+    resolver: Arc<quorix_security::HotReloadCertResolver>,
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    ca_pem: Option<Vec<u8>>,
+}
+
 pub(crate) fn with_configured_http_tls(
     mut server: QuorixHttpServer,
     config: &NodeConfig,
-) -> QuorixResult<QuorixHttpServer> {
+) -> QuorixResult<(QuorixHttpServer, Option<LoadedHttpTls>)> {
     let Some(tls) = config.http_tls.as_ref() else {
-        return Ok(server);
+        return Ok((server, None));
     };
-    let resolver = Arc::new(quorix_security::HotReloadCertResolver::from_files(
+    let cert_pem = crate::tls_watch::read_pem_bounded(&tls.cert_file)?;
+    let key_pem = crate::tls_watch::read_pem_bounded(&tls.key_file)?;
+    let resolver = Arc::new(quorix_security::HotReloadCertResolver::from_pem_with_paths(
+        &cert_pem,
+        &key_pem,
         &tls.cert_file,
         &tls.key_file,
     )?);
@@ -901,22 +1093,34 @@ pub(crate) fn with_configured_http_tls(
         admin_dn: Vec::new(),
     };
     let trusted_ca = match &tls.ca_file {
-        Some(path) => Some(std::fs::read(path).map_err(|err| QuorixError::Io {
-            reason: format!("failed to read HTTP TLS CA {}: {err}", path.display()),
-            caused_by: None,
-        })?),
+        Some(path) => {
+            Some(
+                crate::tls_watch::read_pem_bounded(path).map_err(|err| QuorixError::Io {
+                    reason: format!("failed to read HTTP TLS CA {}: {err}", path.display()),
+                    caused_by: None,
+                })?,
+            )
+        }
         None => None,
     };
-    server = server.with_tls(&tls_cfg, resolver, trusted_ca.as_deref())?;
-    Ok(server)
+    server = server.with_tls(&tls_cfg, Arc::clone(&resolver), trusted_ca.as_deref())?;
+    Ok((
+        server,
+        Some(LoadedHttpTls {
+            resolver,
+            cert_pem,
+            key_pem,
+            ca_pem: trusted_ca,
+        }),
+    ))
 }
 
 fn apply_http_tls(
     server: QuorixHttpServer,
     config: &NodeConfig,
     logger: &NodeLogger,
-) -> QuorixResult<QuorixHttpServer> {
-    let server = with_configured_http_tls(server, config)?;
+) -> QuorixResult<(QuorixHttpServer, Option<LoadedHttpTls>)> {
+    let (server, loaded) = with_configured_http_tls(server, config)?;
     if let Some(tls) = config.http_tls.as_ref() {
         logger.info(
             "quorix-cli",
@@ -927,7 +1131,7 @@ fn apply_http_tls(
             ],
         );
     }
-    Ok(server)
+    Ok((server, loaded))
 }
 
 fn parse_bind_addr(host: &str, port: u16) -> QuorixResult<SocketAddr> {

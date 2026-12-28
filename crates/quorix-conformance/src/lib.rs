@@ -131,9 +131,8 @@ pub use rest_api_spec_414::{
     run_external_rest_api_spec_dir, run_rest_api_spec_414,
 };
 pub use rolling_upgrade::{
-    InfraValidationReport, QuarantineRecoveryReport, RollingUpgradeReport, RollingUpgradeStage,
+    QuarantineRecoveryReport, RollingUpgradeReport, RollingUpgradeStage,
     run_quarantine_recovery_verification, run_rolling_upgrade_verification,
-    validate_infra_artifacts,
 };
 pub use route_inventory::{
     EXTRA_NAMESPACE_COUNT, NamespaceParityRow, OPENAPI_NAMESPACE_COUNT, ParityMatrix,

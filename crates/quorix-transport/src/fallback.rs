@@ -199,6 +199,15 @@ impl AdaptiveTransport {
         self.tcp.as_ref()
     }
 
+    /// Returns the shared hot-reloadable transport certificate resolver (identical on QUIC and TCP).
+    #[must_use]
+    pub fn hot_certs(&self) -> Option<&Arc<crate::mtls::HotReloadTransportCerts>> {
+        self.quic
+            .as_ref()
+            .map(|q| q.hot_certs())
+            .or_else(|| self.tcp.as_ref().map(|t| t.hot_certs()))
+    }
+
     /// Returns the bound control address shared by the active transport(s).
     ///
     /// In `AutoFallback` mode the TCP and QUIC control listeners share the same

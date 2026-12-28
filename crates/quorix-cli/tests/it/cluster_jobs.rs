@@ -1404,3 +1404,122 @@ async fn monitor_uses_current_user_roles_and_attributes() {
 
     s.cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_non_leader_plugin_write_cannot_overwrite_manager_transform_or_policy() {
+    let s = setup("job-plugin-race").await;
+    s.fill(
+        &s.index,
+        &[
+            json!({"host": "a", "v": 10}),
+            json!({"host": "a", "v": 20}),
+            json!({"host": "b", "v": 5}),
+        ],
+    )
+    .await;
+
+    let transform_body = |target: &str| {
+        json!({"transform": {
+            "description": "d", "source_index": s.index, "target_index": target,
+            "schedule": {"interval": {"period": 1, "unit": "Minutes"}},
+            "enabled": true, "continuous": false, "page_size": 100,
+            "data_selection_query": {"match_all": {}},
+            "groups": [{"terms": {"source_field": "host.keyword", "target_field": "host"}}],
+            "aggregations": [{"sum": {"source_field": "v", "target_field": "total"}}]}}
+        )
+    };
+
+    // Create t1 through the follower (forwarded to the manager) and snapshot the pre-t2 state.
+    s.ok(
+        s.holder,
+        "PUT",
+        "/_plugins/_transform/t1",
+        transform_body("data_by_host"),
+    )
+    .await;
+    wait_for("t1 on holder", || async {
+        s.same_everywhere("/_plugins/_transform/t1").await
+    })
+    .await;
+    let stale_only_t1 = s
+        .cluster
+        .node(s.holder)
+        .cluster_core()
+        .expect("holder core")
+        .state()
+        .custom_value("plugin_state", "rollup")
+        .expect("rollup state with t1")
+        .to_owned();
+
+    // Create t2 on the manager; concurrently stop t1 directly on the follower using the stale
+    // pre-t2 snapshot (modeling a deposed leader whose in-flight job write hits the new leader).
+    s.ok(
+        s.manager,
+        "PUT",
+        "/_plugins/_transform/t2",
+        transform_body("data_by_host_2"),
+    )
+    .await;
+    wait_for("t2 on every node", || async {
+        s.everywhere("GET", "/_plugins/_transform/t2", &Value::Null)
+            .await
+            .iter()
+            .all(|(st, _)| *st == 200)
+    })
+    .await;
+
+    let holder_engine = Arc::clone(s.cluster.node(s.holder).engine().expect("holder engine"));
+    holder_engine
+        .plugin_registry()
+        .restore_plugin_state("rollup", &stale_only_t1)
+        .expect("seed stale pre-t2 rollup state");
+    let stop_req = quorix_plugins::PluginRequest {
+        method: "POST".to_owned(),
+        path: "/_plugins/_transform/t1/_stop".to_owned(),
+        query: std::collections::BTreeMap::new(),
+        headers: std::collections::BTreeMap::new(),
+        body: Vec::new(),
+        path_params: std::collections::BTreeMap::new(),
+    };
+    let stale_result = holder_engine
+        .plugin_registry()
+        .dispatch(stop_req, &quorix_common::SecurityContext::unrestricted())
+        .await
+        .expect("transform route matched");
+    assert!(
+        stale_result.is_err(),
+        "non-leader must refuse stale plugin write instead of forwarding it: {stale_result:?}"
+    );
+
+    // Concurrent HTTP creation of t3 via follower while manager runs t1 must preserve both.
+    let t3_body = transform_body("data_by_host_3");
+    let (create_t3, ()) = tokio::join!(
+        s.call(s.holder, "PUT", "/_plugins/_transform/t3", &t3_body),
+        s.round(wall_ms())
+    );
+    assert!(
+        (200..300).contains(&create_t3.0),
+        "create t3 failed: {:?}",
+        create_t3
+    );
+
+    s.drive_until(
+        "t1 finished and t2/t3 preserved on every node",
+        wall_ms() + MINUTE,
+        MINUTE,
+        &[
+            "/_plugins/_transform/t1/_explain",
+            "/_plugins/_transform/t2",
+            "/_plugins/_transform/t3",
+        ],
+        || async {
+            s.count_everywhere("data_by_host").await == vec![2, 2, 2]
+                && s.same_everywhere("/_plugins/_transform/t1/_explain").await
+                && s.same_everywhere("/_plugins/_transform/t2").await
+                && s.same_everywhere("/_plugins/_transform/t3").await
+        },
+    )
+    .await;
+
+    s.cluster.shutdown().await;
+}

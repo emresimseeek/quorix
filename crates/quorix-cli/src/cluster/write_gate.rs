@@ -94,26 +94,22 @@ pub fn check_lease(core: &ClusterCore, lease: Duration) -> QuorixResult<()> {
     }
 }
 
-/// Returns whether this node may answer a `preference=_only_local` read now.
+/// Returns whether this node may answer a `preference=_only_local` read.
 ///
-/// A node that is already caught up but has lost its lease refuses immediately so a cut-off
-/// node never waits or serves stale data. When the node is still finishing startup (new leader
-/// blank entry or waiting for its first heartbeat) or applying committed log entries
-/// (`last_applied < cluster_committed`), wait up to `min(deadline, now + lease)` for Raft
-/// progress before refusing.
+/// Both conditions can be missing for a moment in a healthy cluster: a node that has just started
+/// has not applied the last entries yet, and after a short break of the network the next message
+/// of the leader is still on its way. So the node waits for them until `min(deadline, now +
+/// lease)`. A node that stays cut off refuses then and never serves stale data.
 pub async fn wait_local_fresh(
     core: &ClusterCore,
     lease: Duration,
     deadline: tokio::time::Instant,
 ) -> bool {
-    if core.is_caught_up() {
-        return check_lease(core, lease).is_ok();
-    }
     let stop = deadline.min(tokio::time::Instant::now() + lease);
     loop {
         let mut changes = core.raft.subscribe();
-        if core.is_caught_up() {
-            return check_lease(core, lease).is_ok();
+        if core.is_caught_up() && check_lease(core, lease).is_ok() {
+            return true;
         }
         let now = tokio::time::Instant::now();
         if now >= stop {

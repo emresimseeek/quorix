@@ -253,9 +253,13 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Callback returning the active leaf certificate `notAfter` Unix timestamp in seconds.
+pub type CertExpiryProvider = Arc<dyn Fn() -> i64 + Send + Sync>;
+
 /// Shared lock-free / low-contention HTTP and subsystem telemetry counters.
 pub struct HttpMetrics {
     requests_by_method_status: Mutex<BTreeMap<(String, u16), u64>>,
+    cert_expiry_providers: Mutex<BTreeMap<&'static str, CertExpiryProvider>>,
     search_queries_total: AtomicU64,
     search_latency_buckets: [AtomicU64; 13], // 12 finite buckets + +Inf
     search_latency_sum_nanos: AtomicU64,
@@ -284,6 +288,7 @@ impl HttpMetrics {
     pub fn new() -> Self {
         Self {
             requests_by_method_status: Mutex::new(BTreeMap::new()),
+            cert_expiry_providers: Mutex::new(BTreeMap::new()),
             search_queries_total: AtomicU64::new(0),
             search_latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             search_latency_sum_nanos: AtomicU64::new(0),
@@ -386,6 +391,15 @@ impl HttpMetrics {
     #[must_use]
     pub fn knn_cache_bytes(&self) -> u64 {
         self.knn_cache_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Registers a leaf certificate expiry timestamp provider for `listener` (`"http"` or `"transport"`).
+    pub fn register_cert_expiry(&self, listener: &'static str, provider: CertExpiryProvider) {
+        let mut guard = self
+            .cert_expiry_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(listener, provider);
     }
 
     /// Returns the total recorded HTTP requests across all methods and statuses.
@@ -759,6 +773,37 @@ pub fn render_prometheus_metrics(
         out,
         "quorix_plugins_registered_count{{cluster=\"{cluster}\",node=\"{node}\"}} {plugin_count}"
     );
+
+    let expiry_entries: Vec<(&'static str, i64)> = {
+        let guard = metrics
+            .cert_expiry_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now_secs = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        )
+        .unwrap_or(i64::MAX);
+        guard
+            .iter()
+            .map(|(&listener, provider)| (listener, provider().saturating_sub(now_secs)))
+            .collect()
+    };
+    if !expiry_entries.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP quorix_tls_cert_expiry_seconds Seconds until the active TLS leaf certificate expires."
+        );
+        let _ = writeln!(out, "# TYPE quorix_tls_cert_expiry_seconds gauge");
+        for (listener, remaining_secs) in expiry_entries {
+            let _ = writeln!(
+                out,
+                "quorix_tls_cert_expiry_seconds{{cluster=\"{cluster}\",node=\"{node}\",listener=\"{listener}\"}} {remaining_secs}"
+            );
+        }
+    }
 
     if openmetrics {
         let _ = writeln!(out, "# EOF");

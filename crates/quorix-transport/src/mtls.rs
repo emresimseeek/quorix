@@ -99,6 +99,7 @@ struct TransportCertBundle {
     certified_key: Arc<CertifiedKey>,
     subject: String,
     sha256_fingerprint: String,
+    not_after_unix_secs: i64,
     reloaded_at_ms: u64,
     generation: u64,
 }
@@ -156,18 +157,8 @@ impl HotReloadTransportCerts {
     ) -> QuorixResult<Self> {
         let cert_path = cert_path.as_ref().to_path_buf();
         let key_path = key_path.as_ref().to_path_buf();
-        let cert_pem = std::fs::read(&cert_path).map_err(|err| {
-            mtls_error(format!(
-                "failed to read transport cert {}: {err}",
-                cert_path.display()
-            ))
-        })?;
-        let key_pem = std::fs::read(&key_path).map_err(|err| {
-            mtls_error(format!(
-                "failed to read transport key {}: {err}",
-                key_path.display()
-            ))
-        })?;
+        let cert_pem = read_pem_bounded(&cert_path, "transport cert")?;
+        let key_pem = read_pem_bounded(&key_path, "transport key")?;
         let bundle = build_bundle_from_pem(&cert_pem, &key_pem, 1)?;
         Ok(Self {
             bundle: ArcSwap::from_pointee(bundle),
@@ -203,18 +194,8 @@ impl HotReloadTransportCerts {
     ) -> QuorixResult<TransportCertReport> {
         let cert_path = cert_path.as_ref().to_path_buf();
         let key_path = key_path.as_ref().to_path_buf();
-        let cert_pem = std::fs::read(&cert_path).map_err(|err| {
-            mtls_error(format!(
-                "failed to read transport cert {}: {err}",
-                cert_path.display()
-            ))
-        })?;
-        let key_pem = std::fs::read(&key_path).map_err(|err| {
-            mtls_error(format!(
-                "failed to read transport key {}: {err}",
-                key_path.display()
-            ))
-        })?;
+        let cert_pem = read_pem_bounded(&cert_path, "transport cert")?;
+        let key_pem = read_pem_bounded(&key_path, "transport key")?;
         let report = self.reload_from_pem(&cert_pem, &key_pem)?;
         self.source_paths
             .store(Arc::new(Some((cert_path, key_path))));
@@ -249,6 +230,12 @@ impl HotReloadTransportCerts {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.bundle.load().generation
+    }
+
+    /// Returns the leaf certificate `notAfter` timestamp as Unix epoch seconds.
+    #[must_use]
+    pub fn not_after_unix_secs(&self) -> i64 {
+        self.bundle.load().not_after_unix_secs
     }
 }
 
@@ -531,6 +518,8 @@ fn build_bundle_from_der(
         .map_err(|err| mtls_error(format!("certificate and private key do not match: {err}")))?;
     let (subject, _) = parse_x509_subject_and_sans(leaf.as_ref())
         .map_err(|err| mtls_error(format!("failed to parse leaf X.509 certificate: {err}")))?;
+    let not_after_unix_secs = parse_x509_not_after_unix_secs(leaf.as_ref())
+        .map_err(|err| mtls_error(format!("failed to parse leaf X.509 validity: {err}")))?;
     let sha256_fingerprint = sha256_fingerprint_hex(leaf.as_ref());
     let reloaded_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -540,9 +529,30 @@ fn build_bundle_from_der(
         certified_key: Arc::new(certified_key),
         subject,
         sha256_fingerprint,
+        not_after_unix_secs,
         reloaded_at_ms,
         generation,
     })
+}
+
+/// Maximum size accepted when reading a PEM file from disk (4 MiB).
+const MAX_PEM_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_pem_bounded(path: &Path, label: &str) -> QuorixResult<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .map_err(|err| mtls_error(format!("failed to read {label} {}: {err}", path.display())))?;
+    let mut buf = Vec::new();
+    file.take(MAX_PEM_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| mtls_error(format!("failed to read {label} {}: {err}", path.display())))?;
+    if buf.len() as u64 > MAX_PEM_BYTES {
+        return Err(mtls_error(format!(
+            "{label} {} exceeds {MAX_PEM_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
 }
 
 fn mtls_error(reason: impl Into<String>) -> QuorixError {
@@ -637,6 +647,34 @@ pub(crate) fn certificate_subject(cert_der: &[u8]) -> Option<String> {
     parse_x509_subject_and_sans(cert_der)
         .ok()
         .map(|(subject, _)| subject)
+}
+
+fn parse_x509_not_after_unix_secs(cert_der: &[u8]) -> Result<i64, &'static str> {
+    let cert = read_der_tlv(cert_der)?;
+    if cert.tag != 0x30 {
+        return Err("certificate is not a DER SEQUENCE");
+    }
+    let tbs = read_der_tlv(cert.value)?;
+    if tbs.tag != 0x30 {
+        return Err("tbsCertificate is not a DER SEQUENCE");
+    }
+    let mut cur = tbs.value;
+    let first = read_der_tlv(cur)?;
+    cur = if first.tag == 0xa0 {
+        first.rest
+    } else {
+        tbs.value
+    };
+    for _ in 0..3 {
+        cur = read_der_tlv(cur)?.rest;
+    }
+    let validity = read_der_tlv(cur)?;
+    if validity.tag != 0x30 {
+        return Err("validity is not a DER SEQUENCE");
+    }
+    let not_before = read_der_tlv(validity.value)?;
+    let not_after = read_der_tlv(not_before.rest)?;
+    quorix_common::outbound_tls::parse_asn1_time_utc(not_after.tag, not_after.value)
 }
 
 fn parse_x509_subject_and_sans(cert_der: &[u8]) -> Result<(String, Vec<String>), &'static str> {

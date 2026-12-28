@@ -7,10 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The store size of an index counts every segment that is on the disk, also after a refresh or write that failed
+  ([#148](https://github.com/emresimseeek/quorix/issues/148)). `_stats` and `_cat/indices` showed too little until the next refresh that succeeded,
+  and a rollover by size could come late.
+
 ### Changed
 
 - A `pinned` query inside another query, such as `bool`, looks up its ids once per segment instead of once per 1,024 documents
   ([#151](https://github.com/emresimseeek/quorix/issues/151)).
+
+## [1.1.1] - 2026-12-28
+
+Quorix on Kubernetes in production. Searches, the data format and the other ways to run Quorix stay as they are, so nodes with 1.1.0
+and 1.1.1 work together and the way back to 1.1.0 is open.
+
+Before you update a Helm release: use `helm upgrade --reset-then-reuse-values`. With `--reuse-values` the old image tag and the old
+grace period stay in place, and the chart refuses them with a message that names the settings to pass.
+[deploy/README.md](deploy/README.md) has a new chapter "Kubernetes in production" with a complete example.
+
+### Fixed
+
+- Helm: a pod is ready only when the open copies assigned to it at join time have caught up after
+  its start (closed indices, copies blocked by `allocation.enable: none` or `new_primaries`, and
+  replicas under `allocation.enable: primaries` are skipped). The 30-minute limit
+  (`quorix.readiness.catch_up_timeout`) starts at process startup before joining; when it expires,
+  the pod becomes ready once joined and logs what is missing
+  ([#156](https://github.com/emresimseeek/quorix/issues/156)).
+- Helm: pods stay ready when the password of `admin` changes. The probes use `GET /_quorix/live` and `GET /_quorix/ready`, which need no
+  login and answer with an empty `200` or `503` ([#154](https://github.com/emresimseeek/quorix/issues/154)).
+- Helm: a release that was installed with an older chart can be updated with its stored values
+  ([#161](https://github.com/emresimseeek/quorix/issues/161)).
+- A node that stops tells the service first and answers requests for a moment longer (`shutdown.pre_drain_wait`; 10 seconds in the
+  chart), so clients no longer meet closed connections during an update.
+
+### Added
+
+- Renewed certificates of the HTTP and the transport port are used without a restart; the files are checked every 30 seconds. A
+  broken, unreadable, oversized, or mismatched file is reported and the old certificate stays. A new or unreadable CA logs a warning; a new CA still needs a restart. The metric
+  `quorix_tls_cert_expiry_seconds` shows when each certificate ends ([#157](https://github.com/emresimseeek/quorix/issues/157)).
+- Helm: node selection, tolerations, affinity, topology spread, priority class, extra settings, environment, volumes and containers,
+  Ingress, NetworkPolicy, ServiceMonitor, PrometheusRule, certificates of cert-manager and the policy for volumes of deleted pods. A
+  schema checks the values. Passwords in `extraConfig` are refused, because they would be readable in a ConfigMap
+  ([#158](https://github.com/emresimseeek/quorix/issues/158)).
 
 ## [1.1.0] - 2026-12-27
 
@@ -61,6 +101,11 @@ the steps under "From 1.0.8".
 - Very long scripts, SQL conditions and heavy regular expressions are refused or processed instead of stopping the node. The
   limits: 1,000 operators in a row in Painless and PPL, 512 in SQL, 256 `UNION` clauses, 400 PPL commands, and 50,000 states of a
   regular expression, also when `max_determinized_states` asks for more.
+- Transforms, rollups, monitors and policies: two jobs that end at the same time no longer leave the cluster manager with an
+  older state than the other nodes, and a node that is no longer the cluster manager does not write its state any more
+  (part of [#153](https://github.com/emresimseeek/quorix/issues/153)).
+- Helm: a node that needs more than three minutes to recover its data is no longer restarted again and again
+  ([#155](https://github.com/emresimseeek/quorix/issues/155)).
 
 ### Changed
 
@@ -89,6 +134,8 @@ the steps under "From 1.0.8".
 
 ### Added
 
+- The Helm chart is published with every release: `helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.1.0`
+  ([#159](https://github.com/emresimseeek/quorix/issues/159)).
 - `neural_sparse` queries work without a model ([#131](https://github.com/emresimseeek/quorix/issues/131)): the analyzers `bert-uncased` and `mbert-uncased` are built in,
   `analyzer` can be set in the query, and `bert-uncased` is used when neither a model nor `query_tokens` is given. Sparse
   `semantic` fields accept `semantic_field_search_analyzer`.

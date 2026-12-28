@@ -36,6 +36,11 @@ pub const DEFAULT_TRANSPORT_CONTROL_PORT: u16 = 9301;
 pub const DEFAULT_MAX_CONTENT_LENGTH: u64 = 100 * 1024 * 1024;
 /// Default graceful shutdown drain timeout (`30s`).
 pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default wait after marking the node unready and before closing the HTTP listener (`0s`).
+pub const DEFAULT_SHUTDOWN_PRE_DRAIN_WAIT: Duration = Duration::ZERO;
+/// Default time a clustered node waits for its initial shard copies to catch up before
+/// reporting ready anyway (`quorix.readiness.catch_up_timeout`).
+pub const DEFAULT_READINESS_CATCH_UP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Default WAL segment size (`16 MiB` default for CLI balanced footprint; configurable).
 pub const DEFAULT_CLI_WAL_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 
@@ -264,22 +269,24 @@ pub struct TransportTlsConfig {
 }
 
 impl TransportTlsConfig {
-    /// Builds the transport [`QuicTlsConfig`] from the configured PEM files.
-    pub fn quic_tls_config(&self) -> QuorixResult<QuicTlsConfig> {
-        let cert = std::fs::read(&self.cert_file).map_err(|err| QuorixError::Io {
-            reason: format!(
-                "failed to read transport TLS cert {}: {err}",
-                self.cert_file.display()
-            ),
-            caused_by: None,
-        })?;
-        let key = std::fs::read(&self.key_file).map_err(|err| QuorixError::Io {
-            reason: format!(
-                "failed to read transport TLS key {}: {err}",
-                self.key_file.display()
-            ),
-            caused_by: None,
-        })?;
+    /// Reads the configured PEM files (bounded to 4 MiB each).
+    pub fn read_pem_files(&self) -> QuorixResult<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let cert =
+            crate::tls_watch::read_pem_bounded(&self.cert_file).map_err(|err| QuorixError::Io {
+                reason: format!(
+                    "failed to read transport TLS cert {}: {err}",
+                    self.cert_file.display()
+                ),
+                caused_by: None,
+            })?;
+        let key =
+            crate::tls_watch::read_pem_bounded(&self.key_file).map_err(|err| QuorixError::Io {
+                reason: format!(
+                    "failed to read transport TLS key {}: {err}",
+                    self.key_file.display()
+                ),
+                caused_by: None,
+            })?;
         let ca_path = self
             .ca_file
             .as_ref()
@@ -287,13 +294,23 @@ impl TransportTlsConfig {
                 reason: "transport.tls.ca (CA bundle PEM) is required for mTLS transport"
                     .to_owned(),
             })?;
-        let ca = std::fs::read(ca_path).map_err(|err| QuorixError::Io {
+        let ca = crate::tls_watch::read_pem_bounded(ca_path).map_err(|err| QuorixError::Io {
             reason: format!(
                 "failed to read transport TLS CA {}: {err}",
                 ca_path.display()
             ),
             caused_by: None,
         })?;
+        Ok((cert, key, ca))
+    }
+
+    /// Builds the transport [`QuicTlsConfig`] from already-read PEM bytes.
+    pub fn quic_tls_config_from_pem(
+        &self,
+        cert: &[u8],
+        key: &[u8],
+        ca: &[u8],
+    ) -> QuorixResult<QuicTlsConfig> {
         if self.client_auth || !self.nodes_dn.is_empty() {
             let patterns = if self.nodes_dn.is_empty() {
                 vec!["*".to_owned()]
@@ -301,10 +318,16 @@ impl TransportTlsConfig {
                 self.nodes_dn.clone()
             };
             let allowlist = TransportDnAllowlist::from_patterns(patterns)?;
-            QuicTlsConfig::from_pem_mtls(&cert, &key, &ca, self.server_name.as_str(), allowlist)
+            QuicTlsConfig::from_pem_mtls(cert, key, ca, self.server_name.as_str(), allowlist)
         } else {
-            QuicTlsConfig::from_pem(&cert, &key, &ca, self.server_name.as_str())
+            QuicTlsConfig::from_pem(cert, key, ca, self.server_name.as_str())
         }
+    }
+
+    /// Builds the transport [`QuicTlsConfig`] from the configured PEM files.
+    pub fn quic_tls_config(&self) -> QuorixResult<QuicTlsConfig> {
+        let (cert, key, ca) = self.read_pem_files()?;
+        self.quic_tls_config_from_pem(&cert, &key, &ca)
     }
 }
 
@@ -490,6 +513,12 @@ pub struct NodeConfig {
     pub thread_pools: BTreeMap<String, ThreadPoolOverrides>,
     /// Graceful shutdown drain timeout (`shutdown.drain_timeout`).
     pub shutdown_drain_timeout: Duration,
+    /// Wait after marking `/_quorix/ready` unready and before closing the HTTP listener
+    /// (`shutdown.pre_drain_wait`).
+    pub shutdown_pre_drain_wait: Duration,
+    /// Maximum wait after join for initial shard copies to catch up before reporting ready
+    /// (`quorix.readiness.catch_up_timeout`).
+    pub readiness_catch_up_timeout: Duration,
     /// Optional OTLP/HTTP JSON trace collector endpoint (`observability.otlp_endpoint` or
     /// `--otlp-endpoint` / `QUORIX_OTLP_ENDPOINT`).
     pub otlp_endpoint: Option<String>,
@@ -580,6 +609,8 @@ impl Default for NodeConfig {
             index_buffer_size: None,
             thread_pools: BTreeMap::new(),
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+            shutdown_pre_drain_wait: DEFAULT_SHUTDOWN_PRE_DRAIN_WAIT,
+            readiness_catch_up_timeout: DEFAULT_READINESS_CATCH_UP_TIMEOUT,
             otlp_endpoint: None,
             initial_cluster_manager_nodes: Vec::new(),
             discovery_seed_hosts: Vec::new(),
@@ -1851,6 +1882,14 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
             let s = value.as_str().unwrap_or_default();
             cfg.shutdown_drain_timeout = parse_duration(key, s)?;
         }
+        "shutdown.pre_drain_wait" => {
+            let s = value.as_str().unwrap_or_default();
+            cfg.shutdown_pre_drain_wait = parse_duration(key, s)?;
+        }
+        "quorix.readiness.catch_up_timeout" => {
+            let s = value.as_str().unwrap_or_default();
+            cfg.readiness_catch_up_timeout = parse_duration(key, s)?;
+        }
         "cluster.routing.allocation.disk.watermark.low" => {
             if let Some(s) = value.as_str() {
                 cfg.disk_watermarks.low = s.to_owned();
@@ -1952,6 +1991,8 @@ fn classify_config_setting(key: &str, value: String) -> ConfigDiagnostic {
         "indices.memory.index_buffer_size",
         "observability.otlp_endpoint",
         "shutdown.drain_timeout",
+        "shutdown.pre_drain_wait",
+        "quorix.readiness.catch_up_timeout",
         "cluster.routing.allocation.disk.watermark.low",
         "cluster.routing.allocation.disk.watermark.high",
         "cluster.routing.allocation.disk.watermark.flood_stage",
