@@ -230,14 +230,17 @@ searcher=$!
 
 images() { kubectl get pods -l app.kubernetes.io/instance=quorix --sort-by=.metadata.name -o jsonpath='{range .items[*]}{.spec.containers[0].image} {end}'; }
 if [ -n "$old_chart" ]; then
-  # Verify --reuse-values refuses stale values (old image.tag or grace period 60), then succeeds.
-  if reuse_out=$(helm upgrade quorix "$here/quorix" --reuse-values 2>&1); then
-    echo "helm upgrade --reuse-values without updated values should have failed" >&2; exit 1
-  fi
-  if [ "$old" != "$image" ]; then
-    echo "$reuse_out" | grep -qF -- '--set image.tag=1.1.1' || { echo "missing image.tag hint: $reuse_out" >&2; exit 1; }
-  else
-    echo "$reuse_out" | grep -qF -- '--set terminationGracePeriodSeconds=90' || { echo "missing grace period hint: $reuse_out" >&2; exit 1; }
+  # Values stored by a chart before 1.1.1 hold an old image.tag and a grace period of 60: --reuse-values has to refuse them.
+  old_version=$(awk '/^version:/{gsub(/"/,"",$2); print $2; exit}' "$old_chart/Chart.yaml")
+  if [ "$(printf '%s\n1.1.1\n' "$old_version" | sort -V | head -n1)" != "1.1.1" ]; then
+    if reuse_out=$(helm upgrade quorix "$here/quorix" --reuse-values 2>&1); then
+      echo "helm upgrade --reuse-values without updated values should have failed" >&2; exit 1
+    fi
+    if [ "$old" != "$image" ]; then
+      echo "$reuse_out" | grep -qF -- '--set image.tag=1.1.1' || { echo "missing image.tag hint: $reuse_out" >&2; exit 1; }
+    else
+      echo "$reuse_out" | grep -qF -- '--set terminationGracePeriodSeconds=90' || { echo "missing grace period hint: $reuse_out" >&2; exit 1; }
+    fi
   fi
   echo "== upgrading partition 3 via --reuse-values --set image.tag=${image##*:}"
   helm upgrade quorix "$here/quorix" --reuse-values \

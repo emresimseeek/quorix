@@ -203,7 +203,14 @@ struct StubHost {
 }
 
 impl SmHost for StubHost {
-    fn create_snapshot(&self, _repo: &str, name: &str, _idx: &str, _g: bool) -> Result<(), String> {
+    fn create_snapshot(
+        &self,
+        _repo: &str,
+        name: &str,
+        _idx: &str,
+        _g: bool,
+        _meta: Option<&str>,
+    ) -> Result<(), String> {
         let now = *self.now.lock().expect("lock");
         self.snapshots
             .lock()
@@ -222,6 +229,7 @@ impl SmHost for StubHost {
                 name: name.clone(),
                 start_ms: *start,
                 in_progress: false,
+                sm_policy: None,
             })
             .collect())
     }
@@ -449,7 +457,14 @@ fn sm_deletion_failure_backs_off_limits_to_three_and_survives_reload() {
         delete_calls: Mutex<usize>,
     }
     impl SmHost for FailDeleteHost {
-        fn create_snapshot(&self, _r: &str, _n: &str, _i: &str, _g: bool) -> Result<(), String> {
+        fn create_snapshot(
+            &self,
+            _r: &str,
+            _n: &str,
+            _i: &str,
+            _g: bool,
+            _m: Option<&str>,
+        ) -> Result<(), String> {
             Ok(())
         }
         fn list_snapshots(&self, _r: &str) -> Result<Vec<SmSnapshotInfo>, String> {
@@ -462,6 +477,7 @@ fn sm_deletion_failure_backs_off_limits_to_three_and_survives_reload() {
                     name: name.clone(),
                     start_ms: *start,
                     in_progress: false,
+                    sm_policy: Some("pdel".to_owned()),
                 })
                 .collect())
         }
@@ -546,7 +562,14 @@ fn sm_policy_stopped_during_creation_makes_no_deletion() {
         delete_calls: Mutex<usize>,
     }
     impl SmHost for PauseCreateHost {
-        fn create_snapshot(&self, _r: &str, name: &str, _i: &str, _g: bool) -> Result<(), String> {
+        fn create_snapshot(
+            &self,
+            _r: &str,
+            name: &str,
+            _i: &str,
+            _g: bool,
+            _m: Option<&str>,
+        ) -> Result<(), String> {
             let _ = self.entered.send(());
             self.release
                 .lock()
@@ -569,6 +592,7 @@ fn sm_policy_stopped_during_creation_makes_no_deletion() {
                     name: name.clone(),
                     start_ms: *start,
                     in_progress: false,
+                    sm_policy: None,
                 })
                 .collect())
         }
@@ -1767,4 +1791,192 @@ fn alerting_pruned_completed_alert_does_not_reject_plan() {
     assert_eq!(ma_alerts.len(), 1, "pruned completed alert must stay gone");
     assert_ne!(ma_alerts[0].id, "ma-pruned-old");
     assert_eq!(ma_alerts[0].state, quorix_plugins::AlertState::Active);
+}
+
+#[test]
+fn sm_retention_ignores_foreign_prefix_snapshots() {
+    struct MetaHost {
+        snapshots: Mutex<Vec<SmSnapshotInfo>>,
+        created_meta: Mutex<Vec<Option<String>>>,
+    }
+    impl SmHost for MetaHost {
+        fn create_snapshot(
+            &self,
+            _repo: &str,
+            name: &str,
+            _idx: &str,
+            _g: bool,
+            meta: Option<&str>,
+        ) -> Result<(), String> {
+            self.created_meta
+                .lock()
+                .expect("lock")
+                .push(meta.map(str::to_owned));
+            let sm_policy = meta.and_then(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("sm_policy")?.as_str().map(str::to_owned))
+            });
+            self.snapshots.lock().expect("lock").push(SmSnapshotInfo {
+                name: name.to_owned(),
+                start_ms: START,
+                in_progress: false,
+                sm_policy,
+            });
+            Ok(())
+        }
+        fn list_snapshots(&self, _repo: &str) -> Result<Vec<SmSnapshotInfo>, String> {
+            Ok(self.snapshots.lock().expect("lock").clone())
+        }
+        fn delete_snapshots(&self, _repo: &str, names: &[String]) -> Result<(), String> {
+            self.snapshots
+                .lock()
+                .expect("lock")
+                .retain(|s| !names.contains(&s.name));
+            Ok(())
+        }
+        fn zone_offset_ms(&self, _zone: &str, _epoch_ms: u64) -> Option<i64> {
+            Some(0)
+        }
+    }
+
+    let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(START));
+    let engine = SmEngine::new(
+        Arc::clone(&clock),
+        Arc::new(InMemoryJobLockStore::new(Arc::clone(&clock))) as Arc<dyn JobLockStore>,
+        NodeId::new("node-a").expect("node id"),
+    );
+    let body = br#"{"creation":{"schedule":{"cron":{"expression":"0 0 1 1 *","timezone":"UTC"}}},
+        "deletion":{"schedule":{"cron":{"expression":"0 * * * *","timezone":"UTC"}},
+                    "condition":{"max_count":1,"min_count":1}},
+        "snapshot_config":{"repository":"repo","indices":"m-*"}}"#;
+    engine
+        .create_policy(SmPolicy::from_json("daily", body, START).expect("daily"))
+        .expect("create daily");
+    engine
+        .create_policy(SmPolicy::from_json("daily-prod", body, START).expect("daily-prod"))
+        .expect("create daily-prod");
+    // Record a non-matching legacy snapshot in daily's stored history.
+    let mut exported: serde_json::Value =
+        serde_json::from_str(&engine.export_state()).expect("export");
+    for item in exported["policies"].as_array_mut().expect("policies") {
+        if item["name"] == "daily" {
+            item["history"] = serde_json::json!([["legacy-in-history", START - 7 * 3_600_000]]);
+        }
+    }
+    engine
+        .import_state(&exported.to_string())
+        .expect("reimport");
+
+    let snap = |name: &str, start_ms: u64, sm_policy: Option<&str>| SmSnapshotInfo {
+        name: name.to_owned(),
+        start_ms,
+        in_progress: false,
+        sm_policy: sm_policy.map(str::to_owned),
+    };
+    let host = MetaHost {
+        snapshots: Mutex::new(vec![
+            snap("legacy-in-history", START - 7 * 3_600_000, None),
+            snap("daily-before-upgrade", START - 6 * 3_600_000, None),
+            snap(
+                "daily-2026-12-28t00:00:00-old00001",
+                START - 5 * 3_600_000,
+                None,
+            ),
+            snap(
+                "daily-2026-12-28t01:00:00-short",
+                START - 4 * 3_600_000,
+                None,
+            ),
+            snap(
+                "daily-2026-12-28t02:00:00-old00002",
+                START - 3 * 3_600_000,
+                None,
+            ),
+            snap(
+                "daily-prod-2026-12-28t03:00:00-abcdefgh",
+                START - 2 * 3_600_000,
+                None,
+            ),
+            // Foreign metadata overrides matching snapshot name.
+            snap(
+                "daily-2026-12-28t04:00:00-foreign1",
+                START - 3_600_000,
+                Some("other"),
+            ),
+        ]),
+        created_meta: Mutex::new(Vec::new()),
+    };
+    let first_hour = 1_700_002_800_000;
+    assert_eq!(engine.run_due(START, &host).fired, 0);
+    assert!(engine.run_due(first_hour, &host).fired >= 1);
+
+    let kept: Vec<String> = host
+        .snapshots
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    assert!(kept.iter().any(|n| n == "daily-before-upgrade"), "{kept:?}");
+    assert!(
+        kept.iter().any(|n| n == "daily-2026-12-28t01:00:00-short"),
+        "{kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .any(|n| n == "daily-prod-2026-12-28t03:00:00-abcdefgh"),
+        "{kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .any(|n| n == "daily-2026-12-28t04:00:00-foreign1"),
+        "{kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .any(|n| n == "daily-2026-12-28t02:00:00-old00002"),
+        "min_count=1 with newer foreign snapshot must keep our last snapshot: {kept:?}"
+    );
+    assert!(
+        !kept.iter().any(|n| n == "legacy-in-history"),
+        "older snapshot listed in policy history must be pruned: {kept:?}"
+    );
+    assert!(
+        !kept
+            .iter()
+            .any(|n| n == "daily-2026-12-28t00:00:00-old00001"),
+        "older legacy snapshot strictly matching date_format+suffix must be pruned: {kept:?}"
+    );
+
+    // Policy creation metadata preserves user keys while overriding sm_policy,
+    // and survives export_state / import_state.
+    let meta_body =
+        br#"{"creation":{"schedule":{"cron":{"expression":"0 * * * *","timezone":"UTC"}}},
+        "snapshot_config":{"repository":"repo","indices":"m-*","date_format":"yyyy-MM-dd",
+            "metadata":{"env":"prod","sm_policy":"spoofed"}}}"#;
+    engine
+        .create_policy(SmPolicy::from_json("meta", meta_body, START).expect("meta"))
+        .expect("create meta");
+    let reloaded = SmEngine::new(
+        Arc::clone(&clock),
+        Arc::new(InMemoryJobLockStore::new(Arc::clone(&clock))) as Arc<dyn JobLockStore>,
+        NodeId::new("node-b").expect("node id"),
+    );
+    reloaded
+        .import_state(&engine.export_state())
+        .expect("import meta");
+    host.created_meta.lock().expect("lock").clear();
+    assert_eq!(reloaded.run_due(START, &host).fired, 0);
+    assert_eq!(reloaded.run_due(first_hour, &host).fired, 1);
+    let raw_meta = host
+        .created_meta
+        .lock()
+        .expect("lock")
+        .pop()
+        .flatten()
+        .expect("metadata passed");
+    let parsed_meta: serde_json::Value = serde_json::from_str(&raw_meta).expect("meta json");
+    assert_eq!(parsed_meta["env"], "prod");
+    assert_eq!(parsed_meta["sm_policy"], "meta");
 }

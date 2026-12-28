@@ -16,6 +16,8 @@ pub struct SmSnapshotInfo {
     pub start_ms: u64,
     /// Whether the snapshot is still being taken.
     pub in_progress: bool,
+    /// Value of `metadata.sm_policy` on the snapshot manifest, when present.
+    pub sm_policy: Option<String>,
 }
 
 /// What the snapshot runner needs from the node.
@@ -31,6 +33,7 @@ pub trait SmHost {
         name: &str,
         indices: &str,
         include_global_state: bool,
+        metadata_json: Option<&str>,
     ) -> Result<(), String>;
 
     /// Lists the snapshots of a repository.
@@ -263,6 +266,137 @@ fn random_suffix(name: &str, now: u64, counter: u64) -> String {
         h = h.rotate_left(7).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (h >> 31);
     }
     out
+}
+
+/// Merges `snapshot_config.metadata` with `sm_policy: <policy.name>`; `sm_policy` always wins.
+pub(super) fn snapshot_metadata(policy: &SmPolicy) -> String {
+    let mut map = policy
+        .extra
+        .metadata_json
+        .as_deref()
+        .and_then(|raw| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()
+        })
+        .unwrap_or_default();
+    map.insert(
+        "sm_policy".to_owned(),
+        serde_json::Value::String(policy.name.clone()),
+    );
+    serde_json::Value::Object(map).to_string()
+}
+
+fn consume_lit(rem: &mut &str, ch: char) -> bool {
+    let lower: String = ch.to_lowercase().collect();
+    if let Some(rest) = rem.strip_prefix(&lower) {
+        *rem = rest;
+        true
+    } else {
+        false
+    }
+}
+
+fn consume_digits(rem: &mut &str, width: usize) -> Option<u64> {
+    if rem.len() < width || !rem.as_bytes()[..width].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let val = rem[..width].parse::<u64>().ok()?;
+    *rem = &rem[width..];
+    Some(val)
+}
+
+fn consume_num(rem: &mut &str, width: usize, min: u64, max: u64) -> bool {
+    if width == 1
+        && rem.len() >= 2
+        && rem.as_bytes()[..2].iter().all(u8::is_ascii_digit)
+        && let Ok(val) = rem[..2].parse::<u64>()
+        && (10..=max).contains(&val)
+    {
+        *rem = &rem[2..];
+        return true;
+    }
+    consume_digits(rem, width).is_some_and(|v| (min..=max).contains(&v))
+}
+
+fn strict_matches_date_and_suffix(pattern: &str, rest: &str) -> bool {
+    let Some((mut rem, suffix)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    if suffix.len() != 8
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            i += 1;
+            if chars.get(i) == Some(&'\'') {
+                if !consume_lit(&mut rem, '\'') {
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
+            while i < chars.len() && chars[i] != '\'' {
+                if !consume_lit(&mut rem, chars[i]) {
+                    return false;
+                }
+                i += 1;
+            }
+            if i >= chars.len() {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        let mut run = 1;
+        while chars.get(i + run) == Some(&c) {
+            run += 1;
+        }
+        let ok = match c {
+            'y' | 'u' => consume_digits(&mut rem, if run == 2 { 2 } else { run }).is_some(),
+            'M' => consume_num(&mut rem, run, 1, 12),
+            'd' => consume_num(&mut rem, run, 1, 31),
+            'H' => consume_num(&mut rem, run, 0, 23),
+            'm' | 's' => consume_num(&mut rem, run, 0, 59),
+            'S' => consume_digits(&mut rem, run.min(3)).is_some(),
+            c if c.is_ascii_alphabetic() => false,
+            other => (0..run).all(|_| consume_lit(&mut rem, other)),
+        };
+        if !ok {
+            return false;
+        }
+        i += run;
+    }
+    rem.is_empty()
+}
+
+/// Returns whether `snap` belongs to `policy`.
+///
+/// Snapshots carrying `metadata.sm_policy` are matched strictly by that field.
+/// Older snapshots without it are accepted only when recorded in `history` or when
+/// the remainder after `<policy>-` strictly matches the policy's date format and
+/// 8-character `[a-z0-9]` random suffix.
+fn is_owned_by_policy(policy: &SmPolicy, history: &[(String, u64)], snap: &SmSnapshotInfo) -> bool {
+    if let Some(owner) = snap.sm_policy.as_deref() {
+        return owner == policy.name;
+    }
+    if history.iter().any(|(n, _)| n == &snap.name) {
+        return true;
+    }
+    let Some(rest) = snap.name.strip_prefix(&format!("{}-", policy.name)) else {
+        return false;
+    };
+    let pattern = policy
+        .extra
+        .date_format
+        .as_deref()
+        .unwrap_or("yyyy-MM-dd'T'HH:mm:ss");
+    strict_matches_date_and_suffix(pattern, rest)
 }
 
 fn creation_schedule(policy: &SmPolicy) -> SmSchedule {
@@ -511,7 +645,7 @@ impl SmEngine {
         }
         let next = sched.next_after(now.max(trigger), &offset);
         let targets = if is_del {
-            match self.expired_snapshots(policy, now, host) {
+            match self.expired_snapshots(policy, &history, now, host) {
                 Ok(v) if !v.is_empty() => v,
                 res => {
                     report.fired += 1;
@@ -548,11 +682,13 @@ impl SmEngine {
         let res = if is_del {
             host.delete_snapshots(&policy.repository, &targets)
         } else {
+            let metadata = snapshot_metadata(policy);
             host.create_snapshot(
                 &policy.repository,
                 &targets[0],
                 &policy.extra.indices_raw,
                 policy.extra.include_global_state.unwrap_or(true),
+                Some(&metadata),
             )
         };
         let (created, deleted) = Self::apply_outcome(
@@ -608,14 +744,14 @@ impl SmEngine {
     fn expired_snapshots(
         &self,
         policy: &SmPolicy,
+        history: &[(String, u64)],
         now: u64,
         host: &dyn SmHost,
     ) -> Result<Vec<String>, String> {
-        let prefix = format!("{}-", policy.name);
         let mut snapshots: Vec<SmSnapshotInfo> = host
             .list_snapshots(&policy.repository)?
             .into_iter()
-            .filter(|s| !s.in_progress && s.name.starts_with(&prefix))
+            .filter(|s| !s.in_progress && is_owned_by_policy(policy, history, s))
             .collect();
         snapshots.sort_by(|a, b| a.start_ms.cmp(&b.start_ms).then(a.name.cmp(&b.name)));
         let min_count = policy.deletion.min_count.unwrap_or(1);

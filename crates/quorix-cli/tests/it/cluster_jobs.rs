@@ -544,9 +544,12 @@ async fn a_snapshot_policy_snapshots_an_index_that_the_manager_does_not_hold() {
                 .iter()
                 .all(|(status, answer)| {
                     *status == 200
-                        && answer["snapshots"]
-                            .as_array()
-                            .is_some_and(|list| list.iter().any(|snap| snap["state"] == "SUCCESS"))
+                        && answer["snapshots"].as_array().is_some_and(|list| {
+                            list.iter().any(|snap| {
+                                snap["state"] == "SUCCESS"
+                                    && snap["metadata"]["sm_policy"] == "nightly"
+                            })
+                        })
                 })
         },
     )

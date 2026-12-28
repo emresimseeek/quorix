@@ -499,7 +499,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .engine()
             .ok_or_else(|| "ISM backend not bound".to_owned())?;
         crate::job_user::check_cluster(&engine, "cluster:admin/snapshot/create")?;
-        crate::ism_jobs::create_snapshot(&engine, repository, snapshot, index, false)
+        crate::ism_jobs::create_snapshot(&engine, repository, snapshot, index, false, None)
     }
 
     fn send_notification(
