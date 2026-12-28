@@ -1,0 +1,96 @@
+{{- $sec := .Values.security | default dict -}}
+{{- $cm := $sec.certManager | default dict -}}
+{{- if and $sec.enabled $cm.enabled }}
+{{- $full := include "quorix.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $issuer := $cm.issuerRef | default dict -}}
+{{- $cluster := ge (int .Values.replicaCount) 3 -}}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $full }}-http
+  labels:
+    {{- include "quorix.labels" . | nindent 4 }}
+  {{- with $cm.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  secretName: {{ include "quorix.httpTlsSecretName" . }}
+  issuerRef:
+    name: {{ $issuer.name | quote }}
+    kind: {{ $issuer.kind | default "ClusterIssuer" | quote }}
+    group: {{ $issuer.group | default "cert-manager.io" | quote }}
+  {{- with $cm.duration }}
+  duration: {{ . | quote }}
+  {{- end }}
+  {{- with $cm.renewBefore }}
+  renewBefore: {{ . | quote }}
+  {{- end }}
+  {{- with $cm.privateKey }}
+  privateKey:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  usages:
+    - digital signature
+    - server auth
+  dnsNames:
+    - {{ $full | quote }}
+    - {{ printf "%s.%s" $full $ns | quote }}
+    - {{ printf "%s.%s.svc" $full $ns | quote }}
+    - {{ printf "%s.%s.svc.cluster.local" $full $ns | quote }}
+    - {{ printf "%s-headless" $full | quote }}
+    - {{ printf "%s-headless.%s.svc" $full $ns | quote }}
+    - {{ printf "*.%s-headless.%s.svc" $full $ns | quote }}
+    - {{ printf "*.%s-headless.%s.svc.cluster.local" $full $ns | quote }}
+    - "localhost"
+    {{- range $cm.httpDnsNames }}
+    - {{ . | quote }}
+    {{- end }}
+  ipAddresses:
+    - "127.0.0.1"
+    {{- range $cm.httpIpAddresses }}
+    - {{ . | quote }}
+    {{- end }}
+{{- if $cluster }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $full }}-transport
+  labels:
+    {{- include "quorix.labels" . | nindent 4 }}
+  {{- with $cm.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  secretName: {{ include "quorix.transportTlsSecretName" . }}
+  issuerRef:
+    name: {{ $issuer.name | quote }}
+    kind: {{ $issuer.kind | default "ClusterIssuer" | quote }}
+    group: {{ $issuer.group | default "cert-manager.io" | quote }}
+  {{- with $cm.duration }}
+  duration: {{ . | quote }}
+  {{- end }}
+  {{- with $cm.renewBefore }}
+  renewBefore: {{ . | quote }}
+  {{- end }}
+  {{- with $cm.privateKey }}
+  privateKey:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  usages:
+    - digital signature
+    - server auth
+    - client auth
+  dnsNames:
+    - {{ $sec.transportServerName | quote }}
+    - {{ printf "%s-headless" $full | quote }}
+    - {{ printf "*.%s-headless.%s.svc" $full $ns | quote }}
+    - {{ printf "*.%s-headless.%s.svc.cluster.local" $full $ns | quote }}
+    {{- range $cm.transportDnsNames }}
+    - {{ . | quote }}
+    {{- end }}
+{{- end }}
+{{- end }}

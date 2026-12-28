@@ -1,0 +1,43 @@
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- if $np.enabled }}
+{{- $full := include "quorix.fullname" . -}}
+{{- $cluster := ge (int .Values.replicaCount) 3 -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "quorix.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "quorix.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ int .Values.network.httpPort }}
+      {{- with $np.httpFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if $cluster }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "quorix.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.cluster.transportPort }}
+        - protocol: UDP
+          port: {{ int .Values.cluster.transportPort }}
+        - protocol: TCP
+          port: {{ int .Values.cluster.controlPort }}
+        - protocol: UDP
+          port: {{ int .Values.cluster.controlPort }}
+    {{- end }}
+    {{- with $np.extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

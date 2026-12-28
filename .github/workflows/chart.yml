@@ -37,6 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Lint and render the chart
         run: sh deploy/helm/check.sh
@@ -67,5 +68,7 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/pulled"
           helm pull "$registry/quorix" --version "$version" --untar -d "$RUNNER_TEMP/pulled"
-          diff -r deploy/helm/quorix "$RUNNER_TEMP/pulled/quorix"
+          # Packaging writes Chart.yaml in another order, so that file is compared as helm reads it.
+          diff -r -x Chart.yaml deploy/helm/quorix "$RUNNER_TEMP/pulled/quorix"
+          diff <(helm show chart deploy/helm/quorix) <(helm show chart "$RUNNER_TEMP/pulled/quorix")
           helm template quorix "$RUNNER_TEMP/pulled/quorix" --set replicaCount=3 > /dev/null

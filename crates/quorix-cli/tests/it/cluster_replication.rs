@@ -234,7 +234,10 @@ async fn a_deposed_primary_does_not_answer_a_delete_of_a_missing_document() {
             .apply_replicated_ops(&uuid, alloc.primary_term + 1, Vec::new(), false)
             .expect("term raised");
     }
-    let refused = cluster.http(old, "DELETE", "/ledger/_doc/never", "").await;
+    // The write waits for a newer primary as long as the request allows, a minute by default.
+    let refused = cluster
+        .http(old, "DELETE", "/ledger/_doc/never?timeout=1s", "")
+        .await;
     assert!(
         refused.status >= 500,
         "the deposed primary answered a delete of a missing document: {} {}",

@@ -1,4 +1,8 @@
 {{- $full := include "quorix.fullname" . -}}
+{{- $shutdown := .Values.shutdown | default dict -}}
+{{- $sec := .Values.security | default dict -}}
+{{- $snapshot := .Values.snapshot | default dict -}}
+{{- $clusterCfg := .Values.cluster | default dict -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,19 +17,19 @@ data:
     http.port: {{ .Values.network.httpPort }}
     path.data:
       - /var/lib/quorix/data
-    {{- if .Values.snapshot.existingClaim }}
+    {{- if $snapshot.existingClaim }}
     path.repo:
-      - {{ .Values.snapshot.mountPath | quote }}
+      - {{ $snapshot.mountPath | quote }}
     {{- end }}
     {{- if ge (int .Values.replicaCount) 3 }}
-    transport.port: {{ .Values.cluster.transportPort }}
-    transport.control_port: {{ .Values.cluster.controlPort }}
+    transport.port: {{ $clusterCfg.transportPort }}
+    transport.control_port: {{ $clusterCfg.controlPort }}
     discovery.seed_hosts:
       {{- include "quorix.seedHosts" . | trim | nindent 6 }}
     cluster.initial_cluster_manager_nodes:
       {{- include "quorix.firstPods" . | trim | nindent 6 }}
     {{- end }}
-    {{- if .Values.security.enabled }}
+    {{- if $sec.enabled }}
     plugins.security.disabled: false
     http.tls.cert: /etc/quorix/tls/tls.crt
     http.tls.key: /etc/quorix/tls/tls.key
@@ -33,9 +37,26 @@ data:
     transport.tls.cert: /etc/quorix/transport-tls/tls.crt
     transport.tls.key: /etc/quorix/transport-tls/tls.key
     transport.tls.ca: /etc/quorix/transport-tls/ca.crt
-    transport.tls.server_name: {{ .Values.security.transportServerName | quote }}
+    transport.tls.server_name: {{ $sec.transportServerName | quote }}
     {{- end }}
     {{- else }}
     plugins.security.disabled: true
     quorix.insecure.allow_remote: true
+    {{- end }}
+    shutdown.pre_drain_wait: {{ printf "%ds" (int (ternary 10 $shutdown.preDrainWaitSeconds (kindIs "invalid" $shutdown.preDrainWaitSeconds))) | quote }}
+    shutdown.drain_timeout: {{ printf "%ds" (int (ternary 30 $shutdown.drainTimeoutSeconds (kindIs "invalid" $shutdown.drainTimeoutSeconds))) | quote }}
+    {{- if .Values.extraConfig }}
+    {{- $flat := dict }}
+    {{- include "quorix.flattenConfig" (dict "prefix" "" "map" .Values.extraConfig "out" $flat) }}
+    {{- range $k := keys $flat | sortAlpha }}
+    {{- $v := index $flat $k }}
+    {{- if kindIs "slice" $v }}
+    {{ $k }}:
+      {{- toYaml $v | nindent 6 }}
+    {{- else if kindIs "string" $v }}
+    {{ $k }}: {{ $v | quote }}
+    {{- else }}
+    {{ $k }}: {{ $v | toJson }}
+    {{- end }}
+    {{- end }}
     {{- end }}

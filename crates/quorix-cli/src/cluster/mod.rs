@@ -21,6 +21,7 @@ pub mod membership;
 mod move_finish;
 pub mod peers;
 pub mod promotion;
+pub mod readiness;
 pub mod recovery;
 pub mod recovery_driver;
 pub mod recovery_settings;

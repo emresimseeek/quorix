@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-28
+
+Quorix on Kubernetes in production. Searches, the data format and the other ways to run Quorix stay as they are, so nodes with 1.1.0
+and 1.1.1 work together and the way back to 1.1.0 is open.
+
+Before you update a Helm release: use `helm upgrade --reset-then-reuse-values`. With `--reuse-values` the old image tag and the old
+grace period stay in place, and the chart refuses them with a message that names the settings to pass.
+[deploy/README.md](deploy/README.md) has a new chapter "Kubernetes in production" with a complete example.
+
+### Fixed
+
+- Helm: a pod is ready only when the open copies assigned to it at join time have caught up after
+  its start (closed indices, copies blocked by `allocation.enable: none` or `new_primaries`, and
+  replicas under `allocation.enable: primaries` are skipped). The 30-minute limit
+  (`quorix.readiness.catch_up_timeout`) starts at process startup before joining; when it expires,
+  the pod becomes ready once joined and logs what is missing
+  ([#156](https://github.com/emresimseeek/quorix/issues/156)).
+- Helm: pods stay ready when the password of `admin` changes. The probes use `GET /_quorix/live` and `GET /_quorix/ready`, which need no
+  login and answer with an empty `200` or `503` ([#154](https://github.com/emresimseeek/quorix/issues/154)).
+- Helm: a release that was installed with an older chart can be updated with its stored values
+  ([#161](https://github.com/emresimseeek/quorix/issues/161)).
+- A node that stops tells the service first and answers requests for a moment longer (`shutdown.pre_drain_wait`; 10 seconds in the
+  chart), so clients no longer meet closed connections during an update.
+
+### Added
+
+- Renewed certificates of the HTTP and the transport port are used without a restart; the files are checked every 30 seconds. A
+  broken, unreadable, oversized, or mismatched file is reported and the old certificate stays. A new or unreadable CA logs a warning; a new CA still needs a restart. The metric
+  `quorix_tls_cert_expiry_seconds` shows when each certificate ends ([#157](https://github.com/emresimseeek/quorix/issues/157)).
+- Helm: node selection, tolerations, affinity, topology spread, priority class, extra settings, environment, volumes and containers,
+  Ingress, NetworkPolicy, ServiceMonitor, PrometheusRule, certificates of cert-manager and the policy for volumes of deleted pods. A
+  schema checks the values. Passwords in `extraConfig` are refused, because they would be readable in a ConfigMap
+  ([#158](https://github.com/emresimseeek/quorix/issues/158)).
+
 ## [1.1.0] - 2026-12-27
 
 For indices that are larger than the memory of the machine. Searches no longer load whole parts of an index into memory,

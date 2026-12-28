@@ -1,10 +1,14 @@
 # Values for the Quorix chart.
 #
+# Minimum Kubernetes version: 1.25 (networking.k8s.io/v1 NetworkPolicy endPort/Ingress, policy/v1
+# PodDisruptionBudget, fsGroupChangePolicy GA). persistence.retentionPolicy requires Kubernetes 1.27+
+# (beta, enabled by default) / 1.32+ (GA).
+#
 # Every pod of the StatefulSet runs one node that is cluster manager, data and ingest node at once.
 # replicaCount is 1 (a single node, the default) or at least 3 (a cluster). Two nodes are refused:
 # a cluster of two has no majority when one of them is down. A cluster needs persistent volumes.
 # New indices with number_of_shards > 1 are split into one engine per shard and spread over nodes
-# once every pod runs 1.0.6. Unsplit indices from before 1.0.6 stay complete per node until
+# once every pod runs 1.0.6. Unsplit indices from before 1.0.6 keep complete copies per node until
 # POST /{index}/_convert_shards is run (see deploy/README.md).
 
 replicaCount: 1
@@ -13,9 +17,12 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  # The released image, for x86_64 and arm64. Set your own repository here to use another one.
+  # The released image, for x86_64 and arm64. Empty tag defaults to Chart.yaml appVersion.
+  # Accepts a tag (1.1.1), a digest (sha256:<64 hex>, rendered as repository@sha256:...), or both
+  # (1.1.1@sha256:<64 hex>). Tags parsed as semver below 1.1.1 are refused because older binaries do
+  # not serve /_quorix/live or /_quorix/ready.
   repository: ghcr.io/emresimseeek/quorix
-  tag: "1.1.0"
+  tag: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -30,7 +37,30 @@ serviceAccount:
 podAnnotations: {}
 podLabels: {}
 
+# Placement controls.
+nodeSelector: {}
+tolerations: []
+# When non-empty, replaces the affinity generated from cluster.podAntiAffinity.
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+
+# Extra settings merged into quorix.yml. Keys managed by the chart (cluster.name, node.name,
+# node.roles, network.host, http.port, path.data, path.repo, transport.*, discovery.seed_hosts,
+# cluster.initial_cluster_manager_nodes, plugins.security.disabled, http.tls.*, transport.tls.*,
+# quorix.insecure.allow_remote, shutdown.*) are refused.
+extraConfig: {}
+
+# Extra environment variables, envFrom entries, volumes, volumeMounts, initContainers and sidecars.
+extraEnv: []
+extraEnvFrom: []
+extraVolumes: []
+extraVolumeMounts: []
+initContainers: []
+extraContainers: []
+
 # The runtime image runs as the distroless nonroot user (65532).
+# Set fsGroupChangePolicy: OnRootMismatch (GA since Kubernetes 1.23) for faster starts on large volumes.
 podSecurityContext:
   fsGroup: 65532
   runAsNonRoot: true
@@ -65,6 +95,12 @@ persistence:
   accessModes:
     - ReadWriteOnce
   size: 50Gi
+  annotations: {}
+  # Optional StatefulSet persistentVolumeClaimRetentionPolicy (Kubernetes 1.27+ beta / 1.32+ GA).
+  # Allowed values for whenDeleted / whenScaled: Retain or Delete. Empty leaves Kubernetes default (Retain).
+  retentionPolicy:
+    whenDeleted: ""
+    whenScaled: ""
 
 snapshot:
   # Existing volume claim for snapshot repositories of type `fs`, mounted in every pod. A cluster
@@ -77,8 +113,8 @@ snapshot:
 
 security:
   # false: no authentication or TLS (plugins.security.disabled=true, the default of the binary).
-  # true: enforce security; needs a TLS secret and the first admin password. With replicaCount of
-  # 3 or more it also needs transportTlsSecretName.
+  # true: enforce security; needs a TLS secret (or certManager.enabled=true) and the first admin
+  # password. With replicaCount of 3 or more it also needs transportTlsSecretName (or certManager).
   enabled: false
   # Secret of type kubernetes.io/tls (tls.crt, tls.key) for the HTTP listener.
   tlsSecretName: ""
@@ -92,6 +128,28 @@ security:
   adminPasswordSecret:
     name: ""
     key: password
+  # Optional cert-manager integration (cert-manager.io/v1 Certificate resources).
+  # When enabled, tlsSecretName / transportTlsSecretName are optional and default to
+  # <fullname>-http-tls and <fullname>-transport-tls.
+  certManager:
+    enabled: false
+    issuerRef:
+      name: ""
+      kind: ClusterIssuer
+      group: cert-manager.io
+    duration: 2160h
+    renewBefore: 360h
+    privateKey:
+      algorithm: ECDSA
+      size: 256
+      rotationPolicy: Always
+    # Extra DNS names and IP addresses added to the HTTP Certificate.
+    httpDnsNames: []
+    httpIpAddresses: []
+    # Extra DNS names added to the transport Certificate.
+    transportDnsNames: []
+    # Extra annotations applied to the generated Certificate resources.
+    annotations: {}
 
 # Connectors to remote models.
 ml:
@@ -121,16 +179,70 @@ cluster:
 service:
   type: ClusterIP
   httpPort: 9200
+  nodePort: 0
+  clusterIP: ""
+  loadBalancerIP: ""
+  loadBalancerSourceRanges: []
+  externalTrafficPolicy: ""
   annotations: {}
 
 headlessService:
   annotations: {}
 
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  #  - host: quorix.example.com
+  #    paths:
+  #      - path: /
+  #        pathType: Prefix
+  tls: []
+  #  - secretName: quorix-ingress-tls
+  #    hosts:
+  #      - quorix.example.com
+
+networkPolicy:
+  enabled: false
+  # Empty allows HTTP from any source; non-empty restricts HTTP ingress to these NetworkPolicyPeer entries.
+  # Node-to-node transport/control ports (TCP and UDP) are always restricted to pods of this release.
+  httpFrom: []
+  extraIngress: []
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    labels: {}
+    annotations: {}
+    interval: 30s
+    scrapeTimeout: 10s
+    path: /_prometheus/metrics
+    # Defaults to https when security.enabled=true, else http.
+    scheme: ""
+    # Explicitly skip TLS certificate verification when scraping HTTPS. False by default: the
+    # default tlsConfig verifies using ca.crt from the HTTP TLS Secret and the Service DNS name.
+    # When ServiceMonitor lives in another namespace, copy the CA Secret there and set tlsConfig.
+    insecureSkipVerify: false
+    tlsConfig: {}
+    basicAuth: {}
+    authorization: {}
+    relabelings: []
+    metricRelabelings: []
+  prometheusRule:
+    enabled: false
+    namespace: ""
+    labels: {}
+    annotations: {}
+    additionalRules: []
+
 probes:
-  # Single node: both probes run `quorix health`; it exits 0 when the node answers 200 (or 401 with
-  # security). Cluster: liveness is the same, so a node that waits for a cluster manager is not
-  # restarted. Readiness adds --joined: the node must also know its cluster manager (with security
-  # it asks as "admin" with the password of the first admin secret).
+  # HTTP probes hit unauthenticated constant-work endpoints that return empty bodies (scheme is
+  # HTTPS when security is enabled; kubelet skips certificate verification).
+  # /_quorix/live answers 200 whenever the listener serves; /_quorix/ready answers 200 once joined
+  # (and, in a cluster, after the initial copies are in sync) or 503 otherwise.
+  # `quorix health --joined` remains available for Docker Compose and older charts.
   # Time for the recovery after a crash: periodSeconds * failureThreshold, one hour. Readiness and
   # liveness start when the node has answered once.
   startup:
@@ -148,4 +260,13 @@ probes:
     timeoutSeconds: 5
     failureThreshold: 6
 
-terminationGracePeriodSeconds: 60
+shutdown:
+  # Seconds to keep serving after flipping /_quorix/ready to 503 on SIGTERM so kube-proxy removes
+  # the pod from Endpoints before the HTTP listener closes.
+  preDrainWaitSeconds: 10
+  # Seconds allowed for in-flight HTTP requests to drain after the listener closes.
+  drainTimeoutSeconds: 30
+
+# Must be at least shutdown.preDrainWaitSeconds + shutdown.drainTimeoutSeconds + 50 for a cluster
+# (5s step down + 10s leave + 20s raft/transport stop + 15s flush headroom), or + 15 for one node.
+terminationGracePeriodSeconds: 105
