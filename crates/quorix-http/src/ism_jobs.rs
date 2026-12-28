@@ -62,6 +62,7 @@ pub(crate) fn create_snapshot(
     name: &str,
     indices: &str,
     include_global_state: bool,
+    metadata_json: Option<&str>,
 ) -> Result<(), String> {
     let request = quorix_plugins::CreateSnapshotRequest {
         indices: indices
@@ -73,7 +74,7 @@ pub(crate) fn create_snapshot(
         include_global_state,
         wait_for_completion: true,
         ignore_unavailable: true,
-        metadata_json: None,
+        metadata_json: metadata_json.map(str::to_owned),
         partial: false,
     };
     let backend = crate::snapshot_backend::EngineSnapshotBackend::for_job(Arc::clone(engine));
@@ -106,6 +107,7 @@ impl SmHost for LiveSmHost {
         name: &str,
         indices: &str,
         include_global_state: bool,
+        metadata_json: Option<&str>,
     ) -> Result<(), String> {
         crate::job_user::check_cluster(&self.engine, "cluster:admin/snapshot/create")?;
         create_snapshot(
@@ -114,6 +116,7 @@ impl SmHost for LiveSmHost {
             name,
             indices,
             include_global_state,
+            metadata_json,
         )
     }
 
@@ -133,6 +136,11 @@ impl SmHost for LiveSmHost {
                 name: m.snapshot,
                 start_ms: m.start_time_in_millis,
                 in_progress: m.state == SnapshotState::InProgress,
+                sm_policy: m.metadata_json.as_deref().and_then(|raw| {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .ok()
+                        .and_then(|v| v.get("sm_policy")?.as_str().map(str::to_owned))
+                }),
             })
             .collect())
     }

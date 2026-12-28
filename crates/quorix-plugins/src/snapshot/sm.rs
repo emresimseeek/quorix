@@ -191,6 +191,8 @@ pub struct SmExtra {
     pub indices_raw: String,
     /// `snapshot_config.include_global_state` (default `true`).
     pub include_global_state: Option<bool>,
+    /// `snapshot_config.metadata` object, as JSON text.
+    pub metadata_json: Option<String>,
     /// The user who created or last changed the policy; the workflows run with their rights.
     pub user: Option<crate::job_user::JobUser>,
 }
@@ -278,6 +280,18 @@ impl SmPolicy {
             .unwrap_or(3_600_000);
         let deletion_schedule =
             SmSchedule::parse(val.get("deletion").and_then(|c| c.get("schedule")), now_ms)?;
+        let metadata_json = match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(serde_json::Value::Object(root)) => {
+                match root.get("snapshot_config").and_then(|c| c.get("metadata")) {
+                    Some(m @ serde_json::Value::Object(_)) => Some(m.to_string()),
+                    Some(serde_json::Value::Null) | None => None,
+                    Some(_) => {
+                        return Err("snapshot_config.metadata must be an object".to_owned());
+                    }
+                }
+            }
+            _ => None,
+        };
         let extra = SmExtra {
             creation: creation_schedule,
             deletion: deletion_schedule,
@@ -313,6 +327,7 @@ impl SmPolicy {
             include_global_state: snap_cfg
                 .and_then(|c| c.get("include_global_state"))
                 .and_then(SnapJson::as_bool),
+            metadata_json,
             user: None,
         };
 
@@ -439,6 +454,9 @@ impl SmPolicy {
         ));
         if let Some(flag) = self.extra.include_global_state {
             out.push_str(&format!(",\"include_global_state\":{flag}"));
+        }
+        if let Some(meta) = &self.extra.metadata_json {
+            out.push_str(&format!(",\"metadata\":{meta}"));
         }
         out.push_str("},");
         out.push_str(&format!(
@@ -942,7 +960,7 @@ impl SmEngine {
             indices: policy.indices.clone(),
             include_global_state: true,
             wait_for_completion: true,
-            metadata_json: None,
+            metadata_json: Some(run::snapshot_metadata(&policy)),
             ignore_unavailable: false,
             partial: false,
         };

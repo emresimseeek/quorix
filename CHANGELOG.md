@@ -16,6 +16,11 @@ Before you update: bring all nodes to 1.1.2 before you change monitors, policies
 
 ### Fixed
 
+- A snapshot management policy deletes only snapshots that it has made itself. Before, a policy `daily` also deleted the snapshots
+  of a policy `daily-prod` and snapshots made by hand with a name like `daily-before-upgrade`, and counted them for `min_count` and
+  `max_count` ([#177](https://github.com/emresimseeek/quorix/issues/177)). New snapshots name their policy in `metadata.sm_policy`,
+  as in OpenSearch. Snapshots of older versions do not: a policy deletes them only when it remembers them or when the name is
+  exactly `<policy>-<date>-<8 characters>`. Delete others by hand.
 - Writes with an ingest pipeline into an index that does not exist yet (request pipeline, item pipeline, template
   `default_pipeline`/`final_pipeline`, pipelines that change `_index` or `_routing`, and data streams) now create the
   target index and succeed on every node of a cluster ([#162](https://github.com/emresimseeek/quorix/issues/162)).
@@ -65,6 +70,9 @@ Before you update: bring all nodes to 1.1.2 before you change monitors, policies
 - Executing a monitor or workflow that changes at the same moment answers `409`, and `503` when the result cannot be stored.
 - Loading needs about 40 % less memory at its peak: documents leave the memory as soon as the segment they are in is on the disk,
   and not at the end of the refresh.
+- Writing into some hundreds of indices at the same time is faster than in OpenSearch: 327,000 documents into 200 indices took 5 s,
+  OpenSearch 21 s (4 processors, 4 GB; [#119](https://github.com/emresimseeek/quorix/issues/119)). Quorix takes more memory
+  while it does so, see "Known differences".
 - A `pinned` query inside another query, such as `bool`, looks up its ids once per segment instead of once per 1,024 documents
   ([#151](https://github.com/emresimseeek/quorix/issues/151)).
 
@@ -853,7 +861,6 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
   `quorix migrate` copies the data of a running cluster.
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
-- A `_bulk` request over very many shards of one node is slower than in OpenSearch ([#119](https://github.com/emresimseeek/quorix/issues/119)).
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
 - Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true` and `fixed_char_length` chunking are refused. A field that is set to `null`, emptied or removed also loses its
   `*_semantic_info`, which OpenSearch keeps.
@@ -862,8 +869,8 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
   learns again from new data ([#172](https://github.com/emresimseeek/quorix/issues/172)).
 - If `_split`, `_shrink` or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes;
   delete it and run the operation again ([#170](https://github.com/emresimseeek/quorix/issues/170)).
-- Writing into some hundreds of small indices at the same time can take more memory than a node with 1 GB has, and the node is
-  stopped ([#167](https://github.com/emresimseeek/quorix/issues/167)). Use fewer indices or shards, or more memory.
+- Writing into some hundreds of small indices at the same time takes more memory than in OpenSearch (2.6 GB against 1 GB for 200
+  indices), and a node with 1 GB can be stopped by it ([#167](https://github.com/emresimseeek/quorix/issues/167)). Use fewer indices or shards, or more memory.
 - When the cluster manager changes while a snapshot management policy is making a snapshot, the policy can make a second one for
   the same trigger ([#173](https://github.com/emresimseeek/quorix/issues/173)).
 - Error texts differ in places while status and error type are the same. Some faulty requests that OpenSearch answers with
