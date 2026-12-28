@@ -16,7 +16,7 @@ use hashbrown::HashMap as HashBrownMap;
 
 use quorix_common::{
     BitsetView, FieldId, FieldMapping, FieldType, IndexMapping, QuorixError, QuorixResult,
-    SegmentUlid,
+    SegmentUlid, SeqNo,
 };
 use quorix_index::bkd::{
     BkdFieldBuilder, BkdKeyKind, BkdNdFieldBuilder, BkdNdKeyKind, BkdSectionWriter,
@@ -64,6 +64,17 @@ pub trait SegmentFileStore: Send + Sync {
     }
 }
 
+/// Hook called after a flushed segment's documents are attached to the version map.
+pub type SegmentAttachedHook = Arc<
+    dyn Fn(
+            SegmentUlid,
+            Arc<QsegReader>,
+            &mut quorix_index::dwpt::FlushedBatchSource<'_>,
+            Option<&[u64]>,
+        ) + Send
+        + Sync,
+>;
+
 #[derive(Default)]
 struct SinkRegistry {
     order: Vec<SegmentUlid>,
@@ -86,6 +97,9 @@ struct SinkRegistry {
     /// Decides whether flushed and merged segments write `QIDIDX02` v4 with an inline doc table.
     /// Defaults to `true` when unset (single-node behavior).
     id_doc_table_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Called after a flushed segment's documents are attached to the version map so the engine
+    /// can register its `_id` reader and retire its live entries before the next refresh.
+    on_segment_attached: Option<SegmentAttachedHook>,
 }
 
 /// [`DwptFlushSink`] producing fully searchable in-memory `.qseg` v1.2 bundles.
@@ -151,6 +165,14 @@ impl SearchSegmentSink {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .id_doc_table_gate = Some(gate);
+    }
+
+    /// Installs a hook invoked after a flushed segment's documents are attached to the version map.
+    pub fn set_on_segment_attached(&self, hook: SegmentAttachedHook) {
+        self.registry
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .on_segment_attached = Some(hook);
     }
 
     /// Returns `true` when new and merged segments may write `QIDIDX02` v4.
@@ -1591,11 +1613,73 @@ impl DwptFlushSink for SearchSegmentSink {
     }
 
     fn segment_attached(&self, segment_ulid: SegmentUlid) {
-        self.registry
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .attaching
-            .remove(&segment_ulid);
+        self.segment_attached_streaming(segment_ulid, &mut |_emit| {}, None);
+    }
+
+    fn segment_attached_with_docs(
+        &self,
+        segment_ulid: SegmentUlid,
+        docs: &[(String, SeqNo, u32)],
+        hashes: &[u64],
+    ) {
+        let batch_size = quorix_index::dwpt::FLUSH_DOC_BATCH;
+        let single_batch_hashes =
+            (hashes.len() == docs.len() && hashes.len() <= batch_size).then_some(hashes);
+        let mut refs = Vec::with_capacity(docs.len().min(batch_size));
+        self.segment_attached_streaming(
+            segment_ulid,
+            &mut |emit| {
+                for (doc_chunk, hash_chunk) in
+                    docs.chunks(batch_size).zip(hashes.chunks(batch_size))
+                {
+                    refs.clear();
+                    refs.extend(
+                        doc_chunk
+                            .iter()
+                            .map(|(id, seq_no, doc_id)| (id.as_str(), *seq_no, *doc_id)),
+                    );
+                    emit(&refs, hash_chunk);
+                }
+            },
+            single_batch_hashes,
+        );
+    }
+
+    fn segment_attached_streaming(
+        &self,
+        segment_ulid: SegmentUlid,
+        for_each_batch: &mut quorix_index::dwpt::FlushedBatchSource<'_>,
+        single_batch_hashes: Option<&[u64]>,
+    ) {
+        let (hook, qseg) = {
+            let reg = self.registry.read().unwrap_or_else(|p| p.into_inner());
+            (
+                reg.on_segment_attached.clone(),
+                reg.readers.get(&segment_ulid).cloned(),
+            )
+        };
+        // Keep `segment_ulid` in `attaching` until the hook registers it with `PublishedReaders`
+        // so an unregistered merge cannot replace it while the hook is still running.
+        struct ClearAttaching<'a> {
+            registry: &'a RwLock<SinkRegistry>,
+            ulid: SegmentUlid,
+        }
+        impl Drop for ClearAttaching<'_> {
+            fn drop(&mut self) {
+                self.registry
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .attaching
+                    .remove(&self.ulid);
+            }
+        }
+        let _clear = ClearAttaching {
+            registry: &self.registry,
+            ulid: segment_ulid,
+        };
+        if let (Some(hook), Some(qseg)) = (hook, qseg) {
+            hook(segment_ulid, qseg, for_each_batch, single_batch_hashes);
+        }
     }
 }
 

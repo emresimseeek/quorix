@@ -379,8 +379,12 @@ impl Promoter {
         let mut failed: Vec<(NodeId, QuorixError)> = Vec::new();
 
         // 2. The other in-sync copies: checkpoints first, which also raises their term.
-        let own = self
-            .with_engine(move |engine| engine.shard_checkpoints(key))
+        let (own, own_history) = self
+            .with_engine(move |engine| {
+                let cp = engine.shard_checkpoints(key)?;
+                let history = engine.shard_history_id(key);
+                Ok((cp, history))
+            })
             .await?;
         let others: Vec<NodeId> = alloc
             .in_sync
@@ -400,7 +404,13 @@ impl Promoter {
 
         // What the copies hold above that checkpoint is applied here.
         let mut broken: Vec<NodeId> = Vec::new();
-        for (node, _) in &survivors {
+        for (node, reply) in &survivors {
+            // Copies restored by 1.1.0/1.1.1 can have `global_checkpoint == -1` while already
+            // sharing the exact same contiguous history and sequence range; skip pulling below
+            // `max_seq_no` so the restarted node's `forget_through(max)` does not drop it.
+            if same_untracked_files(&own, own_history, reply) {
+                continue;
+            }
             match self
                 .pull_operations(node, tracker, term, started_from)
                 .await
@@ -792,6 +802,20 @@ impl Promoter {
     }
 }
 
+fn same_untracked_files(
+    own: &quorix_http::Checkpoints,
+    own_history: Option<u64>,
+    reply: &CheckpointsReply,
+) -> bool {
+    own.global < 0
+        && reply.global_checkpoint < 0
+        && own_history.is_some_and(|h| h > 0 && h == reply.history_id)
+        && own.max_seq_no >= 0
+        && own.local == own.max_seq_no
+        && reply.local_checkpoint == reply.max_seq_no
+        && own.max_seq_no == reply.max_seq_no
+}
+
 fn has_unchecked_copy(
     alloc: &IndexAllocation,
     me: &NodeId,
@@ -869,6 +893,44 @@ mod tests {
             ..alloc
         };
         assert!(!has_unchecked_copy(&converting, &me, &reached, &[]));
+    }
+
+    #[test]
+    fn same_untracked_files_requires_equal_history_seq_and_no_holes() {
+        let own = quorix_http::Checkpoints {
+            local: 5,
+            global: -1,
+            max_seq_no: 5,
+            primary_term: 2,
+        };
+        let equal = CheckpointsReply {
+            local_checkpoint: 5,
+            global_checkpoint: -1,
+            max_seq_no: 5,
+            known_term: 2,
+            fault: None,
+            history_id: 9,
+        };
+        assert!(same_untracked_files(&own, Some(9), &equal));
+        assert!(!same_untracked_files(&own, Some(0), &equal));
+        assert!(!same_untracked_files(&own, Some(8), &equal));
+        assert!(!same_untracked_files(&own, None, &equal));
+
+        let with_hole = CheckpointsReply {
+            local_checkpoint: 4,
+            ..equal.clone()
+        };
+        assert!(!same_untracked_files(&own, Some(9), &with_hole));
+
+        let behind = CheckpointsReply {
+            local_checkpoint: 4,
+            max_seq_no: 4,
+            ..equal.clone()
+        };
+        assert!(!same_untracked_files(&own, Some(9), &behind));
+
+        let own_hole = quorix_http::Checkpoints { local: 4, ..own };
+        assert!(!same_untracked_files(&own_hole, Some(9), &equal));
     }
 
     #[tokio::test]

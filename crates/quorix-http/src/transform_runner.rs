@@ -37,17 +37,18 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
         return;
     };
     let transforms = router.transform_engine();
-    let all = transforms.list_jobs();
+    let all = transforms.list_job_snapshots();
     if all.is_empty() {
         return;
     }
     let started = Instant::now();
-    let mut changed = false;
-    for job in all.iter().filter(|job| job.enabled && job.started) {
+    for (job, start_gen, checkpoint) in all
+        .into_iter()
+        .filter(|(job, _, _)| job.enabled && job.started)
+    {
         if started.elapsed() >= ROUND_BUDGET {
             break;
         }
-        let checkpoint = transforms.checkpoint_of(&job.id).unwrap_or_default();
         if !job.continuous && checkpoint.cycles_completed > 0 {
             continue;
         }
@@ -63,13 +64,15 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
         if !due {
             continue;
         }
-        if let Err(reason) = run_job(engine, &transforms, job, now_ms, started) {
-            transforms.record_failure(&job.id, now_ms, &reason);
-        }
-        changed = true;
-    }
-    if changed {
-        let _ = engine.plugin_registry().persist_all_plugin_state();
+        let _ = run_job(
+            engine,
+            &transforms,
+            &job,
+            start_gen,
+            checkpoint,
+            now_ms,
+            started,
+        );
     }
 }
 
@@ -96,44 +99,119 @@ struct Pass {
     pages: usize,
 }
 
+struct TransformRunStamp {
+    generation: Option<u64>,
+    metadata_id: Option<String>,
+    seq_no: u64,
+    primary_term: u64,
+    enabled_at_ms: Option<u64>,
+    last_updated_time_ms: u64,
+    start_checkpoint: TransformCheckpoint,
+}
+
+fn transform_matches(transforms: &TransformEngine, id: &str, stamp: &TransformRunStamp) -> bool {
+    let Some(cur) = transforms.get_job(id) else {
+        return false;
+    };
+    cur.enabled
+        && cur.started
+        && transforms.job_generation(id) == stamp.generation
+        && cur.metadata_id == stamp.metadata_id
+        && cur.seq_no == stamp.seq_no
+        && cur.primary_term == stamp.primary_term
+        && cur.enabled_at_ms == stamp.enabled_at_ms
+        && cur.last_updated_time_ms == stamp.last_updated_time_ms
+        && transforms.checkpoint_of(id).unwrap_or_default() == stamp.start_checkpoint
+}
+
 fn run_job(
     engine: &Arc<SingleNodeEngine>,
     transforms: &Arc<TransformEngine>,
     job: &TransformJob,
+    start_gen: Option<u64>,
+    start_checkpoint: TransformCheckpoint,
     now_ms: u64,
     started: Instant,
 ) -> Result<(), String> {
-    if job.metadata_id.is_none() {
-        transforms.set_metadata_id(&job.id, &jobs::random_id());
-    }
-    let resolved = engine
-        .resolve_search_targets(Some(&job.source_index), true, true)
-        .map_err(|err| err.to_string())?;
-    if resolved.indices.is_empty() {
-        return Err(format!("No indices found for [{}]", job.source_index));
-    }
-    jobs::ensure_target(engine, &job.creator, &job.target_index, &json!({}))?;
-    let mut pass = Pass {
-        checkpoint: transforms.checkpoint_of(&job.id).unwrap_or_default(),
-        pages: 0,
-    };
-    let result = if job.continuous {
-        continuous(engine, job, &resolved, &mut pass, started)
-    } else {
-        full_pass(engine, job, &selection(job), &mut pass, started).map(|done| {
-            if done {
-                pass.checkpoint.cycles_completed =
-                    pass.checkpoint.cycles_completed.saturating_add(1);
-                transforms.mark_finished(&job.id);
+    let prepared = engine
+        .plugin_registry()
+        .run_plugin_job_step("rollup", || {
+            let cur = transforms.get_job(&job.id)?;
+            if !cur.enabled
+                || !cur.started
+                || transforms.job_generation(&job.id) != start_gen
+                || transforms.checkpoint_of(&job.id).unwrap_or_default() != start_checkpoint
+            {
+                return None;
             }
+            if cur.metadata_id.is_none() {
+                transforms.set_metadata_id(&job.id, &jobs::random_id());
+            }
+            transforms.get_job(&job.id)
         })
+        .map_err(|err| err.to_string())?;
+    let Some(job) = prepared else {
+        return Ok(());
     };
-    pass.checkpoint.last_run_ms = now_ms;
-    if result.is_ok() {
+    let stamp = TransformRunStamp {
+        generation: start_gen,
+        metadata_id: job.metadata_id.clone(),
+        seq_no: job.seq_no,
+        primary_term: job.primary_term,
+        enabled_at_ms: job.enabled_at_ms,
+        last_updated_time_ms: job.last_updated_time_ms,
+        start_checkpoint: start_checkpoint.clone(),
+    };
+    let exec = (|| -> Result<(TransformCheckpoint, bool), String> {
+        let resolved = engine
+            .resolve_search_targets(Some(&job.source_index), true, true)
+            .map_err(|err| err.to_string())?;
+        if resolved.indices.is_empty() {
+            return Err(format!("No indices found for [{}]", job.source_index));
+        }
+        jobs::ensure_target(engine, &job.creator, &job.target_index, &json!({}))?;
+        let mut pass = Pass {
+            checkpoint: start_checkpoint,
+            pages: 0,
+        };
+        let mut finished = false;
+        let result = if job.continuous {
+            continuous(engine, &job, &resolved, &mut pass, started)
+        } else {
+            full_pass(engine, &job, &selection(&job), &mut pass, started).map(|done| {
+                if done {
+                    pass.checkpoint.cycles_completed =
+                        pass.checkpoint.cycles_completed.saturating_add(1);
+                    finished = true;
+                }
+            })
+        };
+        result?;
+        pass.checkpoint.last_run_ms = now_ms;
         pass.checkpoint.failure_reason = None;
+        Ok((pass.checkpoint, finished))
+    })();
+    match exec {
+        Ok((checkpoint, finished)) => {
+            let _ = engine.plugin_registry().run_plugin_job_step("rollup", || {
+                if transform_matches(transforms, &job.id, &stamp) {
+                    if finished {
+                        transforms.mark_finished(&job.id);
+                    }
+                    transforms.store_checkpoint(&job.id, checkpoint);
+                }
+            });
+            Ok(())
+        }
+        Err(reason) => {
+            let _ = engine.plugin_registry().run_plugin_job_step("rollup", || {
+                if transform_matches(transforms, &job.id, &stamp) {
+                    transforms.record_failure(&job.id, now_ms, &reason);
+                }
+            });
+            Err(reason)
+        }
     }
-    transforms.store_checkpoint(&job.id, pass.checkpoint);
-    result
 }
 
 fn out_of_budget(pass: &Pass, started: Instant) -> bool {

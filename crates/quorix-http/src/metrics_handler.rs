@@ -805,6 +805,22 @@ pub fn render_prometheus_metrics(
         }
     }
 
+    if let Some(eng) = engine {
+        let failures = eng.security_config_apply_failures();
+        let _ = writeln!(
+            out,
+            "# HELP quorix_security_config_apply_failures_total Total failures applying replicated security documents."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE quorix_security_config_apply_failures_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "quorix_security_config_apply_failures_total{{cluster=\"{cluster}\",node=\"{node}\"}} {failures}"
+        );
+    }
+
     if openmetrics {
         let _ = writeln!(out, "# EOF");
     }

@@ -233,7 +233,7 @@ fn write_options(
         require_alias: false,
         generated_id: false,
         pipeline_done: false,
-        allow_resize_copy: false,
+        resize_copy_target: None,
     })
 }
 
@@ -684,9 +684,25 @@ impl<F> CoreHttpHandler<F> {
         let pipeline_done = ctx
             .headers
             .contains_key(crate::cluster_service::PIPELINE_DONE_HEADER);
-        let allow_resize_copy = ctx
-            .headers
-            .contains_key(crate::cluster_service::RESIZE_COPY_HEADER);
+        let resize_copy_target = match ctx.headers.get(crate::cluster_service::RESIZE_COPY_HEADER) {
+            Some(value) => {
+                let raw = value.to_str().map_err(|_| QuorixError::IllegalArgument {
+                    reason: format!(
+                        "invalid {} header",
+                        crate::cluster_service::RESIZE_COPY_HEADER
+                    ),
+                })?;
+                Some(raw.parse::<quorix_common::IndexUuid>().map_err(|_| {
+                    QuorixError::IllegalArgument {
+                        reason: format!(
+                            "invalid {} header value [{raw}]",
+                            crate::cluster_service::RESIZE_COPY_HEADER
+                        ),
+                    }
+                })?)
+            }
+            None => None,
+        };
         let generated_ids: BTreeSet<usize> = ctx
             .headers
             .get(crate::cluster_service::GENERATED_IDS_HEADER)
@@ -712,7 +728,7 @@ impl<F> CoreHttpHandler<F> {
                 &default_source,
                 error_trace,
                 pipeline_done,
-                allow_resize_copy,
+                resize_copy_target,
                 &generated_ids,
             )
         })
@@ -4377,7 +4393,7 @@ fn execute_bulk(
     default_source: &SourceFilter,
     error_trace: bool,
     pipeline_done: bool,
-    allow_resize_copy: bool,
+    resize_copy_target: Option<quorix_common::IndexUuid>,
     generated_ids: &BTreeSet<usize>,
 ) -> QuorixResult<Vec<u8>> {
     let started = Instant::now();
@@ -4674,13 +4690,15 @@ fn execute_bulk(
         // per-id ordering is always preserved.
         for (idx, item) in items.iter().enumerate() {
             let item_index = item.index.as_deref().or(default_index);
-            let missing_required_alias = item.require_alias.unwrap_or(require_alias)
+            let missing_required_alias = item.op != BulkOp::Delete
+                && item.require_alias.unwrap_or(require_alias)
                 && item_index.is_some_and(|name| {
                     alias_state
                         .as_ref()
                         .is_some_and(|state| state.alias(name).is_none())
                 });
-            let eligible = item.parse_error.is_none()
+            let eligible = resize_copy_target.is_none()
+                && item.parse_error.is_none()
                 && !missing_required_alias
                 && preprocessed[idx].is_none()
                 && matches!(item.op, BulkOp::Index | BulkOp::Create)
@@ -4927,7 +4945,8 @@ fn execute_bulk(
             item_wrote_wal = result.is_ok();
             item_flush_gen = flush_gen;
             result
-        } else if item.require_alias.unwrap_or(require_alias)
+        } else if item.op != BulkOp::Delete
+            && item.require_alias.unwrap_or(require_alias)
             && let Some(idx_name) = index
             && engine
                 .metadata_store()
@@ -4990,7 +5009,7 @@ fn execute_bulk(
                                     routing: eff_routing,
                                     pipeline: Some("_none".to_owned()),
                                     pipeline_done: true,
-                                    allow_resize_copy,
+                                    resize_copy_target,
                                     generated_id: generated_ids.contains(&i),
                                     user: None,
                                     wait_for_active_shards: None,
@@ -5007,8 +5026,16 @@ fn execute_bulk(
                             }
                         }
                     } else {
+                        let external_delete = item.op == BulkOp::Delete
+                            && item.version.is_some()
+                            && matches!(
+                                item.version_type.as_deref(),
+                                Some("external" | "external_gt" | "external_gte")
+                            );
                         let missing_err =
-                            if matches!(item.op, BulkOp::Index | BulkOp::Create | BulkOp::Update) {
+                            if matches!(item.op, BulkOp::Index | BulkOp::Create | BulkOp::Update)
+                                || external_delete
+                            {
                                 if let Some(cached) = auto_create_missing.get(index) {
                                     cached.clone()
                                 } else {
@@ -5050,7 +5077,9 @@ fn execute_bulk(
                                 None
                             };
                         if let Some(err) = missing_err {
-                            if let Err(parse_err) = parse_document_dedup(source, &mut pool) {
+                            if item.op != BulkOp::Delete
+                                && let Err(parse_err) = parse_document_dedup(source, &mut pool)
+                            {
                                 Err(parse_err)
                             } else {
                                 Err(err)
@@ -5070,7 +5099,7 @@ fn execute_bulk(
                                     .map(str::to_owned)
                                     .or_else(|| default_pipeline.map(str::to_owned)),
                                 pipeline_done,
-                                allow_resize_copy,
+                                resize_copy_target,
                                 generated_id: generated_ids.contains(&i),
                                 user: sec.access.is_some().then(|| sec.clone()),
                                 wait_for_active_shards: None,
@@ -5606,7 +5635,7 @@ mod shard_answer_tests {
             &SourceFilter::None,
             false,
             false,
-            false,
+            None,
             &BTreeSet::new(),
         )
         .expect("bulk answer");
@@ -5824,7 +5853,7 @@ mod shard_answer_tests {
             &SourceFilter::None,
             false,
             false,
-            false,
+            None,
             &BTreeSet::new(),
         )
         .expect("bulk");

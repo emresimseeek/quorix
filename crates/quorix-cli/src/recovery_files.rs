@@ -724,12 +724,19 @@ impl DiskRecoveryStore {
                 }
             }
         }
-        // The log of the new copy starts empty, and what it keeps for other copies cannot be
-        // known from the files: its operations above the commit come from the primary.
+        // The log of the new copy starts empty, so keep only the checkpoint proven by the
+        // committed files (contiguous commits with no holes) instead of forcing restarts to drop
+        // an equal copy with `OpsNotRetained`.
         let mut meta = meta;
         meta.shard_uuid = self.shard_uuid;
         meta.min_wal_gen = 1;
-        meta.global_checkpoint = None;
+        meta.global_checkpoint =
+            if meta.local_checkpoint.is_assigned() && meta.local_checkpoint == meta.max_seq_no {
+                Some(meta.local_checkpoint)
+            } else {
+                meta.global_checkpoint
+                    .filter(|g| g.is_assigned() && *g <= meta.local_checkpoint)
+            };
         let encoded = encode_commit_meta(&meta)?;
         let commit_path = self.new.join(commit_meta_filename(meta.commit_gen));
         let tmp_path = sibling(&commit_path, ".tmp");
@@ -1235,6 +1242,76 @@ mod tests {
             probe_shard_openable(&live, shard_uuid).expect("empty valid commit"),
             (true, Some(0))
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seal_preserves_local_checkpoint_only_without_holes() {
+        let root = std::env::temp_dir().join(format!(
+            "quorix-recovery-cp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shard_uuid = [0x44; 16];
+        let running = RunningRecoveries::default();
+
+        let live_ok = root.join("ok");
+        let key_ok = ShardKey::whole(quorix_common::IndexUuid::from_bytes(shard_uuid));
+        let mut store_ok =
+            DiskRecoveryStore::begin(live_ok.clone(), key_ok, &running, None, 3).expect("begin ok");
+        let commit_ok = encode_commit_meta(&CommitMeta {
+            shard_uuid,
+            commit_gen: 1,
+            primary_term: quorix_common::PrimaryTerm::new(1),
+            local_checkpoint: quorix_common::SeqNo::new(5).expect("seq"),
+            max_seq_no: quorix_common::SeqNo::new(5).expect("seq"),
+            min_wal_gen: 1,
+            segments: Vec::new(),
+            format_version: quorix_storage::COMMIT_META_FORMAT_VERSION,
+            global_checkpoint: None,
+        })
+        .expect("encode ok");
+        store_ok.seal(&commit_ok, &[]).expect("seal ok");
+        let saved_ok = decode_commit_meta(
+            &std::fs::read(recovering_dir(&live_ok).join(commit_meta_filename(1)))
+                .expect("read ok"),
+        )
+        .expect("decode ok");
+        assert_eq!(
+            saved_ok.global_checkpoint.map(quorix_common::SeqNo::as_i64),
+            Some(5)
+        );
+        drop(store_ok);
+
+        let shard_uuid_hole = [0x45; 16];
+        let live_hole = root.join("hole");
+        let key_hole = ShardKey::whole(quorix_common::IndexUuid::from_bytes(shard_uuid_hole));
+        let mut store_hole =
+            DiskRecoveryStore::begin(live_hole.clone(), key_hole, &running, None, 3)
+                .expect("begin hole");
+        let commit_hole = encode_commit_meta(&CommitMeta {
+            shard_uuid: shard_uuid_hole,
+            commit_gen: 1,
+            primary_term: quorix_common::PrimaryTerm::new(1),
+            local_checkpoint: quorix_common::SeqNo::new(4).expect("seq"),
+            max_seq_no: quorix_common::SeqNo::new(6).expect("seq"),
+            min_wal_gen: 1,
+            segments: Vec::new(),
+            format_version: quorix_storage::COMMIT_META_FORMAT_VERSION,
+            global_checkpoint: None,
+        })
+        .expect("encode hole");
+        store_hole.seal(&commit_hole, &[]).expect("seal hole");
+        let saved_hole = decode_commit_meta(
+            &std::fs::read(recovering_dir(&live_hole).join(commit_meta_filename(1)))
+                .expect("read hole"),
+        )
+        .expect("decode hole");
+        assert_eq!(saved_hole.global_checkpoint, None);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

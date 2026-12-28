@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bytes::Bytes;
 use quorix_common::{
-    BoxFuture, CircuitBreakerRegistry, CoarseMap, DlsFilter, EffectiveLiveDocs, FieldId,
-    FixedBitset, InternalSystemPrivilege, QuorixError, QuorixResult, SecurityContext, SegmentUlid,
-    SliceBitsetView,
+    BitsetView, BoxFuture, CircuitBreakerRegistry, CoarseMap, DlsFilter, EffectiveLiveDocs,
+    FieldId, FixedBitset, InternalSystemPrivilege, QuorixError, QuorixResult, SecurityContext,
+    SegmentUlid, SliceBitsetView,
 };
 use quorix_storage::{AlignedBufPool, FileAdvice, OpenFlags, RandomReadWrite, StorageIo};
 use xxhash_rust::xxh3::xxh3_64;
@@ -1590,6 +1590,109 @@ impl QsegSegmentReader {
     #[must_use]
     pub fn file_len(&self) -> u64 {
         self.inner.qseg.file_len()
+    }
+
+    /// Estimated heap bytes retained while holding this reader open in `flushed`:
+    /// counts the reader's in-memory metadata tables and any heap section fallbacks, plus the full
+    /// bundle length only when the segment is not file-backed (`mmap`).
+    #[must_use]
+    pub fn flushed_tracked_bytes(&self) -> u64 {
+        let backing_heap = |b: &OwnedSectionBacking| match b {
+            OwnedSectionBacking::Heap { bytes, .. } => bytes.len() as u64,
+            OwnedSectionBacking::InQseg | OwnedSectionBacking::Sidecar(_) => 0,
+        };
+        let mut heap = (std::mem::size_of::<QsegSegmentInner>() as u64).saturating_add(4 * 1024);
+        if let Some(ref protos) = self.inner.field_infos {
+            for f in &protos.fields {
+                heap = heap.saturating_add(f.name.len() as u64 + 128);
+            }
+        }
+        heap = heap
+            .saturating_add((self.inner.term_dict_fields.len() as u64) * 32)
+            .saturating_add((self.inner.term_dict_entries.len() as u64) * 96)
+            .saturating_add((self.inner.bkd_entries.len() as u64) * 96)
+            .saturating_add((self.inner.bkd_nd_entries.len() as u64) * 96)
+            .saturating_add((self.inner.norms_spans.len() as u64) * 24)
+            .saturating_add((self.inner.bm25_stats_by_id.len() as u64) * 48);
+        for entry in self.inner.doc_values_cache.values() {
+            heap = heap.saturating_add(128);
+            if let CachedDocValuesEntry::Numeric { block_offsets, .. } = entry {
+                heap = heap.saturating_add((block_offsets.len() as u64) * 8);
+            }
+        }
+        if let Some(ref b) = self.inner.doc_values_backing {
+            heap = heap.saturating_add(backing_heap(b));
+        }
+        if let Some(ref b) = self.inner.norms_backing {
+            heap = heap.saturating_add(backing_heap(b));
+        }
+        if let Some(b) = self.inner.positions_backing.get() {
+            heap = heap.saturating_add(backing_heap(b));
+        }
+        if self.inner.qseg.source_path().is_none() {
+            heap.saturating_add(self.inner.qseg.file_len())
+        } else {
+            heap
+        }
+    }
+
+    /// Opens the segment's `_id` primary index without swallowing section decode errors.
+    /// Returns `Ok(None)` only when the segment carries no `IdPrimaryIndex` section.
+    pub fn try_id_primary_index(
+        &self,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<ScopedIdIndex<'_>>> {
+        if !self.inner.has_id_index {
+            return Ok(None);
+        }
+        let inner = IdPrimaryIndexReader::from_qseg(&self.inner.qseg)?;
+        let live_docs = self.effective_live_docs(sec);
+        Ok(Some(ScopedIdIndex::new(Some(inner), live_docs)))
+    }
+
+    /// Number of live root documents in this segment, excluding nested child documents.
+    #[must_use]
+    pub fn live_root_doc_count(&self, _priv: &InternalSystemPrivilege) -> u64 {
+        if !self.inner.has_block_join {
+            let total = u64::from(self.inner.qseg.doc_count());
+            let dead = self
+                .live_docs()
+                .map_or(0, |ld| u64::from(ld.deleted_count()));
+            return total.saturating_sub(dead);
+        }
+        let Ok(bj) = BlockJoinReader::open_from_qseg(&self.inner.qseg) else {
+            let total = u64::from(self.inner.qseg.doc_count());
+            let dead = self
+                .live_docs()
+                .map_or(0, |ld| u64::from(ld.deleted_count()));
+            return total.saturating_sub(dead);
+        };
+        let Some(roots) = bj.parent_bitset(0) else {
+            let total = u64::from(self.inner.qseg.doc_count());
+            let dead = self
+                .live_docs()
+                .map_or(0, |ld| u64::from(ld.deleted_count()));
+            return total.saturating_sub(dead);
+        };
+        let Some(live) = self.live_docs() else {
+            return u64::from(roots.count_ones());
+        };
+        let mut count = 0u64;
+        let max_doc = self.inner.qseg.doc_count();
+        let mut doc = 0u32;
+        while doc < max_doc {
+            let Some(parent) = roots.next_set_bit(doc) else {
+                break;
+            };
+            if parent >= max_doc {
+                break;
+            }
+            if live.is_live(parent) {
+                count += 1;
+            }
+            doc = parent.saturating_add(1);
+        }
+        count
     }
 
     /// Minimum and maximum of a field over every document the segment was written with,

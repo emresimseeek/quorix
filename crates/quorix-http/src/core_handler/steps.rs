@@ -1041,9 +1041,11 @@ fn plan_at(
     let ignore = param_bool(params, "ignore_unavailable", false).ok()?;
     let allow = param_bool(params, "allow_no_indices", true).ok()?;
     let initial_scripts = crate::search_dsl::rewrite_stored_scripts(engine, body).ok()?;
+    let joined_indices = (expr.is_none() && !indices.is_empty()).then(|| indices.join(","));
+    let rollup_expr = expr.or(joined_indices.as_deref());
     let rollup = crate::rollup_search::prepare(
         engine,
-        expr,
+        rollup_expr,
         initial_scripts.as_deref().unwrap_or(body),
         params,
         ignore,

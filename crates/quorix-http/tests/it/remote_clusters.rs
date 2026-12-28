@@ -243,7 +243,8 @@ impl Node {
             .await
             .expect("bind")
             .with_security_store(Arc::clone(engine.security_config_store()))
-            .with_observability_engine(Arc::clone(&engine));
+            .with_observability_engine(Arc::clone(&engine))
+            .expect("bind breakers");
         let addr = server.local_addr();
         let handler = Arc::new(UnifiedHttpHandler::new(Arc::clone(&engine), info));
         let handle = server.start(handler);
@@ -1921,6 +1922,7 @@ async fn remote_only_scroll_and_pit_enforce_owner_and_reject_tampered_cursors() 
         .expect("bind")
         .with_security_store(Arc::clone(engine.security_config_store()))
         .with_observability_engine(Arc::clone(&engine))
+        .expect("bind breakers")
         .with_api_key("k1", "s1", "svc_a", vec!["rem_role".to_owned()])
         .with_api_key("k2", "s2", "svc_b", vec!["rem_role".to_owned()])
         .with_bearer_token("tok-a-secret", "tok_a", vec!["rem_role".to_owned()])

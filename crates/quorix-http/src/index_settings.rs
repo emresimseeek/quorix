@@ -597,14 +597,6 @@ pub(crate) fn store_create_settings_lenient(
                 "__quorix_refresh_interval_null".to_owned(),
                 "true".to_owned(),
             );
-        } else if !value.is_null()
-            && key.strip_prefix("index.").unwrap_or(&key)
-                == crate::indices_ops::RESIZE_IN_PROGRESS_KEY
-        {
-            extra.insert(
-                crate::indices_ops::RESIZE_IN_PROGRESS_KEY.to_owned(),
-                canonical_value(&key, &json_text(&value)),
-            );
         } else if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
             extra.insert(key.clone(), canonical_value(&key, &json_text(&value)));
         }
@@ -1195,6 +1187,28 @@ mod tests {
             Some("true")
         );
         assert!(extra.contains_key("__quorix_refresh_interval_null"));
+    }
+
+    #[test]
+    fn store_create_settings_lenient_drops_resize_in_progress_marker() {
+        let raw = serde_json::json!({
+            "__quorix_resize_in_progress": "true",
+            "index.__quorix_resize_in_progress": "true",
+            "number_of_replicas": 1
+        });
+        let mut extra = BTreeMap::new();
+        store_create_settings_lenient(raw.as_object().unwrap(), &mut extra);
+        assert!(
+            !extra.contains_key(crate::indices_ops::RESIZE_IN_PROGRESS_KEY),
+            "lenient parser must not keep resize marker: {extra:?}"
+        );
+        assert!(
+            !extra.contains_key(&format!(
+                "index.{}",
+                crate::indices_ops::RESIZE_IN_PROGRESS_KEY
+            )),
+            "lenient parser must not keep prefixed resize marker: {extra:?}"
+        );
     }
 
     #[test]

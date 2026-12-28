@@ -25,6 +25,7 @@ pub type PendingRecovery = (ShardKey, String, u64);
 /// maintenance.
 pub trait ShardEngineOps: Send + Sync + 'static {
     fn shard_has_local_copy(&self, key: ShardKey) -> bool;
+    fn shard_history_id(&self, key: ShardKey) -> Option<u64>;
     fn shard_checkpoints(&self, key: ShardKey) -> QuorixResult<Checkpoints>;
     fn shard_set_global_checkpoint(&self, key: ShardKey, global: i64) -> QuorixResult<()>;
     fn shard_set_primary_term(&self, key: ShardKey, term: u64) -> QuorixResult<()>;
@@ -90,6 +91,10 @@ pub trait ShardEngineOps: Send + Sync + 'static {
 impl ShardEngineOps for SingleNodeEngine {
     fn shard_has_local_copy(&self, key: ShardKey) -> bool {
         self.has_local_shard(key)
+    }
+
+    fn shard_history_id(&self, key: ShardKey) -> Option<u64> {
+        self.history_id_of(key)
     }
 
     fn shard_checkpoints(&self, key: ShardKey) -> QuorixResult<Checkpoints> {
@@ -254,6 +259,11 @@ pub trait EnginePort: Send + Sync + 'static {
     /// peer-confirmed stale-copy deletion) that should be retried even without a state change.
     fn has_deferred_history_ops(&self) -> bool {
         false
+    }
+
+    /// Scrubs legacy plaintext ML connector credentials under the `ml_state` writer gate.
+    fn scrub_legacy_ml_credentials(&self) -> QuorixResult<bool> {
+        Ok(false)
     }
 }
 
@@ -499,6 +509,10 @@ impl EnginePort for RealEngine {
 
     fn has_deferred_history_ops(&self) -> bool {
         self.engine.has_deferred_history_ops()
+    }
+
+    fn scrub_legacy_ml_credentials(&self) -> QuorixResult<bool> {
+        self.engine.scrub_legacy_ml_credentials()
     }
 }
 

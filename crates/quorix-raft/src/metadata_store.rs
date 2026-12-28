@@ -14,12 +14,15 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use openraft::error::{ClientWriteError, RaftError};
+use openraft::impls::ProgressResponder;
 use openraft::network::RaftNetworkFactory;
+use openraft::type_config::alias::LeaderIdOf;
 use openraft::type_config::async_runtime::WatchReceiver;
+use openraft::vote::RaftLeaderId;
 use openraft::{Config, Raft};
 use quorix_common::{
-    ApplyOutcome, BoxFuture, ClusterState, ClusterStateDelta, IndexUuid, MetadataStore,
-    QuorixError, QuorixResult, SPLIT_INDICES_ENABLED,
+    ApplyOutcome, BoxFuture, ClusterState, ClusterStateDelta, IndexUuid, LeaderStamp,
+    MetadataStore, QuorixError, QuorixResult, SPLIT_INDICES_ENABLED,
 };
 use quorix_storage::StorageIo;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -411,16 +414,92 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         &self,
         cmd: RaftCommand,
     ) -> QuorixResult<openraft::raft::ClientWriteResponse<QuorixRaftTypeConfig>> {
-        let written = match tokio::time::timeout(WRITE_DEADLINE, self.raft.client_write(cmd)).await
-        {
-            Ok(written) => written,
-            Err(_) => {
-                return Err(QuorixError::Timeout {
-                    reason: format!(
-                        "node {} did not commit the write within {WRITE_DEADLINE:?}; its commit status is unknown",
+        self.write_command_with_leader(cmd, None).await
+    }
+
+    async fn write_command_with_leader(
+        &self,
+        cmd: RaftCommand,
+        expected_leader: Option<LeaderStamp>,
+    ) -> QuorixResult<openraft::raft::ClientWriteResponse<QuorixRaftTypeConfig>> {
+        self.write_command_with_leader_until(cmd, expected_leader, None)
+            .await
+    }
+
+    async fn write_command_with_leader_until(
+        &self,
+        cmd: RaftCommand,
+        expected_leader: Option<LeaderStamp>,
+        deadline: Option<Instant>,
+    ) -> QuorixResult<openraft::raft::ClientWriteResponse<QuorixRaftTypeConfig>> {
+        let custom_outcome = expected_leader.is_some() || deadline.is_some();
+        let wait_budget = match deadline {
+            Some(limit) => {
+                let remaining = limit.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(QuorixError::ServiceUnavailable {
+                        reason: format!(
+                            "node {} had no remaining deadline before proposing write; its commit status is unknown",
+                            self.node_id
+                        ),
+                    });
+                }
+                remaining.min(WRITE_DEADLINE)
+            }
+            None => WRITE_DEADLINE,
+        };
+        let written = if let Some(stamp) = expected_leader {
+            let leader_id =
+                LeaderIdOf::<QuorixRaftTypeConfig>::new(stamp.term, stamp.node_id).to_committed();
+            let (responder, complete_rx) = ProgressResponder::complete_only();
+            match tokio::time::timeout(wait_budget, async {
+                if let Err(err) = self
+                    .raft
+                    .write(cmd)
+                    .with_leader(leader_id)
+                    .responder(responder)
+                    .await
+                {
+                    return Some(Err(RaftError::Fatal(err)));
+                }
+                complete_rx
+                    .await
+                    .ok()
+                    .map(|res| res.map_err(RaftError::APIError))
+            })
+            .await
+            {
+                Ok(Some(written)) => written,
+                Ok(None) => {
+                    return Err(QuorixError::ServiceUnavailable {
+                        reason: format!(
+                            "node {} closed the write response channel; its commit status is unknown",
+                            self.node_id
+                        ),
+                    });
+                }
+                Err(_) => {
+                    let reason = format!(
+                        "node {} did not commit the write within {wait_budget:?}; its commit status is unknown",
                         self.node_id
-                    ),
-                });
+                    );
+                    return Err(QuorixError::ServiceUnavailable { reason });
+                }
+            }
+        } else {
+            match tokio::time::timeout(wait_budget, self.raft.client_write(cmd)).await {
+                Ok(written) => written,
+                Err(_) => {
+                    let reason = format!(
+                        "node {} did not commit the write within {wait_budget:?}; its commit status is unknown",
+                        self.node_id
+                    );
+                    return Err(if custom_outcome {
+                        QuorixError::ServiceUnavailable { reason }
+                    } else {
+                        QuorixError::Timeout { reason }
+                    });
+                }
             }
         };
         match written {
@@ -583,6 +662,78 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         }
     }
 
+    /// Commits `delta` directly on this leader, rejecting before append when `expected_leader`
+    /// no longer matches RaftCore's current committed `(term, node_id)`.
+    pub async fn apply_delta_for_leader(
+        &self,
+        delta: ClusterStateDelta,
+        expected_leader: Option<LeaderStamp>,
+    ) -> QuorixResult<ApplyOutcome> {
+        self.apply_delta_for_leader_until(delta, expected_leader, None)
+            .await
+    }
+
+    /// Like [`Self::apply_delta_for_leader`], capping the wait to `deadline` when provided.
+    pub async fn apply_delta_for_leader_until(
+        &self,
+        delta: ClusterStateDelta,
+        expected_leader: Option<LeaderStamp>,
+        deadline: Option<Instant>,
+    ) -> QuorixResult<ApplyOutcome> {
+        let max_known = quorix_common::reported_placement_version(SPLIT_INDICES_ENABLED);
+        if let Some(version) = delta.required_placement_version()
+            && version > max_known
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("placement version [{version}] is not known to this node"),
+            });
+        }
+        let payload = serde_json::to_vec(&delta).map_err(|err| QuorixError::Internal {
+            reason: format!("failed to serialize ClusterStateDelta: {err}"),
+            caused_by: None,
+        })?;
+        let cmd = RaftCommand::RawMetadata {
+            op: CLUSTER_STATE_DELTA_OP.to_owned(),
+            payload,
+        };
+        let resp = self
+            .write_command_with_leader_until(cmd, expected_leader, deadline)
+            .await?;
+        decode_delta_reply(resp.data.value)
+    }
+
+    /// Commits and waits for an unconditional no-op entry (`SetClusterUuid` with the current
+    /// UUID) directly on this leader so any earlier entry proposed in this term is settled
+    /// (committed and applied or discarded) before a subsequent writer runs.
+    pub async fn leader_fence(&self) -> QuorixResult<()> {
+        self.leader_fence_until(None).await
+    }
+
+    /// Like [`Self::leader_fence`], capping the wait to `deadline` when provided.
+    pub async fn leader_fence_until(&self, deadline: Option<Instant>) -> QuorixResult<()> {
+        let cluster_uuid = self.current_state().cluster_uuid;
+        if cluster_uuid.is_nil() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "cluster uuid is not initialized; cannot run leader commit fence"
+                    .to_owned(),
+            });
+        }
+        let delta = ClusterStateDelta::SetClusterUuid { cluster_uuid };
+        let payload = serde_json::to_vec(&delta).map_err(|err| QuorixError::Internal {
+            reason: format!("failed to serialize leader fence delta: {err}"),
+            caused_by: None,
+        })?;
+        let cmd = RaftCommand::RawMetadata {
+            op: CLUSTER_STATE_DELTA_OP.to_owned(),
+            payload,
+        };
+        let resp = self
+            .write_command_with_leader_until(cmd, None, deadline)
+            .await?;
+        let _ = decode_delta_reply(resp.data.value)?;
+        Ok(())
+    }
+
     /// Handles a request of another node to join the Raft group (run on the leader).
     ///
     /// The node is added as a learner; `as_voter` also promotes it after it caught up. A call
@@ -722,28 +873,7 @@ impl<S: StorageIo> MetadataStore for OpenRaftMetadataStore<S> {
     }
 
     fn apply_delta(&self, delta: ClusterStateDelta) -> BoxFuture<'_, QuorixResult<ApplyOutcome>> {
-        Box::pin(async move {
-            // Refuse unknown placement versions and shard-layout deltas before they enter the
-            // Raft log.
-            let max_known = quorix_common::reported_placement_version(SPLIT_INDICES_ENABLED);
-            if let Some(version) = delta.required_placement_version()
-                && version > max_known
-            {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!("placement version [{version}] is not known to this node"),
-                });
-            }
-            let payload = serde_json::to_vec(&delta).map_err(|err| QuorixError::Internal {
-                reason: format!("failed to serialize ClusterStateDelta: {err}"),
-                caused_by: None,
-            })?;
-            let cmd = RaftCommand::RawMetadata {
-                op: CLUSTER_STATE_DELTA_OP.to_owned(),
-                payload,
-            };
-            let resp = self.write_command(cmd).await?;
-            decode_delta_reply(resp.data.value)
-        })
+        Box::pin(self.apply_delta_for_leader(delta, None))
     }
 
     fn subscribe(&self) -> watch::Receiver<u64> {

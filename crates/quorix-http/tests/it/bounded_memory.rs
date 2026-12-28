@@ -76,7 +76,8 @@ async fn search_over_request_breaker_returns_429_and_node_continues() {
     let server = QuorixHttpServer::bind(config, breakers.clone())
         .await
         .expect("bind")
-        .with_observability_engine(Arc::clone(&engine));
+        .with_observability_engine(Arc::clone(&engine))
+        .expect("bind breakers");
     let addr = server.local_addr();
     let handler = Arc::new(UnifiedHttpHandler::new(engine, info));
     let handle = server.start(handler);

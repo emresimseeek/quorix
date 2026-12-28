@@ -175,6 +175,10 @@ impl SingleNodeEngine {
         crate::plugin_index_settings::extract_plugin_index_settings(body, &mut settings.extra);
         let registry = self.build_index_analyzer_registry(&settings.extra)?;
         self.validate_mapping_analyzers(name, &mapping, &registry)?;
+        settings.extra.insert(
+            crate::indices_ops::RESIZE_IN_PROGRESS_KEY.to_owned(),
+            "true".to_owned(),
+        );
         self.create_split_index_with(name, mapping, settings, Vec::new())
     }
 

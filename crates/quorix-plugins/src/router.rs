@@ -3,10 +3,209 @@
 
 #![deny(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-use quorix_common::{BoxFuture, QuorixError, SecurityContext};
+use quorix_common::{BoxFuture, LeaderStamp, QuorixError, SecurityContext};
+
+thread_local! {
+    /// Plugin gates held by the current OS thread inside synchronous job steps or shutdown flush,
+    /// so re-entrant `apply_cluster_state` calls skip that plugin instead of deadlocking.
+    static HELD_PLUGIN_GATES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct HeldGateGuard(String);
+
+impl HeldGateGuard {
+    fn push(name: &str) -> Self {
+        HELD_PLUGIN_GATES.with(|held| held.borrow_mut().push(name.to_owned()));
+        Self(name.to_owned())
+    }
+}
+
+impl Drop for HeldGateGuard {
+    fn drop(&mut self) {
+        HELD_PLUGIN_GATES.with(|held| {
+            let mut list = held.borrow_mut();
+            if let Some(pos) = list.iter().rposition(|item| item == &self.0) {
+                list.remove(pos);
+            }
+        });
+    }
+}
+
+fn current_thread_holds_gate(name: &str) -> bool {
+    HELD_PLUGIN_GATES.with(|held| held.borrow().iter().any(|item| item == name))
+}
+
+/// Returns `true` when the current OS thread already holds any plugin writer gate.
+///
+/// Re-entrant custom-state followers check this before taking `custom_follow_lock` so a thread
+/// holding a plugin gate cannot deadlock with a follower waiting for that same gate.
+#[must_use]
+pub fn current_thread_holds_any_gate() -> bool {
+    HELD_PLUGIN_GATES.with(|held| !held.borrow().is_empty())
+}
+
+struct GateLockGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    gate: Arc<PluginGate>,
+}
+
+impl Drop for GateLockGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        if self.gate.waiter_count.load(Ordering::SeqCst) > 0 {
+            let _waiters = self
+                .gate
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.gate.waiter_cv.notify_all();
+        }
+    }
+}
+
+struct WaiterRegistration<'a> {
+    gate: &'a PluginGate,
+}
+
+impl Drop for WaiterRegistration<'_> {
+    fn drop(&mut self) {
+        {
+            let mut waiters = self
+                .gate
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *waiters = waiters.saturating_sub(1);
+        }
+        self.gate.waiter_count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct HeldStampGuard<'a>(&'a Mutex<Option<LeaderStamp>>);
+
+impl Drop for HeldStampGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+async fn lock_gate_async(gate: &Arc<PluginGate>) -> GateLockGuard {
+    if let Ok(guard) = Arc::clone(&gate.lock).try_lock_owned() {
+        return GateLockGuard {
+            guard: Some(guard),
+            gate: Arc::clone(gate),
+        };
+    }
+    gate.waiter_count.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut waiters = gate
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *waiters += 1;
+        gate.waiter_cv.notify_all();
+    }
+    let _reg = WaiterRegistration { gate };
+    let guard = Arc::clone(&gate.lock).lock_owned().await;
+    GateLockGuard {
+        guard: Some(guard),
+        gate: Arc::clone(gate),
+    }
+}
+
+fn lock_gate_blocking(gate: &Arc<PluginGate>) -> GateLockGuard {
+    if let Ok(guard) = Arc::clone(&gate.lock).try_lock_owned() {
+        return GateLockGuard {
+            guard: Some(guard),
+            gate: Arc::clone(gate),
+        };
+    }
+    gate.waiter_count.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut waiters = gate
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *waiters += 1;
+        gate.waiter_cv.notify_all();
+    }
+    let _reg = WaiterRegistration { gate };
+    let guard = match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| Arc::clone(&gate.lock).blocking_lock_owned())
+        }
+        _ => Arc::clone(&gate.lock).blocking_lock_owned(),
+    };
+    GateLockGuard {
+        guard: Some(guard),
+        gate: Arc::clone(gate),
+    }
+}
+
+fn lock_gate_with_timeout(gate: &Arc<PluginGate>, timeout: Duration) -> Option<GateLockGuard> {
+    if let Ok(guard) = Arc::clone(&gate.lock).try_lock_owned() {
+        return Some(GateLockGuard {
+            guard: Some(guard),
+            gate: Arc::clone(gate),
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    gate.waiter_count.fetch_add(1, Ordering::SeqCst);
+    let mut waiters = gate
+        .waiters
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *waiters += 1;
+    gate.waiter_cv.notify_all();
+    let guard = loop {
+        if let Ok(guard) = Arc::clone(&gate.lock).try_lock_owned() {
+            break Some(guard);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break None;
+        }
+        let (next, _) = gate
+            .waiter_cv
+            .wait_timeout(waiters, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiters = next;
+    };
+    *waiters = waiters.saturating_sub(1);
+    drop(waiters);
+    gate.waiter_count.fetch_sub(1, Ordering::SeqCst);
+    guard.map(|guard| GateLockGuard {
+        guard: Some(guard),
+        gate: Arc::clone(gate),
+    })
+}
+
+fn is_unknown_commit_error(err: &QuorixError) -> bool {
+    matches!(
+        err,
+        QuorixError::Timeout { .. }
+            | QuorixError::ServiceUnavailable { .. }
+            | QuorixError::Io { .. }
+    )
+}
+
+fn normalize_unknown_commit_error(err: QuorixError) -> QuorixError {
+    match err {
+        QuorixError::Timeout { reason } | QuorixError::Io { reason, .. } => {
+            QuorixError::ServiceUnavailable { reason }
+        }
+        other => other,
+    }
+}
 
 /// OpenSearch compatibility version reported by compiled-in plugin metadata.
 pub const OPENSEARCH_COMPAT_VERSION: &str = "3.10.1";
@@ -196,7 +395,12 @@ struct PluginRegistryInner {
 #[derive(Default)]
 pub struct PluginRegistry {
     inner: RwLock<PluginRegistryInner>,
-    durable: std::sync::Mutex<DurablePluginState>,
+    /// Durable state sink, cloned briefly and never held across commits.
+    sink: RwLock<Option<Arc<dyn PluginStateSink>>>,
+    /// Per-plugin durable snapshot and version metadata (never held across I/O or commits).
+    meta: std::sync::Mutex<BTreeMap<String, PluginMeta>>,
+    /// One async writer gate per plugin name; slow commits never block other plugins or reads.
+    gates: std::sync::Mutex<BTreeMap<String, Arc<PluginGate>>>,
 }
 
 /// Durable sink that stores one plugin's exported state before a mutation is acknowledged.
@@ -209,15 +413,77 @@ pub trait PluginStateSink: Send + Sync {
     fn persist_versioned(&self, plugin: &str, state: &str) -> Result<Option<u64>, QuorixError> {
         self.persist(plugin, state).map(|()| None)
     }
+
+    /// Like [`Self::persist_versioned`], refusing before append if the committed leader no longer
+    /// matches `expected_leader`.
+    fn persist_versioned_with_leader(
+        &self,
+        plugin: &str,
+        state: &str,
+        _expected_leader: Option<LeaderStamp>,
+    ) -> Result<Option<u64>, QuorixError> {
+        self.persist_versioned(plugin, state)
+    }
+
+    /// Like [`Self::persist_versioned_with_leader`], capping the wait to `deadline` when provided.
+    fn persist_versioned_with_leader_until(
+        &self,
+        plugin: &str,
+        state: &str,
+        expected_leader: Option<LeaderStamp>,
+        _deadline: Option<Instant>,
+    ) -> Result<Option<u64>, QuorixError> {
+        self.persist_versioned_with_leader(plugin, state, expected_leader)
+    }
+
+    /// Waits until this leader has applied every entry committed by prior terms.
+    fn wait_caught_up(&self) -> Result<(), QuorixError> {
+        Ok(())
+    }
+
+    /// Like [`Self::wait_caught_up`], returning the committed leader stamp when known.
+    fn wait_caught_up_stamp(&self) -> Result<Option<LeaderStamp>, QuorixError> {
+        self.wait_caught_up().map(|()| None)
+    }
+
+    /// Like [`Self::wait_caught_up_stamp`], capping the wait to `deadline` when provided.
+    fn wait_caught_up_stamp_until(
+        &self,
+        _deadline: Option<Instant>,
+    ) -> Result<Option<LeaderStamp>, QuorixError> {
+        self.wait_caught_up_stamp()
+    }
+
+    /// Commits a leader-only barrier entry after an unknown commit outcome.
+    fn leader_fence(&self) -> Result<(), QuorixError> {
+        Ok(())
+    }
+
+    /// Like [`Self::leader_fence`], capping the wait to `deadline` when provided.
+    fn leader_fence_until(&self, _deadline: Option<Instant>) -> Result<(), QuorixError> {
+        self.leader_fence()
+    }
+
+    /// Returns the committed `(state_version, value)` for `plugin` currently applied locally.
+    fn committed_snapshot(&self, _plugin: &str) -> Option<(u64, Option<String>)> {
+        None
+    }
 }
 
 #[derive(Default)]
-struct DurablePluginState {
-    sink: Option<Arc<dyn PluginStateSink>>,
-    /// Last state known to be durable, per plugin name.
-    persisted: BTreeMap<String, String>,
-    /// Cluster state version of the last persisted or restored state, per plugin name.
-    versions: BTreeMap<String, u64>,
+struct PluginGate {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    needs_fence: AtomicBool,
+    held_stamp: Mutex<Option<LeaderStamp>>,
+    waiter_count: AtomicUsize,
+    waiters: Mutex<usize>,
+    waiter_cv: Condvar,
+}
+
+#[derive(Default)]
+struct PluginMeta {
+    persisted: Option<String>,
+    version: Option<u64>,
 }
 
 impl std::fmt::Debug for PluginRegistry {
@@ -313,6 +579,37 @@ impl PluginRegistry {
         find_best_match(&inner.routes, method, path).is_some()
     }
 
+    fn gate_for(&self, name: &str) -> Arc<PluginGate> {
+        let mut gates = self
+            .gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            gates
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(PluginGate::default())),
+        )
+    }
+
+    fn current_sink(&self) -> Option<Arc<dyn PluginStateSink>> {
+        self.sink
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn find_plugin(&self, name: &str) -> Option<Arc<dyn PluginRouter>> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .plugins
+            .iter()
+            .find(|p| p.metadata().name == name)
+            .map(Arc::clone)
+    }
+
     /// Dispatches `req` to the highest-priority matching [`PluginRouter`] under `sec`.
     /// Returns `None` if no registered plugin route matches.
     pub async fn dispatch(
@@ -329,11 +626,107 @@ impl PluginRegistry {
         };
         req.path_params = params;
         let mutating = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        if !mutating {
+            return Some(plugin.handle(req, sec).await);
+        }
+        let name = plugin.metadata().name;
+        let gate = self.gate_for(&name);
+        let _writer = lock_gate_async(&gate).await;
+        let sink = self.current_sink();
+        let stamp =
+            match self.prepare_gate_and_sync_until(&name, &plugin, &gate, sink.as_ref(), None) {
+                Ok(stamp) => stamp,
+                Err(err) => return Some(Err(err)),
+            };
         let result = plugin.handle(req, sec).await;
-        if mutating && let Err(err) = self.persist_plugin_state(&plugin) {
+        if let Err(err) =
+            self.persist_under_gate_until(&name, &plugin, &gate, sink.as_ref(), stamp, None)
+        {
             return Some(Err(err));
         }
         Some(result)
+    }
+
+    /// Runs a synchronous background job mutation for `name` under the plugin's writer gate,
+    /// syncing committed state beforehand and persisting any state change before releasing the
+    /// gate. Re-entrant `apply_cluster_state` calls on this OS thread defer `name` cleanly.
+    pub fn run_plugin_job_step<T>(
+        &self,
+        name: &str,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, QuorixError> {
+        let Some(plugin) = self.find_plugin(name) else {
+            return Ok(f());
+        };
+        let gate = self.gate_for(name);
+        let _writer = lock_gate_blocking(&gate);
+        let _held = HeldGateGuard::push(name);
+        let sink = self.current_sink();
+        let stamp = self.prepare_gate_and_sync_until(name, &plugin, &gate, sink.as_ref(), None)?;
+        *gate
+            .held_stamp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stamp;
+        let _stamp_guard = HeldStampGuard(&gate.held_stamp);
+        let out = f();
+        self.persist_under_gate_until(name, &plugin, &gate, sink.as_ref(), stamp, None)?;
+        Ok(out)
+    }
+
+    /// Persists `name`'s state while the current OS thread already holds `name`'s writer gate
+    /// (used for incremental checkpoints inside a job step).
+    pub fn persist_held_plugin_state(&self, name: &str) -> Result<(), QuorixError> {
+        if !current_thread_holds_gate(name) {
+            return Ok(());
+        }
+        let Some(plugin) = self.find_plugin(name) else {
+            return Ok(());
+        };
+        let gate = self.gate_for(name);
+        let stamp = *gate
+            .held_stamp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sink = self.current_sink();
+        self.persist_under_gate_until(name, &plugin, &gate, sink.as_ref(), stamp, None)
+    }
+
+    /// Returns plugin names whose recorded durable state version exceeds `min_version`.
+    #[must_use]
+    pub fn plugins_recorded_above(&self, min_version: u64) -> Vec<String> {
+        let meta = self
+            .meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        meta.iter()
+            .filter(|(_, m)| m.version.is_some_and(|v| v > min_version))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Blocks until at least `count` callers are waiting on `name`'s writer gate or `timeout`
+    /// elapses.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn wait_for_gate_waiter(&self, name: &str, count: usize, timeout: Duration) -> bool {
+        let gate = self.gate_for(name);
+        let deadline = Instant::now() + timeout;
+        let mut waiters = gate
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *waiters < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = gate
+                .waiter_cv
+                .wait_timeout(waiters, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            waiters = next;
+        }
+        true
     }
 
     /// Installs the durable sink used to persist plugin state after mutating requests.
@@ -348,19 +741,27 @@ impl PluginRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.plugins.iter().map(Arc::clone).collect()
         };
-        let mut durable = self
-            .durable
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for plugin in plugins {
-            if let Some(state) = plugin.export_state() {
-                durable
-                    .persisted
-                    .entry(plugin.metadata().name)
-                    .or_insert(state);
+        let baselines: Vec<(String, String)> = plugins
+            .into_iter()
+            .filter_map(|plugin| {
+                plugin
+                    .export_state()
+                    .map(|state| (plugin.metadata().name, state))
+            })
+            .collect();
+        {
+            let mut meta = self
+                .meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (name, state) in baselines {
+                meta.entry(name).or_default().persisted.get_or_insert(state);
             }
         }
-        durable.sink = Some(sink);
+        *self
+            .sink
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
     }
 
     /// Restores one plugin's durable state unconditionally (before any request is served, or in
@@ -370,67 +771,51 @@ impl PluginRegistry {
     }
 
     /// Restores one plugin's durable state tagged with its cluster state `version`.
-    ///
-    /// When `version` is `Some(v)` and a state at version `>= v` was already persisted or restored
-    /// for `name`, the older snapshot is ignored so delayed state-follower deliveries cannot
-    /// revert newer local commits.
     pub fn restore_plugin_state_at(
         &self,
         name: &str,
         state: &str,
         version: Option<u64>,
     ) -> Result<(), QuorixError> {
-        let plugin = {
-            let inner = self
-                .inner
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner
-                .plugins
-                .iter()
-                .find(|p| p.metadata().name == name)
-                .map(Arc::clone)
-        };
-        let Some(plugin) = plugin else {
-            eprintln!(
-                "quorix: warning: persisted state for unknown plugin [{name}] was kept raw and ignored"
-            );
-            return Ok(());
-        };
-        let mut durable = self
-            .durable
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Unrelated metadata deltas advance `state.state_version` without changing this plugin's
-        // document, so skip both stale versions and snapshots equal to what is already durable
-        // (avoiding rollback of uncommitted in-memory job ticks).
-        if let Some(ver) = version
-            && (durable.versions.get(name).is_some_and(|&cur| ver <= cur)
-                || durable.persisted.get(name).is_some_and(|old| old == state))
-        {
-            return Ok(());
-        }
-        plugin
-            .import_state(state)
-            .map_err(|err| QuorixError::StorageCorruption {
-                reason: format!("persisted state of plugin [{name}] is invalid: {err}"),
-                caused_by: None,
-            })?;
-        durable.persisted.insert(name.to_owned(), state.to_owned());
-        match version {
-            Some(ver) => {
-                durable.versions.insert(name.to_owned(), ver);
-            }
-            None => {
-                durable.versions.remove(name);
-            }
-        }
+        let _ = self.restore_plugin_state_at_or_defer(name, state, version)?;
         Ok(())
     }
 
+    /// Like [`Self::restore_plugin_state_at`], returning `Ok(false)` instead of blocking when
+    /// the current OS thread already holds `name`'s writer gate.
+    pub fn restore_plugin_state_at_or_defer(
+        &self,
+        name: &str,
+        state: &str,
+        version: Option<u64>,
+    ) -> Result<bool, QuorixError> {
+        let Some(plugin) = self.find_plugin(name) else {
+            eprintln!(
+                "quorix: warning: persisted state for unknown plugin [{name}] was kept raw and ignored"
+            );
+            return Ok(true);
+        };
+        if current_thread_holds_gate(name) {
+            return Ok(false);
+        }
+        let gate = self.gate_for(name);
+        let _writer = lock_gate_blocking(&gate);
+        self.apply_committed_under_gate(name, &plugin, version, Some(state), false)?;
+        Ok(true)
+    }
+
     /// Persists every plugin's state that differs from what is already durable (used on
-    /// graceful shutdown to capture background progress).
+    /// graceful shutdown), waiting at most 5 seconds for held gates.
     pub fn persist_all_plugin_state(&self) -> Result<(), QuorixError> {
+        self.persist_all_plugin_state_with_timeout(Duration::from_secs(5))
+    }
+
+    /// Like [`Self::persist_all_plugin_state`], bounding gate waits to `timeout` and running
+    /// fence/catch-up/reload under each acquired gate before persisting.
+    pub fn persist_all_plugin_state_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), QuorixError> {
         let plugins: Vec<Arc<dyn PluginRouter>> = {
             let inner = self
                 .inner
@@ -438,51 +823,197 @@ impl PluginRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.plugins.iter().map(Arc::clone).collect()
         };
+        let sink = self.current_sink();
+        if sink.is_none() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + timeout;
         for plugin in plugins {
-            self.persist_plugin_state(&plugin)?;
+            let name = plugin.metadata().name;
+            let gate = self.gate_for(&name);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(_writer) = lock_gate_with_timeout(&gate, remaining) else {
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: format!(
+                        "timed out waiting for plugin [{name}] gate during bounded state persist"
+                    ),
+                });
+            };
+            let _held = HeldGateGuard::push(&name);
+            let stamp = self.prepare_gate_and_sync_until(
+                &name,
+                &plugin,
+                &gate,
+                sink.as_ref(),
+                Some(deadline),
+            )?;
+            self.persist_under_gate_until(
+                &name,
+                &plugin,
+                &gate,
+                sink.as_ref(),
+                stamp,
+                Some(deadline),
+            )?;
         }
         Ok(())
     }
 
-    /// Exports `plugin`'s state and, when it changed, writes it durably. If the write fails the
-    /// plugin is rolled back to the last durable state and the error is returned.
-    fn persist_plugin_state(&self, plugin: &Arc<dyn PluginRouter>) -> Result<(), QuorixError> {
-        let mut durable = self
-            .durable
+    fn prepare_gate_and_sync_until(
+        &self,
+        name: &str,
+        plugin: &Arc<dyn PluginRouter>,
+        gate: &PluginGate,
+        sink: Option<&Arc<dyn PluginStateSink>>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<LeaderStamp>, QuorixError> {
+        let Some(sink) = sink else {
+            return Ok(None);
+        };
+        let mut force_reload = false;
+        if gate.needs_fence.load(Ordering::Acquire) {
+            sink.leader_fence_until(deadline)
+                .map_err(normalize_unknown_commit_error)?;
+            gate.needs_fence.store(false, Ordering::Release);
+            force_reload = true;
+        }
+        let stamp = sink
+            .wait_caught_up_stamp_until(deadline)
+            .map_err(normalize_unknown_commit_error)?;
+        if let Some((ver, val)) = sink.committed_snapshot(name) {
+            self.apply_committed_under_gate(name, plugin, Some(ver), val.as_deref(), force_reload)?;
+        }
+        Ok(stamp)
+    }
+
+    fn apply_committed_under_gate(
+        &self,
+        name: &str,
+        plugin: &Arc<dyn PluginRouter>,
+        version: Option<u64>,
+        state: Option<&str>,
+        force_reload: bool,
+    ) -> Result<(), QuorixError> {
+        let Some(state) = state else {
+            return Ok(());
+        };
+        if !force_reload && let Some(ver) = version {
+            let mut meta = self
+                .meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(m) = meta.get_mut(name) {
+                if m.version.is_some_and(|cur| ver <= cur) {
+                    return Ok(());
+                }
+                if m.persisted.as_deref() == Some(state) {
+                    // Advance the seen version even when the payload matches so an older snapshot
+                    // arriving later is rejected.
+                    m.version = Some(ver);
+                    return Ok(());
+                }
+            }
+        }
+        plugin
+            .import_state(state)
+            .map_err(|err| QuorixError::StorageCorruption {
+                reason: format!("persisted state of plugin [{name}] is invalid: {err}"),
+                caused_by: None,
+            })?;
+        let mut meta = self
+            .meta
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(sink) = durable.sink.clone() else {
+        let entry = meta.entry(name.to_owned()).or_default();
+        entry.persisted = Some(state.to_owned());
+        match version {
+            Some(ver) => {
+                entry.version = Some(entry.version.map_or(ver, |cur| cur.max(ver)));
+            }
+            None => entry.version = None,
+        }
+        Ok(())
+    }
+
+    fn persist_under_gate_until(
+        &self,
+        name: &str,
+        plugin: &Arc<dyn PluginRouter>,
+        gate: &PluginGate,
+        sink: Option<&Arc<dyn PluginStateSink>>,
+        expected_leader: Option<LeaderStamp>,
+        deadline: Option<Instant>,
+    ) -> Result<(), QuorixError> {
+        let Some(sink) = sink else {
             return Ok(());
         };
         let Some(state) = plugin.export_state() else {
             return Ok(());
         };
-        let name = plugin.metadata().name;
-        if durable
-            .persisted
-            .get(&name)
-            .is_some_and(|old| *old == state)
-        {
+        let unchanged = {
+            let meta = self
+                .meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            meta.get(name)
+                .and_then(|m| m.persisted.as_deref())
+                .is_some_and(|old| old == state)
+        };
+        if unchanged {
             return Ok(());
         }
-        let version = match sink.persist_versioned(&name, &state) {
-            Ok(version) => version,
-            Err(err) => {
-                if let Some(old) = durable.persisted.get(&name) {
-                    let _ = plugin.import_state(old);
+        let version =
+            match sink.persist_versioned_with_leader_until(name, &state, expected_leader, deadline)
+            {
+                Ok(version) => version,
+                Err(err) => {
+                    if is_unknown_commit_error(&err) {
+                        gate.needs_fence.store(true, Ordering::Release);
+                    }
+                    self.reload_after_failure(name, plugin, sink);
+                    return Err(normalize_unknown_commit_error(err));
                 }
-                return Err(err);
-            }
-        };
-        durable.persisted.insert(name.clone(), state);
+            };
+        let mut meta = self
+            .meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = meta.entry(name.to_owned()).or_default();
+        entry.persisted = Some(state);
         if let Some(ver) = version {
-            durable
-                .versions
-                .entry(name)
-                .and_modify(|cur| *cur = (*cur).max(ver))
-                .or_insert(ver);
+            entry.version = Some(entry.version.map_or(ver, |cur| cur.max(ver)));
         }
         Ok(())
+    }
+
+    fn reload_after_failure(
+        &self,
+        name: &str,
+        plugin: &Arc<dyn PluginRouter>,
+        sink: &Arc<dyn PluginStateSink>,
+    ) {
+        if let Some((ver, Some(committed))) = sink.committed_snapshot(name) {
+            if plugin.import_state(&committed).is_ok() {
+                let mut meta = self
+                    .meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry = meta.entry(name.to_owned()).or_default();
+                entry.persisted = Some(committed);
+                entry.version = Some(entry.version.map_or(ver, |cur| cur.max(ver)));
+            }
+            return;
+        }
+        let fallback = {
+            let meta = self
+                .meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            meta.get(name).and_then(|m| m.persisted.clone())
+        };
+        if let Some(old) = fallback {
+            let _ = plugin.import_state(&old);
+        }
     }
 
     /// Invokes [`PluginRouter::on_start`] on every registered plugin.

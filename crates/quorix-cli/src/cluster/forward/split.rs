@@ -338,6 +338,18 @@ fn failed_to_error((status, value): (u16, Value)) -> quorix_common::QuorixError 
         .and_then(Value::as_str)
         .unwrap_or("search failed")
         .to_owned();
+    if error_type == "index_closed_exception"
+        && let Some(index) = error.and_then(|e| e.get("index")).and_then(Value::as_str)
+    {
+        return quorix_common::QuorixError::IndexClosed {
+            index: index.to_owned(),
+            index_uuid: error
+                .and_then(|e| e.get("index_uuid"))
+                .and_then(Value::as_str)
+                .unwrap_or("_na_")
+                .to_owned(),
+        };
+    }
     quorix_common::QuorixError::Typed {
         status,
         error_type,
@@ -616,6 +628,7 @@ async fn run_across_parts(
     }
     let results = call_all(core, requests).await;
     let mut answers: Vec<Value> = Vec::new();
+    let mut answer_units: Vec<BTreeMap<String, Vec<u32>>> = Vec::new();
     let mut failures: Vec<Value> = Vec::new();
     let mut failed_shards = 0u64;
     let mut failed_answer: Option<(u16, Value)> = None;
@@ -643,7 +656,10 @@ async fn run_across_parts(
         match result {
             Ok(answer) if (200..300).contains(&answer.status) => {
                 match serde_json::from_slice::<Value>(&answer.body) {
-                    Ok(value) => answers.push(value),
+                    Ok(value) => {
+                        answers.push(value);
+                        answer_units.push(part.units.clone());
+                    }
                     Err(_) => fail_part(
                         part,
                         "illegal_state_exception",
@@ -684,8 +700,16 @@ async fn run_across_parts(
         return Err(answer);
     }
     match kind {
-        Kind::Search => merge_search(&answers, body, query, &failures, failed_shards)
-            .map_err(|reason| refuse(&reason)),
+        Kind::Search => merge_search(
+            &answers,
+            &answer_units,
+            order,
+            body,
+            query,
+            &failures,
+            failed_shards,
+        )
+        .map_err(|reason| refuse(&reason)),
         Kind::Count => Ok((
             merge_count(&answers, &failures, failed_shards),
             super::merge::BucketOrder::default(),

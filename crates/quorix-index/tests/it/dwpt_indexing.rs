@@ -152,7 +152,9 @@ fn memory_cap_auto_flush_bounds_ram_and_produces_readable_qsegs() {
 
         for item in id_reader.iter() {
             let (id_str, entry) = item.expect("decode ID_PRIMARY_INDEX entry");
-            let live = live_map.get(id_str).expect("id tracked in LiveVersionMap");
+            let live = live_map
+                .get_or_published(id_str)
+                .expect("id tracked in LiveVersionMap");
             assert!(!live.deleted);
             assert_eq!(live.seq_no, entry.seq_no);
             assert_eq!(live.segment_ulid, Some(*ulid));
@@ -473,7 +475,9 @@ fn multi_threaded_dwpt_pool_stress_zero_lost_docs_and_consistent_version_map() {
         let id_reader = IdPrimaryIndexReader::from_qseg(&reader).expect("id reader");
         for item in id_reader.iter() {
             let (id_str, entry) = item.expect("decode ID_PRIMARY_INDEX entry");
-            let live = live_map.get(id_str).expect("entry in LiveVersionMap");
+            let live = live_map
+                .get_or_published(id_str)
+                .expect("entry in LiveVersionMap");
             if !live.deleted && live.seq_no == entry.seq_no {
                 assert_eq!(live.segment_ulid, Some(*ulid));
                 assert_eq!(live.doc_id, Some(entry.doc_id));
@@ -490,7 +494,9 @@ fn multi_threaded_dwpt_pool_stress_zero_lost_docs_and_consistent_version_map() {
 
     // Zero lost acknowledged auto-generated docs.
     for (id, seq_no, version) in all_auto_acks {
-        let live = live_map.get(&id).expect("auto doc in LiveVersionMap");
+        let live = live_map
+            .get_or_published(&id)
+            .expect("auto doc in LiveVersionMap");
         assert!(!live.deleted);
         assert_eq!(live.seq_no, seq_no);
         assert_eq!(live.version, version);

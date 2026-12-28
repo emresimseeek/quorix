@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use quorix_common::{ClusterStateDelta, QuorixError, QuorixResult};
 use quorix_search::quorix_painless::ScriptContext;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::engine::{EngineMetadataStore, SingleNodeEngine};
 use crate::scripts_handler::StoredScriptRecord;
@@ -104,6 +104,105 @@ pub(crate) fn cluster_settings_to_json(settings: &BTreeMap<String, String>) -> S
     serde_json::to_string(settings).unwrap_or_else(|_| "{}".to_owned())
 }
 
+pub(crate) fn parse_security_entries<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    state_version: u64,
+    state_epoch: u64,
+) -> QuorixResult<quorix_security::CommittedSecurityState> {
+    let mut parsed = Vec::new();
+    for (id, raw) in entries {
+        let envelope: Value =
+            serde_json::from_str(raw).map_err(|e| corrupt("security config", id, e))?;
+        let doc_epoch = envelope
+            .get("epoch")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| corrupt("security config", id, "missing epoch"))?;
+        let value = if id == SECURITY_EPOCH_ID {
+            None
+        } else {
+            Some(
+                envelope
+                    .get("value")
+                    .cloned()
+                    .ok_or_else(|| corrupt("security config", id, "missing value"))?,
+            )
+        };
+        parsed.push(quorix_security::CommittedSecurityEntry {
+            id: id.to_owned(),
+            raw: raw.to_owned(),
+            doc_epoch,
+            value,
+        });
+    }
+    Ok(quorix_security::CommittedSecurityState {
+        state_version,
+        state_epoch,
+        entries: parsed,
+    })
+}
+
+struct EngineSecuritySink {
+    store: Arc<EngineMetadataStore>,
+}
+
+impl quorix_security::SecurityStateSink for EngineSecuritySink {
+    fn persist_entry(
+        &self,
+        id: &str,
+        raw: &str,
+        epoch: u64,
+        change: Option<(&str, &Value)>,
+    ) -> QuorixResult<Option<u64>> {
+        self.persist_entry_with_leader(id, raw, epoch, change, None)
+    }
+
+    fn persist_entry_with_leader(
+        &self,
+        id: &str,
+        raw: &str,
+        _epoch: u64,
+        _change: Option<(&str, &Value)>,
+        expected_leader: Option<quorix_common::LeaderStamp>,
+    ) -> QuorixResult<Option<u64>> {
+        self.store
+            .apply_delta_sync_local_leader_with_stamp(
+                ClusterStateDelta::PutCustom {
+                    kind: KIND_SECURITY.to_owned(),
+                    id: id.to_owned(),
+                    value: raw.to_owned(),
+                },
+                expected_leader,
+            )
+            .map(|outcome| Some(outcome.state_version))
+            .map_err(crate::state_follow::normalize_unknown_commit_error)
+    }
+
+    fn wait_caught_up(&self) -> QuorixResult<()> {
+        self.store.wait_caught_up()
+    }
+
+    fn wait_caught_up_stamp(&self) -> QuorixResult<Option<quorix_common::LeaderStamp>> {
+        self.store
+            .wait_caught_up_stamp()
+            .map_err(crate::state_follow::normalize_unknown_commit_error)
+    }
+
+    fn leader_fence(&self) -> QuorixResult<()> {
+        self.store
+            .leader_fence()
+            .map_err(crate::state_follow::normalize_unknown_commit_error)
+    }
+
+    fn committed_batch(&self) -> QuorixResult<Option<quorix_security::CommittedSecurityState>> {
+        let state = self.store.current_state();
+        let entries = state.custom_entries(KIND_SECURITY);
+        if entries.is_empty() && state.security_epoch == 0 {
+            return Ok(None);
+        }
+        parse_security_entries(entries, state.state_version, state.security_epoch).map(Some)
+    }
+}
+
 impl SingleNodeEngine {
     /// Commits one opaque configuration document; the state follower then installs it, as it
     /// does for a document that another node wrote.
@@ -126,8 +225,296 @@ impl SingleNodeEngine {
         self.apply_cluster_state()
     }
 
-    /// Like [`Self::persist_custom`] for a document whose content this node already holds in
-    /// memory: the follower does not install it a second time.
+    /// Ensures this leader is fenced (if a prior commit outcome was unknown), caught up with
+    /// prior terms, and that in-memory state matches the committed document for `(kind, id)`.
+    /// Returns the committed leader stamp observed when synchronized.
+    pub(crate) fn prepare_custom_key_and_follow(
+        &self,
+        gate: &crate::state_follow::KeyGateGuard,
+        kind: &str,
+        id: &str,
+        reload: impl FnOnce(Option<&str>) -> QuorixResult<()>,
+    ) -> QuorixResult<Option<quorix_common::LeaderStamp>> {
+        let mut force_reload = false;
+        if gate.needs_fence() {
+            self.store
+                .leader_fence()
+                .map_err(crate::state_follow::normalize_unknown_commit_error)?;
+            gate.set_needs_fence(false);
+            force_reload = true;
+        }
+        let stamp = self
+            .store
+            .wait_caught_up_stamp()
+            .map_err(crate::state_follow::normalize_unknown_commit_error)?;
+        let state = self.store.current_state();
+        let raw = state.custom_value(kind, id);
+        let key = crate::state_follow::custom_key(kind, id);
+        if force_reload
+            || !self
+                .follow
+                .custom_gates
+                .skip_or_advance(&key, state.state_version, raw)
+        {
+            reload(raw)?;
+            if force_reload {
+                self.follow
+                    .custom_gates
+                    .force_record_at(&key, state.state_version, raw);
+            } else {
+                self.follow
+                    .custom_gates
+                    .record_at(&key, state.state_version, raw);
+            }
+        }
+        Ok(stamp)
+    }
+
+    /// Commits `new_value` (`None` deletes) locally on the leader while holding `gate`. On an
+    /// unknown outcome, arms `needs_fence`; on any error, reloads memory from the committed state.
+    pub(crate) fn commit_custom_under_gate(
+        &self,
+        gate: &crate::state_follow::KeyGateGuard,
+        kind: &str,
+        id: &str,
+        new_value: Option<String>,
+        expected_leader: Option<quorix_common::LeaderStamp>,
+        reload: impl FnOnce(Option<&str>) -> QuorixResult<()>,
+    ) -> QuorixResult<()> {
+        let key = crate::state_follow::custom_key(kind, id);
+        let delta = match new_value.clone() {
+            Some(value) => ClusterStateDelta::PutCustom {
+                kind: kind.to_owned(),
+                id: id.to_owned(),
+                value,
+            },
+            None => ClusterStateDelta::DeleteCustom {
+                kind: kind.to_owned(),
+                id: id.to_owned(),
+            },
+        };
+        match self
+            .store
+            .apply_delta_sync_local_leader_with_stamp(delta, expected_leader)
+        {
+            Ok(outcome) => {
+                self.follow.custom_gates.record_at(
+                    &key,
+                    outcome.state_version,
+                    new_value.as_deref(),
+                );
+                Ok(())
+            }
+            Err(err) => {
+                if crate::state_follow::is_unknown_commit_error(&err) {
+                    gate.set_needs_fence(true);
+                }
+                let committed = self.store.current_state();
+                let raw = committed.custom_value(kind, id);
+                match reload(raw) {
+                    Ok(()) => {
+                        self.follow
+                            .custom_gates
+                            .record_at(&key, committed.state_version, raw);
+                    }
+                    Err(reload_err) => {
+                        eprintln!(
+                            "quorix: warning: failed to reload [{key}] after commit error (version not advanced): {reload_err}"
+                        );
+                    }
+                }
+                Err(crate::state_follow::normalize_unknown_commit_error(err))
+            }
+        }
+    }
+
+    /// Executes a serialized custom-state mutation on the leader under the key's gate.
+    pub(crate) fn run_custom_write_sync<T>(
+        &self,
+        kind: &str,
+        id: &str,
+        apply_mem: impl FnOnce() -> QuorixResult<(T, Option<String>)>,
+        reload: impl Fn(Option<&str>) -> QuorixResult<()>,
+    ) -> QuorixResult<T> {
+        let key = crate::state_follow::custom_key(kind, id);
+        let gate = self.follow.custom_gates.acquire_blocking(&key);
+        let stamp = self.prepare_custom_key_and_follow(&gate, kind, id, &reload)?;
+        let (out, new_value) = apply_mem()?;
+        self.commit_custom_under_gate(&gate, kind, id, new_value, stamp, &reload)?;
+        Ok(out)
+    }
+
+    /// Prepares a new value without mutating live memory, commits it under the key's gate, and
+    /// applies the committed value under the same gate only after the commit succeeds.
+    pub(crate) fn run_custom_write_prepare_sync<T>(
+        &self,
+        kind: &str,
+        id: &str,
+        prepare: impl FnOnce() -> QuorixResult<(T, Option<String>)>,
+        apply_committed: impl FnOnce(&T),
+        reload: impl Fn(Option<&str>) -> QuorixResult<()>,
+    ) -> QuorixResult<T> {
+        let key = crate::state_follow::custom_key(kind, id);
+        let gate = self.follow.custom_gates.acquire_blocking(&key);
+        let stamp = self.prepare_custom_key_and_follow(&gate, kind, id, &reload)?;
+        let (out, new_value) = prepare()?;
+        self.commit_custom_under_gate(&gate, kind, id, new_value, stamp, &reload)?;
+        apply_committed(&out);
+        Ok(out)
+    }
+
+    /// Executes a mutating ML Commons handler under the `ml_state/all` gate, syncing committed
+    /// state before running and persisting any change before releasing the gate.
+    pub(crate) fn run_ml_write<T>(&self, run: impl FnOnce() -> QuorixResult<T>) -> QuorixResult<T> {
+        let key = crate::state_follow::custom_key(KIND_ML_STATE, "all");
+        let gate = self.follow.custom_gates.acquire_blocking(&key);
+        let stamp = self.prepare_custom_key_and_follow(&gate, KIND_ML_STATE, "all", |raw| {
+            self.apply_ml_raw(raw);
+            Ok(())
+        })?;
+        let out = run()?;
+        self.ml_state.persist_if_changed(
+            |json| {
+                self.commit_custom_under_gate(
+                    &gate,
+                    KIND_ML_STATE,
+                    "all",
+                    Some(json),
+                    stamp,
+                    |raw| {
+                        self.apply_ml_raw(raw);
+                        Ok(())
+                    },
+                )
+            },
+            || {
+                self.store
+                    .current_state()
+                    .custom_value(KIND_ML_STATE, "all")
+                    .map(str::to_owned)
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Strips legacy plaintext ML credentials from committed state under the `ml_state/all` gate.
+    pub fn scrub_legacy_ml_credentials(&self) -> QuorixResult<bool> {
+        let key = crate::state_follow::custom_key(KIND_ML_STATE, "all");
+        let gate = self.follow.custom_gates.acquire_blocking(&key);
+        let stamp = self.prepare_custom_key_and_follow(&gate, KIND_ML_STATE, "all", |raw| {
+            self.apply_ml_raw(raw);
+            Ok(())
+        })?;
+        let sanitized = self
+            .store
+            .current_state()
+            .custom_value(KIND_ML_STATE, "all")
+            .and_then(crate::ml_handler::strip_legacy_ml_credentials_json);
+        let Some(sanitized) = sanitized else {
+            return Ok(false);
+        };
+        let _ = self.ml_state.import_json(&sanitized);
+        self.commit_custom_under_gate(
+            &gate,
+            KIND_ML_STATE,
+            "all",
+            Some(sanitized),
+            stamp,
+            |raw| {
+                self.apply_ml_raw(raw);
+                Ok(())
+            },
+        )?;
+        Ok(true)
+    }
+
+    pub(crate) fn apply_ml_raw(&self, raw: Option<&str>) {
+        let target = raw
+            .map(str::to_owned)
+            .unwrap_or_else(|| crate::ml_handler::MlHttpState::new().export_json());
+        let _ = self.ml_state.import_json(&target);
+    }
+
+    pub(crate) fn apply_sql_settings_raw(&self, raw: Option<&str>) -> QuorixResult<()> {
+        let mut next = quorix_plugins::quorix_sql_ppl::SqlPplSettings::default();
+        if let Some(raw) = raw {
+            let val: Value = serde_json::from_str(raw)
+                .map_err(|err| corrupt("sql settings", SQL_SETTINGS_ID, err))?;
+            next.apply_json(&val);
+        }
+        self.sql_ppl_service.replace_settings(next);
+        Ok(())
+    }
+
+    pub(crate) fn apply_datasource_raw(&self, name: &str, raw: Option<&str>) {
+        let store = &self.sql_ppl_service.datasources;
+        let Some(raw) = raw else {
+            store.delete(name);
+            self.unreadable_datasources
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(name);
+            return;
+        };
+        let parsed = serde_json::from_str::<Value>(raw)
+            .map_err(|err| err.to_string())
+            .and_then(|value| {
+                crate::sql_ppl_handler::parse_datasource_record(&value)
+                    .map_err(|err| err.to_string())
+            });
+        match parsed {
+            Ok(record) => {
+                self.unreadable_datasources
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(name);
+                store.upsert(record);
+            }
+            Err(msg) => {
+                store.delete(name);
+                eprintln!(
+                    "quorix: warning: query datasource [{name}] cannot be read by this version and was kept raw: {msg}"
+                );
+                self.unreadable_datasources
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(name.to_owned(), (raw.to_owned(), msg));
+            }
+        }
+    }
+
+    pub(crate) fn apply_snapshot_repo_raw(&self, name: &str, raw: Option<&str>) {
+        let registry = self.snapshot_engine.repositories();
+        let Some(raw) = raw else {
+            let _ = registry.delete(name);
+            self.unreadable_snapshot_repos
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(name);
+            return;
+        };
+        match registry.create_from_json(name, raw.as_bytes()) {
+            Ok(_) => {
+                self.unreadable_snapshot_repos
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(name);
+            }
+            Err(err) => {
+                let msg = format!("{err:?}");
+                eprintln!(
+                    "quorix: warning: snapshot repository [{name}] cannot be registered by this version and was kept raw: {msg}"
+                );
+                self.unreadable_snapshot_repos
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(name.to_owned(), (raw.to_owned(), msg));
+            }
+        }
+    }
+
+    /// Like [`Self::persist_custom`] for a document written under the key's gate.
+    #[cfg(test)]
     pub(crate) fn persist_own_custom(
         &self,
         kind: &str,
@@ -135,42 +522,16 @@ impl SingleNodeEngine {
         value: String,
     ) -> QuorixResult<()> {
         let key = crate::state_follow::custom_key(kind, id);
-        self.follow.own.note(&key, Some(&value));
-        let result = self.store.apply_delta_sync(ClusterStateDelta::PutCustom {
-            kind: kind.to_owned(),
-            id: id.to_owned(),
-            value,
-        });
-        if let Err(err) = result {
-            self.follow.own.forget(&key);
-            return Err(err);
-        }
-        // The writer holds the new content already; a part of the state that cannot be followed
-        // now is tried again, and reported, by the next call.
-        let _ = self.apply_cluster_state();
-        self.follow.own.forget(&key);
-        Ok(())
+        let gate = self.follow.custom_gates.acquire_blocking(&key);
+        self.commit_custom_under_gate(&gate, kind, id, Some(value), None, |_| Ok(()))
     }
 
-    /// Like [`Self::remove_custom`] for a document that this node already dropped from memory.
+    /// Like [`Self::remove_custom`] for a document removed under the key's gate.
+    #[cfg(test)]
     pub(crate) fn remove_own_custom(&self, kind: &str, id: &str) -> QuorixResult<()> {
         let key = crate::state_follow::custom_key(kind, id);
-        self.follow.own.note(&key, None);
-        let result = self
-            .store
-            .apply_delta_sync(ClusterStateDelta::DeleteCustom {
-                kind: kind.to_owned(),
-                id: id.to_owned(),
-            });
-        if let Err(err) = result {
-            self.follow.own.forget(&key);
-            return Err(err);
-        }
-        // The writer holds the new content already; a part of the state that cannot be followed
-        // now is tried again, and reported, by the next call.
-        let _ = self.apply_cluster_state();
-        self.follow.own.forget(&key);
-        Ok(())
+        let gate = self.follow.custom_gates.acquire_blocking(&key);
+        self.commit_custom_under_gate(&gate, kind, id, None, None, |_| Ok(()))
     }
 
     /// Loads every durable document into memory and installs the write-through hooks.
@@ -184,6 +545,10 @@ impl SingleNodeEngine {
         self.install_cluster_settings(persistent, transient);
         self.install_knn_models(&state, None)?;
         if let Some(raw) = state.custom_value(KIND_ML_STATE, "all") {
+            let key = crate::state_follow::custom_key(KIND_ML_STATE, "all");
+            self.follow
+                .custom_gates
+                .record_at(&key, state.state_version, Some(raw));
             self.ml_state
                 .import_json(raw)
                 .map_err(|e| corrupt("ML state", "all", e))?;
@@ -198,6 +563,13 @@ impl SingleNodeEngine {
         let state = self.store.current_state();
         self.load_security_state(&state)?;
         self.load_plugin_state(&state)?;
+        if let Some(raw) = state.custom_value(KIND_SQL_SETTINGS, SQL_SETTINGS_ID) {
+            let key = crate::state_follow::custom_key(KIND_SQL_SETTINGS, SQL_SETTINGS_ID);
+            self.apply_sql_settings_raw(Some(raw))?;
+            self.follow
+                .custom_gates
+                .record_at(&key, state.state_version, Some(raw));
+        }
         self.follow_datasources_of(&state)?;
         self.follow.seed_custom(state);
         Ok(())
@@ -246,86 +618,30 @@ impl SingleNodeEngine {
     pub fn restore_snapshot_repositories(&self) -> QuorixResult<()> {
         let state = self.store.current_state();
         for (name, raw) in state.custom_entries(KIND_SNAPSHOT_REPOSITORY) {
-            match self
-                .snapshot_engine
-                .repositories()
-                .create_from_json(name, raw.as_bytes())
-            {
-                Ok(_) => {
-                    self.unreadable_snapshot_repos
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(name);
-                }
-                Err(e) => {
-                    let msg = format!("{e:?}");
-                    eprintln!(
-                        "quorix: warning: snapshot repository [{name}] cannot be registered by this version and was kept raw: {msg}"
-                    );
-                    self.unreadable_snapshot_repos
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(name.to_owned(), (raw.to_owned(), msg));
-                }
-            }
+            let key = crate::state_follow::custom_key(KIND_SNAPSHOT_REPOSITORY, name);
+            self.follow
+                .custom_gates
+                .record_at(&key, state.state_version, Some(raw));
+            self.apply_snapshot_repo_raw(name, Some(raw));
         }
         Ok(())
     }
 
-    /// Durably stores the ML Commons state when it changed since the last write.
-    pub(crate) fn persist_ml_state(&self) -> QuorixResult<()> {
-        self.ml_state
-            .persist_if_changed(|json| self.persist_own_custom(KIND_ML_STATE, "all", json))
-    }
-
     fn load_security_state(&self, state: &quorix_common::ClusterState) -> QuorixResult<()> {
-        let mut resources = BTreeMap::new();
-        let mut epoch = state.security_epoch;
-        for (id, raw) in state.custom_entries(KIND_SECURITY) {
-            let envelope: Value =
-                serde_json::from_str(raw).map_err(|e| corrupt("security config", id, e))?;
-            let doc_epoch = envelope
-                .get("epoch")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| corrupt("security config", id, "missing epoch"))?;
-            epoch = epoch.max(doc_epoch);
-            if id == SECURITY_EPOCH_ID {
-                continue;
-            }
-            let value = envelope
-                .get("value")
-                .cloned()
-                .ok_or_else(|| corrupt("security config", id, "missing value"))?;
-            resources.insert(id.to_owned(), value);
-        }
+        let batch = parse_security_entries(
+            state.custom_entries(KIND_SECURITY),
+            state.state_version,
+            state.security_epoch,
+        )?;
         self.security_config_store
-            .restore_state(resources, epoch)
+            .apply_committed_batch(batch)
             .map_err(|e| QuorixError::StorageCorruption {
                 reason: format!("persisted security config is invalid: {e}"),
                 caused_by: None,
             })?;
-        let store: Arc<EngineMetadataStore> = Arc::clone(&self.store);
-        let own = Arc::clone(&self.follow.own);
         self.security_config_store
-            .set_state_persister(Some(Arc::new(move |epoch, change| {
-                let (id, value) = match change {
-                    Some((kind, value)) => (kind.to_owned(), value.clone()),
-                    None => (SECURITY_EPOCH_ID.to_owned(), Value::Null),
-                };
-                let mut doc = Map::new();
-                doc.insert("epoch".to_owned(), Value::from(epoch));
-                doc.insert("value".to_owned(), value);
-                let value = Value::Object(doc).to_string();
-                let key = crate::state_follow::custom_key(KIND_SECURITY, &id);
-                own.note(&key, Some(&value));
-                store
-                    .apply_delta_sync(ClusterStateDelta::PutCustom {
-                        kind: KIND_SECURITY.to_owned(),
-                        id,
-                        value,
-                    })
-                    .map(|_| ())
-                    .inspect_err(|_| own.forget(&key))
+            .set_state_sink(Some(Arc::new(EngineSecuritySink {
+                store: Arc::clone(&self.store),
             })));
         Ok(())
     }
@@ -353,12 +669,67 @@ impl quorix_plugins::PluginStateSink for PluginStateWriter {
     }
 
     fn persist_versioned(&self, plugin: &str, state: &str) -> QuorixResult<Option<u64>> {
+        self.persist_versioned_with_leader(plugin, state, None)
+    }
+
+    fn persist_versioned_with_leader(
+        &self,
+        plugin: &str,
+        state: &str,
+        expected_leader: Option<quorix_common::LeaderStamp>,
+    ) -> QuorixResult<Option<u64>> {
+        self.persist_versioned_with_leader_until(plugin, state, expected_leader, None)
+    }
+
+    fn persist_versioned_with_leader_until(
+        &self,
+        plugin: &str,
+        state: &str,
+        expected_leader: Option<quorix_common::LeaderStamp>,
+        deadline: Option<std::time::Instant>,
+    ) -> QuorixResult<Option<u64>> {
         self.store
-            .apply_delta_sync_local_leader(ClusterStateDelta::PutCustom {
-                kind: KIND_PLUGIN_STATE.to_owned(),
-                id: plugin.to_owned(),
-                value: state.to_owned(),
-            })
+            .apply_delta_sync_local_leader_with_stamp_until(
+                ClusterStateDelta::PutCustom {
+                    kind: KIND_PLUGIN_STATE.to_owned(),
+                    id: plugin.to_owned(),
+                    value: state.to_owned(),
+                },
+                expected_leader,
+                deadline,
+            )
             .map(|outcome| Some(outcome.state_version))
+    }
+
+    fn wait_caught_up(&self) -> QuorixResult<()> {
+        self.store.wait_caught_up()
+    }
+
+    fn wait_caught_up_stamp(&self) -> QuorixResult<Option<quorix_common::LeaderStamp>> {
+        self.store.wait_caught_up_stamp()
+    }
+
+    fn wait_caught_up_stamp_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> QuorixResult<Option<quorix_common::LeaderStamp>> {
+        self.store.wait_caught_up_stamp_until(deadline)
+    }
+
+    fn leader_fence(&self) -> QuorixResult<()> {
+        self.store.leader_fence()
+    }
+
+    fn leader_fence_until(&self, deadline: Option<std::time::Instant>) -> QuorixResult<()> {
+        self.store.leader_fence_until(deadline)
+    }
+
+    fn committed_snapshot(&self, plugin: &str) -> Option<(u64, Option<String>)> {
+        let cur = self.store.current_state();
+        Some((
+            cur.state_version,
+            cur.custom_value(KIND_PLUGIN_STATE, plugin)
+                .map(str::to_owned),
+        ))
     }
 }

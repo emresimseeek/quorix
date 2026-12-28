@@ -128,7 +128,8 @@ fn persister_sees_changed_kind_and_epoch_and_failure_keeps_memory() {
     let err = store
         .upsert_resource("roles", "r2", json!({}), "t")
         .unwrap_err();
-    assert!(err.to_string().contains("persistence failed"));
+    assert_eq!(err.to_quorix_error().status_code(), 503);
+    assert!(err.to_string().contains("disk full"));
     assert!(!store.contains_resource("roles", "r2"));
     assert_eq!(
         store.current_security_epoch(),

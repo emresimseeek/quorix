@@ -139,7 +139,6 @@ fn retired_ids_keep_exact_occ_and_version_semantics() {
 
     assert_eq!(publish_and_retire(&pool, &lookup), 64);
     assert!(vmap.is_empty());
-    assert!(vmap.get("k7").is_none());
     let resolved = vmap.get_or_published("k7").expect("published copy");
     assert_eq!(resolved.seq_no.as_i64(), 7);
     assert_eq!(resolved.version, 1);
@@ -172,7 +171,7 @@ fn retired_ids_keep_exact_occ_and_version_semantics() {
     assert_eq!(updated.version, 2);
     // The published copy is superseded: its location is tombstoned for the next refresh.
     assert_eq!(vmap.tombstone_count(), 1);
-    assert_eq!(vmap.get("k7").expect("new entry").seq_no, updated.seq_no);
+    assert!(vmap.is_unflushed_at("k7", updated.seq_no));
 
     // create on an existing retired id conflicts, on a new id it succeeds.
     let create_existing = write(
@@ -236,7 +235,8 @@ fn delete_tombstones_outlive_retirement() {
 
     // The published copy is still in the id table, but the tombstone entry survives retirement.
     assert_eq!(publish_and_retire(&pool, &lookup), 0);
-    assert!(vmap.get("d3").expect("tombstone").deleted);
+    assert_eq!(vmap.deleted_len(), 1);
+    assert!(vmap.get_or_published("d3").expect("tombstone").deleted);
     let again = pool
         .delete_document("d3", PrimaryTerm::INITIAL, ConcurrencyCheck::None)
         .expect("second delete");
@@ -266,7 +266,7 @@ fn unpublished_entries_stay_tracked() {
     let vmap = pool.live_version_map();
     put(&pool, "flushed").expect("index");
     pool.refresh().expect("refresh");
-    put(&pool, "buffered").expect("index");
+    let buffered = put(&pool, "buffered").expect("index");
 
     // The first segment is flushed but not published yet; the second doc is still in a buffer.
     assert_eq!(vmap.retire_published(|_| false), 0);
@@ -274,8 +274,8 @@ fn unpublished_entries_stay_tracked() {
 
     let published = lookup.publish_all_flushed();
     assert_eq!(vmap.retire_published(|ulid| published.contains(&ulid)), 1);
-    assert!(vmap.get("flushed").is_none());
-    assert!(vmap.get("buffered").is_some());
+    assert_eq!(vmap.len(), 1);
+    assert!(vmap.is_unflushed_at("buffered", buffered.seq_no));
 }
 
 #[test]

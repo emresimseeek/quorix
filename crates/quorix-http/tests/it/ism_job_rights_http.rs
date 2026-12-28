@@ -127,7 +127,8 @@ async fn policy_of_a_user_without_delete_right_cannot_delete_an_index() {
     .await
     .expect("bind")
     .with_security_store(Arc::clone(&store))
-    .with_observability_engine(Arc::clone(&engine));
+    .with_observability_engine(Arc::clone(&engine))
+    .expect("bind breakers");
     let addr = server.local_addr();
     let handle = server.start(handler);
 

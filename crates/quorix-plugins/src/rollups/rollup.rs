@@ -1136,6 +1136,8 @@ struct GroupBucket {
 struct RollupState {
     jobs: BTreeMap<String, RollupJob>,
     checkpoints: BTreeMap<String, RollupCheckpoint>,
+    job_generations: BTreeMap<String, u64>,
+    next_generation: u64,
 }
 
 /// Rollup engine managing job CRUD, fenced incremental execution, and rollup query rewriting.
@@ -1306,8 +1308,19 @@ impl RollupEngine {
                 job.enabled_time_ms = job.enabled.then_some(now);
             }
         }
+        if created {
+            state.next_generation = state.next_generation.wrapping_add(1).max(1);
+            let next_gen = state.next_generation;
+            state.job_generations.insert(id.clone(), next_gen);
+        }
         state.jobs.insert(id, job.clone());
         Ok(RollupPutResult { job, created })
+    }
+
+    /// Returns the in-memory generation assigned when `job_id` was created or replaced.
+    #[must_use]
+    pub fn job_generation(&self, job_id: &str) -> Option<u64> {
+        self.lock_state().job_generations.get(job_id).copied()
     }
 
     /// Returns a stored rollup job.
@@ -1320,6 +1333,22 @@ impl RollupEngine {
     #[must_use]
     pub fn list_jobs(&self) -> Vec<RollupJob> {
         self.lock_state().jobs.values().cloned().collect()
+    }
+
+    /// Returns all stored rollup jobs paired with their generation and checkpoint from a single
+    /// lock acquisition.
+    #[must_use]
+    pub fn list_job_snapshots(&self) -> Vec<(RollupJob, Option<u64>, RollupCheckpoint)> {
+        let state = self.lock_state();
+        state
+            .jobs
+            .values()
+            .map(|job| {
+                let generation = state.job_generations.get(&job.id).copied();
+                let checkpoint = state.checkpoints.get(&job.id).cloned().unwrap_or_default();
+                (job.clone(), generation, checkpoint)
+            })
+            .collect()
     }
 
     /// Deletes a rollup job with optional optimistic concurrency checks.
@@ -1351,6 +1380,7 @@ impl RollupEngine {
         )?;
         state.jobs.remove(job_id);
         state.checkpoints.remove(job_id);
+        state.job_generations.remove(job_id);
         self.backend
             .remove_checkpoint(&rollup_checkpoint_key(job_id));
         Ok(existing)

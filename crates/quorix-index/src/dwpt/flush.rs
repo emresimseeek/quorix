@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use quorix_common::{CoarseMap, FieldId, QuorixError, QuorixResult, SegmentUlid};
+use quorix_common::{CoarseMap, FieldId, QuorixError, QuorixResult, SegmentUlid, SeqNo};
 use quorix_storage::{AlignedBufPool, MmapSlice, StorageIo};
 
 use crate::dwpt::buffer::DwptBuffer;
@@ -176,6 +176,12 @@ pub struct FlushedSegmentInfo {
     pub doc_remap: Option<Vec<u32>>,
 }
 
+/// Callback receiving one bounded batch of `(id, seq_no, doc_id)` entries and `XXH3-64` hashes.
+pub type FlushedBatchCallback<'a> = dyn FnMut(&[(&str, SeqNo, u32)], &[u64]) + 'a;
+
+/// Producer invoking a [`FlushedBatchCallback`] once per bounded flush batch.
+pub type FlushedBatchSource<'a> = dyn FnMut(&mut FlushedBatchCallback<'_>) + 'a;
+
 /// Sink turning a sealed [`DwptBuffer`] into an immutable segment artifact.
 pub trait DwptFlushSink: Send + Sync {
     /// Persists or encodes `dwpt` into an immutable segment and returns its summary metadata.
@@ -189,6 +195,46 @@ pub trait DwptFlushSink: Send + Sync {
     /// segment to anything that replaces it, because those locations would name a segment that
     /// no longer exists.
     fn segment_attached(&self, _segment_ulid: SegmentUlid) {}
+
+    /// Variant of [`Self::segment_attached`] carrying the segment's attached `(id, seq_no, doc_id)`
+    /// entries and their precomputed `XXH3-64` hashes so listeners can update summary filters and
+    /// retire matching entries without scanning the whole version map.
+    fn segment_attached_with_docs(
+        &self,
+        segment_ulid: SegmentUlid,
+        _docs: &[(String, SeqNo, u32)],
+        _hashes: &[u64],
+    ) {
+        self.segment_attached(segment_ulid);
+    }
+
+    /// Variant of [`Self::segment_attached`] streaming live `(id, seq_no, doc_id)` entries and
+    /// precomputed `XXH3-64` hashes in bounded batches so listeners never allocate per-segment
+    /// temporary vectors outside the budget.
+    ///
+    /// `single_batch_hashes` is `Some(hashes)` only when the entire segment fits in one batch.
+    fn segment_attached_streaming(
+        &self,
+        segment_ulid: SegmentUlid,
+        for_each_batch: &mut FlushedBatchSource<'_>,
+        _single_batch_hashes: Option<&[u64]>,
+    ) {
+        let mut docs = Vec::new();
+        let mut hashes = Vec::new();
+        for_each_batch(&mut |batch_docs, batch_hashes| {
+            docs.extend(
+                batch_docs
+                    .iter()
+                    .map(|&(id, seq_no, doc_id)| (id.to_owned(), seq_no, doc_id)),
+            );
+            hashes.extend_from_slice(batch_hashes);
+        });
+        if docs.is_empty() {
+            self.segment_attached(segment_ulid);
+        } else {
+            self.segment_attached_with_docs(segment_ulid, &docs, &hashes);
+        }
+    }
 }
 
 /// Encodes Section 8 (`NORMS`) containing 1-byte Lucene `SmallFloat` length norms sorted by

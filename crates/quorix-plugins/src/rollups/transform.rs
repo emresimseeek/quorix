@@ -1253,6 +1253,8 @@ impl TransformBucket {
 struct TransformState {
     jobs: BTreeMap<String, TransformJob>,
     checkpoints: BTreeMap<String, TransformCheckpoint>,
+    job_generations: BTreeMap<String, u64>,
+    next_generation: u64,
 }
 
 /// Continuous transform engine managing CRUD, preview, fenced paginated execution, and checkpoints.
@@ -1423,8 +1425,19 @@ impl TransformEngine {
                 job.enabled_at_ms = job.enabled.then_some(now);
             }
         }
+        if created {
+            state.next_generation = state.next_generation.wrapping_add(1).max(1);
+            let next_gen = state.next_generation;
+            state.job_generations.insert(id.clone(), next_gen);
+        }
         state.jobs.insert(id, job.clone());
         Ok(TransformPutResult { job, created })
+    }
+
+    /// Returns the in-memory generation assigned when `transform_id` was created or replaced.
+    #[must_use]
+    pub fn job_generation(&self, transform_id: &str) -> Option<u64> {
+        self.lock_state().job_generations.get(transform_id).copied()
     }
 
     /// Returns a stored transform job.
@@ -1437,6 +1450,22 @@ impl TransformEngine {
     #[must_use]
     pub fn list_jobs(&self) -> Vec<TransformJob> {
         self.lock_state().jobs.values().cloned().collect()
+    }
+
+    /// Returns all stored transform jobs paired with their generation and checkpoint from a
+    /// single lock acquisition.
+    #[must_use]
+    pub fn list_job_snapshots(&self) -> Vec<(TransformJob, Option<u64>, TransformCheckpoint)> {
+        let state = self.lock_state();
+        state
+            .jobs
+            .values()
+            .map(|job| {
+                let generation = state.job_generations.get(&job.id).copied();
+                let checkpoint = state.checkpoints.get(&job.id).cloned().unwrap_or_default();
+                (job.clone(), generation, checkpoint)
+            })
+            .collect()
     }
 
     /// Deletes a transform job with optional optimistic concurrency checks.
@@ -1468,6 +1497,7 @@ impl TransformEngine {
         )?;
         state.jobs.remove(transform_id);
         state.checkpoints.remove(transform_id);
+        state.job_generations.remove(transform_id);
         self.backend
             .remove_checkpoint(&transform_checkpoint_key(transform_id));
         Ok(existing)

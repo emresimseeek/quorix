@@ -1670,3 +1670,1983 @@ fn plugin_state_follows_last_raft_entry_after_two_local_writes() {
     engine.apply_cluster_state().expect("apply state K+2");
     assert_eq!(get_description(), "s-999");
 }
+
+#[test]
+fn security_config_follows_last_committed_entry_after_two_local_writes() {
+    use std::sync::Mutex;
+
+    use quorix_common::{ApplyOutcome, BoxFuture, ClusterState};
+
+    use crate::engine::SyncMetadataStore;
+
+    struct StepStore {
+        inner: Arc<LocalWalMetadataStore>,
+        view: Mutex<Arc<ClusterState>>,
+    }
+
+    impl MetadataStore for StepStore {
+        fn current_state(&self) -> Arc<ClusterState> {
+            Arc::clone(&self.view.lock().unwrap())
+        }
+
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.inner.last_leader_contact_ms()
+        }
+
+        fn is_caught_up(&self) -> bool {
+            true
+        }
+
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_security_epoch(epoch, timeout)
+        }
+
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<ApplyOutcome>> {
+            self.inner.apply_delta(delta)
+        }
+
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.inner.subscribe()
+        }
+
+        fn wait_for_state_version(
+            &self,
+            version: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_state_version(version, timeout)
+        }
+    }
+
+    impl SyncMetadataStore for StepStore {
+        fn apply_delta_sync(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<ApplyOutcome> {
+            self.inner.apply_delta_sync(delta)
+        }
+    }
+
+    let raw = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "sec-order"));
+    let step = Arc::new(StepStore {
+        inner: Arc::clone(&raw),
+        view: Mutex::new(raw.current_state()),
+    });
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::clone(&step) as Arc<dyn SyncMetadataStore>),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    let id_a: NodeId = "node-a".parse().expect("id");
+    engine.set_cluster(Arc::new(StandaloneCluster::new(id_a)));
+
+    engine
+        .security_config_store
+        .upsert_resource("roles", "r1", json!({"description": "v1"}), "admin")
+        .expect("write v1");
+    let state_k = raw.current_state();
+    *step.view.lock().unwrap() = Arc::clone(&state_k);
+
+    engine
+        .security_config_store
+        .upsert_resource("roles", "r1", json!({"description": "v2"}), "admin")
+        .expect("write v2");
+    let state_k1 = raw.current_state();
+    *step.view.lock().unwrap() = Arc::clone(&state_k1);
+
+    *step.view.lock().unwrap() = state_k;
+    engine.apply_cluster_state().expect("apply state K");
+    *step.view.lock().unwrap() = state_k1;
+    engine.apply_cluster_state().expect("apply state K+1");
+
+    let roles = engine.security_config_store.get_raw("roles");
+    assert_eq!(
+        roles["r1"]["description"], "v2",
+        "node must keep the last committed security configuration"
+    );
+
+    let mut remote_doc: serde_json::Value = serde_json::from_str(
+        raw.current_state()
+            .custom_value("security", "roles")
+            .expect("roles doc"),
+    )
+    .expect("json");
+    remote_doc["epoch"] = json!(remote_doc["epoch"].as_u64().unwrap_or(0) + 1);
+    remote_doc["value"]["r1"]["description"] = json!("v3");
+    raw.apply_delta_sync(ClusterStateDelta::PutCustom {
+        kind: "security".to_owned(),
+        id: "roles".to_owned(),
+        value: remote_doc.to_string(),
+    })
+    .expect("remote write K+2");
+    *step.view.lock().unwrap() = raw.current_state();
+    engine.apply_cluster_state().expect("apply state K+2");
+    assert_eq!(
+        engine.security_config_store.get_raw("roles")["r1"]["description"],
+        "v3"
+    );
+}
+
+#[test]
+fn custom_state_subsystems_follow_last_committed_entry_after_two_local_writes() {
+    use std::sync::Mutex;
+
+    use quorix_common::{ApplyOutcome, BoxFuture, ClusterState};
+
+    use crate::durable_state::{
+        KIND_DATASOURCE, KIND_ML_STATE, KIND_SNAPSHOT_REPOSITORY, KIND_SQL_SETTINGS,
+        SQL_SETTINGS_ID,
+    };
+    use crate::engine::SyncMetadataStore;
+
+    struct StepStore {
+        inner: Arc<LocalWalMetadataStore>,
+        view: Mutex<Arc<ClusterState>>,
+    }
+
+    impl MetadataStore for StepStore {
+        fn current_state(&self) -> Arc<ClusterState> {
+            Arc::clone(&self.view.lock().unwrap())
+        }
+
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.inner.last_leader_contact_ms()
+        }
+
+        fn is_caught_up(&self) -> bool {
+            true
+        }
+
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_security_epoch(epoch, timeout)
+        }
+
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<ApplyOutcome>> {
+            self.inner.apply_delta(delta)
+        }
+
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.inner.subscribe()
+        }
+
+        fn wait_for_state_version(
+            &self,
+            version: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_state_version(version, timeout)
+        }
+    }
+
+    impl SyncMetadataStore for StepStore {
+        fn apply_delta_sync(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<ApplyOutcome> {
+            self.inner.apply_delta_sync(delta)
+        }
+    }
+
+    let raw = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "custom-order",
+    ));
+    let step = Arc::new(StepStore {
+        inner: Arc::clone(&raw),
+        view: Mutex::new(raw.current_state()),
+    });
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::clone(&step) as Arc<dyn SyncMetadataStore>),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    let id_a: NodeId = "node-a".parse().expect("id");
+    engine.set_cluster(Arc::new(StandaloneCluster::new(id_a)));
+
+    let ml_doc = |label: &str| -> String {
+        let mut root: serde_json::Value =
+            serde_json::from_str(&engine.ml_state().export_json()).expect("ml json");
+        root["model_groups"]["g1"] = json!({"name": label});
+        root.to_string()
+    };
+    let ds_write = |desc: &str| {
+        let rec = crate::sql_ppl_handler::parse_datasource_record(&json!({
+            "name": "ds1",
+            "connector": "OPENSEARCH",
+            "description": desc,
+        }))
+        .expect("datasource");
+        engine.sql_ppl_service.datasources.upsert(rec.clone());
+        engine
+            .persist_own_custom(KIND_DATASOURCE, "ds1", rec.to_stored_json().to_string())
+            .expect("persist ds");
+    };
+    let repo_doc = |base: &str| -> String {
+        json!({"type": "sim", "settings": {"base_path": base}}).to_string()
+    };
+    let repo_write = |base: &str| {
+        let doc = repo_doc(base);
+        engine
+            .snapshot_engine
+            .repositories()
+            .create_from_json("repo1", doc.as_bytes())
+            .expect("repo create");
+        engine
+            .persist_own_custom(KIND_SNAPSHOT_REPOSITORY, "repo1", doc)
+            .expect("persist repo");
+    };
+
+    let ml_v1 = ml_doc("v1");
+    engine.ml_state().import_json(&ml_v1).expect("ml v1");
+    engine
+        .persist_own_custom(KIND_ML_STATE, "all", ml_v1)
+        .expect("persist ml v1");
+    *step.view.lock().unwrap() = raw.current_state();
+    let sql_v1 = engine
+        .sql_ppl_service
+        .update_settings(&json!({"plugins.query.size_limit": 11}))
+        .to_json()
+        .to_string();
+    engine
+        .persist_own_custom(KIND_SQL_SETTINGS, SQL_SETTINGS_ID, sql_v1)
+        .expect("persist sql v1");
+    *step.view.lock().unwrap() = raw.current_state();
+    ds_write("v1");
+    *step.view.lock().unwrap() = raw.current_state();
+    repo_write("v1");
+    let state_v1 = raw.current_state();
+    *step.view.lock().unwrap() = Arc::clone(&state_v1);
+
+    let ml_v2 = ml_doc("v2");
+    engine.ml_state().import_json(&ml_v2).expect("ml v2");
+    engine
+        .persist_own_custom(KIND_ML_STATE, "all", ml_v2)
+        .expect("persist ml v2");
+    *step.view.lock().unwrap() = raw.current_state();
+    let sql_v2 = engine
+        .sql_ppl_service
+        .update_settings(&json!({"plugins.query.size_limit": 22}))
+        .to_json()
+        .to_string();
+    engine
+        .persist_own_custom(KIND_SQL_SETTINGS, SQL_SETTINGS_ID, sql_v2)
+        .expect("persist sql v2");
+    *step.view.lock().unwrap() = raw.current_state();
+    ds_write("v2");
+    *step.view.lock().unwrap() = raw.current_state();
+    repo_write("v2");
+    let state_v2 = raw.current_state();
+    *step.view.lock().unwrap() = Arc::clone(&state_v2);
+
+    *step.view.lock().unwrap() = Arc::clone(&state_v1);
+    engine.apply_cluster_state().expect("apply v1");
+    *step.view.lock().unwrap() = state_v2;
+    engine.apply_cluster_state().expect("apply v2");
+
+    let ml_now: serde_json::Value =
+        serde_json::from_str(&engine.ml_state().export_json()).expect("ml now");
+    assert_eq!(ml_now["model_groups"]["g1"]["name"], "v2");
+    assert_eq!(engine.sql_ppl_service.settings().query_size_limit, 22);
+    assert_eq!(
+        engine
+            .sql_ppl_service
+            .datasources
+            .get("ds1")
+            .expect("ds1")
+            .description
+            .as_deref(),
+        Some("v2")
+    );
+    assert_eq!(
+        engine
+            .snapshot_engine
+            .repositories()
+            .get("repo1")
+            .expect("repo1")
+            .base_path,
+        "v2"
+    );
+
+    // Remote v3 commits must still be applied.
+    raw.apply_delta_sync(ClusterStateDelta::PutCustom {
+        kind: KIND_ML_STATE.to_owned(),
+        id: "all".to_owned(),
+        value: ml_doc("v3"),
+    })
+    .expect("remote ml v3");
+    raw.apply_delta_sync(ClusterStateDelta::PutCustom {
+        kind: KIND_SQL_SETTINGS.to_owned(),
+        id: SQL_SETTINGS_ID.to_owned(),
+        value: json!({"plugins.query.size_limit": 33}).to_string(),
+    })
+    .expect("remote sql v3");
+    let ds_v3 = crate::sql_ppl_handler::parse_datasource_record(&json!({
+        "name": "ds1",
+        "connector": "OPENSEARCH",
+        "description": "v3",
+    }))
+    .expect("ds v3");
+    raw.apply_delta_sync(ClusterStateDelta::PutCustom {
+        kind: KIND_DATASOURCE.to_owned(),
+        id: "ds1".to_owned(),
+        value: ds_v3.to_stored_json().to_string(),
+    })
+    .expect("remote ds v3");
+    raw.apply_delta_sync(ClusterStateDelta::PutCustom {
+        kind: KIND_SNAPSHOT_REPOSITORY.to_owned(),
+        id: "repo1".to_owned(),
+        value: repo_doc("v3"),
+    })
+    .expect("remote repo v3");
+
+    *step.view.lock().unwrap() = raw.current_state();
+    engine.apply_cluster_state().expect("apply v3");
+
+    let ml_after: serde_json::Value =
+        serde_json::from_str(&engine.ml_state().export_json()).expect("ml after");
+    assert_eq!(ml_after["model_groups"]["g1"]["name"], "v3");
+    assert_eq!(engine.sql_ppl_service.settings().query_size_limit, 33);
+    assert_eq!(
+        engine
+            .sql_ppl_service
+            .datasources
+            .get("ds1")
+            .expect("ds1 after")
+            .description
+            .as_deref(),
+        Some("v3")
+    );
+    assert_eq!(
+        engine
+            .snapshot_engine
+            .repositories()
+            .get("repo1")
+            .expect("repo1 after")
+            .base_path,
+        "v3"
+    );
+
+    // Local delete followed by a stale state where both exist must keep both entries deleted.
+    engine.sql_ppl_service.datasources.delete("ds1");
+    engine
+        .remove_own_custom(KIND_DATASOURCE, "ds1")
+        .expect("remove ds1");
+    engine
+        .snapshot_engine
+        .repositories()
+        .delete("repo1")
+        .expect("remove repo1 local");
+    engine
+        .remove_own_custom(KIND_SNAPSHOT_REPOSITORY, "repo1")
+        .expect("remove repo1");
+    let state_deleted = raw.current_state();
+
+    *step.view.lock().unwrap() = Arc::clone(&state_v1);
+    engine.apply_cluster_state().expect("apply stale v1");
+    assert!(engine.sql_ppl_service.datasources.get("ds1").is_none());
+    assert!(engine.snapshot_engine.repositories().get("repo1").is_err());
+
+    *step.view.lock().unwrap() = state_deleted;
+    engine.apply_cluster_state().expect("apply deleted");
+    assert!(engine.sql_ppl_service.datasources.get("ds1").is_none());
+    assert!(engine.snapshot_engine.repositories().get("repo1").is_err());
+}
+
+#[test]
+fn equal_value_newer_state_advances_version_and_blocks_older_follow() {
+    use crate::durable_state::{
+        KIND_DATASOURCE, KIND_ML_STATE, KIND_PLUGIN_STATE, KIND_SECURITY, KIND_SNAPSHOT_REPOSITORY,
+        KIND_SQL_SETTINGS, SQL_SETTINGS_ID,
+    };
+    use crate::engine::SyncMetadataStore;
+
+    let raw = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "parallel-follow",
+    ));
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::clone(&raw) as Arc<dyn SyncMetadataStore>),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    let id_a: NodeId = "node-a".parse().expect("id");
+    engine.set_cluster(Arc::new(StandaloneCluster::new(id_a)));
+
+    let sec_v1 = r#"{"epoch":1,"value":{"r1":{"description":"none"}}}"#.to_owned();
+    let sec_v2 = r#"{"epoch":1,"value":{"r1":{"description":"granted"}}}"#.to_owned();
+    let ml_v1 = {
+        let mut root: serde_json::Value =
+            serde_json::from_str(&engine.ml_state().export_json()).expect("ml json");
+        root["model_groups"]["g1"] = json!({"name": "v1"});
+        root.to_string()
+    };
+    let ml_v2 = {
+        let mut root: serde_json::Value =
+            serde_json::from_str(&engine.ml_state().export_json()).expect("ml json");
+        root["model_groups"]["g1"] = json!({"name": "v2"});
+        root.to_string()
+    };
+    let sql_v1 = json!({"plugins.query.size_limit": 11}).to_string();
+    let sql_v2 = json!({"plugins.query.size_limit": 22}).to_string();
+    let ds_v1 = crate::sql_ppl_handler::parse_datasource_record(&json!({
+        "name": "ds1", "connector": "OPENSEARCH", "description": "v1",
+    }))
+    .expect("ds v1")
+    .to_stored_json()
+    .to_string();
+    let ds_v2 = crate::sql_ppl_handler::parse_datasource_record(&json!({
+        "name": "ds1", "connector": "OPENSEARCH", "description": "v2",
+    }))
+    .expect("ds v2")
+    .to_stored_json()
+    .to_string();
+    let repo_v1 = json!({"type": "sim", "settings": {"base_path": "v1"}}).to_string();
+    let repo_v2 = json!({"type": "sim", "settings": {"base_path": "v2"}}).to_string();
+
+    let policy_json = |desc: &str| {
+        json!({"policy": {
+            "description": desc,
+            "default_state": "init",
+            "states": [{"name": "init", "actions": [], "transitions": []}],
+        }})
+        .to_string()
+    };
+    let ism_state_of = |desc: &str| -> String {
+        use quorix_plugins::PluginRouter;
+        let reg =
+            quorix_plugins::IsmPluginRouter::new(quorix_plugins::IsmEngine::in_memory_default());
+        let parsed = quorix_plugins::ism::engine::parse_policy_json(
+            policy_json(desc).as_bytes(),
+            Some("p1"),
+            0,
+        )
+        .expect("parse");
+        reg.engine().create_policy("p1", parsed).expect("create");
+        reg.export_state().expect("export")
+    };
+    let ism_v1 = ism_state_of("v1");
+    let ism_v2 = ism_state_of("v2");
+
+    let put_all = |sec: &str, ml: &str, sql: &str, ds: &str, repo: &str, ism: &str| {
+        for (kind, id, value) in [
+            (KIND_SECURITY, "roles", sec),
+            (KIND_ML_STATE, "all", ml),
+            (KIND_SQL_SETTINGS, SQL_SETTINGS_ID, sql),
+            (KIND_DATASOURCE, "ds1", ds),
+            (KIND_SNAPSHOT_REPOSITORY, "repo1", repo),
+            (KIND_PLUGIN_STATE, "ism", ism),
+        ] {
+            raw.apply_delta_sync(ClusterStateDelta::PutCustom {
+                kind: kind.to_owned(),
+                id: id.to_owned(),
+                value: value.to_owned(),
+            })
+            .expect("put custom");
+        }
+        raw.current_state()
+    };
+
+    // V1 holds the baseline values; V2 changes every key; V3 restores the exact V1 values.
+    let state_v1 = put_all(&sec_v1, &ml_v1, &sql_v1, &ds_v1, &repo_v1, &ism_v1);
+    let (res, deferred) = engine.follow_custom(&state_v1, None);
+    res.expect("follow v1");
+    assert!(!deferred);
+
+    let state_v2 = put_all(&sec_v2, &ml_v2, &sql_v2, &ds_v2, &repo_v2, &ism_v2);
+    // Simulate a node that has applied V2 locally (recorded versions above state_v1) while
+    // `prev` is still V1, then receives V3 restoring the exact V1 payload.
+    let (res, deferred) = engine.follow_custom(&state_v2, Some(&state_v1));
+    res.expect("follow v2");
+    assert!(!deferred);
+    let state_v3 = put_all(&sec_v1, &ml_v1, &sql_v1, &ds_v1, &repo_v1, &ism_v1);
+    assert!(state_v3.state_version > state_v2.state_version);
+
+    let (res, deferred) = engine.follow_custom(&state_v3, Some(&state_v1));
+    res.expect("follow v3");
+    assert!(!deferred);
+
+    // Delayed V2 arriving after V3 must stay ignored because V3 advanced every recorded version.
+    let (res, deferred) = engine.follow_custom(&state_v2, Some(&state_v1));
+    res.expect("ignore stale v2");
+    assert!(!deferred);
+
+    assert_eq!(
+        engine.security_config_store.get_raw("roles")["r1"]["description"],
+        "none",
+        "stale V2 must not overwrite equal-value V3 security entry"
+    );
+    let ml_after: serde_json::Value =
+        serde_json::from_str(&engine.ml_state().export_json()).expect("ml after");
+    assert_eq!(ml_after["model_groups"]["g1"]["name"], "v1");
+    assert_eq!(engine.sql_ppl_service.settings().query_size_limit, 11);
+    assert_eq!(
+        engine
+            .sql_ppl_service
+            .datasources
+            .get("ds1")
+            .expect("ds1")
+            .description
+            .as_deref(),
+        Some("v1")
+    );
+    assert_eq!(
+        engine
+            .snapshot_engine
+            .repositories()
+            .get("repo1")
+            .expect("repo1")
+            .base_path,
+        "v1"
+    );
+    let ism_after = engine
+        .ism_engine()
+        .get_policy("p1")
+        .expect("ism p1")
+        .description;
+    assert_eq!(ism_after, "v1");
+}
+
+#[test]
+fn stale_transform_and_rollup_rounds_do_not_overwrite_recreated_job() {
+    use crate::replication::{OpBatch, ReplicationHook, ShardAck, WritePermit};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RecreateOnWriteHook {
+        transform_done: AtomicBool,
+        rollup_done: AtomicBool,
+        engine: Arc<SingleNodeEngine>,
+        transform_body: String,
+        rollup_body: String,
+    }
+
+    impl ReplicationHook for RecreateOnWriteHook {
+        fn begin_write(
+            &self,
+            _uuid: &quorix_common::IndexUuid,
+            index: &str,
+            _wait: Option<&str>,
+        ) -> quorix_common::QuorixResult<WritePermit> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            let admin = quorix_common::SecurityContext::unrestricted();
+            let call = |method: &str, path: &str, body: &str| {
+                let req = quorix_plugins::PluginRequest {
+                    method: method.to_owned(),
+                    path: path.to_owned(),
+                    query: std::collections::BTreeMap::new(),
+                    headers: std::collections::BTreeMap::new(),
+                    body: body.as_bytes().to_vec(),
+                    path_params: std::collections::BTreeMap::new(),
+                };
+                let resp = rt
+                    .block_on(self.engine.plugin_registry().dispatch(req, &admin))
+                    .expect("route")
+                    .expect("ok");
+                assert!(resp.status < 300, "{method} {path} -> {}", resp.status);
+            };
+            if index == "dst_t" && !self.transform_done.swap(true, Ordering::AcqRel) {
+                call("DELETE", "/_plugins/_transform/t1", "");
+                call("PUT", "/_plugins/_transform/t1", &self.transform_body);
+                call("POST", "/_plugins/_transform/t1/_start", "");
+                let backend = self.engine.ism_backend();
+                let jobs = backend.jobs().expect("jobs");
+                let cp = quorix_plugins::TransformCheckpoint {
+                    transform_id: "t1".to_owned(),
+                    pages_completed: 99,
+                    ..quorix_plugins::TransformCheckpoint::default()
+                };
+                jobs.rollups.transform_engine().store_checkpoint("t1", cp);
+            }
+            if index == "dst_r" && !self.rollup_done.swap(true, Ordering::AcqRel) {
+                call("DELETE", "/_plugins/_rollup/jobs/r1", "");
+                call("PUT", "/_plugins/_rollup/jobs/r1", &self.rollup_body);
+                call("POST", "/_plugins/_rollup/jobs/r1/_start", "");
+                let backend = self.engine.ism_backend();
+                let jobs = backend.jobs().expect("jobs");
+                let cp = quorix_plugins::RollupCheckpoint {
+                    executions: 99,
+                    ..quorix_plugins::RollupCheckpoint::default()
+                };
+                jobs.rollups.rollup_engine().store_checkpoint("r1", cp);
+            }
+            Ok(WritePermit {
+                term: 1,
+                guard: Box::new(()),
+            })
+        }
+
+        fn replicate(&self, _batch: OpBatch) -> quorix_common::QuorixResult<ShardAck> {
+            Ok(ShardAck::single())
+        }
+    }
+
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+    engine
+        .create_index("src", br#"{"mappings":{"properties":{"host":{"type":"keyword"},"v":{"type":"long"},"ts":{"type":"date"}}}}"#)
+        .expect("src");
+    engine.create_index("dst_t", br#"{}"#).expect("dst_t");
+    engine.create_index("dst_r", br#"{}"#).expect("dst_r");
+    engine
+        .index_doc(
+            "src",
+            Some("1"),
+            br#"{"host":"a","v":10,"ts":1000}"#,
+            &WriteOptions::default(),
+        )
+        .expect("doc");
+    engine.refresh_index("src").expect("refresh");
+
+    let transform_body = |desc: &str| {
+        json!({"transform": {
+            "description": desc, "source_index": "src", "target_index": "dst_t",
+            "schedule": {"interval": {"period": 1, "unit": "Minutes"}},
+            "enabled": true, "continuous": false, "page_size": 10,
+            "data_selection_query": {"match_all": {}},
+            "groups": [{"terms": {"source_field": "host", "target_field": "host"}}],
+            "aggregations": [{"sum": {"source_field": "v", "target_field": "total"}}]
+        }})
+        .to_string()
+    };
+    let rollup_body = |desc: &str| {
+        json!({"job": {
+            "enabled": true, "description": desc, "schedule": "*/1 * * * *",
+            "source_index": "src", "target_index": "dst_r",
+            "page_size": 10, "delay": 0, "continuous": false,
+            "dimensions": [{"terms": {"source_field": "host", "target_field": "host"}}],
+            "metrics": [{"source_field": "v", "target_field": "sum_v", "metrics": [{"sum": {}}]}]
+        }})
+        .to_string()
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let admin = quorix_common::SecurityContext::unrestricted();
+    for (method, path, body) in [
+        ("PUT", "/_plugins/_transform/t1", transform_body("v1")),
+        ("POST", "/_plugins/_transform/t1/_start", String::new()),
+        ("PUT", "/_plugins/_rollup/jobs/r1", rollup_body("v1")),
+        ("POST", "/_plugins/_rollup/jobs/r1/_start", String::new()),
+    ] {
+        let req = quorix_plugins::PluginRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+            body: body.into_bytes(),
+            path_params: std::collections::BTreeMap::new(),
+        };
+        let resp = rt
+            .block_on(engine.plugin_registry().dispatch(req, &admin))
+            .expect("route")
+            .expect("ok");
+        assert!(resp.status < 300, "{method} {path} -> {}", resp.status);
+    }
+
+    engine
+        .set_replication_hook(Arc::new(RecreateOnWriteHook {
+            transform_done: AtomicBool::new(false),
+            rollup_done: AtomicBool::new(false),
+            engine: Arc::clone(&engine),
+            transform_body: transform_body("recreated"),
+            rollup_body: rollup_body("recreated"),
+        }))
+        .expect("hook");
+
+    crate::transform_runner::run_due(&engine, 10_000);
+    crate::rollup_runner::run_due(&engine, 10_000);
+
+    let backend = engine.ism_backend();
+    let jobs = backend.jobs().expect("jobs");
+    let t1 = jobs.rollups.transform_engine().get_job("t1").expect("t1");
+    let t1_cp = jobs
+        .rollups
+        .transform_engine()
+        .checkpoint_of("t1")
+        .expect("t1 cp");
+    assert_eq!(t1.description, "recreated");
+    assert!(
+        t1.enabled,
+        "old transform round must not disable recreated job"
+    );
+    assert_eq!(
+        t1_cp.pages_completed, 99,
+        "old transform round must not overwrite recreated job checkpoint"
+    );
+
+    let r1 = jobs.rollups.rollup_engine().get_job("r1").expect("r1");
+    let r1_cp = jobs
+        .rollups
+        .rollup_engine()
+        .checkpoint_of("r1")
+        .expect("r1 cp");
+    assert_eq!(r1.description, "recreated");
+    assert!(
+        r1.enabled,
+        "old rollup round must not disable recreated job"
+    );
+    assert!(
+        !r1_cp.finished,
+        "old rollup round must not finish recreated job"
+    );
+    assert_eq!(
+        r1_cp.executions, 99,
+        "old rollup round must not overwrite recreated job checkpoint"
+    );
+}
+
+#[test]
+fn stale_detector_rounds_do_not_overwrite_recreated_detector() {
+    use quorix_plugins::ad::rcf::ImputationMethod;
+    use quorix_plugins::{
+        AdEngine, AdResultStore, AnomalyDetector, AnomalyResultRecord, DetectionDateRange,
+        FeatureAttribute,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RecreateOnStore {
+        ad: Arc<AdEngine>,
+        rt_done: Arc<AtomicBool>,
+        hist_done: Arc<AtomicBool>,
+    }
+
+    fn make_detector(id: &str, name: &str, range: Option<DetectionDateRange>) -> AnomalyDetector {
+        AnomalyDetector {
+            detector_id: id.to_owned(),
+            name: name.to_owned(),
+            description: "d".to_owned(),
+            indices: vec!["metrics".to_owned()],
+            time_field: "@timestamp".to_owned(),
+            category_field: Vec::new(),
+            features: vec![FeatureAttribute {
+                feature_id: "f1".to_owned(),
+                feature_name: "cpu".to_owned(),
+                feature_enabled: true,
+                field: "cpu".to_owned(),
+                aggregation_query: None,
+            }],
+            detection_interval_minutes: 1,
+            window_delay_minutes: 0,
+            shingle_size: 4,
+            imputation: ImputationMethod::Zero,
+            result_index: None,
+            detection_date_range: range,
+            last_update_time_ms: 0,
+            schema_version: 1,
+            seq_no: 0,
+            primary_term: 1,
+            running: false,
+            filter_query: None,
+            enabled_time_ms: Some(0),
+            creator: None,
+        }
+    }
+
+    impl AdResultStore for RecreateOnStore {
+        fn store(&self, record: &AnomalyResultRecord) {
+            if record.detector_id == "d-rt" && !self.rt_done.swap(true, Ordering::AcqRel) {
+                self.ad.delete_detector("d-rt").expect("delete d-rt");
+                self.ad
+                    .create_detector(make_detector("d-rt", "d-rt-new", None))
+                    .expect("recreate d-rt");
+                self.ad.start_detector("d-rt", None).expect("start d-rt");
+            }
+            if record.detector_id == "d-hist" && !self.hist_done.swap(true, Ordering::AcqRel) {
+                self.ad.delete_detector("d-hist").expect("delete d-hist");
+                self.ad
+                    .create_detector(make_detector("d-hist", "d-hist-new", None))
+                    .expect("recreate d-hist");
+                self.ad
+                    .start_detector("d-hist", None)
+                    .expect("start d-hist");
+            }
+        }
+
+        fn search(
+            &self,
+            _detector_id: Option<&str>,
+            _result_index: Option<&str>,
+            _size: usize,
+        ) -> Option<Vec<AnomalyResultRecord>> {
+            None
+        }
+    }
+
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+    engine
+        .create_index(
+            "metrics",
+            br#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"cpu":{"type":"double"}}}}"#,
+        )
+        .expect("metrics");
+    for ts in [30_000_u64, 90_000, 150_000] {
+        engine
+            .index_doc(
+                "metrics",
+                Some(&ts.to_string()),
+                format!(r#"{{"@timestamp":{ts},"cpu":42.0}}"#).as_bytes(),
+                &WriteOptions::default(),
+            )
+            .expect("metric");
+    }
+    engine.refresh_index("metrics").expect("refresh");
+
+    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let rt_done = Arc::new(AtomicBool::new(false));
+    let hist_done = Arc::new(AtomicBool::new(false));
+    ad.set_result_store(Arc::new(RecreateOnStore {
+        ad: Arc::clone(&ad),
+        rt_done: Arc::clone(&rt_done),
+        hist_done: Arc::clone(&hist_done),
+    }));
+
+    ad.create_detector(make_detector("d-rt", "d-rt", None))
+        .expect("create d-rt");
+    ad.start_detector("d-rt", None).expect("start d-rt");
+    let anchor = ad
+        .get_detector("d-rt")
+        .expect("d-rt")
+        .enabled_time_ms
+        .expect("enabled_time_ms");
+    for ts in [anchor + 30_000, anchor + 90_000] {
+        engine
+            .index_doc(
+                "metrics",
+                Some(&ts.to_string()),
+                format!(r#"{{"@timestamp":{ts},"cpu":42.0}}"#).as_bytes(),
+                &WriteOptions::default(),
+            )
+            .expect("rt metric");
+    }
+    engine.refresh_index("metrics").expect("refresh rt");
+
+    ad.create_detector(make_detector(
+        "d-hist",
+        "d-hist",
+        Some(DetectionDateRange {
+            start_time_ms: 0,
+            end_time_ms: 180_000,
+        }),
+    ))
+    .expect("create d-hist");
+    ad.start_detector(
+        "d-hist",
+        Some(DetectionDateRange {
+            start_time_ms: 0,
+            end_time_ms: 180_000,
+        }),
+    )
+    .expect("start d-hist");
+
+    crate::detector_jobs::run_due(&engine, anchor + 2 * 60_000);
+    assert!(rt_done.load(Ordering::Acquire), "rt recreation hook fired");
+    assert!(
+        hist_done.load(Ordering::Acquire),
+        "hist recreation hook fired"
+    );
+
+    let rt_job = ad
+        .realtime_jobs()
+        .into_iter()
+        .find(|j| j.detector.detector_id == "d-rt")
+        .expect("recreated d-rt");
+    assert_eq!(
+        rt_job.last_window_end_ms, None,
+        "old realtime round must not advance recreated detector window"
+    );
+    let hist_new = ad.get_detector("d-hist").expect("recreated d-hist");
+    assert!(
+        hist_new.running,
+        "old historical task must not stop recreated detector"
+    );
+}
+
+#[test]
+fn custom_key_write_forwards_leader_stamp_and_handles_not_leader() {
+    use crate::durable_state::{KIND_SQL_SETTINGS, SQL_SETTINGS_ID};
+    use crate::engine::SyncMetadataStore;
+    use quorix_common::{BoxFuture, LeaderStamp};
+    use std::sync::Mutex;
+
+    struct StampedStore {
+        inner: Arc<LocalWalMetadataStore>,
+        stamp: LeaderStamp,
+        seen_stamp: Mutex<Option<LeaderStamp>>,
+        reject: bool,
+    }
+
+    impl MetadataStore for StampedStore {
+        fn current_state(&self) -> Arc<quorix_common::ClusterState> {
+            self.inner.current_state()
+        }
+
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.inner.last_leader_contact_ms()
+        }
+
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_security_epoch(epoch, timeout)
+        }
+
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<quorix_common::ApplyOutcome>> {
+            self.inner.apply_delta(delta)
+        }
+    }
+
+    impl SyncMetadataStore for StampedStore {
+        fn apply_delta_sync(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<quorix_common::ApplyOutcome> {
+            self.inner.apply_delta_sync(delta)
+        }
+
+        fn wait_caught_up_stamp(&self) -> quorix_common::QuorixResult<Option<LeaderStamp>> {
+            Ok(Some(self.stamp))
+        }
+
+        fn apply_delta_sync_local_leader_with_stamp(
+            &self,
+            delta: ClusterStateDelta,
+            expected_leader: Option<LeaderStamp>,
+        ) -> quorix_common::QuorixResult<quorix_common::ApplyOutcome> {
+            *self.seen_stamp.lock().unwrap() = expected_leader;
+            if self.reject {
+                return Err(QuorixError::NotLeader {
+                    leader_raft_id: Some(self.stamp.node_id),
+                    leader_control_addr: None,
+                    reason: "term changed".to_owned(),
+                });
+            }
+            self.inner.apply_delta_sync(delta)
+        }
+    }
+
+    let raw = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "custom-stamp",
+    ));
+    raw.apply_delta_sync(ClusterStateDelta::PutCustom {
+        kind: KIND_SQL_SETTINGS.to_owned(),
+        id: SQL_SETTINGS_ID.to_owned(),
+        value: json!({"plugins.query.size_limit": 11}).to_string(),
+    })
+    .expect("seed v1");
+    let stamp = LeaderStamp {
+        term: 5,
+        node_id: 1,
+    };
+    let store = Arc::new(StampedStore {
+        inner: raw,
+        stamp,
+        seen_stamp: Mutex::new(None),
+        reject: true,
+    });
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+
+    let err = engine
+        .run_custom_write_sync(
+            KIND_SQL_SETTINGS,
+            SQL_SETTINGS_ID,
+            || {
+                let updated = engine
+                    .sql_ppl_service
+                    .update_settings(&json!({"plugins.query.size_limit": 99}));
+                Ok(((), Some(updated.to_json().to_string())))
+            },
+            |raw| engine.apply_sql_settings_raw(raw),
+        )
+        .expect_err("stale stamp must fail");
+    assert!(matches!(err, QuorixError::NotLeader { .. }));
+    assert_eq!(*store.seen_stamp.lock().unwrap(), Some(stamp));
+    assert_eq!(engine.sql_ppl_service.settings().query_size_limit, 11);
+}
+
+#[test]
+fn concurrent_apply_cluster_state_serializes_custom_follow_and_prunes_deleted_keys() {
+    use crate::durable_state::KIND_DATASOURCE;
+    use crate::engine::SyncMetadataStore;
+    use quorix_common::{ApplyOutcome, BoxFuture, ClusterState};
+    use std::sync::{Barrier, Mutex};
+
+    struct SharedViewStore {
+        inner: Arc<LocalWalMetadataStore>,
+        view: Mutex<Arc<ClusterState>>,
+    }
+
+    impl MetadataStore for SharedViewStore {
+        fn current_state(&self) -> Arc<ClusterState> {
+            Arc::clone(&self.view.lock().unwrap())
+        }
+
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.inner.last_leader_contact_ms()
+        }
+
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_security_epoch(epoch, timeout)
+        }
+
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<ApplyOutcome>> {
+            self.inner.apply_delta(delta)
+        }
+    }
+
+    impl SyncMetadataStore for SharedViewStore {
+        fn apply_delta_sync(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<ApplyOutcome> {
+            self.inner.apply_delta_sync(delta)
+        }
+    }
+
+    let raw = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "prune-follow",
+    ));
+    let ds_json = |desc: &str| {
+        crate::sql_ppl_handler::parse_datasource_record(&json!({
+            "name": "ds-temp",
+            "connector": "OPENSEARCH",
+            "description": desc,
+        }))
+        .expect("ds")
+        .to_stored_json()
+        .to_string()
+    };
+    let store = Arc::new(SharedViewStore {
+        inner: Arc::clone(&raw),
+        view: Mutex::new(raw.current_state()),
+    });
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+
+    // Create -> follow -> delete -> follow must prune the deleted key entry from CustomKeyGates.
+    raw.apply_delta_sync(ClusterStateDelta::PutCustom {
+        kind: KIND_DATASOURCE.to_owned(),
+        id: "ds-temp".to_owned(),
+        value: ds_json("v1"),
+    })
+    .expect("put ds");
+    *store.view.lock().unwrap() = raw.current_state();
+    engine.apply_cluster_state().expect("follow put");
+    assert_eq!(engine.follow.custom_gates.tracked_key_count(), 1);
+    assert!(engine.sql_ppl_service.datasources.get("ds-temp").is_some());
+
+    // Two concurrent followers converge cleanly after deletion without leaving a stale record.
+    raw.apply_delta_sync(ClusterStateDelta::DeleteCustom {
+        kind: KIND_DATASOURCE.to_owned(),
+        id: "ds-temp".to_owned(),
+    })
+    .expect("del ds");
+    *store.view.lock().unwrap() = raw.current_state();
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let eng = Arc::clone(&engine);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            eng.apply_cluster_state()
+        }));
+    }
+    for h in handles {
+        h.join().expect("join").expect("apply ok");
+    }
+    assert!(engine.sql_ppl_service.datasources.get("ds-temp").is_none());
+    assert_eq!(
+        engine.follow.custom_gates.tracked_key_count(),
+        0,
+        "deleted custom key gate record must be pruned after ordered follow advances"
+    );
+}
+
+#[test]
+fn sql_settings_are_loaded_on_restart_before_seeding_custom_state() {
+    use crate::durable_state::{KIND_SQL_SETTINGS, SQL_SETTINGS_ID};
+
+    let store = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "sql-restart",
+    ));
+    store
+        .apply_delta_sync(ClusterStateDelta::PutCustom {
+            kind: KIND_SQL_SETTINGS.to_owned(),
+            id: SQL_SETTINGS_ID.to_owned(),
+            value: json!({"plugins.query.size_limit": 77}).to_string(),
+        })
+        .expect("write sql settings");
+
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let restarted = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_local(Arc::clone(&store)),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("restarted engine");
+    restarted.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+    restarted.apply_cluster_state().expect("follow");
+
+    assert_eq!(
+        restarted.sql_ppl_service.settings().query_size_limit,
+        77,
+        "SQL/PPL settings must be loaded from committed state on restart"
+    );
+}
+
+#[test]
+fn uncommitted_first_sql_settings_put_restores_defaults_and_returns_503_on_timeout() {
+    use crate::durable_state::{KIND_SQL_SETTINGS, SQL_SETTINGS_ID};
+    use crate::engine::SyncMetadataStore;
+    use quorix_common::BoxFuture;
+
+    struct TimeoutOnceStore {
+        inner: Arc<LocalWalMetadataStore>,
+    }
+
+    impl MetadataStore for TimeoutOnceStore {
+        fn current_state(&self) -> Arc<quorix_common::ClusterState> {
+            self.inner.current_state()
+        }
+
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.inner.last_leader_contact_ms()
+        }
+
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_security_epoch(epoch, timeout)
+        }
+
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<quorix_common::ApplyOutcome>> {
+            self.inner.apply_delta(delta)
+        }
+    }
+
+    impl SyncMetadataStore for TimeoutOnceStore {
+        fn apply_delta_sync(
+            &self,
+            _delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<quorix_common::ApplyOutcome> {
+            Err(QuorixError::Timeout {
+                reason: "simulated unknown outcome".to_owned(),
+            })
+        }
+    }
+
+    let raw = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "sql-rollback",
+    ));
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::new(TimeoutOnceStore { inner: raw })),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+
+    let err = engine
+        .run_custom_write_sync(
+            KIND_SQL_SETTINGS,
+            SQL_SETTINGS_ID,
+            || {
+                let updated = engine
+                    .sql_ppl_service
+                    .update_settings(&json!({"plugins.query.size_limit": 999}));
+                Ok(((), Some(updated.to_json().to_string())))
+            },
+            |raw| engine.apply_sql_settings_raw(raw),
+        )
+        .expect_err("timeout must fail");
+    assert_eq!(
+        err.status_code(),
+        503,
+        "unknown custom document outcome must return 503, got {err:?}"
+    );
+    assert_eq!(
+        engine.sql_ppl_service.settings().query_size_limit,
+        200,
+        "failed first SQL settings PUT must restore default value"
+    );
+}
+
+#[test]
+fn detector_result_store_uses_deterministic_doc_id() {
+    use quorix_plugins::{AdResultStore, AnomalyResultRecord};
+
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+    engine
+        .create_index(".opendistro-anomaly-results", br#"{}"#)
+        .expect("result index");
+    let store = crate::detector_jobs::IndexResultStore::new(Arc::downgrade(engine.job_hooks()));
+    let record = AnomalyResultRecord {
+        detector_id: "d1".to_owned(),
+        task_id: Some("t1".to_owned()),
+        entity: Some("host-a".to_owned()),
+        entity_key: None,
+        result_index: ".opendistro-anomaly-results".to_owned(),
+        data_start_time_ms: 60_000,
+        data_end_time_ms: 120_000,
+        anomaly_score: 0.5,
+        anomaly_grade: 0.2,
+        confidence: 0.8,
+        feature_values: vec![1.0],
+        expected_values: vec![0.5],
+        attribution: vec![1.0],
+    };
+    store.store(&record);
+    store.store(&record);
+    engine
+        .refresh_index(".opendistro-anomaly-results")
+        .expect("refresh");
+    let stats = engine
+        .index_stats(".opendistro-anomaly-results")
+        .expect("stats");
+    assert_eq!(
+        stats.docs_count, 1,
+        "repeated result write for the same window must overwrite instead of duplicating"
+    );
+}
+
+#[test]
+fn detector_recreated_mid_window_keeps_clean_memory_state() {
+    use quorix_plugins::ad::rcf::ImputationMethod;
+    use quorix_plugins::{
+        AdEngine, AdResultStore, AnomalyDetector, AnomalyResultRecord, DetectionDateRange,
+        FeatureAttribute,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CountStore {
+        stored: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AdResultStore for CountStore {
+        fn store(&self, _record: &AnomalyResultRecord) {
+            self.stored.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn search(
+            &self,
+            _detector_id: Option<&str>,
+            _result_index: Option<&str>,
+            _size: usize,
+        ) -> Option<Vec<AnomalyResultRecord>> {
+            None
+        }
+    }
+
+    fn make_detector(id: &str, name: &str, range: Option<DetectionDateRange>) -> AnomalyDetector {
+        AnomalyDetector {
+            detector_id: id.to_owned(),
+            name: name.to_owned(),
+            description: "d".to_owned(),
+            indices: vec!["metrics".to_owned()],
+            time_field: "@timestamp".to_owned(),
+            category_field: Vec::new(),
+            features: vec![FeatureAttribute {
+                feature_id: "f1".to_owned(),
+                feature_name: "cpu".to_owned(),
+                feature_enabled: true,
+                field: "cpu".to_owned(),
+                aggregation_query: None,
+            }],
+            detection_interval_minutes: 1,
+            window_delay_minutes: 0,
+            shingle_size: 4,
+            imputation: ImputationMethod::Zero,
+            result_index: None,
+            detection_date_range: range,
+            last_update_time_ms: 0,
+            schema_version: 1,
+            seq_no: 0,
+            primary_term: 1,
+            running: false,
+            filter_query: None,
+            enabled_time_ms: Some(0),
+            creator: None,
+        }
+    }
+
+    // Hook fires during search by using a detector with a non-empty filter replaced via a
+    // result store check: also verify that recreating before ingest never increments the new
+    // detector's results_written or writes to result_store.
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+    engine
+        .create_index(
+            "metrics",
+            br#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"cpu":{"type":"double"}}}}"#,
+        )
+        .expect("metrics");
+    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let stored = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _fired = AtomicBool::new(false);
+    ad.set_result_store(Arc::new(CountStore {
+        stored: Arc::clone(&stored),
+    }));
+    ad.create_detector(make_detector("d-race", "d-race", None))
+        .expect("create");
+    ad.start_detector("d-race", None).expect("start");
+    let anchor = ad
+        .get_detector("d-race")
+        .expect("get")
+        .enabled_time_ms
+        .expect("enabled");
+    engine
+        .index_doc(
+            "metrics",
+            Some("1"),
+            format!(r#"{{"@timestamp":{},"cpu":42.0}}"#, anchor + 90_000).as_bytes(),
+            &WriteOptions::default(),
+        )
+        .expect("doc");
+    engine.refresh_index("metrics").expect("refresh");
+
+    // Capture the old job snapshot, then delete, recreate and start the same detector id before
+    // the worker runs.
+    let old_jobs = ad.realtime_job_snapshots();
+    assert_eq!(old_jobs.len(), 1);
+    ad.delete_detector("d-race").expect("delete old");
+    ad.create_detector(make_detector("d-race", "d-race-new", None))
+        .expect("create new");
+    let new_task = ad.start_detector("d-race", None).expect("start new");
+
+    crate::detector_jobs::run_realtime_for_test(&engine, &ad, &old_jobs[0], anchor + 2 * 60_000);
+    let _ = AdEngine::get_task;
+    assert_eq!(
+        stored.load(Ordering::Acquire),
+        0,
+        "stale realtime snapshot must not write results for recreated detector"
+    );
+    assert_eq!(
+        ad.get_task(&new_task.task_id)
+            .expect("new task")
+            .results_written,
+        0,
+        "stale realtime snapshot must not increment new detector results_written"
+    );
+}
+
+#[test]
+fn invalid_security_document_keeps_previous_state_counts_error_and_recovers() {
+    use crate::durable_state::KIND_SECURITY;
+
+    let store = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "sec-invalid",
+    ));
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_local(Arc::clone(&store)),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+    engine
+        .security_config_store()
+        .upsert_resource("roles", "reader_v1", json!({"description": "v1"}), "admin")
+        .expect("initial role");
+    let initial_failures = engine.security_config_apply_failures();
+
+    // Commit a malformed security envelope; applying must fail, keep the previous role,
+    // increment the failure counter, and expose it in Prometheus metrics.
+    store
+        .apply_delta_sync(ClusterStateDelta::PutCustom {
+            kind: KIND_SECURITY.to_owned(),
+            id: "roles".to_owned(),
+            value: "{not-json".to_owned(),
+        })
+        .expect("commit malformed");
+    assert!(engine.apply_cluster_state().is_err());
+    assert!(engine.has_deferred_history_ops());
+    assert!(
+        engine
+            .security_config_store()
+            .get_resource("roles", "reader_v1")
+            .is_some(),
+        "previous role must remain in force when incoming document fails to apply"
+    );
+    assert_eq!(
+        engine.security_config_apply_failures(),
+        initial_failures + 1
+    );
+    let breakers = quorix_common::CircuitBreakerRegistry::from_budget(
+        &quorix_common::MemoryBudget::from_total_bytes(
+            64 * 1024 * 1024,
+            quorix_common::MemoryProfile::Balanced,
+        ),
+    );
+    let prom = crate::metrics_handler::render_prometheus_metrics(
+        "c",
+        "n",
+        &breakers,
+        &crate::metrics_handler::HttpMetrics::new(),
+        Some(&engine),
+        false,
+    );
+    assert!(
+        prom.contains("quorix_security_config_apply_failures_total{cluster=\"c\",node=\"n\"} 1"),
+        "expected failure counter in prometheus output, got: {prom}"
+    );
+
+    // Replace with a valid document; deferred follow must succeed and apply the new role.
+    let valid_envelope = json!({
+        "epoch": 2,
+        "value": {
+            "reader_v2": {"description": "v2"}
+        }
+    })
+    .to_string();
+    store
+        .apply_delta_sync(ClusterStateDelta::PutCustom {
+            kind: KIND_SECURITY.to_owned(),
+            id: "roles".to_owned(),
+            value: valid_envelope,
+        })
+        .expect("commit valid");
+    engine.apply_cluster_state().expect("recovery apply");
+    assert!(
+        engine
+            .security_config_store()
+            .get_resource("roles", "reader_v2")
+            .is_some(),
+        "valid replacement document must be applied on retry"
+    );
+    assert_eq!(
+        engine.security_config_apply_failures(),
+        initial_failures + 1
+    );
+}
+
+#[test]
+fn transform_and_rollup_snapshot_pairs_job_and_generation_atomically() {
+    use quorix_plugins::rollups::{RollupEngine, RollupJob, TransformEngine, TransformJob};
+
+    let sec = quorix_common::SecurityContext::unrestricted();
+    let transforms = TransformEngine::in_memory_default();
+    let t_body = quorix_plugins::rollups::parse_json(
+        r#"{"transform":{"description":"t","source_index":"src","target_index":"dst","schedule":{"interval":{"period":1,"unit":"Minutes"}},"enabled":true,"continuous":false,"page_size":10,"data_selection_query":{"match_all":{}},"groups":[{"terms":{"source_field":"host","target_field":"host"}}],"aggregations":[{"sum":{"source_field":"v","target_field":"total"}}]}}"#,
+    )
+    .expect("transform body");
+    let t_job =
+        TransformJob::from_json_with_id(&t_body, Some("t1"), &sec, 1000).expect("parse transform");
+    transforms
+        .put_job(Some("t1"), t_job, None, None)
+        .expect("create t1");
+    let t_snaps = transforms.list_job_snapshots();
+    assert_eq!(t_snaps.len(), 1);
+    assert_eq!(t_snaps[0].0.id, "t1");
+    assert_eq!(t_snaps[0].1, transforms.job_generation("t1"));
+    assert_eq!(
+        t_snaps[0].2,
+        transforms.checkpoint_of("t1").unwrap_or_default()
+    );
+
+    let rollups = RollupEngine::in_memory_default();
+    let r_body = quorix_plugins::rollups::parse_json(
+        r#"{"job":{"enabled":true,"description":"r","schedule":"*/1 * * * *","source_index":"src","target_index":"dst","page_size":10,"delay":0,"continuous":false,"dimensions":[{"terms":{"source_field":"host","target_field":"host"}}],"metrics":[{"source_field":"v","target_field":"sum_v","metrics":[{"sum":{}}]}]}}"#,
+    )
+    .expect("rollup body");
+    let r_job =
+        RollupJob::from_json_with_id(&r_body, Some("r1"), &sec, 1000).expect("parse rollup");
+    rollups
+        .put_job(Some("r1"), r_job, None, None)
+        .expect("create r1");
+    let r_snaps = rollups.list_job_snapshots();
+    assert_eq!(r_snaps.len(), 1);
+    assert_eq!(r_snaps[0].0.id, "r1");
+    assert_eq!(r_snaps[0].1, rollups.job_generation("r1"));
+    assert_eq!(
+        r_snaps[0].2,
+        rollups.checkpoint_of("r1").unwrap_or_default()
+    );
+}
+
+#[test]
+fn historical_detector_update_rejects_old_window_and_uses_real_task_id() {
+    use quorix_plugins::ad::rcf::ImputationMethod;
+    use quorix_plugins::{AdEngine, AnomalyDetector, DetectionDateRange, FeatureAttribute};
+
+    let make = || AnomalyDetector {
+        detector_id: "dh".to_owned(),
+        name: "dh".to_owned(),
+        description: "v1".to_owned(),
+        indices: vec!["metrics".to_owned()],
+        time_field: "@timestamp".to_owned(),
+        category_field: Vec::new(),
+        features: vec![FeatureAttribute {
+            feature_id: "f1".to_owned(),
+            feature_name: "cpu".to_owned(),
+            feature_enabled: true,
+            field: "cpu".to_owned(),
+            aggregation_query: None,
+        }],
+        detection_interval_minutes: 1,
+        window_delay_minutes: 0,
+        shingle_size: 4,
+        imputation: ImputationMethod::Zero,
+        result_index: None,
+        detection_date_range: Some(DetectionDateRange {
+            start_time_ms: 0,
+            end_time_ms: 120_000,
+        }),
+        last_update_time_ms: 0,
+        schema_version: 1,
+        seq_no: 0,
+        primary_term: 1,
+        running: false,
+        filter_query: None,
+        enabled_time_ms: Some(0),
+        creator: None,
+    };
+
+    let ad = AdEngine::new_in_memory();
+    ad.create_detector(make()).expect("create");
+    let task1 = ad
+        .start_detector(
+            "dh",
+            Some(DetectionDateRange {
+                start_time_ms: 0,
+                end_time_ms: 120_000,
+            }),
+        )
+        .expect("start task1");
+    let snap1 = ad
+        .historical_job_snapshots()
+        .into_iter()
+        .find(|s| s.task.task_id == task1.task_id)
+        .expect("snap1");
+
+    // Starting a second task makes task2 latest while task1 is still running.
+    let task2 = ad
+        .start_detector(
+            "dh",
+            Some(DetectionDateRange {
+                start_time_ms: 0,
+                end_time_ms: 120_000,
+            }),
+        )
+        .expect("start task2");
+
+    let applied = ad.apply_historical_windows_if_matches(
+        "dh",
+        &task1.task_id,
+        &snap1.stamp,
+        task1.current_piece_ms,
+        60_000,
+        120_000,
+        &[(
+            0,
+            60_000,
+            vec![quorix_plugins::EntityObservation {
+                key: "__single_entity__".to_owned(),
+                display: None,
+                values: vec![10.0],
+            }],
+        )],
+        None,
+    );
+    let recs = applied.expect("task1 still valid before detector update");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        recs[0].task_id.as_deref(),
+        Some(task1.task_id.as_str()),
+        "result must carry real task_id, not latest task"
+    );
+    assert_eq!(
+        ad.get_task(&task1.task_id).expect("t1").results_written,
+        1,
+        "task1 results_written must increment"
+    );
+    assert_eq!(
+        ad.get_task(&task2.task_id).expect("t2").results_written,
+        0,
+        "task2 must not receive task1 results"
+    );
+
+    // Updating the detector bumps seq_no; a stale snapshot from before the update must be rejected.
+    let mut updated = ad.get_detector("dh").expect("get");
+    updated.description = "v2".to_owned();
+    ad.update_detector("dh", updated).expect("update");
+    let after_update = ad.apply_historical_windows_if_matches(
+        "dh",
+        &task2.task_id,
+        &snap1.stamp,
+        task2.current_piece_ms,
+        60_000,
+        120_000,
+        &[(
+            0,
+            60_000,
+            vec![quorix_plugins::EntityObservation {
+                key: "__single_entity__".to_owned(),
+                display: None,
+                values: vec![20.0],
+            }],
+        )],
+        None,
+    );
+    assert!(
+        after_update.is_none(),
+        "old historical snapshot must be rejected after detector seq_no update"
+    );
+}
+
+#[test]
+fn multi_entity_comma_values_produce_distinct_results_and_model_keys() {
+    use quorix_plugins::ad::rcf::ImputationMethod;
+    use quorix_plugins::{AnomalyDetector, FeatureAttribute};
+
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+    engine
+        .create_index(
+            "metrics",
+            br#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"c0":{"type":"keyword"},"c1":{"type":"keyword"},"cpu":{"type":"double"}}}}"#,
+        )
+        .expect("metrics");
+    engine
+        .create_index(".opendistro-anomaly-results", br#"{}"#)
+        .expect("results");
+    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let detector = AnomalyDetector {
+        detector_id: "d-comma".to_owned(),
+        name: "d-comma".to_owned(),
+        description: "d".to_owned(),
+        indices: vec!["metrics".to_owned()],
+        time_field: "@timestamp".to_owned(),
+        category_field: vec!["c0".to_owned(), "c1".to_owned()],
+        features: vec![FeatureAttribute {
+            feature_id: "f1".to_owned(),
+            feature_name: "cpu".to_owned(),
+            feature_enabled: true,
+            field: "cpu".to_owned(),
+            aggregation_query: None,
+        }],
+        detection_interval_minutes: 1,
+        window_delay_minutes: 0,
+        shingle_size: 4,
+        imputation: ImputationMethod::Zero,
+        result_index: None,
+        detection_date_range: None,
+        last_update_time_ms: 0,
+        schema_version: 1,
+        seq_no: 0,
+        primary_term: 1,
+        running: false,
+        filter_query: None,
+        enabled_time_ms: Some(0),
+        creator: None,
+    };
+    ad.create_detector(detector).expect("create");
+    ad.start_detector("d-comma", None).expect("start");
+    let anchor = ad
+        .get_detector("d-comma")
+        .expect("get")
+        .enabled_time_ms
+        .expect("anchor");
+    engine
+        .index_doc(
+            "metrics",
+            Some("1"),
+            format!(
+                r#"{{"@timestamp":{},"c0":"a,b","c1":"c","cpu":10.0}}"#,
+                anchor + 90_000
+            )
+            .as_bytes(),
+            &WriteOptions::default(),
+        )
+        .expect("doc1");
+    engine
+        .index_doc(
+            "metrics",
+            Some("2"),
+            format!(
+                r#"{{"@timestamp":{},"c0":"a","c1":"b,c","cpu":20.0}}"#,
+                anchor + 90_000
+            )
+            .as_bytes(),
+            &WriteOptions::default(),
+        )
+        .expect("doc2");
+    engine.refresh_index("metrics").expect("refresh metrics");
+
+    let snaps = ad.realtime_job_snapshots();
+    assert_eq!(snaps.len(), 1);
+    crate::detector_jobs::run_realtime_for_test(&engine, &ad, &snaps[0], anchor + 2 * 60_000);
+    engine
+        .refresh_index(".opendistro-anomaly-results")
+        .expect("refresh results");
+    let stats = engine
+        .index_stats(".opendistro-anomaly-results")
+        .expect("stats");
+    assert_eq!(
+        stats.docs_count, 2,
+        "distinct multi-entity values containing commas must produce two separate result docs"
+    );
+}
+
+#[test]
+fn sql_settings_removal_restores_defaults_and_io_returns_503() {
+    use crate::durable_state::{KIND_SQL_SETTINGS, SQL_SETTINGS_ID};
+    use crate::engine::SyncMetadataStore;
+    use quorix_common::BoxFuture;
+
+    let store = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "sql-removed",
+    ));
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_local(Arc::clone(&store)),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+
+    store
+        .apply_delta_sync(ClusterStateDelta::PutCustom {
+            kind: KIND_SQL_SETTINGS.to_owned(),
+            id: SQL_SETTINGS_ID.to_owned(),
+            value: json!({"plugins.query.size_limit": 42}).to_string(),
+        })
+        .expect("put");
+    engine.apply_cluster_state().expect("follow put");
+    assert_eq!(engine.sql_ppl_service.settings().query_size_limit, 42);
+
+    store
+        .apply_delta_sync(ClusterStateDelta::DeleteCustom {
+            kind: KIND_SQL_SETTINGS.to_owned(),
+            id: SQL_SETTINGS_ID.to_owned(),
+        })
+        .expect("delete");
+    engine.apply_cluster_state().expect("follow delete");
+    assert_eq!(
+        engine.sql_ppl_service.settings().query_size_limit,
+        200,
+        "removing sql_settings document must restore defaults"
+    );
+
+    // Failed apply must return Err, keep previous value, and not advance the key version.
+    store
+        .apply_delta_sync(ClusterStateDelta::PutCustom {
+            kind: KIND_SQL_SETTINGS.to_owned(),
+            id: SQL_SETTINGS_ID.to_owned(),
+            value: "{not-json".to_owned(),
+        })
+        .expect("put malformed");
+    assert!(engine.apply_cluster_state().is_err());
+    assert_eq!(engine.sql_ppl_service.settings().query_size_limit, 200);
+    assert!(
+        engine.apply_cluster_state().is_err(),
+        "failed apply must not advance the recorded version"
+    );
+
+    // Io error during commit must surface as 503.
+    struct IoStore(Arc<LocalWalMetadataStore>);
+    impl MetadataStore for IoStore {
+        fn current_state(&self) -> Arc<quorix_common::ClusterState> {
+            self.0.current_state()
+        }
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.0.last_leader_contact_ms()
+        }
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.0.wait_for_security_epoch(epoch, timeout)
+        }
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<quorix_common::ApplyOutcome>> {
+            self.0.apply_delta(delta)
+        }
+    }
+    impl SyncMetadataStore for IoStore {
+        fn apply_delta_sync(
+            &self,
+            _delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<quorix_common::ApplyOutcome> {
+            Err(QuorixError::Io {
+                reason: "simulated io error".to_owned(),
+                caused_by: None,
+            })
+        }
+    }
+    let io_store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "sql-io"));
+    let pools2 = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools2"));
+    let engine2 = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::new(IoStore(io_store))),
+        pools2,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine2");
+    engine2.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+    let err = crate::sql_ppl_handler::update_sql_settings_value(
+        &engine2,
+        &json!({"plugins.query.size_limit": 55}),
+    )
+    .expect_err("io must fail");
+    assert_eq!(
+        err.status_code(),
+        503,
+        "unknown Io outcome must return 503, got {err:?}"
+    );
+}
+
+#[test]
+fn sql_settings_put_keeps_previous_value_until_commit_succeeds() {
+    use crate::engine::SyncMetadataStore;
+    use quorix_common::{ApplyOutcome, BoxFuture};
+    use std::sync::Mutex;
+
+    struct InspectStore {
+        inner: Arc<LocalWalMetadataStore>,
+        engine: Mutex<Option<Arc<SingleNodeEngine>>>,
+        seen_during_commit: Mutex<Option<usize>>,
+    }
+    impl MetadataStore for InspectStore {
+        fn current_state(&self) -> Arc<quorix_common::ClusterState> {
+            self.inner.current_state()
+        }
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.inner.last_leader_contact_ms()
+        }
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_security_epoch(epoch, timeout)
+        }
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<ApplyOutcome>> {
+            self.inner.apply_delta(delta)
+        }
+    }
+    impl SyncMetadataStore for InspectStore {
+        fn apply_delta_sync(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<ApplyOutcome> {
+            if let Some(eng) = self.engine.lock().unwrap().as_ref() {
+                *self.seen_during_commit.lock().unwrap() =
+                    Some(eng.sql_ppl_service.settings().query_size_limit);
+            }
+            self.inner.apply_delta_sync(delta)
+        }
+    }
+
+    let raw = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "sql-atomic"));
+    let store = Arc::new(InspectStore {
+        inner: raw,
+        engine: Mutex::new(None),
+        seen_during_commit: Mutex::new(None),
+    });
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
+    *store.engine.lock().unwrap() = Some(Arc::clone(&engine));
+
+    crate::sql_ppl_handler::update_sql_settings_value(
+        &engine,
+        &json!({"plugins.query.size_limit": 88}),
+    )
+    .expect("put ok");
+    assert_eq!(
+        *store.seen_during_commit.lock().unwrap(),
+        Some(200),
+        "live SQL settings must not change before commit succeeds"
+    );
+    assert_eq!(
+        engine.sql_ppl_service.settings().query_size_limit,
+        88,
+        "live SQL settings must reflect committed value afterwards"
+    );
+}

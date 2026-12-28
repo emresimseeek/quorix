@@ -549,6 +549,108 @@ impl<'a> SplitBlockBloomView<'a> {
     }
 }
 
+/// Concurrent power-of-two Split-Block Bloom summary (10 bits/key target, ~1% FPR) shared across
+/// flushed-but-unpublished segments so new explicit `_id` writes skip per-segment Bloom probes on
+/// a miss. 100% safe Rust; writers synchronize visibility through `ArcSwap` Release/Acquire.
+#[derive(Debug)]
+pub struct AtomicSummaryBloom {
+    words: Box<[std::sync::atomic::AtomicU64]>,
+    block_mask: usize,
+    max_docs: usize,
+}
+
+impl AtomicSummaryBloom {
+    /// Minimum block count (`8` × `64 B` = `512 B`, holds `~409` docs at 10 bits/key).
+    pub const MIN_BLOCKS: usize = 8;
+    /// Maximum block count (`65,536` × `64 B` = `4 MiB`, holds `~3.35M` docs at 10 bits/key).
+    pub const MAX_BLOCKS: usize = 65_536;
+    /// Target bits per key for the summary filter.
+    pub const BITS_PER_KEY: usize = 10;
+
+    /// Returns the exact backing allocation size in bytes for `target_docs`, or `None` when
+    /// `target_docs` exceeds the bounded maximum (`MAX_BLOCKS * 512 / 10`).
+    #[must_use]
+    pub fn byte_len_for_docs(target_docs: usize) -> Option<usize> {
+        let max_cap_docs = (Self::MAX_BLOCKS * BLOOM_BLOCK_BITS) / Self::BITS_PER_KEY;
+        if target_docs > max_cap_docs {
+            return None;
+        }
+        let needed_blocks = target_docs
+            .saturating_mul(Self::BITS_PER_KEY)
+            .div_ceil(BLOOM_BLOCK_BITS)
+            .max(Self::MIN_BLOCKS)
+            .next_power_of_two();
+        if needed_blocks > Self::MAX_BLOCKS {
+            return None;
+        }
+        Some(needed_blocks * BLOOM_BLOCK_BYTES)
+    }
+
+    /// Allocates a summary filter sized for `target_docs`, or `None` when `target_docs` exceeds
+    /// the bounded maximum (`MAX_BLOCKS * 512 / 10`).
+    #[must_use]
+    pub fn for_docs(target_docs: usize) -> Option<Self> {
+        let byte_len = Self::byte_len_for_docs(target_docs)?;
+        let needed_blocks = byte_len / BLOOM_BLOCK_BYTES;
+        let word_count = needed_blocks * 8;
+        let mut words = Vec::with_capacity(word_count);
+        words.resize_with(word_count, || std::sync::atomic::AtomicU64::new(0));
+        Some(Self {
+            words: words.into_boxed_slice(),
+            block_mask: needed_blocks - 1,
+            max_docs: (needed_blocks * BLOOM_BLOCK_BITS) / Self::BITS_PER_KEY,
+        })
+    }
+
+    /// Maximum recommended document count before growing (or disabling above `MAX_BLOCKS`).
+    #[inline]
+    #[must_use]
+    pub const fn max_docs(&self) -> usize {
+        self.max_docs
+    }
+
+    /// Total allocated byte size of the backing word array.
+    #[inline]
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.words.len() * size_of::<u64>()
+    }
+
+    /// Sets the 8 lane bits for `hash`. Safe for concurrent inserts; callers must publish the
+    /// owning segment list with Release ordering after inserting.
+    #[inline]
+    pub fn insert_hash(&self, hash: u64) {
+        let base = ((hash >> 32) as usize & self.block_mask) * 8;
+        let masks = lane_masks(hash as u32);
+        for (i, mask) in masks.into_iter().enumerate() {
+            self.words[base + i].fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Inserts every precomputed hash in `hashes`.
+    pub fn insert_hashes(&self, hashes: &[u64]) {
+        for &hash in hashes {
+            self.insert_hash(hash);
+        }
+    }
+
+    /// Probes membership using a precomputed `XXH3-64` hash. Returns `false` only when the hash
+    /// was definitely never inserted.
+    #[inline]
+    #[must_use]
+    pub fn might_contain_hash(&self, hash: u64) -> bool {
+        let base = ((hash >> 32) as usize & self.block_mask) * 8;
+        let h_lo = hash as u32;
+        for (i, &salt) in SBBF_SALT.iter().enumerate() {
+            let bit = 1u64 << (h_lo.wrapping_mul(salt) >> 26);
+            if (self.words[base + i].load(std::sync::atomic::Ordering::Relaxed) & bit) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +752,35 @@ mod tests {
         }
         assert!(filter.might_contain_bytes(b"raw-bytes-key"));
         assert!(view.might_contain_bytes(b"raw-bytes-key"));
+    }
+
+    #[test]
+    fn atomic_summary_bloom_has_zero_false_negatives_and_bounds_size() {
+        let small = AtomicSummaryBloom::for_docs(200).expect("small bloom");
+        assert_eq!(small.byte_len(), 512);
+        assert_eq!(AtomicSummaryBloom::byte_len_for_docs(200), Some(512));
+        let bloom = AtomicSummaryBloom::for_docs(10_000).expect("bloom");
+        assert!(bloom.max_docs() >= 10_000);
+        assert_eq!(
+            AtomicSummaryBloom::byte_len_for_docs(10_000),
+            Some(bloom.byte_len())
+        );
+        assert!(AtomicSummaryBloom::for_docs(usize::MAX).is_none());
+        let mut hashes = Vec::with_capacity(10_000);
+        for i in 0..10_000 {
+            let h = hash_doc_id(&format!("doc-{i}"));
+            hashes.push(h);
+        }
+        bloom.insert_hashes(&hashes);
+        for &h in &hashes {
+            assert!(bloom.might_contain_hash(h));
+        }
+        let mut fp = 0usize;
+        for i in 10_000..20_000 {
+            if bloom.might_contain_hash(hash_doc_id(&format!("doc-{i}"))) {
+                fp += 1;
+            }
+        }
+        assert!(fp < 500, "unexpectedly high false positives: {fp}/10000");
     }
 }

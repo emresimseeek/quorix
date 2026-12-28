@@ -1383,20 +1383,19 @@ impl QuorixHttpServer {
     }
 
     /// Attaches a [`crate::engine::SingleNodeEngine`] for live index/node metrics and heap reports.
-    #[must_use]
     pub fn with_observability_engine(
         mut self,
         engine: Arc<crate::engine::SingleNodeEngine>,
-    ) -> Self {
+    ) -> QuorixResult<Self> {
         // Share the server's breaker registry with the engine so aggregation execution accounts
         // against the same request memory breaker as HTTP admission and body reservations.
-        engine.set_breakers(self.breakers.clone());
+        engine.try_set_breakers(self.breakers.clone())?;
         // Default the security credential store to the engine's shared SecurityConfigStore when
         // callers did not attach an explicit store.
         self.security
             .ensure_store(Arc::clone(engine.security_config_store()));
         self.observability.engine = Some(engine);
-        self
+        Ok(self)
     }
 
     /// Returns the shared [`crate::metrics_handler::HttpMetrics`] registry.

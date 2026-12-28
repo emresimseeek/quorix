@@ -16,8 +16,9 @@ use quorix_common::QuorixError;
 use crate::qseg::{MAX_QSEG_DOC_COUNT, QsegError};
 
 pub use bloom::{
-    BLOOM_BLOCK_BITS, BLOOM_BLOCK_BYTES, BloomBlock, DEFAULT_BLOOM_BITS_PER_KEY, SBBF_SALT,
-    SplitBlockBloomBuilder, SplitBlockBloomFilter, SplitBlockBloomView, hash_doc_id,
+    AtomicSummaryBloom, BLOOM_BLOCK_BITS, BLOOM_BLOCK_BYTES, BloomBlock,
+    DEFAULT_BLOOM_BITS_PER_KEY, SBBF_SALT, SplitBlockBloomBuilder, SplitBlockBloomFilter,
+    SplitBlockBloomView, hash_doc_id,
 };
 pub use doc_lock::{
     DEFAULT_DOC_LOCK_STRIPES, DocIdLockGuard, DocIdLockTable, DocIdMultiLockGuard,

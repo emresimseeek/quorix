@@ -225,7 +225,10 @@ fn versions_in_two_buffers_with_a_third_after_the_cut_show_exactly_one() {
     let vmap = pool.live_version_map();
     assert_eq!(vmap.tombstone_count(), 0);
     assert_eq!(vmap.superseded_len(), 0);
-    assert_eq!(vmap.get("x").map(|e| e.seq_no), Some(v3.seq_no));
+    assert_eq!(
+        vmap.get_or_published("x").map(|e| e.seq_no),
+        Some(v3.seq_no)
+    );
 }
 
 #[test]

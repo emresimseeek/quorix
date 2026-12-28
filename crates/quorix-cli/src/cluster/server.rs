@@ -268,7 +268,12 @@ fn is_transient(err: &QuorixError) -> bool {
 }
 
 async fn apply_delta(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), NodeCallError> {
-    let NodeCallContext { body, respond, .. } = call;
+    let NodeCallContext {
+        body,
+        respond,
+        peer,
+        ..
+    } = call;
     if let Err(fatal) = core.metrics().running_state {
         return Err(NodeCallError::new(
             503,
@@ -281,6 +286,24 @@ async fn apply_delta(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(
         return Err(not_leader(core));
     }
     let delta: ClusterStateDelta = decode(&body.collect(MAX_CONTROL_REQUEST).await?)?;
+    // Shared custom-state documents must be mutated on the leader itself by forwarding the HTTP
+    // request, never sent as finished snapshots from another node (including deposed 1.0.8/1.1.0
+    // leaders). Returning non-transient 409 prevents retry loops and avoids HTTP 500 mapping.
+    if let ClusterStateDelta::PutCustom { kind, id, .. }
+    | ClusterStateDelta::DeleteCustom { kind, id } = &delta
+        && quorix_common::is_leader_only_custom_kind(kind)
+    {
+        let err = QuorixError::VersionConflict {
+            index: kind.clone(),
+            index_uuid: None,
+            shard: None,
+            reason: format!(
+                "refusing peer custom state delta [{kind}/{id}] from [{}]",
+                peer.node_id
+            ),
+        };
+        return Err(NodeCallError::from_quorix(&err, false));
+    }
     let reply = match commit_delta(core, delta).await {
         Ok(outcome) => RaftDeltaReply::Ok(outcome),
         Err(err) if is_transient(&err) => {

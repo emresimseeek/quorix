@@ -117,7 +117,7 @@ fn a_late_duplicate_does_not_bring_back_a_deleted_document_after_its_tombstone_i
     let vmap = shard.pool.live_version_map();
     // The tombstone is forgotten, as `index.gc_deletes` does after its time.
     assert_eq!(vmap.prune_deleted_at(u64::MAX / 2, 0), 1);
-    assert!(vmap.get("x").is_none());
+    assert!(vmap.get_or_published("x").is_none());
     engine
         .apply_replicated_ops(&uuid, 1, vec![index_op], true)
         .expect("late duplicate");

@@ -2396,6 +2396,21 @@ impl fmt::Display for MappingGroupRejection {
     }
 }
 
+/// Returns `true` for the shared custom-state kinds that are mutated only on the leader and never
+/// accepted as finished documents over peer delta RPCs.
+#[must_use]
+pub fn is_leader_only_custom_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "plugin_state"
+            | "ml_state"
+            | "security"
+            | "sql_settings"
+            | "query_datasource"
+            | "snapshot_repository"
+    )
+}
+
 /// State mutation submitted to [`crate::metadata::MetadataStore::apply_delta`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClusterStateDelta {
@@ -2946,6 +2961,18 @@ impl ClusterStateDelta {
             caused_by: None,
         })
     }
+}
+
+/// Committed Raft leader identity observed when a leader synchronized state before a write.
+///
+/// Carried only in memory so RaftCore can reject a write whose leader term changed (including
+/// `A -> B -> A` re-election) before appending anything to the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaderStamp {
+    /// Raft term of the committed leader.
+    pub term: u64,
+    /// Raft node id of the committed leader.
+    pub node_id: u64,
 }
 
 /// Result returned when applying a [`ClusterStateDelta`].

@@ -1251,6 +1251,12 @@ impl CircuitBreakerRegistry {
         }
     }
 
+    /// Returns `true` when both handles reference the same underlying breaker registry.
+    #[must_use]
+    pub fn same_registry(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Reserves `bytes` against `kind` (and [`BreakerKind::Parent`] for child breakers).
     ///
     /// On failure, rolls back any partial child reservation and returns HTTP `429`
@@ -1418,6 +1424,31 @@ impl MemoryReservation {
             return Ok(());
         }
         self.registry.reserve_bytes(self.kind, extra_bytes)?;
+        if let Some(updated) = self.bytes.checked_add(extra_bytes) {
+            self.bytes = updated;
+            Ok(())
+        } else {
+            self.registry.release_bytes(self.kind, extra_bytes);
+            Err(QuorixError::CircuitBreaking {
+                reason: format!(
+                    "[{}] Data too large, reservation byte counter overflowed u64",
+                    self.kind.name()
+                ),
+                bytes_wanted: u64::MAX,
+                bytes_limit: self.registry.breakers[self.kind.index()].limit_bytes,
+                durability: Some(self.kind.durability().to_owned()),
+            })
+        }
+    }
+
+    /// Attempts to reserve an additional `extra_bytes` against the same breaker without running
+    /// cache reclaim callbacks (safe to call while holding cache or reader configuration locks).
+    pub fn try_grow_no_reclaim(&mut self, extra_bytes: u64) -> QuorixResult<()> {
+        if extra_bytes == 0 {
+            return Ok(());
+        }
+        self.registry
+            .try_reserve_no_reclaim(self.kind, extra_bytes)?;
         if let Some(updated) = self.bytes.checked_add(extra_bytes) {
             self.bytes = updated;
             Ok(())

@@ -1750,12 +1750,32 @@ impl SqlPplService {
             .clone()
     }
 
+    /// Returns a cloned snapshot with `body` applied, without mutating live settings.
+    #[must_use]
+    pub fn prepare_settings(&self, body: &Value) -> SqlPplSettings {
+        let mut next = self.settings();
+        next.apply_json(body);
+        next
+    }
+
+    /// Atomically replaces all dynamic settings under a single write lock.
+    pub fn replace_settings(&self, next: SqlPplSettings) {
+        let mut guard = self.settings.write().unwrap_or_else(|p| p.into_inner());
+        *guard = next;
+    }
+
     /// Updates dynamic settings from a JSON payload and returns the updated snapshot.
     #[must_use]
     pub fn update_settings(&self, body: &Value) -> SqlPplSettings {
         let mut guard = self.settings.write().unwrap_or_else(|p| p.into_inner());
         guard.apply_json(body);
         guard.clone()
+    }
+
+    /// Restores dynamic settings to their built-in defaults.
+    pub fn reset_settings(&self) {
+        let mut guard = self.settings.write().unwrap_or_else(|p| p.into_inner());
+        *guard = SqlPplSettings::default();
     }
 }
 

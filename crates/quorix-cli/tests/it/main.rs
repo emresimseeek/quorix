@@ -2,6 +2,7 @@
 
 mod cli_lifecycle;
 mod cluster_aggs;
+mod cluster_any_node;
 mod cluster_by_query_auth;
 mod cluster_convert;
 mod cluster_filtered_alias;

@@ -40,8 +40,8 @@ use tokio::time::Instant;
 
 use self::cursor_ids::{IdKind, request_ids, split, strip_request, task_node};
 use self::http_parts::{
-    node_request, parse_duration, percent_encode, prefix_local, query_value, replace_parameter,
-    replace_path_id, to_response,
+    node_request, parse_duration, percent_decode, percent_encode, prefix_local, query_value,
+    replace_parameter, replace_path_id, to_response,
 };
 use self::placement::{
     ReadChoice, SearchPreference, UnitTarget, UnitWriteTarget, WriteTarget,
@@ -51,7 +51,7 @@ use self::placement::{
 };
 use self::table::{Plan, RequestView, answer_cursor, decide};
 use super::core::ClusterCore;
-use super::engine_port::{ShardEngineOps, resolve_index_pipelines};
+use super::engine_port::ShardEngineOps;
 use super::loopback::FORWARD_HEADER;
 use super::service::call_node_http;
 use super::settings::WRITE_TIMEOUT;
@@ -169,6 +169,10 @@ impl ForwardingHandler {
                     _ => self.inner.handle(ctx).await,
                 };
             }
+            let group = ctx.matched.route.operation_group;
+            if matches!(group, "indices.split" | "indices.shrink" | "indices.clone") {
+                return self.resize_cluster(ctx, group).await;
+            }
             return self.inner.handle(ctx).await;
         }
         // Only a node may ask for a step of a search or mark pre-routed writes.
@@ -189,7 +193,7 @@ impl ForwardingHandler {
             return self.info(ctx).await;
         }
         if matches!(group, "indices.split" | "indices.shrink" | "indices.clone") {
-            return self.resize_cluster(ctx, group).await;
+            return self.resize_at_leader(ctx, group).await;
         }
         if group == "tasks.list"
             || (group == "tasks.cancel" && ctx.matched.param("task_id").is_none())
@@ -214,7 +218,12 @@ impl ForwardingHandler {
         let answers = answer_cursor(group, &plan, has_scroll);
         match plan {
             Plan::Local => self.run_local(ctx, answers).await,
-            Plan::Leader => self.to_leader(ctx, query.as_deref()).await,
+            Plan::Leader => {
+                if group == "indices.close" {
+                    self.refresh_before_close(&ctx).await;
+                }
+                self.to_leader(ctx, query.as_deref()).await
+            }
             Plan::Primary { target } => self.to_primary(ctx, &target).await,
             Plan::Bulk => self.bulk(ctx).await,
             Plan::FanOut { indices } => self.fan_out(ctx, indices).await,
@@ -222,6 +231,98 @@ impl ForwardingHandler {
             Plan::Cursor { kind } => self.cursor(ctx, kind).await,
             Plan::Task => self.task(ctx).await,
         }
+    }
+
+    async fn resize_at_leader(
+        &self,
+        ctx: HttpRequestContext,
+        group: &str,
+    ) -> Response<FullBytesBody> {
+        if !self.core.has_cluster() {
+            return self.resize_cluster(ctx, group).await;
+        }
+        let query = ctx.uri.query().map(str::to_owned);
+        let deadline = Self::deadline(
+            query.as_deref(),
+            &["cluster_manager_timeout", "master_timeout"],
+            self.core.settings.manager_timeout,
+        );
+        let request = node_request(&ctx, Self::call_timeout(deadline));
+        let core = Arc::clone(&self.core);
+        let outcome = self
+            .dispatch(&request, deadline, false, move |_, _| {
+                match core.leader_id() {
+                    Some(leader) => Choice::Node(leader),
+                    None => Choice::Wait,
+                }
+            })
+            .await;
+        match outcome {
+            Outcome::Local => self.resize_cluster(ctx, group).await,
+            Outcome::Remote(_, answer) => to_response(answer, None),
+            Outcome::Failed(response) => response,
+        }
+    }
+
+    async fn refresh_before_close(&self, ctx: &HttpRequestContext) {
+        let Some(expr) = ctx.matched.param("index") else {
+            return;
+        };
+        let (open_targets, holders) = {
+            let state = self.core.state();
+            let opts = quorix_index::IndicesOptions {
+                allow_data_streams: false,
+                allow_no_indices: true,
+                ignore_unavailable: true,
+                expand_closed: false,
+                ..quorix_index::IndicesOptions::strict_expand_open()
+            };
+            let Ok(mut targets) = quorix_index::resolve_indices_with(&state, Some(expr), &opts)
+            else {
+                return;
+            };
+            let write_indices: BTreeSet<&str> = state
+                .data_streams
+                .values()
+                .filter_map(|ds| ds.current_write_index())
+                .collect();
+            targets.retain(|name| !write_indices.contains(name.as_str()));
+            if targets.is_empty() {
+                return;
+            }
+            let csv = targets.join(",");
+            let all: Vec<NodeId> = state.nodes.keys().cloned().collect();
+            let holders =
+                placement::started_copy_holders_for_state(&state, Some(&csv), &all, |n| {
+                    is_present(&state, n)
+                });
+            (targets, holders)
+        };
+        if holders.is_empty() {
+            return;
+        }
+        let encoded: Vec<String> = open_targets.iter().map(|n| percent_encode(n)).collect();
+        let path = format!("/{}/_refresh", encoded.join(","));
+        let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        let mut calls = Vec::with_capacity(holders.len());
+        for node in holders {
+            let mut req = base.clone();
+            req.method = "POST".to_owned();
+            req.path = path.clone();
+            req.body = Default::default();
+            req.headers.retain(|(k, _)| {
+                !matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "content-type" | "content-length"
+                )
+            });
+            calls.push((node, req));
+        }
+        // Best-effort refresh: under default `request` durability, every acknowledged write is
+        // already persisted to WAL before ack; `close_index` keeps shards loaded and only sets
+        // `index.state = "close"`, and restart replays all WAL ops above `committed_max_seq_no`.
+        // Refusing `_close` on an unreachable replica would break closing during node loss.
+        let _ = split::call_all(&self.core, calls).await;
     }
 
     async fn resize_cluster(
@@ -288,23 +389,45 @@ impl ForwardingHandler {
                         caused_by: None,
                     })??;
             let (target_meta, blocks) = prepared;
+            let target_uuid = target_meta.uuid;
             if let Err(err) = runner
-                .copy_index_for_resize(&ctx, &source, &target_meta.name)
+                .copy_index_for_resize(&ctx, &source, &target_meta.name, target_uuid)
                 .await
             {
                 let eng = Arc::clone(&runner.engine);
-                let del = target_meta.name.clone();
-                let _ = tokio::task::spawn_blocking(move || eng.delete_index(&del)).await;
+                let cleanup =
+                    tokio::task::spawn_blocking(move || eng.delete_index_by_uuid(target_uuid))
+                        .await;
+                let cleanup_err = match cleanup {
+                    Ok(Ok(())) => None,
+                    Ok(Err(del_err)) => Some(del_err.to_string()),
+                    Err(join_err) => Some(join_err.to_string()),
+                };
+                if let Some(reason) = cleanup_err {
+                    runner.core.logger.warn(
+                        "cluster",
+                        "resize_cleanup_failed",
+                        &[("index", &target_meta.name), ("error", &reason)],
+                    );
+                    return Err(QuorixError::Internal {
+                        reason: format!(
+                            "{err}; cleanup of target index [{}] also failed: {reason}",
+                            target_meta.name
+                        ),
+                        caused_by: None,
+                    });
+                }
                 return Err(err);
             }
             let eng = Arc::clone(&runner.engine);
-            let tname = target_meta.name.clone();
-            tokio::task::spawn_blocking(move || eng.finish_resize_blocks(&tname, blocks))
-                .await
-                .map_err(|err| QuorixError::Internal {
-                    reason: format!("resize finish failed: {err}"),
-                    caused_by: None,
-                })??;
+            tokio::task::spawn_blocking(move || {
+                eng.finish_resize_blocks_by_uuid(target_uuid, blocks)
+            })
+            .await
+            .map_err(|err| QuorixError::Internal {
+                reason: format!("resize finish failed: {err}"),
+                caused_by: None,
+            })??;
             Ok::<String, QuorixError>(target_meta.name.clone())
         };
         if !wait {
@@ -463,10 +586,10 @@ impl ForwardingHandler {
                 }
             };
             if node == *self.me() {
-                if !read {
-                    self.core.wait_primaries_applied(deadline).await;
+                if read {
+                    return Outcome::Local;
                 }
-                return Outcome::Local;
+                self.core.wait_primaries_applied(deadline).await;
             }
             let mut call = request.clone();
             call.timeout = Self::call_timeout(deadline);
@@ -537,20 +660,44 @@ impl ForwardingHandler {
         if let Err(denied) = quorix_http::authorize_request(&self.engine, &mut ctx) {
             return error_response(&denied);
         }
+        let op = ctx.matched.route.operation_group;
         let query = ctx.uri.query().map(str::to_owned);
         let deadline = Self::deadline(query.as_deref(), &["timeout"], WRITE_TIMEOUT);
-        let has_pipeline = query_value(query.as_deref(), "pipeline").is_some_and(|p| p != "_none");
+        let query_pipeline = query_value(query.as_deref(), "pipeline");
         let require_alias =
             query_value(query.as_deref(), "require_alias").is_some_and(|v| v == "true");
-        if matches!(ctx.matched.route.operation_group, "index" | "create")
-            && !has_pipeline
-            && !require_alias
+        let is_external_delete = op == "delete"
+            && query_value(query.as_deref(), "version").is_some()
+            && matches!(
+                query_value(query.as_deref(), "version_type"),
+                Some("external" | "external_gt" | "external_gte")
+            );
+        let (is_split, missing, needs_pipeline_before_create, is_missing_ds_tpl) = {
+            let state = self.core.state();
+            let is_split = is_split_target(&state, target);
+            let missing = write_index_ref(&state, target).is_none();
+            let is_missing_ds_tpl = missing
+                && resolve_template(&state, target).is_some_and(|t| t.data_stream.is_some());
+            let needs_pipe = if matches!(op, "index" | "create") && missing {
+                let (init, fin) = self.engine.resolve_ingest_pipelines(target, query_pipeline);
+                init.is_some() || fin.is_some()
+            } else {
+                false
+            };
+            (is_split, missing, needs_pipe, is_missing_ds_tpl)
+        };
+        if !needs_pipeline_before_create
+            && ((matches!(op, "index" | "create")
+                && !require_alias
+                && !(op == "index" && is_missing_ds_tpl))
+                || is_external_delete)
+            && missing
             && let Some(response) = self.ensure_index(&ctx, target, deadline).await
         {
             return response;
         }
-        let is_split = is_split_target(&self.core.state(), target);
-        if is_split && ctx.matched.route.operation_group != "indices.convert_shards" {
+        let is_split_now = is_split || is_split_target(&self.core.state(), target);
+        if (is_split_now || needs_pipeline_before_create) && op != "indices.convert_shards" {
             return self
                 .to_primary_split(ctx, target, query.as_deref(), deadline)
                 .await;
@@ -580,6 +727,7 @@ impl ForwardingHandler {
         // The first try that broke off, and whether its document was found later.
         let mut unclear: Option<Unclear> = None;
         let mut found = false;
+        let write_cond = WriteCondition::from_query(op, query.as_deref());
         loop {
             let state = self.core.state();
             let (node, key) = match write_target(&state, target, |n| is_present(&state, n)) {
@@ -604,9 +752,8 @@ impl ForwardingHandler {
                 // The name leads to another index now; the document may be in the old one.
                 return error_response(&call_error(&first.err));
             }
-            if node == *self.me() && unclear.is_none() {
+            if node == *self.me() {
                 self.core.wait_primaries_applied(deadline).await;
-                return self.run_local(ctx, None).await;
             }
             let mut call = request.clone();
             call.timeout = Self::call_timeout(deadline);
@@ -617,25 +764,68 @@ impl ForwardingHandler {
                     }
                 }
                 Ok(mut answer) => {
-                    if unclear.is_some()
-                        && let Some(id) = &new_id
-                    {
-                        if answer.status == 409 && !found {
-                            // The first try had arrived. Writing the document again makes sure
-                            // that every copy has it before the client hears so.
-                            found = true;
-                            let stream = stream_index(&state, target);
-                            if let Some(path) =
-                                repeat::path_with_id(&plain.path, id, false, stream.as_deref())
-                            {
-                                request.path = path;
-                                continue;
+                    if let Some(first) = &unclear {
+                        if let Some(id) = &new_id {
+                            if answer.status == 409 && !found {
+                                // The first try had arrived. Probe before rewriting so a
+                                // concurrent update or delete is never overwritten.
+                                let stream = stream_index(&state, target);
+                                let probe_index = stream.as_deref().unwrap_or(target);
+                                let routing =
+                                    query_value(query.as_deref(), "routing").map(percent_decode);
+                                match self
+                                    .probe_generated_doc(
+                                        &plain,
+                                        &node,
+                                        probe_index,
+                                        id,
+                                        routing.as_deref(),
+                                        &request.body,
+                                        deadline,
+                                    )
+                                    .await
+                                {
+                                    GeneratedProbe::FoundUnmodified {
+                                        seq_no,
+                                        primary_term,
+                                    } => {
+                                        found = true;
+                                        if let Some(path) = repeat::path_with_id(
+                                            &plain.path,
+                                            id,
+                                            false,
+                                            stream.as_deref(),
+                                        ) {
+                                            request.path = repeat::path_with_if_seq_no(
+                                                &path,
+                                                seq_no,
+                                                primary_term,
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    GeneratedProbe::Unclear => {
+                                        return write_time_up(target, Some(first));
+                                    }
+                                }
                             }
-                        }
-                        if found && answer.status == 200 {
-                            answer.status = 201;
-                            let text = String::from_utf8_lossy(&answer.body);
-                            answer.body = repeat::as_created(&text).into_bytes().into();
+                            if found && answer.status == 409 {
+                                return write_time_up(target, Some(first));
+                            }
+                            if found && answer.status == 200 {
+                                answer.status = 201;
+                                let text = String::from_utf8_lossy(&answer.body);
+                                answer.body = repeat::as_created(&text).into_bytes().into();
+                            }
+                        } else if let Some(reason) =
+                            unclear_conflict_reason(op, &write_cond, answer.status, first)
+                        {
+                            return error_response(&QuorixError::UnavailableShards {
+                                index: target.to_owned(),
+                                index_uuid: None,
+                                shard: None,
+                                reason,
+                            });
                         }
                     }
                     return to_response(answer, None);
@@ -669,7 +859,7 @@ impl ForwardingHandler {
         let mut request = plain.clone();
         let mut effective_target = target.to_owned();
         let mut effective_id = ctx.matched.param("id").map(str::to_owned);
-        let mut effective_routing = query_value(query, "routing").map(str::to_owned);
+        let mut effective_routing = query_value(query, "routing").map(percent_decode);
         let mut rewrote = false;
         let mut pipeline_ran = false;
 
@@ -682,17 +872,15 @@ impl ForwardingHandler {
                 let pipeline_target = write_index_ref(&state, &effective_target)
                     .and_then(Result::ok)
                     .unwrap_or(&effective_target);
-                let (init, fin) =
-                    resolve_index_pipelines(&state, pipeline_target, override_pipeline.as_deref());
+                let (init, fin) = self
+                    .engine
+                    .resolve_ingest_pipelines(pipeline_target, override_pipeline.as_deref());
                 let has_semantic = state
                     .index_by_name(pipeline_target)
                     .is_some_and(|meta| quorix_index::mapping_has_semantic_fields(&meta.mapping));
                 (is_alias, init.is_some() || fin.is_some() || has_semantic)
             };
-            if require_alias
-                && !is_alias
-                && override_pipeline.as_deref().is_none_or(|p| p == "_none")
-            {
+            if require_alias && !is_alias && !has_pipeline {
                 return error_response(&QuorixError::IndexNotFound {
                     index: effective_target,
                     index_uuid: Some("_na_".to_owned()),
@@ -756,14 +944,26 @@ impl ForwardingHandler {
                 if out.dropped {
                     return dropped_write_response(&out.index, out.id.as_deref().unwrap_or(""));
                 }
-                if out.index != effective_target {
-                    if !require_alias
-                        && let Some(response) = self.ensure_index(&ctx, &out.index, deadline).await
-                    {
-                        return response;
-                    }
-                    effective_target = out.index;
+                if require_alias && self.core.state().alias(&out.index).is_none() {
+                    return error_response(&QuorixError::IndexNotFound {
+                        index: out.index,
+                        index_uuid: Some("_na_".to_owned()),
+                    });
                 }
+                let out_needs_create = {
+                    let state = self.core.state();
+                    !require_alias
+                        && write_index_ref(&state, &out.index).is_none()
+                        && !(op == "index"
+                            && resolve_template(&state, &out.index)
+                                .is_some_and(|t| t.data_stream.is_some()))
+                };
+                if out_needs_create
+                    && let Some(response) = self.ensure_index(&ctx, &out.index, deadline).await
+                {
+                    return response;
+                }
+                effective_target = out.index;
                 effective_id = out.id;
                 effective_routing = out.routing;
                 request.body = out.source.into();
@@ -815,13 +1015,13 @@ impl ForwardingHandler {
                 effective_id = Some(id.clone());
                 new_id = Some(id);
                 repeats = true;
-                rewrote = true;
             }
         }
 
         let id_for_routing = effective_id.as_deref().unwrap_or("");
         let mut unclear: Option<Unclear> = None;
         let mut found = false;
+        let write_cond = WriteCondition::from_query(op, query);
         loop {
             let state = self.core.state();
             let meta_opt = write_index_ref(&state, &effective_target)
@@ -874,10 +1074,6 @@ impl ForwardingHandler {
                 // The name leads to another index or shard unit now; the document may be in the old one.
                 return error_response(&call_error(&first.err));
             }
-            if node == *self.me() && unclear.is_none() && !rewrote {
-                self.core.wait_primaries_applied(deadline).await;
-                return self.run_local(ctx, None).await;
-            }
             if node == *self.me() {
                 self.core.wait_primaries_applied(deadline).await;
             }
@@ -890,31 +1086,80 @@ impl ForwardingHandler {
                     }
                 }
                 Ok(mut answer) => {
-                    if unclear.is_some()
-                        && let Some(id) = &new_id
-                    {
-                        if answer.status == 409 && !found {
-                            found = true;
-                            let stream = stream_index(&state, &effective_target);
-                            let base_path = rewrite_doc_path(
-                                &plain.path,
-                                stream.as_deref().unwrap_or(&effective_target),
-                                None,
-                                effective_routing.as_deref(),
-                                false,
-                                pipeline_ran,
-                            );
-                            if let Some(path) =
-                                repeat::path_with_id(&base_path, id, false, stream.as_deref())
-                            {
-                                request.path = path;
-                                continue;
+                    if let Some(first) = &unclear {
+                        if let Some(id) = &new_id {
+                            if answer.status == 409 && !found {
+                                let stream = stream_index(&state, &effective_target);
+                                let probe_index = stream.as_deref().unwrap_or(&effective_target);
+                                match self
+                                    .probe_generated_doc(
+                                        &plain,
+                                        &node,
+                                        probe_index,
+                                        id,
+                                        effective_routing.as_deref(),
+                                        &request.body,
+                                        deadline,
+                                    )
+                                    .await
+                                {
+                                    GeneratedProbe::FoundUnmodified {
+                                        seq_no,
+                                        primary_term,
+                                    } => {
+                                        found = true;
+                                        let base_path = rewrite_doc_path(
+                                            &plain.path,
+                                            stream.as_deref().unwrap_or(&effective_target),
+                                            None,
+                                            effective_routing.as_deref(),
+                                            false,
+                                            pipeline_ran,
+                                        );
+                                        if let Some(path) = repeat::path_with_id(
+                                            &base_path,
+                                            id,
+                                            false,
+                                            stream.as_deref(),
+                                        ) {
+                                            request.path = repeat::path_with_if_seq_no(
+                                                &path,
+                                                seq_no,
+                                                primary_term,
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    GeneratedProbe::Unclear => {
+                                        return write_time_up_shard(
+                                            &effective_target,
+                                            key.map(|k| k.shard),
+                                            Some(first),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                        if found && answer.status == 200 {
-                            answer.status = 201;
-                            let text = String::from_utf8_lossy(&answer.body);
-                            answer.body = repeat::as_created(&text).into_bytes().into();
+                            if found && answer.status == 409 {
+                                return write_time_up_shard(
+                                    &effective_target,
+                                    key.map(|k| k.shard),
+                                    Some(first),
+                                );
+                            }
+                            if found && answer.status == 200 {
+                                answer.status = 201;
+                                let text = String::from_utf8_lossy(&answer.body);
+                                answer.body = repeat::as_created(&text).into_bytes().into();
+                            }
+                        } else if let Some(reason) =
+                            unclear_conflict_reason(op, &write_cond, answer.status, first)
+                        {
+                            return error_response(&QuorixError::UnavailableShards {
+                                index: effective_target,
+                                index_uuid: None,
+                                shard: key.map(|k| quorix_common::ShardId::new(k.shard)),
+                                reason,
+                            });
                         }
                     }
                     return to_response(answer, None);
@@ -1713,6 +1958,9 @@ impl ForwardingHandler {
         let Ok(text) = std::str::from_utf8(&body) else {
             return self.run_local(ctx, None).await;
         };
+        if !body.trim_ascii().is_empty() && !text.ends_with('\n') {
+            return self.run_local(ctx, None).await;
+        }
         let path_index = ctx.matched.param("index").map(str::to_owned);
         let Some(actions) = bulk::parse_actions(text, path_index.as_deref()) else {
             return self.run_local(ctx, None).await;
@@ -1737,25 +1985,55 @@ impl ForwardingHandler {
             query_value(query.as_deref(), "require_alias").is_some_and(|v| v == "true");
         let query_pipeline = query_value(query.as_deref(), "pipeline");
         let mut creates: BTreeMap<&str, bool> = BTreeMap::new();
-        for (action, err) in actions.iter().zip(&denied) {
-            if err.is_some() || !matches!(action.op, "index" | "create") {
-                continue;
+        let mut any_missing_with_pipeline = false;
+        let mut pipe_cache: BTreeMap<(&str, Option<String>), bool> = BTreeMap::new();
+        {
+            let state = self.core.state();
+            for (action, err) in actions.iter().zip(&denied) {
+                if err.is_some() {
+                    continue;
+                }
+                let Some(name) = action.index.as_deref() else {
+                    continue;
+                };
+                let line = text.get(action.line.clone()).unwrap_or("");
+                if matches!(action.op, "index" | "create") {
+                    let is_missing = write_index_ref(&state, name).is_none();
+                    let line_pipeline = bulk::action_meta_value(line, action.op, "pipeline");
+                    let eff_pipeline = line_pipeline.as_deref().or(query_pipeline);
+                    let has_pipe = if is_missing {
+                        *pipe_cache
+                            .entry((name, eff_pipeline.map(str::to_owned)))
+                            .or_insert_with(|| {
+                                let (init, fin) =
+                                    self.engine.resolve_ingest_pipelines(name, eff_pipeline);
+                                init.is_some() || fin.is_some()
+                            })
+                    } else {
+                        false
+                    };
+                    if has_pipe {
+                        any_missing_with_pipeline = true;
+                        continue;
+                    }
+                    if action.op == "index"
+                        && is_missing
+                        && resolve_template(&state, name).is_some_and(|t| t.data_stream.is_some())
+                    {
+                        continue;
+                    }
+                    let req_alias = action.require_alias.unwrap_or(url_require_alias);
+                    creates
+                        .entry(name)
+                        .and_modify(|v| *v &= req_alias)
+                        .or_insert(req_alias);
+                } else if bulk::action_is_external_delete(line, action.op) {
+                    // External-version delete auto-creates a missing index regardless of require_alias.
+                    creates.insert(name, false);
+                }
             }
-            let Some(name) = action.index.as_deref() else {
-                continue;
-            };
-            let line = text.get(action.line.clone()).unwrap_or("");
-            let line_pipeline = bulk::action_meta_value(line, action.op, "pipeline");
-            let eff_pipeline = line_pipeline.as_deref().or(query_pipeline);
-            if eff_pipeline.is_some_and(|p| p != "_none") {
-                continue;
-            }
-            let req_alias = action.require_alias.unwrap_or(url_require_alias);
-            creates
-                .entry(name)
-                .and_modify(|v| *v &= req_alias)
-                .or_insert(req_alias);
         }
+        let mut create_failures: BTreeMap<String, (u16, String)> = BTreeMap::new();
         if !creates.is_empty() {
             let state = self.core.state();
             let base = node_request(&ctx, Self::call_timeout(deadline));
@@ -1776,7 +2054,10 @@ impl ForwardingHandler {
                         .create_index_at_leader(&base, &state, name, deadline)
                         .await
                 {
-                    return response;
+                    let status = response.status().as_u16();
+                    let body = response.into_body().into_bytes();
+                    let err_json = error_json_of(&String::from_utf8_lossy(&body));
+                    create_failures.insert(name.to_owned(), (status, err_json));
                 }
             }
         }
@@ -1788,20 +2069,18 @@ impl ForwardingHandler {
                     .is_some_and(|name| is_split_target(&state, name))
             })
         };
-        if any_split {
+        if any_split || any_missing_with_pipeline || !create_failures.is_empty() {
             return self
-                .bulk_split_sharded(&ctx, &body, text, &actions, denied, deadline)
+                .bulk_split_sharded(
+                    &ctx,
+                    &body,
+                    text,
+                    &actions,
+                    denied,
+                    &create_failures,
+                    deadline,
+                )
                 .await;
-        }
-        {
-            let state = self.core.state();
-            let all_here = actions.iter().all(
-                |a| matches!(self.bulk_target(&state, a), BulkTarget::Node(n, _) if n == *self.me()),
-            );
-            if all_here {
-                self.core.wait_primaries_applied(deadline).await;
-                return self.run_local(ctx, None).await;
-            }
         }
         self.bulk_split(&ctx, text, &actions, deadline).await
     }
@@ -1888,6 +2167,7 @@ impl ForwardingHandler {
         // Actions whose first try broke off, and those whose document was found later.
         let mut unclear: BTreeMap<usize, Unclear> = BTreeMap::new();
         let mut found: BTreeSet<usize> = BTreeSet::new();
+        let mut last_not_run: BTreeMap<usize, String> = BTreeMap::new();
         let mut took = 0u64;
         while !pending.is_empty() && Instant::now() < deadline {
             let state = self.core.state();
@@ -1898,6 +2178,7 @@ impl ForwardingHandler {
                     BulkTarget::Node(node, index) => match unclear.get(&p) {
                         // The name leads to another index or shard now; the document may be in the old one.
                         Some(first) if !first.same_target(index.map(ShardKey::whole)) => {
+                            last_not_run.remove(&p);
                             items[p] = Some(call_failed(&actions[p], &first.err));
                         }
                         _ => groups.entry(node).or_default().push((p, index)),
@@ -1912,15 +2193,19 @@ impl ForwardingHandler {
                     .into_bytes()
                     .into();
                 request.timeout = Self::call_timeout(deadline);
+                let is_local = node == *self.me();
                 let core = Arc::clone(&self.core);
                 set.spawn(async move {
+                    if is_local {
+                        core.wait_primaries_applied(deadline).await;
+                    }
                     let result = call_node_http(&core, &node, request).await;
-                    (sent, result)
+                    (node, sent, result)
                 });
             }
             let mut retry = waiting;
             while let Some(joined) = set.join_next().await {
-                let Ok((sent, result)) = joined else {
+                let Ok((node, sent, result)) = joined else {
                     retry = true;
                     continue;
                 };
@@ -1928,44 +2213,143 @@ impl ForwardingHandler {
                 match settle_group(actions, &positions, result) {
                     Settled::Done { answered, took: t } => {
                         took = took.max(t);
-                        for (p, mut item) in positions.iter().copied().zip(answered) {
+                        let mask = answered.iter().any(|item| maybe_not_run(item)).then(|| {
+                            let keys: Vec<(Option<ShardKey>, Option<String>)> = sent
+                                .iter()
+                                .map(|(p, index)| {
+                                    let line = lines.get(p).map_or_else(
+                                        || text.get(actions[*p].line.clone()).unwrap_or(""),
+                                        String::as_str,
+                                    );
+                                    (
+                                        index.map(ShardKey::whole),
+                                        bulk::line_meta_value(line, actions[*p].op, "_id"),
+                                    )
+                                })
+                                .collect();
+                            not_run_retry_mask(&positions, &keys, &answered, &unclear)
+                        });
+                        for (i, (p, mut item)) in
+                            positions.iter().copied().zip(answered).enumerate()
+                        {
+                            if let Some(mask) = &mask {
+                                if mask[i] {
+                                    last_not_run.insert(p, item);
+                                    retry = true;
+                                    continue;
+                                }
+                                if !unclear.contains_key(&p) && maybe_not_run(&item) {
+                                    last_not_run.remove(&p);
+                                    items[p] = Some(item);
+                                    continue;
+                                }
+                            }
+                            if !last_not_run.is_empty() {
+                                last_not_run.remove(&p);
+                            }
                             if let Some(first) = unclear.get(&p) {
                                 let action_line = lines.get(&p).map_or_else(
                                     || text.get(actions[p].line.clone()).unwrap_or(""),
                                     String::as_str,
                                 );
-                                if let Some(failed) = unclear_if_seq_no_failed_item(
-                                    &actions[p],
-                                    action_line,
-                                    &item,
-                                    first,
-                                ) {
-                                    items[p] = Some(failed);
-                                    continue;
-                                }
-                                if let Some(line) = lines.get(&p) {
+                                if let Some(line) = lines.get(&p).cloned() {
                                     let status = bulk::item_status(&item);
                                     let stream = actions[p]
                                         .index
                                         .as_deref()
                                         .and_then(|name| stream_index(&state, name));
-                                    if status == Some(409)
-                                        && !found.contains(&p)
-                                        && let Some(again) =
-                                            bulk::line_as_index(line, stream.as_deref())
-                                    {
-                                        // The first try had arrived. Writing the document again makes
-                                        // sure that every copy has it before the client hears so.
-                                        found.insert(p);
-                                        lines.insert(p, again);
-                                        retry = true;
+                                    if status == Some(409) && !found.contains(&p) {
+                                        let probe_index = stream
+                                            .as_deref()
+                                            .or(actions[p].index.as_deref())
+                                            .unwrap_or("");
+                                        let doc_id =
+                                            bulk::line_meta_value(&line, actions[p].op, "_id");
+                                        let routing =
+                                            bulk::line_meta_value(&line, actions[p].op, "routing");
+                                        let routing = routing.or_else(|| {
+                                            query_value(query, "routing").map(percent_decode)
+                                        });
+                                        let expected_source = text
+                                            .get(actions[p].line.end..actions[p].range.end)
+                                            .unwrap_or("")
+                                            .as_bytes();
+                                        if let Some(id) = doc_id {
+                                            match self
+                                                .probe_generated_doc(
+                                                    base,
+                                                    &node,
+                                                    probe_index,
+                                                    &id,
+                                                    routing.as_deref(),
+                                                    expected_source,
+                                                    deadline,
+                                                )
+                                                .await
+                                            {
+                                                GeneratedProbe::FoundUnmodified {
+                                                    seq_no,
+                                                    primary_term,
+                                                } => {
+                                                    if let Some(again) =
+                                                        bulk::line_as_index_conditional(
+                                                            &line,
+                                                            stream.as_deref(),
+                                                            seq_no,
+                                                            primary_term,
+                                                        )
+                                                    {
+                                                        found.insert(p);
+                                                        lines.insert(p, again);
+                                                        retry = true;
+                                                        continue;
+                                                    }
+                                                }
+                                                GeneratedProbe::Unclear => {
+                                                    items[p] = Some(bulk::failed_item(
+                                                        &actions[p],
+                                                        503,
+                                                        "unavailable_shards_exception",
+                                                        &time_up_reason(Some(first)),
+                                                    ));
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if status == Some(409) && found.contains(&p) {
+                                        items[p] = Some(bulk::failed_item(
+                                            &actions[p],
+                                            503,
+                                            "unavailable_shards_exception",
+                                            &time_up_reason(Some(first)),
+                                        ));
                                         continue;
                                     }
                                     if status == Some(200) {
                                         item = repeat::as_created(&item);
                                     }
-                                    if found.contains(&p) {
+                                    if actions[p].op == "create" {
                                         item = item.replacen("\"index\"", "\"create\"", 1);
+                                    } else {
+                                        item = item.replacen("\"create\"", "\"index\"", 1);
+                                    }
+                                } else {
+                                    let cond =
+                                        WriteCondition::from_bulk(actions[p].op, action_line);
+                                    if let Some(reason) = unclear_conflict_reason(
+                                        actions[p].op,
+                                        &cond,
+                                        bulk::item_status(&item).unwrap_or(200),
+                                        first,
+                                    ) {
+                                        items[p] = Some(bulk::failed_item(
+                                            &actions[p],
+                                            503,
+                                            "unavailable_shards_exception",
+                                            &reason,
+                                        ));
+                                        continue;
                                     }
                                 }
                             }
@@ -1974,22 +2358,51 @@ impl ForwardingHandler {
                     }
                     Settled::Failed(list) => {
                         for (p, item) in positions.iter().zip(list) {
+                            if !last_not_run.is_empty() {
+                                last_not_run.remove(p);
+                            }
                             items[*p] = Some(item);
                         }
                     }
                     Settled::Unclear(err) => {
-                        for (p, index) in sent {
-                            let action = &actions[p];
-                            let has_id =
-                                action.id == bulk::ActionId::Given || lines.contains_key(&p);
-                            if action.repeats && has_id {
+                        let eff_ids: Vec<Option<String>> = actions
+                            .iter()
+                            .enumerate()
+                            .map(|(p, action)| {
+                                let line = lines.get(&p).map_or_else(
+                                    || text.get(action.line.clone()).unwrap_or(""),
+                                    String::as_str,
+                                );
+                                bulk::line_meta_value(line, action.op, "_id")
+                            })
+                            .collect();
+                        let sent_keys: Vec<(usize, Option<ShardKey>)> = sent
+                            .iter()
+                            .map(|(p, index)| (*p, index.map(ShardKey::whole)))
+                            .collect();
+                        let mask = bulk::unclear_retry_mask(
+                            actions,
+                            &eff_ids,
+                            &BTreeSet::new(),
+                            &sent_keys,
+                        );
+                        for ((p, target_key), should_retry) in sent_keys.into_iter().zip(mask) {
+                            last_not_run.remove(&p);
+                            if should_retry {
                                 retry = true;
+                                if !found.contains(&p)
+                                    && actions[p].op == "index"
+                                    && let Some(line) =
+                                        lines.get(&p).and_then(|l| bulk::line_as_create(l))
+                                {
+                                    lines.insert(p, line);
+                                }
                                 unclear.entry(p).or_insert_with(|| Unclear {
-                                    target: index.map(ShardKey::whole),
+                                    target: target_key,
                                     err: err.clone(),
                                 });
                             } else {
-                                items[p] = Some(call_failed(action, &err));
+                                items[p] = Some(call_failed(&actions[p], &err));
                             }
                         }
                     }
@@ -2000,13 +2413,15 @@ impl ForwardingHandler {
             if retry && !pending.is_empty() && !self.wait_change(deadline).await {
                 break;
             }
+            if !retry && !pending.is_empty() {
+                break;
+            }
         }
         for p in pending {
-            items[p] = Some(bulk::failed_item(
+            items[p] = Some(timeout_item(
                 &actions[p],
-                503,
-                "unavailable_shards_exception",
-                &time_up_reason(unclear.get(&p)),
+                unclear.get(&p),
+                last_not_run.remove(&p),
             ));
         }
         let list: Vec<String> = items.into_iter().flatten().collect();
@@ -2025,6 +2440,7 @@ impl ForwardingHandler {
     /// before routing, generates auto ids with a mark before routing, splits into `(unit, primary)`
     /// groups with bounded concurrency, keeps same-document items ordered, isolates group errors,
     /// and merges answers back in request order.
+    #[allow(clippy::too_many_arguments)]
     async fn bulk_split_sharded(
         &self,
         ctx: &HttpRequestContext,
@@ -2032,6 +2448,7 @@ impl ForwardingHandler {
         text: &str,
         actions: &[bulk::Action],
         denied: Vec<Option<QuorixError>>,
+        create_failures: &BTreeMap<String, (u16, String)>,
         deadline: Instant,
     ) -> Response<FullBytesBody> {
         let mut base = node_request(ctx, Self::call_timeout(deadline));
@@ -2045,6 +2462,7 @@ impl ForwardingHandler {
                 text,
                 actions,
                 denied,
+                create_failures,
                 deadline,
             )
             .await;
@@ -2061,6 +2479,7 @@ impl ForwardingHandler {
         text: &str,
         actions: &[bulk::Action],
         denied: Vec<Option<QuorixError>>,
+        create_failures: &BTreeMap<String, (u16, String)>,
         deadline: Instant,
     ) -> NodeHttpResponse {
         if let Err(reason) = bulk::validate_split_bulk_items(text, actions) {
@@ -2076,7 +2495,7 @@ impl ForwardingHandler {
             };
         }
         let query_pipeline = query_value(query, "pipeline").map(str::to_owned);
-        let query_routing = query_value(query, "routing").map(str::to_owned);
+        let query_routing = query_value(query, "routing").map(percent_decode);
         let query_require_alias = query_value(query, "require_alias") == Some("true");
         let query_takes_id = repeat::query_takes_id(query);
         let query_takes_id_after_pipeline = repeat::query_takes_id_after_pipeline(query);
@@ -2115,6 +2534,19 @@ impl ForwardingHandler {
                 eff_id[p] = bulk::action_meta_value(line, action.op, "_id");
                 eff_routing[p] = bulk::action_meta_value(line, action.op, "routing")
                     .or_else(|| query_routing.clone());
+                if let Some(target) = eff_index[p].as_deref()
+                    && let Some((status, err_json)) = create_failures.get(target)
+                    && (matches!(action.op, "index" | "create")
+                        || bulk::action_is_external_delete(line, action.op))
+                {
+                    items[p] = Some(bulk::failed_item_raw(
+                        action,
+                        eff_id[p].as_deref(),
+                        *status,
+                        err_json,
+                    ));
+                    continue;
+                }
                 if !matches!(action.op, "index" | "create") {
                     continue;
                 }
@@ -2122,7 +2554,8 @@ impl ForwardingHandler {
                     continue;
                 };
                 let is_split = is_split_target(&state, target);
-                if !is_split {
+                let is_missing = write_index_ref(&state, target).is_none();
+                if !is_split && !is_missing {
                     continue;
                 }
                 let line_pipeline = bulk::action_meta_value(line, action.op, "pipeline");
@@ -2130,8 +2563,9 @@ impl ForwardingHandler {
                 let pipeline_target = write_index_ref(&state, target)
                     .and_then(Result::ok)
                     .unwrap_or(target);
-                let (init, fin) =
-                    resolve_index_pipelines(&state, pipeline_target, override_pipeline.as_deref());
+                let (init, fin) = self
+                    .engine
+                    .resolve_ingest_pipelines(pipeline_target, override_pipeline.as_deref());
                 let has_semantic = state
                     .index_by_name(pipeline_target)
                     .is_some_and(|meta| quorix_index::mapping_has_semantic_fields(&meta.mapping));
@@ -2229,20 +2663,43 @@ impl ForwardingHandler {
                                 let item_req_alias =
                                     bulk::action_bool_value(line, actions[p].op, "require_alias")
                                         .unwrap_or(query_require_alias);
-                                if out.index != orig_idx
-                                    && !item_req_alias
+                                if item_req_alias
+                                    && out.index != orig_idx
+                                    && self.core.state().alias(&out.index).is_none()
+                                {
+                                    let reason = format!(
+                                        "no such index [{}] and [require_alias] request flag is [true] and [{}] is not an alias",
+                                        out.index, out.index
+                                    );
+                                    items[p] = Some(bulk::failed_item(
+                                        &actions[p],
+                                        404,
+                                        "index_not_found_exception",
+                                        &reason,
+                                    ));
+                                    continue;
+                                }
+                                let out_needs_create = {
+                                    let state = self.core.state();
+                                    !item_req_alias
+                                        && write_index_ref(&state, &out.index).is_none()
+                                        && !(actions[p].op == "index"
+                                            && resolve_template(&state, &out.index)
+                                                .is_some_and(|t| t.data_stream.is_some()))
+                                };
+                                if out_needs_create
                                     && let Some(err_resp) = self
                                         .ensure_index_with_base(&base, &out.index, deadline)
                                         .await
                                 {
                                     let status = err_resp.status().as_u16();
                                     let body = err_resp.into_body().into_bytes();
-                                    let (etype, reason) = error_of(&String::from_utf8_lossy(&body));
-                                    items[p] = Some(bulk::failed_item(
+                                    let err_json = error_json_of(&String::from_utf8_lossy(&body));
+                                    items[p] = Some(bulk::failed_item_raw(
                                         &actions[p],
+                                        out.id.as_deref(),
                                         status,
-                                        &etype,
-                                        &reason,
+                                        &err_json,
                                     ));
                                     continue;
                                 }
@@ -2331,6 +2788,7 @@ impl ForwardingHandler {
         let mut pending: Vec<usize> = (0..actions.len()).filter(|p| items[*p].is_none()).collect();
         let mut unclear: BTreeMap<usize, Unclear> = BTreeMap::new();
         let mut found: BTreeSet<usize> = BTreeSet::new();
+        let mut last_not_run: BTreeMap<usize, String> = BTreeMap::new();
         let mut took = 0u64;
         while !pending.is_empty() && Instant::now() < deadline {
             let state = self.core.state();
@@ -2459,7 +2917,7 @@ impl ForwardingHandler {
                         core.wait_primaries_applied(deadline).await;
                     }
                     let result = call_node_http(&core, &node, request).await;
-                    (sent, result)
+                    (node, sent, result)
                 });
             };
 
@@ -2476,7 +2934,7 @@ impl ForwardingHandler {
                 if let Some(next_group) = groups.next() {
                     spawn_next(&mut set, &lines, next_group);
                 }
-                let Ok((sent, result)) = joined else {
+                let Ok((node, sent, result)) = joined else {
                     retry = true;
                     continue;
                 };
@@ -2484,44 +2942,139 @@ impl ForwardingHandler {
                 match settle_group(actions, &positions, result) {
                     Settled::Done { answered, took: t } => {
                         took = took.max(t);
-                        for (p, mut item) in positions.iter().copied().zip(answered) {
+                        let mask = answered.iter().any(|item| maybe_not_run(item)).then(|| {
+                            let keys: Vec<(Option<ShardKey>, Option<String>)> = sent
+                                .iter()
+                                .map(|(p, key)| (*key, eff_id[*p].clone()))
+                                .collect();
+                            not_run_retry_mask(&positions, &keys, &answered, &unclear)
+                        });
+                        for (i, (p, mut item)) in
+                            positions.iter().copied().zip(answered).enumerate()
+                        {
+                            if let Some(mask) = &mask {
+                                if mask[i] {
+                                    last_not_run.insert(p, item);
+                                    retry = true;
+                                    continue;
+                                }
+                                if !unclear.contains_key(&p) && maybe_not_run(&item) {
+                                    last_not_run.remove(&p);
+                                    items[p] = Some(item);
+                                    drop_done.push(p);
+                                    continue;
+                                }
+                            }
+                            if !last_not_run.is_empty() {
+                                last_not_run.remove(&p);
+                            }
                             if let Some(first) = unclear.get(&p) {
                                 let action_line = lines.get(&p).map_or_else(
                                     || text.get(actions[p].line.clone()).unwrap_or(""),
                                     String::as_str,
                                 );
-                                if let Some(failed) = unclear_if_seq_no_failed_item(
-                                    &actions[p],
-                                    action_line,
-                                    &item,
-                                    first,
-                                ) {
-                                    items[p] = Some(failed);
-                                    drop_done.push(p);
-                                    continue;
-                                }
                                 if generated_positions.contains(&p)
-                                    && let Some(line) = lines.get(&p)
+                                    && let Some(line) = lines.get(&p).cloned()
                                 {
                                     let status = bulk::item_status(&item);
                                     let stream = eff_index[p]
                                         .as_deref()
                                         .and_then(|name| stream_index(&state, name));
-                                    if status == Some(409)
-                                        && !found.contains(&p)
-                                        && let Some(again) =
-                                            bulk::line_as_index(line, stream.as_deref())
-                                    {
-                                        found.insert(p);
-                                        lines.insert(p, again);
-                                        retry = true;
+                                    if status == Some(409) && !found.contains(&p) {
+                                        let probe_index = stream
+                                            .as_deref()
+                                            .or(eff_index[p].as_deref())
+                                            .unwrap_or("");
+                                        let routing = eff_routing[p]
+                                            .clone()
+                                            .or_else(|| query_routing.clone());
+                                        let expected_source = sources
+                                            .get(&p)
+                                            .map(Vec::as_slice)
+                                            .unwrap_or_else(|| {
+                                                text.get(actions[p].line.end..actions[p].range.end)
+                                                    .unwrap_or("")
+                                                    .as_bytes()
+                                            });
+                                        if let Some(id) = eff_id[p].as_deref() {
+                                            match self
+                                                .probe_generated_doc(
+                                                    &base,
+                                                    &node,
+                                                    probe_index,
+                                                    id,
+                                                    routing.as_deref(),
+                                                    expected_source,
+                                                    deadline,
+                                                )
+                                                .await
+                                            {
+                                                GeneratedProbe::FoundUnmodified {
+                                                    seq_no,
+                                                    primary_term,
+                                                } => {
+                                                    if let Some(again) =
+                                                        bulk::line_as_index_conditional(
+                                                            &line,
+                                                            stream.as_deref(),
+                                                            seq_no,
+                                                            primary_term,
+                                                        )
+                                                    {
+                                                        found.insert(p);
+                                                        lines.insert(p, again);
+                                                        retry = true;
+                                                        continue;
+                                                    }
+                                                }
+                                                GeneratedProbe::Unclear => {
+                                                    items[p] = Some(bulk::failed_item(
+                                                        &actions[p],
+                                                        503,
+                                                        "unavailable_shards_exception",
+                                                        &time_up_reason(Some(first)),
+                                                    ));
+                                                    drop_done.push(p);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if status == Some(409) && found.contains(&p) {
+                                        items[p] = Some(bulk::failed_item(
+                                            &actions[p],
+                                            503,
+                                            "unavailable_shards_exception",
+                                            &time_up_reason(Some(first)),
+                                        ));
+                                        drop_done.push(p);
                                         continue;
                                     }
                                     if status == Some(200) {
                                         item = repeat::as_created(&item);
                                     }
-                                    if found.contains(&p) {
+                                    if actions[p].op == "create" {
                                         item = item.replacen("\"index\"", "\"create\"", 1);
+                                    } else {
+                                        item = item.replacen("\"create\"", "\"index\"", 1);
+                                    }
+                                } else {
+                                    let cond =
+                                        WriteCondition::from_bulk(actions[p].op, action_line);
+                                    if let Some(reason) = unclear_conflict_reason(
+                                        actions[p].op,
+                                        &cond,
+                                        bulk::item_status(&item).unwrap_or(200),
+                                        first,
+                                    ) {
+                                        items[p] = Some(bulk::failed_item(
+                                            &actions[p],
+                                            503,
+                                            "unavailable_shards_exception",
+                                            &reason,
+                                        ));
+                                        drop_done.push(p);
+                                        continue;
                                     }
                                 }
                             }
@@ -2531,6 +3084,7 @@ impl ForwardingHandler {
                     }
                     Settled::Failed(list) => {
                         for (p, item) in positions.iter().zip(list) {
+                            last_not_run.remove(p);
                             items[*p] = Some(item);
                             drop_done.push(*p);
                         }
@@ -2543,8 +3097,17 @@ impl ForwardingHandler {
                             &sent,
                         );
                         for ((p, target_key), should_retry) in sent.into_iter().zip(mask) {
+                            last_not_run.remove(&p);
                             if should_retry {
                                 retry = true;
+                                if !found.contains(&p)
+                                    && generated_positions.contains(&p)
+                                    && actions[p].op == "index"
+                                    && let Some(line) =
+                                        lines.get(&p).and_then(|l| bulk::line_as_create(l))
+                                {
+                                    lines.insert(p, line);
+                                }
                                 unclear.entry(p).or_insert_with(|| Unclear {
                                     target: target_key,
                                     err: err.clone(),
@@ -2571,11 +3134,10 @@ impl ForwardingHandler {
             }
         }
         for p in pending {
-            items[p] = Some(bulk::failed_item(
+            items[p] = Some(timeout_item(
                 &actions[p],
-                503,
-                "unavailable_shards_exception",
-                &time_up_reason(unclear.get(&p)),
+                unclear.get(&p),
+                last_not_run.remove(&p),
             ));
         }
         let list: Vec<String> = items.into_iter().flatten().collect();
@@ -2587,6 +3149,71 @@ impl ForwardingHandler {
                 "application/json; charset=UTF-8".to_owned(),
             )],
             body: body.into_bytes().into(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn probe_generated_doc(
+        &self,
+        base: &NodeHttpRequest,
+        node: &NodeId,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+        expected_source: &[u8],
+        deadline: Instant,
+    ) -> GeneratedProbe {
+        let mut req = base.clone();
+        req.method = "GET".to_owned();
+        req.path = match routing {
+            Some(r) => format!(
+                "/{}/_doc/{}?realtime=true&routing={}",
+                percent_encode(index),
+                percent_encode(id),
+                percent_encode(r)
+            ),
+            None => format!(
+                "/{}/_doc/{}?realtime=true",
+                percent_encode(index),
+                percent_encode(id)
+            ),
+        };
+        req.body = Default::default();
+        req.headers.retain(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            !matches!(lower.as_str(), "content-type" | "content-length")
+                && lower != repeat::GENERATED_ID_HEADER
+                && lower != repeat::GENERATED_IDS_HEADER
+                && lower != repeat::PIPELINE_DONE_HEADER
+        });
+        req.timeout = Self::call_timeout(deadline);
+        let Ok(answer) = call_node_http(&self.core, node, req).await else {
+            return GeneratedProbe::Unclear;
+        };
+        if answer.status != 200 {
+            return GeneratedProbe::Unclear;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&answer.body) else {
+            return GeneratedProbe::Unclear;
+        };
+        let (Some(seq_no), Some(primary_term), Some(version), Some(found_source)) = (
+            v.get("_seq_no").and_then(serde_json::Value::as_i64),
+            v.get("_primary_term").and_then(serde_json::Value::as_u64),
+            v.get("_version").and_then(serde_json::Value::as_u64),
+            v.get("_source"),
+        ) else {
+            return GeneratedProbe::Unclear;
+        };
+        let Ok(sent_source) = serde_json::from_slice::<serde_json::Value>(expected_source) else {
+            return GeneratedProbe::Unclear;
+        };
+        if version == 1 && found_source == &sent_source {
+            GeneratedProbe::FoundUnmodified {
+                seq_no,
+                primary_term,
+            }
+        } else {
+            GeneratedProbe::Unclear
         }
     }
 }
@@ -2655,26 +3282,123 @@ impl Unclear {
     }
 }
 
-fn unclear_if_seq_no_failed_item(
-    action: &bulk::Action,
-    action_line: &str,
-    item: &str,
+struct WriteCondition {
+    has_if_seq_no: bool,
+    is_create: bool,
+    is_external_version: bool,
+}
+
+impl WriteCondition {
+    fn from_query(op: &str, query: Option<&str>) -> Self {
+        Self {
+            has_if_seq_no: query_value(query, "if_seq_no").is_some(),
+            is_create: op == "create" || query_value(query, "op_type") == Some("create"),
+            is_external_version: matches!(
+                query_value(query, "version_type"),
+                Some("external" | "external_gt" | "external_gte")
+            ),
+        }
+    }
+
+    fn from_bulk(op: &str, line: &str) -> Self {
+        Self {
+            has_if_seq_no: bulk::has_if_seq_no(line),
+            is_create: op == "create"
+                || bulk::action_meta_value(line, op, "op_type").as_deref() == Some("create"),
+            is_external_version: matches!(
+                bulk::action_meta_value(line, op, "version_type").as_deref(),
+                Some("external" | "external_gt" | "external_gte")
+            ),
+        }
+    }
+}
+
+enum GeneratedProbe {
+    FoundUnmodified { seq_no: i64, primary_term: u64 },
+    Unclear,
+}
+
+fn unclear_conflict_reason(
+    op: &str,
+    cond: &WriteCondition,
+    status: u16,
     first: &Unclear,
 ) -> Option<String> {
-    let status = bulk::item_status(item);
-    let sent_seq = bulk::if_seq_no_of(action_line)?;
-    if (status == Some(409) || (action.op == "delete" && status == Some(404)))
-        && bulk::conflict_may_be_own_write(sent_seq, item)
+    if (status == 409 && (cond.has_if_seq_no || cond.is_create || cond.is_external_version))
+        || (op == "delete" && status == 404 && cond.has_if_seq_no)
     {
-        Some(bulk::failed_item(
+        return Some(format!(
+            "{}; write may have been executed",
+            first.err.reason
+        ));
+    }
+    None
+}
+
+fn maybe_not_run(item: &str) -> bool {
+    (item.contains(NO_LEADER_ERROR_TYPE) || item.contains(NOT_PRIMARY_ERROR_TYPE))
+        && item_is_not_run(item)
+}
+
+fn not_run_retry_mask(
+    positions: &[usize],
+    keys: &[(Option<ShardKey>, Option<String>)],
+    answered: &[String],
+    unclear: &BTreeMap<usize, Unclear>,
+) -> Vec<bool> {
+    let mut mask = vec![false; positions.len()];
+    let mut blocked_docs: BTreeSet<(Option<ShardKey>, &str)> = BTreeSet::new();
+    let mut blocked_unknown_shard: BTreeSet<Option<ShardKey>> = BTreeSet::new();
+    let mut any_later_ran_shard: BTreeSet<Option<ShardKey>> = BTreeSet::new();
+    for i in (0..positions.len()).rev() {
+        let p = positions[i];
+        let (key, ref doc_id) = keys[i];
+        if !unclear.contains_key(&p) && item_is_not_run(&answered[i]) {
+            let blocked = match doc_id.as_deref() {
+                Some(id) => {
+                    blocked_docs.contains(&(key, id)) || blocked_unknown_shard.contains(&key)
+                }
+                None => any_later_ran_shard.contains(&key),
+            };
+            if !blocked {
+                mask[i] = true;
+            }
+        } else {
+            any_later_ran_shard.insert(key);
+            match doc_id.as_deref() {
+                Some(id) => {
+                    blocked_docs.insert((key, id));
+                }
+                None => {
+                    blocked_unknown_shard.insert(key);
+                }
+            }
+        }
+    }
+    mask
+}
+
+fn timeout_item(
+    action: &bulk::Action,
+    unclear: Option<&Unclear>,
+    last_not_run: Option<String>,
+) -> String {
+    if unclear.is_some() {
+        return bulk::failed_item(
             action,
             503,
             "unavailable_shards_exception",
-            &format!("{}; write may have been executed", first.err.reason),
-        ))
-    } else {
-        None
+            &time_up_reason(unclear),
+        );
     }
+    last_not_run.unwrap_or_else(|| {
+        bulk::failed_item(
+            action,
+            503,
+            "unavailable_shards_exception",
+            &time_up_reason(None),
+        )
+    })
 }
 
 fn time_up_reason(unclear: Option<&Unclear>) -> String {
@@ -2736,7 +3460,7 @@ fn is_doc_read_group(group: &str) -> bool {
 
 fn extract_doc_read_key(group: &str, ctx: &HttpRequestContext) -> (String, Option<String>) {
     let mut id = ctx.matched.param("id").map(str::to_owned);
-    let mut routing = query_value(ctx.uri.query(), "routing").map(str::to_owned);
+    let mut routing = query_value(ctx.uri.query(), "routing").map(percent_decode);
     if group == "termvectors"
         && (id.is_none() || routing.is_none())
         && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&ctx.body)
@@ -2879,6 +3603,22 @@ fn error_of(text: &str) -> (String, String) {
     )
 }
 
+/// Raw JSON string for a bulk item `"error"` object extracted from an error response body.
+fn error_json_of(text: &str) -> String {
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(err) = value
+            .get_mut("error")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        err.remove("root_cause");
+        if let Ok(json) = serde_json::to_string(err) {
+            return json;
+        }
+    }
+    let (kind, reason) = error_of(text);
+    serde_json::json!({ "type": kind, "reason": reason }).to_string()
+}
+
 fn is_present(state: &ClusterState, node: &NodeId) -> bool {
     state.node(node).is_some_and(|n| n.present)
 }
@@ -2889,6 +3629,25 @@ fn is_not_run(answer: &NodeHttpResponse) -> bool {
     }
     let text = String::from_utf8_lossy(&answer.body);
     let (kind, _) = error_of(&text);
+    kind == NO_LEADER_ERROR_TYPE || kind == NOT_PRIMARY_ERROR_TYPE
+}
+
+/// `true` when an individual `_bulk` item failed with 503 before anything ran on the shard.
+fn item_is_not_run(item: &str) -> bool {
+    if bulk::item_status(item) != Some(503) {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(item) else {
+        return false;
+    };
+    let Some(kind) = value
+        .as_object()
+        .and_then(|map| map.values().next())
+        .and_then(|entry| entry.pointer("/error/type"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
     kind == NO_LEADER_ERROR_TYPE || kind == NOT_PRIMARY_ERROR_TYPE
 }
 
@@ -3380,6 +4139,79 @@ mod tests {
         assert_eq!(
             classify_ensure_index_error(403, "already exists as alias"),
             (false, false)
+        );
+    }
+
+    #[test]
+    fn not_run_retry_mask_preserves_order_for_same_document() {
+        let k0 = Some(ShardKey::whole(IndexUuid::from_bytes([1; 16])));
+        let k1 = Some(ShardKey::whole(IndexUuid::from_bytes([2; 16])));
+        let not_run = r#"{"index":{"_index":"a","_id":"1","status":503,"error":{"type":"cluster_manager_not_discovered_exception","reason":"no leader"}}}"#.to_owned();
+        let ok = r#"{"index":{"_index":"a","_id":"1","status":201,"result":"created"}}"#.to_owned();
+        let keys = [
+            (k0, Some("1".to_owned())),
+            (k0, Some("1".to_owned())),
+            (k1, Some("2".to_owned())),
+            (k0, Some("1".to_owned())),
+        ];
+        // Item 0 (not_run) precedes executed item 1 on the same doc: item 0 must NOT retry.
+        // Item 2 (other index, not_run) and item 3 (after item 1, not_run) may retry.
+        let mask = not_run_retry_mask(
+            &[0, 1, 2, 3],
+            &keys,
+            &[
+                not_run.clone(),
+                ok.clone(),
+                not_run.clone(),
+                not_run.clone(),
+            ],
+            &BTreeMap::new(),
+        );
+        assert_eq!(mask, vec![false, false, true, true]);
+
+        // Both not_run on the same doc: both may retry in order.
+        let both_not_run = not_run_retry_mask(
+            &[0, 1],
+            &[(k0, Some("1".to_owned())), (k0, Some("1".to_owned()))],
+            &[not_run.clone(), not_run.clone()],
+            &BTreeMap::new(),
+        );
+        assert_eq!(both_not_run, vec![true, true]);
+
+        // Earlier not_run before an already-unclear item on the same doc must NOT retry.
+        let mut unclear = BTreeMap::new();
+        unclear.insert(
+            1,
+            Unclear {
+                target: k0,
+                err: NodeCallError::cut("lost"),
+            },
+        );
+        let before_unclear = not_run_retry_mask(
+            &[0, 1],
+            &[(k0, Some("1".to_owned())), (k0, Some("1".to_owned()))],
+            &[not_run, ok],
+            &unclear,
+        );
+        assert_eq!(before_unclear, vec![false, false]);
+    }
+
+    #[test]
+    fn timeout_item_prefers_unclear_over_last_not_run() {
+        let actions = bulk::parse_actions(
+            "{\"index\":{\"_index\":\"a\",\"_id\":\"1\"}}\n{\"x\":1}\n",
+            None,
+        )
+        .expect("actions");
+        let first = Unclear {
+            target: Some(ShardKey::whole(IndexUuid::from_bytes([1; 16]))),
+            err: NodeCallError::cut("answer lost"),
+        };
+        let stale_not_run = r#"{"index":{"_index":"a","_id":"1","status":503,"error":{"type":"cluster_manager_not_discovered_exception","reason":"not run"}}}"#.to_owned();
+        let item = timeout_item(&actions[0], Some(&first), Some(stale_not_run));
+        assert!(
+            item.contains("may have been executed"),
+            "unclear must win over stale not_run: {item}"
         );
     }
 }

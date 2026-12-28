@@ -211,6 +211,12 @@ impl NodeCallError {
         match self.status {
             400 => QuorixError::IllegalArgument { reason },
             408 => QuorixError::Timeout { reason },
+            409 => QuorixError::VersionConflict {
+                index: String::new(),
+                index_uuid: None,
+                shard: None,
+                reason,
+            },
             429 => QuorixError::RejectedExecution { reason },
             503 => QuorixError::ServiceUnavailable { reason },
             _ => QuorixError::Internal {

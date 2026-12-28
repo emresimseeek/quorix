@@ -214,12 +214,14 @@ impl ReplicaService {
         tokio::task::spawn_blocking(move || {
             engine.shard_set_primary_term(key, term)?;
             let now = engine.shard_checkpoints(key)?;
+            let history_id = engine.shard_history_id(key).unwrap_or(0);
             Ok(CheckpointsReply {
                 local_checkpoint: now.local,
                 global_checkpoint: now.global,
                 max_seq_no: now.max_seq_no,
                 known_term: now.primary_term,
                 fault: None,
+                history_id,
             })
         })
         .await

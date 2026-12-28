@@ -374,6 +374,8 @@ fn adjust_restored_settings(stored: &str, req: &RestoreRequest) -> String {
             merged.remove(&pat);
         }
     }
+    // Never carry an internal resize marker into a restored index.
+    merged.remove("index.__quorix_resize_in_progress");
     let mut obj = serde_json::Map::new();
     for (k, v) in merged {
         obj.insert(k, v);
@@ -2532,6 +2534,29 @@ mod restore_name_tests {
             filter_snapshot_names(&avail, &["missing".to_owned()], true)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn adjust_restored_settings_drops_resize_in_progress_marker() {
+        let stored = r#"{"settings":{"__quorix_resize_in_progress":"true","index.__quorix_resize_in_progress":"true","number_of_replicas":1}}"#;
+        let req = RestoreRequest {
+            index_settings_json: Some(
+                r#"{"__quorix_resize_in_progress":"true","index.__quorix_resize_in_progress":"true"}"#
+                    .to_owned(),
+            ),
+            ..RestoreRequest::default()
+        };
+        let out: serde_json::Value =
+            serde_json::from_str(&adjust_restored_settings(stored, &req)).expect("json");
+        let settings = out["settings"].as_object().expect("settings");
+        assert!(
+            !settings.contains_key("__quorix_resize_in_progress"),
+            "stored/override must drop raw marker: {settings:?}"
+        );
+        assert!(
+            !settings.contains_key("index.__quorix_resize_in_progress"),
+            "stored/override must drop prefixed marker: {settings:?}"
         );
     }
 }

@@ -2294,15 +2294,29 @@ impl SegmentFileStore for ShardSegmentFiles {
     }
 
     fn discard_segment(&self, ulid: SegmentUlid) {
+        let remove_or_missing = |p: &Path| match std::fs::remove_file(p) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(err) => {
+                eprintln!(
+                    "quorix: failed to remove discarded segment file {}: {err}",
+                    p.display()
+                );
+                false
+            }
+        };
         let path = self.final_path(ulid);
-        let _ = std::fs::remove_file(qseg_temp_path(&path));
-        let _ = std::fs::remove_file(&path);
+        let mut all_removed = remove_or_missing(&qseg_temp_path(&path));
+        all_removed &= remove_or_missing(&path);
         for suffix in quorix_storage::SEGMENT_SIDECAR_SUFFIXES {
             let mut os = path.as_os_str().to_os_string();
             os.push(suffix);
-            let _ = std::fs::remove_file(PathBuf::from(os));
+            all_removed &= remove_or_missing(&PathBuf::from(os));
         }
-        self.uncommitted.remove(ulid);
+        // Keep the record pinned when any file could not be removed so a later cleanup retries it.
+        if all_removed {
+            self.uncommitted.remove(ulid);
+        }
     }
 
     fn spill_dir(&self) -> Option<&Path> {
@@ -4686,6 +4700,43 @@ mod tests {
                 .uncommitted
                 .is_pinned(&UncommittedSegments::file_name(ulid)),
             "pin must be cleared on failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_segment_keeps_pin_when_file_removal_fails() {
+        let dir = temp_test_dir("discard-fail-keeps-pin");
+        let store = ShardSegmentFiles {
+            shard_dir: dir.clone(),
+            uncommitted: UncommittedSegments::default(),
+            test_faults: Arc::new(TestFaults::default()),
+        };
+        let ulid = SegmentUlid::from_bytes([0xA5; 16]);
+        let path = store.final_path(ulid);
+        let tmp = qseg_temp_path(&path);
+        // Place a directory at `path` so `remove_file` fails with a non-NotFound error while `tmp`
+        // is still cleaned up.
+        std::fs::write(&tmp, b"tmp").expect("write tmp");
+        std::fs::create_dir(&path).expect("create blocking dir");
+        store.uncommitted.insert(ulid);
+
+        store.discard_segment(ulid);
+        assert!(!tmp.exists(), "removable temp file must still be deleted");
+        assert!(
+            store
+                .uncommitted
+                .is_pinned(&UncommittedSegments::file_name(ulid)),
+            "uncommitted pin must stay when removing any discarded file fails"
+        );
+
+        std::fs::remove_dir(&path).expect("remove blocking dir");
+        store.discard_segment(ulid);
+        assert!(
+            !store
+                .uncommitted
+                .is_pinned(&UncommittedSegments::file_name(ulid)),
+            "pin must clear once files are gone or NotFound"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
