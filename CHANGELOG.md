@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-29
+
+Every node of a cluster gives the same answers, and jobs of plugins survive changes and a new cluster manager. The data format stays
+as it is: nodes with 1.1.1 and 1.1.2 work together during an upgrade, and the way back to 1.1.1 is open.
+
+Before you update: bring all nodes to 1.1.2 before you change monitors, policies, transforms, rollups or security settings.
+
 ### Fixed
 
 - Writes with an ingest pipeline into an index that does not exist yet (request pipeline, item pipeline, template
@@ -866,7 +873,8 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - A `hybrid` query with `explain: true` keeps the unmutated fused scores, while OpenSearch 3.10.1 alters scores during normalization because `MinMaxScoreNormalizationTechnique.explain()` mutates hit scores before `normalizeScores()` runs.
 - `icu_tokenizer` and `thai` use the ICU4X dictionaries instead of OpenSearch's ICU4J and JDK dictionaries, so word splits can still differ inside Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text (for example halfwidth voiced katakana `ｶﾞｷﾞ`, Thai words with `ๆ` or `ฯ`, and unknown Thai consonant runs such as `ฟฟฟฟฟ`). Token types, offsets, positions, and non-dictionary boundaries match OpenSearch 3.10.1.
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/emresimseeek/quorix/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/emresimseeek/quorix/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/emresimseeek/quorix/compare/v1.0.8...v1.1.0
 [1.0.8]: https://github.com/emresimseeek/quorix/compare/v1.0.7...v1.0.8
