@@ -3650,3 +3650,235 @@ fn sql_settings_put_keeps_previous_value_until_commit_succeeds() {
         "live SQL settings must reflect committed value afterwards"
     );
 }
+
+#[test]
+fn job_gate_long_rollup_does_not_block_put() {
+    use crate::cluster_service::{ClusterService, NodeHttpRequest, NodeHttpResponse};
+    use quorix_common::{
+        BoxFuture, IndexMapping, IndexSettings, QuorixResult, ShardRouting, ShardState,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct BlockingSearchCluster {
+        local: NodeId,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        once: AtomicBool,
+    }
+    impl ClusterService for BlockingSearchCluster {
+        fn is_clustered(&self) -> bool {
+            true
+        }
+        fn local_node_id(&self) -> NodeId {
+            self.local.clone()
+        }
+        fn cluster_manager(&self) -> Option<NodeId> {
+            Some(self.local.clone())
+        }
+        fn node_http(
+            &self,
+            _node: &NodeId,
+            req: NodeHttpRequest,
+        ) -> BoxFuture<'_, QuorixResult<NodeHttpResponse>> {
+            let resp = self.job_http(None, req);
+            Box::pin(async move { resp })
+        }
+        fn job_http(
+            &self,
+            _node: Option<&NodeId>,
+            req: NodeHttpRequest,
+        ) -> QuorixResult<NodeHttpResponse> {
+            if req.path.contains("_search") && !self.once.swap(true, Ordering::AcqRel) {
+                let _ = self.entered.send(());
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10));
+            }
+            Ok(NodeHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"took":1,"hits":{"total":{"value":0},"hits":[]},"aggregations":{"r1":{"buckets":[]}}}"#.to_vec().into(),
+            })
+        }
+    }
+
+    let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "jg-rollup"));
+    let node_a: NodeId = "node-a".parse().unwrap();
+    let node_b: NodeId = "node-b".parse().unwrap();
+    store
+        .apply_delta_sync(ClusterStateDelta::NodeJoined {
+            node: (*crate::cluster_service::unknown_node(node_a.clone())).clone(),
+        })
+        .unwrap();
+    store
+        .apply_delta_sync(ClusterStateDelta::NodeJoined {
+            node: (*crate::cluster_service::unknown_node(node_b.clone())).clone(),
+        })
+        .unwrap();
+    let src_uuid = fresh_uuid();
+    store
+        .apply_delta_sync(ClusterStateDelta::CreateIndex {
+            uuid: src_uuid,
+            name: "rsrc".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: vec![ShardRouting {
+                index_uuid: src_uuid,
+                shard_id: 0.into(),
+                primary: true,
+                node_id: Some(node_b.clone()),
+                state: ShardState::Started,
+                primary_term: 1.into(),
+            }],
+            primary_terms: Vec::new(),
+        })
+        .unwrap();
+    let tgt_uuid = fresh_uuid();
+    store
+        .apply_delta_sync(ClusterStateDelta::CreateIndex {
+            uuid: tgt_uuid,
+            name: "rtgt1".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: vec![ShardRouting {
+                index_uuid: tgt_uuid,
+                shard_id: 0.into(),
+                primary: true,
+                node_id: Some(node_b.clone()),
+                state: ShardState::Started,
+                primary_term: 1.into(),
+            }],
+            primary_terms: Vec::new(),
+        })
+        .unwrap();
+    let primary = store
+        .current_state()
+        .index_by_name("rsrc")
+        .and_then(|m| m.allocation.primary.clone());
+    let local = if primary.as_ref() == Some(&node_a) {
+        node_b
+    } else {
+        node_a
+    };
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_local(Arc::clone(&store)),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
+    .expect("engine");
+    engine.set_cluster(Arc::new(BlockingSearchCluster {
+        local,
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+        once: AtomicBool::new(false),
+    }));
+    engine.apply_cluster_state().unwrap();
+    assert!(
+        !crate::job_access::is_local(&engine, "rsrc", crate::job_access::Access::Read),
+        "rsrc must be remote so search routes through BlockingSearchCluster"
+    );
+
+    let rollup_body = |target: &str| {
+        json!({
+            "rollup": {
+                "enabled": true,
+                "description": "long rollup",
+                "schedule": {"interval": {"period": 1, "unit": "Minutes", "start_time": 0}},
+                "page_size": 100,
+                "delay": 0,
+                "continuous": false,
+                "source_index": "rsrc",
+                "target_index": target,
+                "dimensions": [{"terms": {"source_field": "host", "target_field": "host"}}],
+                "metrics": []
+            }
+        })
+        .to_string()
+    };
+    let admin = quorix_common::SecurityContext::unrestricted();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r1 = rt
+        .block_on(engine.plugin_registry().dispatch(
+            quorix_plugins::PluginRequest {
+                method: "PUT".to_owned(),
+                path: "/_plugins/_rollup/jobs/r1".to_owned(),
+                query: std::collections::BTreeMap::new(),
+                path_params: std::collections::BTreeMap::new(),
+                body: rollup_body("rtgt1").into_bytes(),
+                headers: std::collections::BTreeMap::new(),
+            },
+            &admin,
+        ))
+        .expect("route r1")
+        .expect("r1 ok");
+    assert!(
+        r1.status == 200 || r1.status == 201,
+        "{}",
+        String::from_utf8_lossy(&r1.body)
+    );
+    let start = rt
+        .block_on(engine.plugin_registry().dispatch(
+            quorix_plugins::PluginRequest {
+                method: "POST".to_owned(),
+                path: "/_plugins/_rollup/jobs/r1/_start".to_owned(),
+                query: std::collections::BTreeMap::new(),
+                path_params: std::collections::BTreeMap::new(),
+                body: Vec::new(),
+                headers: std::collections::BTreeMap::new(),
+            },
+            &admin,
+        ))
+        .expect("route start")
+        .expect("start ok");
+    assert!(
+        start.status < 300,
+        "start failed: {} {}",
+        start.status,
+        String::from_utf8_lossy(&start.body)
+    );
+
+    let e_bg = Arc::clone(&engine);
+    let bg = std::thread::spawn(move || crate::rollup_runner::run_due(&e_bg, 60_000));
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("rollup search entered");
+
+    let r2 = rt
+        .block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                engine.plugin_registry().dispatch(
+                    quorix_plugins::PluginRequest {
+                        method: "PUT".to_owned(),
+                        path: "/_plugins/_rollup/jobs/r2".to_owned(),
+                        query: std::collections::BTreeMap::new(),
+                        path_params: std::collections::BTreeMap::new(),
+                        body: rollup_body("rtgt2").into_bytes(),
+                        headers: std::collections::BTreeMap::new(),
+                    },
+                    &admin,
+                ),
+            )
+            .await
+        })
+        .expect("PUT of second rollup must not block on long rollup search")
+        .expect("route r2")
+        .expect("r2 ok");
+    assert!(
+        r2.status == 200 || r2.status == 201,
+        "{}",
+        String::from_utf8_lossy(&r2.body)
+    );
+
+    let _ = release_tx.send(());
+    bg.join().unwrap();
+}

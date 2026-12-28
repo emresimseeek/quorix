@@ -122,7 +122,36 @@ impl JobHooks {
                 hooks: Arc::downgrade(self),
             }));
             let _ = self.alerting.set(Arc::clone(&engine));
-            registry.register(Arc::new(AlertingPluginRouter::new(engine)));
+            let router = Arc::new(AlertingPluginRouter::new(engine));
+            struct WeakAlertingGate(Weak<JobHooks>);
+            impl quorix_plugins::CommitGate for WeakAlertingGate {
+                fn read_under_gate(
+                    &self,
+                    f: Box<dyn FnOnce() + '_>,
+                ) -> Result<(), quorix_common::QuorixError> {
+                    match self.0.upgrade().and_then(|h| h.engine()) {
+                        Some(eng) => eng
+                            .plugin_registry()
+                            .commit_gate("alerting")
+                            .read_under_gate(f),
+                        None => {
+                            f();
+                            Ok(())
+                        }
+                    }
+                }
+                fn commit(
+                    &self,
+                    f: Box<dyn FnOnce() -> bool + '_>,
+                ) -> Result<bool, quorix_common::QuorixError> {
+                    match self.0.upgrade().and_then(|h| h.engine()) {
+                        Some(eng) => eng.plugin_registry().commit_gate("alerting").commit(f),
+                        None => Ok(f()),
+                    }
+                }
+            }
+            router.set_commit_gate(Arc::new(WeakAlertingGate(Arc::downgrade(self))));
+            registry.register(router);
         }
         #[cfg(any(feature = "all-plugins", feature = "plugin-ad"))]
         {
@@ -270,13 +299,12 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
             let id = entry.id.clone();
             let key = format!("alerting:{id}");
             let job: Box<dyn FnOnce() + Send> = Box::new(move || {
-                let _ = registry.run_plugin_job_step("alerting", || {
-                    if entry.workflow {
-                        let _ = alerting.run_scheduled_workflow(&id, slot);
-                    } else {
-                        let _ = alerting.run_scheduled_monitor(&id, slot);
-                    }
-                });
+                let commit = registry.commit_gate("alerting");
+                if entry.workflow {
+                    let _ = alerting.run_scheduled_workflow_with_commit(&id, slot, &commit);
+                } else {
+                    let _ = alerting.run_scheduled_monitor_with_commit(&id, slot, &commit);
+                }
             });
             (key, job)
         })

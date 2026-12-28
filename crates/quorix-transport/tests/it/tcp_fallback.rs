@@ -1142,3 +1142,74 @@ async fn adaptive_tcp_only_mode_runs_over_tcp() {
     assert_eq!(caps.node_id.as_str(), "mode-tcp-b");
     assert_eq!(node_a.as_str(), "mode-tcp-a");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_stops_tcp_accept_alongside_quic() {
+    let certs = generate_loopback_certificates().expect("ephemeral loopback certs");
+    let (id_a, config_a) = node_config("shut-a", Duration::from_secs(3600), 0);
+    let (id_b, config_b) = node_config("shut-b", Duration::from_secs(3600), 0);
+    let a = AdaptiveTransport::bind(
+        config_a,
+        node_tls(&certs),
+        Arc::new(TestHandler::new(pattern_bytes(64, 0x31))),
+        TransportMode::AutoFallback,
+    )
+    .await
+    .expect("bind AutoFallback A");
+    let b = AdaptiveTransport::bind(
+        config_b,
+        node_tls(&certs),
+        Arc::new(TestHandler::new(pattern_bytes(64, 0x32))),
+        TransportMode::AutoFallback,
+    )
+    .await
+    .expect("bind AutoFallback B");
+    let tcp_probe = TcpTransport::bind(
+        node_config("shut-probe", Duration::from_secs(3600), 0).1,
+        node_tls(&certs),
+        Arc::new(TestHandler::new(Vec::new())),
+    )
+    .await
+    .expect("bind TCP probe");
+    let tcp_addr_a = a.control_addr();
+    let data_addr_a = a.data_addr();
+    a.register_peer(id_b.clone(), b.control_addr(), b.data_addr());
+    b.register_peer(id_a.clone(), tcp_addr_a, data_addr_a);
+    tcp_probe.register_peer(id_a.clone(), tcp_addr_a, data_addr_a);
+
+    // Establish an active QUIC connection from B to A so shutdown enters QUIC close.
+    let net_b: Arc<dyn QuorixNetwork> = b.clone();
+    let caps = net_b
+        .peer_capabilities(id_a.clone())
+        .await
+        .expect("initial QUIC caps");
+    assert_eq!(caps.node_id, id_a);
+    assert_eq!(b.selected_transport(&id_a), Some(SelectedTransport::Quic));
+
+    // Start shutting down A. Wait until B's QUIC path sees A gone, then immediately try TCP+TLS.
+    let a_shut = Arc::clone(&a);
+    let shut_task = tokio::spawn(async move {
+        a_shut.shutdown().await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if b.quic()
+            .expect("quic")
+            .send_control(
+                id_a.clone(),
+                quorix_transport::TransportFrame::new(RpcOpcode::Ping, b"p".to_vec()),
+            )
+            .await
+            .is_err()
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let tcp_res = tcp_probe.peer_capabilities(id_a).await;
+    assert!(
+        tcp_res.is_err(),
+        "TCP+TLS must not accept new calls after QUIC shutdown started: {tcp_res:?}"
+    );
+    shut_task.await.expect("shutdown join");
+}

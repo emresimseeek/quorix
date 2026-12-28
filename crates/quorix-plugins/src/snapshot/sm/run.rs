@@ -60,7 +60,7 @@ pub struct SmRunReport {
     pub changed: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Exec {
     status: String,
     start_ms: u64,
@@ -69,7 +69,7 @@ struct Exec {
     cause: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Flow {
     trigger_ms: Option<u64>,
     retries: u32,
@@ -152,7 +152,7 @@ impl Flow {
 }
 
 /// Runtime metadata of one policy.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct SmRuntime {
     creation: Flow,
     deletion: Flow,
@@ -304,6 +304,17 @@ impl SmEngine {
 
     /// Fires the workflows that are due at `now_ms`.
     pub fn run_due(&self, now_ms: u64, host: &dyn SmHost) -> SmRunReport {
+        self.run_due_with_commit(now_ms, host, &crate::router::DirectCommit)
+    }
+
+    /// Like [`Self::run_due`], running snapshot creation and deletion outside `commit` so the
+    /// plugin writer gate is held only around claims and state updates.
+    pub fn run_due_with_commit(
+        &self,
+        now_ms: u64,
+        host: &dyn SmHost,
+        commit: &dyn crate::router::CommitGate,
+    ) -> SmRunReport {
         let names: Vec<String> = self
             .policies
             .read()
@@ -314,164 +325,258 @@ impl SmEngine {
             .collect();
         let mut report = SmRunReport::default();
         for name in names {
-            self.run_policy(&name, now_ms, host, &mut report);
+            self.run_workflow(&name, false, now_ms, host, commit, &mut report);
+            self.run_workflow(&name, true, now_ms, host, commit, &mut report);
         }
         report
     }
 
-    fn run_policy(&self, name: &str, now: u64, host: &dyn SmHost, report: &mut SmRunReport) {
-        let (policy, mut rt, mut history) = {
+    #[allow(clippy::too_many_arguments)]
+    fn apply_outcome(
+        flow: &mut Flow,
+        history: &mut Vec<(String, u64)>,
+        is_del: bool,
+        targets: &[String],
+        trigger: u64,
+        now: u64,
+        next: Option<u64>,
+        outcome: Result<(), String>,
+    ) -> (bool, usize) {
+        let (status, end_ms, message, cause, result) = match outcome {
+            Ok(()) => {
+                flow.retries = 0;
+                flow.trigger_ms = next;
+                let (created, deleted, msg) = if is_del {
+                    history.retain(|(n, _)| !targets.contains(n));
+                    let m = if targets.is_empty() {
+                        "No snapshots to delete.".to_owned()
+                    } else {
+                        format!("Snapshots {targets:?} have been deleted.")
+                    };
+                    (false, targets.len(), m)
+                } else {
+                    history.push((targets[0].clone(), now));
+                    if history.len() > HISTORY_LIMIT {
+                        history.remove(0);
+                    }
+                    (
+                        true,
+                        0,
+                        format!("Snapshot {} has been created.", targets[0]),
+                    )
+                };
+                ("SUCCESS", Some(now), msg, None, (created, deleted))
+            }
+            Err(cause) => {
+                flow.retries += 1;
+                let exhausted = flow.retries > MAX_RETRIES;
+                let msg = if is_del {
+                    "Caught exception while deleting snapshots.".to_owned()
+                } else {
+                    format!("Caught exception while creating snapshot {}.", targets[0])
+                };
+                if exhausted {
+                    flow.retries = 0;
+                    flow.trigger_ms = next;
+                } else {
+                    flow.retry_at_ms = now + RETRY_PAUSE_MS;
+                }
+                (
+                    if exhausted { "FAILED" } else { "RETRYING" },
+                    exhausted.then_some(now),
+                    msg,
+                    Some(cause),
+                    (false, 0),
+                )
+            }
+        };
+        flow.latest = Some(Exec {
+            status: status.to_owned(),
+            start_ms: trigger,
+            end_ms,
+            message,
+            cause,
+        });
+        result
+    }
+
+    fn cas_update(
+        &self,
+        name: &str,
+        expected: &(SmPolicy, SmRuntime, Vec<(String, u64)>),
+        next_rt: &SmRuntime,
+        hist_delta: (Option<&[(String, u64)]>, bool, usize),
+        commit: &dyn crate::router::CommitGate,
+        report: &mut SmRunReport,
+    ) -> bool {
+        let (next_history, created, deleted) = hist_delta;
+        let hist_changed = next_history.is_some_and(|h| h != expected.2.as_slice());
+        if *next_rt == expected.1 && !hist_changed && !created && deleted == 0 {
+            return false;
+        }
+        let ok = matches!(
+            commit.commit(Box::new(|| {
+                let mut guard = self
+                    .policies
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(rec) = guard.get_mut(name) else {
+                    return false;
+                };
+                if !rec.policy.enabled
+                    || rec.policy != expected.0
+                    || rec.rt != expected.1
+                    || rec.history != expected.2
+                {
+                    return false;
+                }
+                if let Some(h) = next_history {
+                    rec.history = h.to_vec();
+                }
+                rec.deleted_count += deleted;
+                if created {
+                    rec.last_creation_status = "CREATED".to_owned();
+                }
+                if deleted > 0 {
+                    rec.last_deletion_status = "DELETED".to_owned();
+                }
+                rec.rt = next_rt.clone();
+                true
+            })),
+            Ok(true)
+        );
+        report.changed |= ok;
+        ok
+    }
+
+    /// Runs either creation (`is_del == false`) or deletion (`is_del == true`) for `name`,
+    /// re-checking policy equality, enabled flag, and due trigger under the gate before calling
+    /// the repository outside the gate.
+    fn run_workflow(
+        &self,
+        name: &str,
+        is_del: bool,
+        now: u64,
+        host: &dyn SmHost,
+        commit: &dyn crate::router::CommitGate,
+        report: &mut SmRunReport,
+    ) {
+        let read_rec = || {
             let guard = self
                 .policies
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(rec) = guard.get(name) else {
-                return;
-            };
-            (rec.policy.clone(), rec.rt.clone(), rec.history.clone())
+            guard
+                .get(name)
+                .filter(|r| r.policy.enabled && (!is_del || r.policy.extra.has_deletion))
+                .map(|r| (r.policy.clone(), r.rt.clone(), r.history.clone()))
         };
-        // Both workflows run with the rights of the user of the policy.
-        let _acting = crate::job_user::act_as(policy.extra.user.as_ref());
-        let before = (
-            rt.creation.trigger_ms,
-            rt.creation.retries,
-            rt.deletion.trigger_ms,
-        );
-        let mut created = 0usize;
-        let mut deleted = 0usize;
-
-        // Creation.
-        let cs = creation_schedule(&policy);
-        let coffset = offset_of(host, &cs);
-        match rt.creation.trigger_ms {
-            None => rt.creation.trigger_ms = cs.next_after(now, &coffset),
-            Some(trigger) if now >= trigger && now >= rt.creation.retry_at_ms => {
-                report.fired += 1;
-                rt.counter = rt.counter.wrapping_add(1);
-                let snapshot = self.snapshot_name(&policy, now, rt.counter, host);
-                let indices = policy.extra.indices_raw.clone();
-                match host.create_snapshot(
-                    &policy.repository,
-                    &snapshot,
-                    &indices,
-                    policy.extra.include_global_state.unwrap_or(true),
-                ) {
-                    Ok(()) => {
-                        created += 1;
-                        history.push((snapshot.clone(), now));
-                        if history.len() > HISTORY_LIMIT {
-                            history.remove(0);
-                        }
-                        rt.creation.latest = Some(Exec {
-                            status: "SUCCESS".to_owned(),
-                            start_ms: trigger,
-                            end_ms: Some(now),
-                            message: format!("Snapshot {snapshot} has been created."),
-                            cause: None,
-                        });
-                        rt.creation.retries = 0;
-                        rt.creation.trigger_ms = cs.next_after(now.max(trigger), &coffset);
-                    }
-                    Err(reason) => {
-                        rt.creation.retries += 1;
-                        let exhausted = rt.creation.retries > MAX_RETRIES;
-                        rt.creation.latest = Some(Exec {
-                            status: if exhausted { "FAILED" } else { "RETRYING" }.to_owned(),
-                            start_ms: trigger,
-                            end_ms: exhausted.then_some(now),
-                            message: format!(
-                                "Caught exception while creating snapshot {snapshot}."
-                            ),
-                            cause: Some(reason),
-                        });
-                        if exhausted {
-                            rt.creation.retries = 0;
-                            rt.creation.trigger_ms = cs.next_after(now.max(trigger), &coffset);
-                        } else {
-                            rt.creation.retry_at_ms = now + RETRY_PAUSE_MS;
-                        }
-                    }
-                }
-            }
-            Some(_) => {}
-        }
-
-        // Deletion.
-        if policy.extra.has_deletion {
-            let ds = deletion_schedule(&policy);
-            let doffset = offset_of(host, &ds);
-            match rt.deletion.trigger_ms {
-                None => rt.deletion.trigger_ms = ds.next_after(now, &doffset),
-                Some(trigger) if now >= trigger && now >= rt.deletion.retry_at_ms => {
-                    report.fired += 1;
-                    match self.delete_expired(&policy, now, host) {
-                        Ok(victims) => {
-                            deleted += victims.len();
-                            history.retain(|(n, _)| !victims.contains(n));
-                            rt.deletion.latest = Some(Exec {
-                                status: "SUCCESS".to_owned(),
-                                start_ms: trigger,
-                                end_ms: Some(now),
-                                message: if victims.is_empty() {
-                                    "No snapshots to delete.".to_owned()
-                                } else {
-                                    format!("Snapshots {victims:?} have been deleted.")
-                                },
-                                cause: None,
-                            });
-                            rt.deletion.retries = 0;
-                            rt.deletion.trigger_ms = ds.next_after(now.max(trigger), &doffset);
-                        }
-                        Err(reason) => {
-                            rt.deletion.retries += 1;
-                            let exhausted = rt.deletion.retries > MAX_RETRIES;
-                            rt.deletion.latest = Some(Exec {
-                                status: if exhausted { "FAILED" } else { "RETRYING" }.to_owned(),
-                                start_ms: trigger,
-                                end_ms: exhausted.then_some(now),
-                                message: "Caught exception while deleting snapshots.".to_owned(),
-                                cause: Some(reason),
-                            });
-                            if exhausted {
-                                rt.deletion.retries = 0;
-                                rt.deletion.trigger_ms = ds.next_after(now.max(trigger), &doffset);
-                            } else {
-                                rt.deletion.retry_at_ms = now + RETRY_PAUSE_MS;
-                            }
-                        }
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-
-        let mut guard = self
-            .policies
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(rec) = guard.get_mut(name)
-            && rec.policy.seq_no == policy.seq_no
-            && rec.policy.enabled
+        let mut expected = None;
+        if commit
+            .read_under_gate(Box::new(|| expected = read_rec()))
+            .is_err()
         {
-            let changed = created > 0
-                || deleted > 0
-                || before
-                    != (
-                        rt.creation.trigger_ms,
-                        rt.creation.retries,
-                        rt.deletion.trigger_ms,
-                    );
-            rec.history = history;
-            rec.deleted_count += deleted;
-            if created > 0 {
-                rec.last_creation_status = "CREATED".to_owned();
-            }
-            if deleted > 0 {
-                rec.last_deletion_status = "DELETED".to_owned();
-            }
-            rec.rt = rt;
-            report.changed |= changed;
+            return;
         }
+        let Some(expected) = expected else {
+            return;
+        };
+        let policy = &expected.0;
+        let _acting = crate::job_user::act_as(policy.extra.user.as_ref());
+        let sched = if is_del {
+            deletion_schedule(policy)
+        } else {
+            creation_schedule(policy)
+        };
+        let offset = offset_of(host, &sched);
+        let mut rt = expected.1.clone();
+        let mut history = expected.2.clone();
+        let cur = if is_del {
+            &expected.1.deletion
+        } else {
+            &expected.1.creation
+        };
+        let Some(trigger) = cur.trigger_ms else {
+            let flow = if is_del {
+                &mut rt.deletion
+            } else {
+                &mut rt.creation
+            };
+            flow.trigger_ms = sched.next_after(now, &offset);
+            self.cas_update(name, &expected, &rt, (None, false, 0), commit, report);
+            return;
+        };
+        if now < trigger || now < cur.retry_at_ms {
+            return;
+        }
+        let next = sched.next_after(now.max(trigger), &offset);
+        let targets = if is_del {
+            match self.expired_snapshots(policy, now, host) {
+                Ok(v) if !v.is_empty() => v,
+                res => {
+                    report.fired += 1;
+                    let (c, d) = Self::apply_outcome(
+                        &mut rt.deletion,
+                        &mut history,
+                        true,
+                        &[],
+                        trigger,
+                        now,
+                        next,
+                        res.map(|_| ()),
+                    );
+                    self.cas_update(name, &expected, &rt, (None, c, d), commit, report);
+                    return;
+                }
+            }
+        } else {
+            rt.counter = rt.counter.wrapping_add(1);
+            vec![self.snapshot_name(policy, now, rt.counter, host)]
+        };
+        // Re-read under the gate before calling the repository outside the gate.
+        let mut still_same = false;
+        if commit
+            .read_under_gate(Box::new(|| {
+                still_same = read_rec().as_ref() == Some(&expected)
+            }))
+            .is_err()
+            || !still_same
+        {
+            return;
+        }
+        report.fired += 1;
+        let res = if is_del {
+            host.delete_snapshots(&policy.repository, &targets)
+        } else {
+            host.create_snapshot(
+                &policy.repository,
+                &targets[0],
+                &policy.extra.indices_raw,
+                policy.extra.include_global_state.unwrap_or(true),
+            )
+        };
+        let (created, deleted) = Self::apply_outcome(
+            if is_del {
+                &mut rt.deletion
+            } else {
+                &mut rt.creation
+            },
+            &mut history,
+            is_del,
+            &targets,
+            trigger,
+            now,
+            next,
+            res,
+        );
+        self.cas_update(
+            name,
+            &expected,
+            &rt,
+            (Some(&history), created, deleted),
+            commit,
+            report,
+        );
     }
 
     fn snapshot_name(
@@ -500,7 +605,7 @@ impl SmEngine {
         )
     }
 
-    fn delete_expired(
+    fn expired_snapshots(
         &self,
         policy: &SmPolicy,
         now: u64,
@@ -530,14 +635,10 @@ impl SmEngine {
         {
             threshold = snapshots.len() - max_count;
         }
-        let victims: Vec<String> = snapshots[..threshold]
+        Ok(snapshots[..threshold]
             .iter()
             .map(|s| s.name.clone())
-            .collect();
-        if !victims.is_empty() {
-            host.delete_snapshots(&policy.repository, &victims)?;
-        }
-        Ok(victims)
+            .collect())
     }
 
     /// `_explain` of the named policies in the format of OpenSearch.

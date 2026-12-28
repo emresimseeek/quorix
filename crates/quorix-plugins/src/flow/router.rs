@@ -123,6 +123,17 @@ impl PluginRouter for FlowFrameworkPluginRouter {
             .collect()
     }
 
+    fn mutates_request(&self, req: &PluginRequest) -> bool {
+        let method = req.method.to_ascii_uppercase();
+        if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            return false;
+        }
+        !matches!(
+            parse_operation(&method, &req.path),
+            Ok(FlowOp::SearchWorkflows | FlowOp::SearchState)
+        )
+    }
+
     fn handle<'a>(
         &'a self,
         req: PluginRequest,

@@ -457,13 +457,16 @@ impl AdaptiveTransport {
         }
     }
 
-    /// Closes underlying transports and accept loops.
+    /// Closes underlying transports and accept loops concurrently so TCP+TLS does not keep
+    /// accepting fallback connections while QUIC waits in its close timeout.
     pub async fn shutdown(&self) {
-        if let Some(quic) = &self.quic {
-            quic.shutdown().await;
-        }
-        if let Some(tcp) = &self.tcp {
-            tcp.shutdown().await;
+        match (&self.quic, &self.tcp) {
+            (Some(quic), Some(tcp)) => {
+                tokio::join!(tcp.shutdown(), quic.shutdown());
+            }
+            (Some(quic), None) => quic.shutdown().await,
+            (None, Some(tcp)) => tcp.shutdown().await,
+            (None, None) => {}
         }
     }
 }

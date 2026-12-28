@@ -1067,10 +1067,12 @@ impl TcpTransport {
 
     /// Closes all pooled connections and stops the TCP accept loops.
     pub async fn shutdown(&self) {
+        // Stop accepting new connections before closing active pools so peers cannot fall back
+        // onto a shutting-down listener.
+        let _ = self.shutdown_tx.send(true);
         self.control_pool.stop_all().await;
         self.search_pool.stop_all().await;
         self.bulk_pool.stop_all().await;
-        let _ = self.shutdown_tx.send(true);
         // The ports are free once the accept loops have dropped their listeners.
         let tasks = std::mem::take(
             &mut *self

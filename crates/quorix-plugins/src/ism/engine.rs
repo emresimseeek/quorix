@@ -1185,7 +1185,7 @@ pub struct IsmTickReport {
     pub cas_conflicts: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct ManagedIndex {
     index_name: String,
     target_index: String,

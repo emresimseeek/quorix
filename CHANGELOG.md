@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#169](https://github.com/emresimseeek/quorix/issues/169)).
 - Shrinking a multi-shard index through a `cluster_manager`-only node now scopes rollup planning to the scrolled
   indices instead of failing with `404 search_context_missing_exception`.
+- A write without an id whose primary node shuts down at that moment is no longer written twice by the retry (`_version` 2 for a
+  new document). A node that shuts down now closes its QUIC and TCP connections at the same time.
 - The store size of an index counts every segment that is on the disk, also after a refresh or write that failed
   ([#148](https://github.com/emresimseeek/quorix/issues/148)). `_stats` and `_cat/indices` showed too little until the next refresh that succeeded,
   and a rollover by size could come late.
@@ -44,9 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same time or the cluster manager changes, and an object whose creation was acknowledged is no longer replaced by an older
   state ([#153](https://github.com/emresimseeek/quorix/issues/153)). Complete upgrading all cluster nodes before modifying
   scheduled jobs or security settings.
+- A change or deletion of a monitor, workflow, index policy or snapshot management policy wins over a run that is under way: the
+  run no longer stores its older state over it, and an index that was taken out of its policy is not deleted by an action that was
+  already prepared ([#153](https://github.com/emresimseeek/quorix/issues/153)).
+- A snapshot management policy whose deletion of old snapshots fails waits between the attempts and gives up after three retries.
+  Before, it tried again at every check and showed no error.
 
 ### Changed
 
+- Alerts have random ids, as in OpenSearch, instead of ids that contain a counter. Ids of existing alerts stay.
+- Executing a monitor or workflow that changes at the same moment answers `409`, and `503` when the result cannot be stored.
 - Loading needs about 40 % less memory at its peak: documents leave the memory as soon as the segment they are in is on the disk,
   and not at the end of the refresh.
 - A `pinned` query inside another query, such as `bool`, looks up its ids once per segment instead of once per 1,024 documents

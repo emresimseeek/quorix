@@ -23,6 +23,7 @@ mod cluster_spread;
 mod cluster_sql;
 mod cluster_support;
 mod double_crash_recovery;
+mod job_gate;
 mod migrate_cli;
 mod migrate_reindex_verify;
 mod migrate_snapshot_shadow;

@@ -486,18 +486,20 @@ fn query_level_monitor_lifecycle_mustache_throttling_and_idempotency() {
     let payload = h.sink.records()[0].clone();
     assert_eq!(payload.idempotency_key, "qm:t1:act1:60000");
     assert_eq!(payload.subject, "S4:query-mon");
+    let alerts = h.engine.list_monitor_alerts(Some("qm"), None);
+    assert_eq!(alerts.len(), 1);
+    let alert = &alerts[0];
+    assert_eq!(payload.alert_id, alert.id);
     assert_eq!(
         payload.message,
-        "query-mon/qm trigger=high-errors sev=4 hits=4 from=2023-11-14T22:12:20Z to=2023-11-14T22:13:20Z alert=alert-000001"
+        format!(
+            "query-mon/qm trigger=high-errors sev=4 hits=4 from=2023-11-14T22:12:20Z to=2023-11-14T22:13:20Z alert={}",
+            alert.id
+        )
     );
     assert_eq!(payload.monitor_id, "qm");
     assert_eq!(payload.trigger_id, "t1");
     assert_eq!(payload.action_id, "act1");
-    assert_eq!(payload.alert_id, "alert-000001");
-
-    let alerts = h.engine.list_monitor_alerts(Some("qm"), None);
-    assert_eq!(alerts.len(), 1);
-    let alert = &alerts[0];
     assert_eq!(alert.state, AlertState::Active);
     assert_eq!(alert.severity, 4);
     assert_eq!(alert.start_time, base_ms);
@@ -758,14 +760,13 @@ fn document_level_monitor_emits_searchable_findings_and_per_document_alerts() {
     assert_eq!(report.alerts_created, 1);
     assert_eq!(report.notifications_sent, 1);
     assert_eq!(h.sink.records()[0].subject, "doc-1");
-    assert_eq!(
-        h.sink.records()[0].message,
-        "doc 1: db down sev=4 alert=alert-000001"
-    );
-    assert_eq!(h.sink.records()[0].idempotency_key, "dm:dt:d-act:60000");
-
     let alerts = h.engine.list_monitor_alerts(Some("dm"), None);
     assert_eq!(alerts.len(), 1);
+    assert_eq!(
+        h.sink.records()[0].message,
+        format!("doc 1: db down sev=4 alert={}", alerts[0].id)
+    );
+    assert_eq!(h.sink.records()[0].idempotency_key, "dm:dt:d-act:60000");
     assert_eq!(alerts[0].bucket_key.as_deref(), Some("document:logs-app:1"));
     assert_eq!(alerts[0].finding_ids, vec!["dm:logs-app:1".to_owned()]);
 
@@ -1006,11 +1007,10 @@ fn composite_monitor_and_workflow_chain_delegate_monitors_with_findings() {
     assert_eq!(wf_payload.monitor_id, "wf1");
     assert_eq!(wf_payload.subject, "WF workflow-one");
     assert_eq!(wf_payload.idempotency_key, "wf1:wt:w-act:60000");
-    assert!(
-        wf_payload
-            .message
-            .contains("trigger=wf-trigger sev=3 alert=alert-")
-    );
+    assert!(wf_payload.message.contains(&format!(
+        "trigger=wf-trigger sev=3 alert={}",
+        wf_payload.alert_id
+    )));
 
     // Duplicate workflow slot is rejected by the CAS fence.
     let duplicate = h.engine.run_workflow_at("wf1", 60_000, 1);
@@ -1244,7 +1244,10 @@ fn creator_security_context_isolation_prevents_privilege_escalation() {
         "monitor execution must not escalate to superadmin visibility"
     );
     let payload = h.sink.records().last().cloned().expect("notification");
-    assert_eq!(payload.message, "hits=2 alert=alert-000001");
+    assert_eq!(
+        payload.message,
+        format!("hits=2 alert={}", payload.alert_id)
+    );
     assert!(!payload.message.contains("hits=5"));
 
     // Direct scheduled run under the fence also uses Alice's context.
@@ -1255,7 +1258,7 @@ fn creator_security_context_isolation_prevents_privilege_escalation() {
     assert_eq!(report.search_results[0].total_hits, 2);
     assert_eq!(
         h.sink.records().last().map(|p| p.message.as_str()),
-        Some("hits=2 alert=alert-000001")
+        Some(format!("hits=2 alert={}", payload.alert_id).as_str())
     );
 
     // Alice cannot modify an admin-owned monitor.

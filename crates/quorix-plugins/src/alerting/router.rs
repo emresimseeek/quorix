@@ -7,14 +7,13 @@ use std::sync::Arc;
 use quorix_common::{BoxFuture, OpenSearchErrorEnvelope, QuorixError, SecurityContext};
 
 use super::engine::{
-    AlertState, AlertingEngine, MonitorPutResult, MonitorRunOutcome, ResourceKind,
-    ResourcePutResult, WorkflowRunOutcome,
+    AlertState, AlertingEngine, MonitorPutResult, ResourceKind, ResourcePutResult,
 };
 use super::json::JsonValue;
 use super::monitor::{Monitor, Workflow, parse_json_body};
 use crate::router::{
-    OPENSEARCH_COMPAT_VERSION, PluginKind, PluginMetadata, PluginRequest, PluginResponse,
-    PluginRoute, PluginRouter,
+    CommitGate, DirectCommit, OPENSEARCH_COMPAT_VERSION, PluginKind, PluginMetadata, PluginRequest,
+    PluginResponse, PluginRoute, PluginRouter,
 };
 
 /// Exact `(METHOD, PATH)` table of all OpenSearch 3.10.1 Alerting endpoints, including
@@ -188,6 +187,7 @@ fn operation_id(method: &str, path: &str) -> String {
 /// Compiled-in Alerting [`PluginRouter`] implementation.
 pub struct AlertingPluginRouter {
     engine: Arc<AlertingEngine>,
+    commit: std::sync::OnceLock<Arc<dyn CommitGate>>,
 }
 
 impl std::fmt::Debug for AlertingPluginRouter {
@@ -209,7 +209,15 @@ impl AlertingPluginRouter {
     /// Creates an alerting router backed by `engine`.
     #[must_use]
     pub fn new(engine: Arc<AlertingEngine>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            commit: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Installs the [`CommitGate`] used by ungated `_execute` handlers.
+    pub fn set_commit_gate(&self, gate: Arc<dyn CommitGate>) {
+        let _ = self.commit.set(gate);
     }
 
     /// Returns the underlying alerting engine.
@@ -245,12 +253,80 @@ impl PluginRouter for AlertingPluginRouter {
             .collect()
     }
 
+    fn mutates_request(&self, req: &PluginRequest) -> bool {
+        let method = req.method.to_ascii_uppercase();
+        if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            return false;
+        }
+        !matches!(
+            parse_operation(&method, &req.path, &req.path_params),
+            Ok(AlertingOp::SearchMonitors
+                | AlertingOp::SearchFindings
+                | AlertingOp::SearchWorkflows
+                | AlertingOp::DryRunMonitor(_)
+                | AlertingOp::ExecuteInline
+                | AlertingOp::ExecuteMonitor(_)
+                | AlertingOp::DryRunWorkflow(_)
+                | AlertingOp::ExecuteWorkflow(_))
+        )
+    }
+
     fn handle<'a>(
         &'a self,
         req: PluginRequest,
         sec: &'a SecurityContext,
     ) -> BoxFuture<'a, Result<PluginResponse, QuorixError>> {
-        Box::pin(async move { Ok(self.dispatch_request(req, sec)) })
+        Box::pin(async move {
+            let method = req.method.to_ascii_uppercase();
+            if method == "POST"
+                && let Ok(op) = parse_operation(&method, &req.path, &req.path_params)
+                && matches!(
+                    op,
+                    AlertingOp::ExecuteMonitor(_) | AlertingOp::ExecuteWorkflow(_)
+                )
+            {
+                if let Err(reason) = authorize(sec) {
+                    return Ok(error_response(403, "security_exception", &reason));
+                }
+                let (id, workflow) = match &op {
+                    AlertingOp::ExecuteMonitor(id) => (id.clone(), false),
+                    AlertingOp::ExecuteWorkflow(id) => (id.clone(), true),
+                    _ => unreachable!(),
+                };
+                let Some(lock) = self.engine.try_run_lock(&id, workflow) else {
+                    let kind = if workflow { "workflow" } else { "monitor" };
+                    return Ok(error_response(
+                        404,
+                        "resource_not_found_exception",
+                        &format!("{kind} [{id}] not found"),
+                    ));
+                };
+                // Move the owned guard into the blocking closure so cancelling the HTTP future
+                // never releases the lock while execution is still in flight.
+                let run_guard = Arc::clone(&lock).lock_owned().await;
+                let engine = Arc::clone(&self.engine);
+                let gate = self.commit.get().cloned();
+                let sec = sec.clone();
+                let work = move || {
+                    let resp = execute_live(&engine, &id, workflow, &req, &sec, gate.as_deref());
+                    drop(run_guard);
+                    engine.release_run_lock(&id, workflow, lock);
+                    resp
+                };
+                let resp =
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle) => handle.spawn_blocking(work).await.map_err(|err| {
+                            QuorixError::Internal {
+                                reason: format!("alerting execute task failed: {err}"),
+                                caused_by: None,
+                            }
+                        })?,
+                        Err(_) => work(),
+                    };
+                return Ok(resp);
+            }
+            Ok(self.dispatch_request(req, sec))
+        })
     }
 
     fn export_state(&self) -> Option<String> {
@@ -352,7 +428,14 @@ impl AlertingPluginRouter {
             AlertingOp::SearchMonitors => self.handle_search_monitors(&req),
             AlertingOp::DryRunMonitor(id) => self.handle_dry_run_monitor(&id, &req, sec),
             AlertingOp::ExecuteInline => self.handle_execute_inline(&req, sec),
-            AlertingOp::ExecuteMonitor(id) => self.handle_execute_monitor(&id, &req, sec),
+            AlertingOp::ExecuteMonitor(id) => execute_live(
+                &self.engine,
+                &id,
+                false,
+                &req,
+                sec,
+                self.commit.get().map(Arc::as_ref),
+            ),
             AlertingOp::AcknowledgeMonitorAlerts(id) => {
                 self.handle_acknowledge_alerts(Some(&id), None, &req)
             }
@@ -388,7 +471,14 @@ impl AlertingPluginRouter {
             AlertingOp::DeleteWorkflow(id) => self.handle_delete_workflow(&id, &req, sec),
             AlertingOp::SearchWorkflows => self.handle_search_workflows(&req),
             AlertingOp::DryRunWorkflow(id) => self.handle_dry_run_workflow(&id),
-            AlertingOp::ExecuteWorkflow(id) => self.handle_execute_workflow(&id, &req, sec),
+            AlertingOp::ExecuteWorkflow(id) => execute_live(
+                &self.engine,
+                &id,
+                true,
+                &req,
+                sec,
+                self.commit.get().map(Arc::as_ref),
+            ),
             AlertingOp::AcknowledgeWorkflowAlerts(id) => {
                 self.handle_acknowledge_alerts(None, Some(&id), &req)
             }
@@ -631,49 +721,6 @@ impl AlertingPluginRouter {
             Err(reason) => return error_response(400, "parsing_exception", &reason),
         };
         json_response(200, &self.engine.dry_run_inline_json(&monitor))
-    }
-
-    fn handle_execute_monitor(
-        &self,
-        id: &str,
-        req: &PluginRequest,
-        sec: &SecurityContext,
-    ) -> PluginResponse {
-        let Some(existing) = self.engine.get_monitor(id) else {
-            return error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("monitor [{id}] not found"),
-            );
-        };
-        if let Err(reason) = ensure_owner(sec, &existing.creator.principal.username) {
-            return error_response(403, "security_exception", &reason);
-        }
-        let mut scheduled_slot_ms = match optional_query_u64(req, "scheduled_slot_ms") {
-            Ok(value) => value,
-            Err(reason) => return error_response(400, "illegal_argument_exception", &reason),
-        };
-        if existing.real.is_some() {
-            if req.query.get("dryrun").is_some_and(|value| value == "true")
-                && let Some(report) = self.engine.dry_run_real_json(id)
-            {
-                return json_response(200, &report);
-            }
-            scheduled_slot_ms.get_or_insert_with(|| self.engine.clock_now_ms());
-        }
-        match self.engine.execute_monitor_live(id, scheduled_slot_ms) {
-            MonitorRunOutcome::Fenced { report, .. } => json_response(200, &report.to_json()),
-            MonitorRunOutcome::FenceRejected(rejected) => error_response(
-                409,
-                "version_conflict_engine_exception",
-                &rejected.to_string(),
-            ),
-            MonitorRunOutcome::NotFound(missing) => error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("monitor [{missing}] not found"),
-            ),
-        }
     }
 
     fn handle_acknowledge_alerts(
@@ -993,41 +1040,6 @@ impl AlertingPluginRouter {
         }
     }
 
-    fn handle_execute_workflow(
-        &self,
-        id: &str,
-        req: &PluginRequest,
-        sec: &SecurityContext,
-    ) -> PluginResponse {
-        let Some(existing) = self.engine.get_workflow(id) else {
-            return error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("workflow [{id}] not found"),
-            );
-        };
-        if let Err(reason) = ensure_owner(sec, &existing.creator.principal.username) {
-            return error_response(403, "security_exception", &reason);
-        }
-        let scheduled_slot_ms = match optional_query_u64(req, "scheduled_slot_ms") {
-            Ok(value) => value,
-            Err(reason) => return error_response(400, "illegal_argument_exception", &reason),
-        };
-        match self.engine.execute_workflow_live(id, scheduled_slot_ms) {
-            WorkflowRunOutcome::Fenced { report, .. } => json_response(200, &report.to_json()),
-            WorkflowRunOutcome::FenceRejected(rejected) => error_response(
-                409,
-                "version_conflict_engine_exception",
-                &rejected.to_string(),
-            ),
-            WorkflowRunOutcome::NotFound(missing) => error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("workflow [{missing}] not found"),
-            ),
-        }
-    }
-
     fn handle_put_resource(
         &self,
         kind: ResourceKind,
@@ -1316,6 +1328,63 @@ fn ensure_owner(sec: &SecurityContext, owner_username: &str) -> Result<(), Strin
             "principal [{}] is not authorized to modify resource owned by [{}]",
             sec.principal.username, owner_username
         ))
+    }
+}
+
+fn execute_live(
+    engine: &AlertingEngine,
+    id: &str,
+    workflow: bool,
+    req: &PluginRequest,
+    sec: &SecurityContext,
+    gate: Option<&dyn CommitGate>,
+) -> PluginResponse {
+    let kind = if workflow { "workflow" } else { "monitor" };
+    let Some((owner, is_real)) = (if workflow {
+        engine
+            .get_workflow(id)
+            .map(|w| (w.creator.principal.username, false))
+    } else {
+        engine
+            .get_monitor(id)
+            .map(|m| (m.creator.principal.username, m.real.is_some()))
+    }) else {
+        return error_response(
+            404,
+            "resource_not_found_exception",
+            &format!("{kind} [{id}] not found"),
+        );
+    };
+    if let Err(reason) = ensure_owner(sec, &owner) {
+        return error_response(403, "security_exception", &reason);
+    }
+    let mut slot = match optional_query_u64(req, "scheduled_slot_ms") {
+        Ok(value) => value,
+        Err(reason) => return error_response(400, "illegal_argument_exception", &reason),
+    };
+    if is_real {
+        if req.query.get("dryrun").is_some_and(|v| v == "true")
+            && let Some(report) = engine.dry_run_real_json(id)
+        {
+            return json_response(200, &report);
+        }
+        slot.get_or_insert_with(|| engine.clock_now_ms());
+    }
+    let commit: &dyn CommitGate = gate.unwrap_or(&DirectCommit);
+    match engine.execute_live_slot(id, workflow, slot, commit) {
+        Ok(Ok((_, report))) => json_response(200, &report.to_json()),
+        Ok(Err(r)) => error_response(409, "version_conflict_engine_exception", &r.to_string()),
+        Err(crate::alerting::engine::AlertingRunError::NotFound(m)) => error_response(
+            404,
+            "resource_not_found_exception",
+            &format!("{kind} [{m}] not found"),
+        ),
+        Err(crate::alerting::engine::AlertingRunError::Conflict(r)) => {
+            error_response(409, "version_conflict_engine_exception", &r)
+        }
+        Err(crate::alerting::engine::AlertingRunError::Unavailable(r)) => {
+            error_response(503, "service_unavailable_exception", &r)
+        }
     }
 }
 

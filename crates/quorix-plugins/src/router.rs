@@ -349,6 +349,12 @@ pub trait PluginRouter: Send + Sync {
         sec: &'a SecurityContext,
     ) -> BoxFuture<'a, Result<PluginResponse, QuorixError>>;
 
+    /// Returns `false` when `req` only reads, simulates, or manages its own writer gate around
+    /// brief commits so [`PluginRegistry::dispatch`] does not hold the gate across the handler.
+    fn mutates_request(&self, req: &PluginRequest) -> bool {
+        !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+    }
+
     /// Serializes the plugin's durable configuration (policies, monitors, jobs, ...) as JSON text,
     /// or `None` when the plugin keeps no durable state.
     fn export_state(&self) -> Option<String> {
@@ -401,6 +407,53 @@ pub struct PluginRegistry {
     meta: std::sync::Mutex<BTreeMap<String, PluginMeta>>,
     /// One async writer gate per plugin name; slow commits never block other plugins or reads.
     gates: std::sync::Mutex<BTreeMap<String, Arc<PluginGate>>>,
+}
+
+/// Runs a read/decision closure or a state-mutating closure once under the plugin's writer gate.
+/// `read_under_gate` syncs committed state and never exports or persists; `commit` persists only
+/// when the closure returns `true`. `Ok(false)` means the record changed (nothing mutated); `Err`
+/// means leadership or persistence failed and local state was reloaded.
+pub trait CommitGate: Send + Sync {
+    /// Syncs committed state and runs `f` under the gate without exporting or persisting.
+    fn read_under_gate(&self, f: Box<dyn FnOnce() + '_>) -> Result<(), QuorixError>;
+    /// Commits `f` under the gate, persisting only when it returns `true`.
+    fn commit(&self, f: Box<dyn FnOnce() -> bool + '_>) -> Result<bool, QuorixError>;
+}
+
+/// In-process [`CommitGate`] without a cluster state sink (used by standalone engine tests).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirectCommit;
+
+impl CommitGate for DirectCommit {
+    fn read_under_gate(&self, f: Box<dyn FnOnce() + '_>) -> Result<(), QuorixError> {
+        f();
+        Ok(())
+    }
+
+    fn commit(&self, f: Box<dyn FnOnce() -> bool + '_>) -> Result<bool, QuorixError> {
+        Ok(f())
+    }
+}
+
+/// [`CommitGate`] backed by [`PluginRegistry`].
+pub struct RegistryCommit<'a> {
+    registry: &'a PluginRegistry,
+    plugin: &'a str,
+}
+
+impl CommitGate for RegistryCommit<'_> {
+    fn read_under_gate(&self, f: Box<dyn FnOnce() + '_>) -> Result<(), QuorixError> {
+        self.registry
+            .with_plugin_job_gate(self.plugin, false, || {
+                f();
+                false
+            })
+            .map(|_| ())
+    }
+
+    fn commit(&self, f: Box<dyn FnOnce() -> bool + '_>) -> Result<bool, QuorixError> {
+        self.registry.with_plugin_job_gate(self.plugin, true, f)
+    }
 }
 
 /// Durable sink that stores one plugin's exported state before a mutation is acknowledged.
@@ -625,8 +678,7 @@ impl PluginRegistry {
             find_best_match(&inner.routes, &req.method, &req.path)?
         };
         req.path_params = params;
-        let mutating = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
-        if !mutating {
+        if !plugin.mutates_request(&req) {
             return Some(plugin.handle(req, sec).await);
         }
         let name = plugin.metadata().name;
@@ -647,14 +699,15 @@ impl PluginRegistry {
         Some(result)
     }
 
-    /// Runs a synchronous background job mutation for `name` under the plugin's writer gate,
-    /// syncing committed state beforehand and persisting any state change before releasing the
-    /// gate. Re-entrant `apply_cluster_state` calls on this OS thread defer `name` cleanly.
-    pub fn run_plugin_job_step<T>(
+    /// Runs a synchronous background job closure under `name`'s writer gate, syncing committed
+    /// state beforehand. When `persist_on_true` is `false`, state is never exported or persisted;
+    /// when `true`, state is persisted only if `f()` returns `true`.
+    pub fn with_plugin_job_gate(
         &self,
         name: &str,
-        f: impl FnOnce() -> T,
-    ) -> Result<T, QuorixError> {
+        persist_on_true: bool,
+        f: impl FnOnce() -> bool,
+    ) -> Result<bool, QuorixError> {
         let Some(plugin) = self.find_plugin(name) else {
             return Ok(f());
         };
@@ -668,9 +721,27 @@ impl PluginRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = stamp;
         let _stamp_guard = HeldStampGuard(&gate.held_stamp);
-        let out = f();
-        self.persist_under_gate_until(name, &plugin, &gate, sink.as_ref(), stamp, None)?;
-        Ok(out)
+        let mutated = f();
+        if persist_on_true && mutated {
+            self.persist_under_gate_until(name, &plugin, &gate, sink.as_ref(), stamp, None)?;
+        }
+        Ok(mutated)
+    }
+
+    /// Runs a synchronous background job mutation for `name` under the plugin's writer gate,
+    /// syncing committed state beforehand and persisting any state change before releasing the
+    /// gate. Re-entrant `apply_cluster_state` calls on this OS thread defer `name` cleanly.
+    pub fn run_plugin_job_step<T>(
+        &self,
+        name: &str,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, QuorixError> {
+        let mut out = None;
+        self.with_plugin_job_gate(name, true, || {
+            out = Some(f());
+            true
+        })?;
+        Ok(out.expect("job closure runs once"))
     }
 
     /// Persists `name`'s state while the current OS thread already holds `name`'s writer gate
@@ -689,6 +760,16 @@ impl PluginRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sink = self.current_sink();
         self.persist_under_gate_until(name, &plugin, &gate, sink.as_ref(), stamp, None)
+    }
+
+    /// Returns a [`CommitGate`] that runs each state-mutating closure once under `name`'s writer
+    /// gate and persists when it returns `true`.
+    #[must_use]
+    pub fn commit_gate<'a>(&'a self, name: &'a str) -> RegistryCommit<'a> {
+        RegistryCommit {
+            registry: self,
+            plugin: name,
+        }
     }
 
     /// Returns plugin names whose recorded durable state version exceeds `min_version`.

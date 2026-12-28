@@ -122,6 +122,11 @@ impl PluginRouter for NotificationsPluginRouter {
             .collect()
     }
 
+    fn mutates_request(&self, req: &PluginRequest) -> bool {
+        !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+            && !req.path.contains("/feature/test/")
+    }
+
     fn handle<'a>(
         &'a self,
         req: PluginRequest,

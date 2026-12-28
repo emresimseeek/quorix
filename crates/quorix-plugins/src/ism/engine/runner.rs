@@ -58,7 +58,7 @@ pub struct IsmRunReport {
     pub more: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ActionMeta {
     name: String,
     start_ms: u64,
@@ -68,7 +68,7 @@ struct ActionMeta {
     last_retry_ms: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StepMeta {
     name: String,
     start_ms: u64,
@@ -76,7 +76,7 @@ struct StepMeta {
 }
 
 /// Runtime metadata of one managed index (what OpenSearch keeps in the managed index metadata).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct RunMeta {
     initialized: bool,
     disabled: bool,
@@ -489,57 +489,141 @@ impl IsmEngine {
         budget: Duration,
         persist: &dyn Fn(),
     ) -> IsmRunReport {
+        self.run_due_at_inner(
+            now_ms,
+            settings,
+            max_jobs,
+            budget,
+            &crate::router::DirectCommit,
+            persist,
+        )
+    }
+
+    /// Like [`Self::run_due_at`], running index scans and actions outside `commit` so the plugin
+    /// writer gate is held only around brief state updates.
+    pub fn run_due_at_with_commit(
+        &self,
+        now_ms: u64,
+        settings: &IsmRunSettings,
+        max_jobs: usize,
+        budget: Duration,
+        commit: &dyn crate::router::CommitGate,
+    ) -> IsmRunReport {
+        self.run_due_at_inner(now_ms, settings, max_jobs, budget, commit, &|| {})
+    }
+
+    fn run_due_at_inner(
+        &self,
+        now_ms: u64,
+        settings: &IsmRunSettings,
+        max_jobs: usize,
+        budget: Duration,
+        commit: &dyn crate::router::CommitGate,
+        persist_mark: &dyn Fn(),
+    ) -> IsmRunReport {
         let mut report = IsmRunReport::default();
         if !settings.enabled {
             return report;
         }
         let started = Instant::now();
-        report.attached = self.native_auto_attach(now_ms);
+        report.attached = self.native_auto_attach(now_ms, commit);
         report.changed = report.attached > 0;
-        let due: Vec<String> = {
-            let mut st = self.lock_state();
-            let mut keys: Vec<String> = Vec::new();
-            for (key, m) in &mut st.managed {
+        let (to_plan, due): (Vec<(String, u64)>, Vec<String>) = {
+            let st = self.lock_state();
+            let mut plan = Vec::new();
+            let mut keys = Vec::new();
+            for (key, m) in &st.managed {
                 if m.rt.disabled {
                     continue;
                 }
                 if m.rt.next_run_ms == 0 {
-                    let start = if m.rt.job_start_ms == 0 {
-                        now_ms
-                    } else {
-                        m.rt.job_start_ms
-                    };
-                    m.rt.job_start_ms = start;
-                    m.rt.next_run_ms = next_run(
-                        start,
-                        now_ms,
-                        settings.job_interval_ms,
-                        settings.jitter,
-                        key,
-                    );
-                    report.changed = true;
+                    plan.push((key.clone(), m.rt.job_start_ms));
                 } else if m.rt.next_run_ms <= now_ms {
                     keys.push(key.clone());
                 }
             }
             let cursor = st.cursor.clone();
             keys.sort_by(|a, b| (a <= &cursor).cmp(&(b <= &cursor)).then(a.cmp(b)));
-            keys
+            (plan, keys)
         };
+        if !to_plan.is_empty() {
+            let planned = commit.commit(Box::new(|| {
+                let mut st = self.lock_state();
+                let mut changed = false;
+                for (key, old_start) in &to_plan {
+                    if let Some(m) = st.managed.get_mut(key)
+                        && !m.rt.disabled
+                        && m.rt.next_run_ms == 0
+                    {
+                        let start = if *old_start == 0 { now_ms } else { *old_start };
+                        m.rt.job_start_ms = start;
+                        m.rt.next_run_ms = next_run(
+                            start,
+                            now_ms,
+                            settings.job_interval_ms,
+                            settings.jitter,
+                            key,
+                        );
+                        changed = true;
+                    }
+                }
+                changed
+            }));
+            report.changed |= matches!(planned, Ok(true));
+        }
         for key in due {
             if report.ran >= max_jobs || started.elapsed() >= budget {
                 report.more = true;
                 break;
             }
-            self.run_one(&key, now_ms, settings, persist);
-            report.ran += 1;
-            report.changed = true;
-            self.lock_state().cursor = key;
+            if self.run_one(&key, now_ms, settings, commit, persist_mark) {
+                report.ran += 1;
+                report.changed = true;
+            }
         }
         report
     }
 
-    fn native_auto_attach(&self, now_ms: u64) -> usize {
+    fn choose_auto_attach_policy(
+        &self,
+        st: &EngineState,
+        index: &str,
+        created_at_ms: u64,
+    ) -> Option<(String, String, Option<crate::job_user::JobUser>)> {
+        let mut found: Vec<(u32, String)> = Vec::new();
+        for (policy_id, policy) in &st.policies {
+            let best = policy
+                .ism_template
+                .iter()
+                .filter(|template| template.matches(index))
+                .filter(|template| {
+                    let changed_at = template
+                        .last_updated_time_ms
+                        .unwrap_or(policy.last_updated_time_ms);
+                    created_at_ms == 0 || created_at_ms >= changed_at
+                })
+                .map(|template| template.priority)
+                .max();
+            if let Some(priority) = best {
+                found.push((priority, policy_id.clone()));
+            }
+        }
+        // Highest priority first; skip policies whose owner may not manage the index.
+        found.sort_by_key(|a| std::cmp::Reverse(a.0));
+        found.into_iter().find_map(|(_, policy_id)| {
+            let user = st.policy_users.get(&policy_id).cloned();
+            if user
+                .as_ref()
+                .is_some_and(|user| !self.backend.user_may_manage(user, index))
+            {
+                return None;
+            }
+            let state = st.policies.get(&policy_id)?.default_state.clone();
+            Some((policy_id, state, user))
+        })
+    }
+
+    fn native_auto_attach(&self, now_ms: u64, commit: &dyn crate::router::CommitGate) -> usize {
         {
             let st = self.lock_state();
             if st.policies.values().all(|p| p.ism_template.is_empty())
@@ -549,7 +633,7 @@ impl IsmEngine {
             }
         }
         let indices = self.backend.list_indices();
-        let mut attached = 0;
+        let mut to_attach = Vec::new();
         for index in indices {
             if index.starts_with('.') {
                 continue;
@@ -565,60 +649,79 @@ impl IsmEngine {
             let Some(created_at_ms) = self.backend.creation_time_ms(&index) else {
                 continue;
             };
-            let mut st = self.lock_state();
-            let mut found: Vec<(u32, String)> = Vec::new();
-            for (policy_id, policy) in &st.policies {
-                let best = policy
-                    .ism_template
-                    .iter()
-                    .filter(|template| template.matches(&index))
-                    .filter(|template| {
-                        let changed_at = template
-                            .last_updated_time_ms
-                            .unwrap_or(policy.last_updated_time_ms);
-                        created_at_ms == 0 || created_at_ms >= changed_at
-                    })
-                    .map(|template| template.priority)
-                    .max();
-                if let Some(priority) = best {
-                    found.push((priority, policy_id.clone()));
-                }
-            }
-            // The highest priority first; a policy whose user may not manage the index is
-            // passed over.
-            found.sort_by_key(|a| std::cmp::Reverse(a.0));
-            let chosen = found.into_iter().find_map(|(_, policy_id)| {
-                let user = st.policy_users.get(&policy_id).cloned();
-                if user
-                    .as_ref()
-                    .is_some_and(|user| !self.backend.user_may_manage(user, &index))
-                {
-                    return None;
-                }
-                let state = st.policies.get(&policy_id)?.default_state.clone();
-                Some((policy_id, state, user))
-            });
-            if let Some((policy_id, state, user)) = chosen {
-                let mut job = ManagedIndex::new(index.clone(), index, policy_id, state, now_ms);
-                job.user = user;
-                st.managed.insert(job.index_name.clone(), job);
-                attached += 1;
+            let st = self.lock_state();
+            if let Some(chosen) = self.choose_auto_attach_policy(&st, &index, created_at_ms) {
+                to_attach.push((index, created_at_ms, chosen));
             }
         }
-        self.lock_state().last_scan_ms = now_ms;
-        attached
+        let mut attached = 0;
+        let res = commit.commit(Box::new(|| {
+            let mut st = self.lock_state();
+            let mut count = 0;
+            for (index, created_at_ms, chosen) in &to_attach {
+                if st.managed.contains_key(index)
+                    || st.managed.values().any(|m| m.target_index == *index)
+                {
+                    continue;
+                }
+                if self
+                    .choose_auto_attach_policy(&st, index, *created_at_ms)
+                    .as_ref()
+                    != Some(chosen)
+                {
+                    continue;
+                }
+                let (policy_id, state, user) = chosen;
+                let mut job = ManagedIndex::new(
+                    index.clone(),
+                    index.clone(),
+                    policy_id.clone(),
+                    state.clone(),
+                    now_ms,
+                );
+                job.user.clone_from(user);
+                st.managed.insert(job.index_name.clone(), job);
+                count += 1;
+            }
+            let changed = count > 0 || st.last_scan_ms != now_ms;
+            st.last_scan_ms = now_ms;
+            attached = count;
+            changed
+        }));
+        if res.is_ok() { attached } else { 0 }
     }
 
-    fn run_one(&self, key: &str, now_ms: u64, settings: &IsmRunSettings, persist: &dyn Fn()) {
+    fn matches_expected(
+        st: &EngineState,
+        key: &str,
+        expected_m: &ManagedIndex,
+        expected_p: Option<&IsmPolicy>,
+    ) -> bool {
+        st.managed.get(key) == Some(expected_m)
+            && st.policies.get(&expected_m.policy_id) == expected_p
+    }
+
+    fn run_one(
+        &self,
+        key: &str,
+        now_ms: u64,
+        settings: &IsmRunSettings,
+        commit: &dyn crate::router::CommitGate,
+        persist_mark: &dyn Fn(),
+    ) -> bool {
         let (mut m, policy) = {
             let st = self.lock_state();
             let Some(m) = st.managed.get(key).cloned() else {
-                return;
+                return false;
             };
+            if m.rt.disabled || m.rt.next_run_ms == 0 || m.rt.next_run_ms > now_ms {
+                return false;
+            }
             let policy = st.policies.get(&m.policy_id).cloned();
             (m, policy)
         };
-        let marker = (m.policy_id.clone(), m.state_entered_at_ms, m.rt.initialized);
+        let mut expected_m = m.clone();
+        let mut claimed = false;
         m.rt.next_run_ms = next_run(
             m.rt.job_start_ms,
             now_ms,
@@ -626,54 +729,94 @@ impl IsmEngine {
             settings.jitter,
             key,
         );
-        // Every action of the job runs with the rights of its user.
-        let removed = {
+        let mut claim_progress =
+            |cur: &ManagedIndex, expected: &mut ManagedIndex, persist: bool| -> bool {
+                // Require "still due" only before the initial claim; after STARTING is persisted,
+                // `expected.rt.next_run_ms` is already in the future and later checks compare the
+                // claimed record directly.
+                let check_valid = |st: &EngineState| {
+                    (claimed
+                        || (!expected.rt.disabled
+                            && expected.rt.next_run_ms > 0
+                            && expected.rt.next_run_ms <= now_ms))
+                        && Self::matches_expected(st, key, expected, policy.as_ref())
+                };
+                if !persist {
+                    let mut ok = false;
+                    let res = commit.read_under_gate(Box::new(|| {
+                        let st = self.lock_state();
+                        ok = check_valid(&st);
+                    }));
+                    return res.is_ok() && ok;
+                }
+                let res = commit.commit(Box::new(|| {
+                    let mut st = self.lock_state();
+                    if !check_valid(&st) {
+                        return false;
+                    }
+                    if let Some(entry) = st.managed.get_mut(key) {
+                        *entry = cur.clone();
+                        true
+                    } else {
+                        false
+                    }
+                }));
+                if matches!(res, Ok(true)) {
+                    *expected = cur.clone();
+                    claimed = true;
+                    persist_mark();
+                    true
+                } else {
+                    false
+                }
+            };
+        // Every action of the job runs with the rights of its user, outside the plugin gate.
+        let Some(removed) = ({
             let _acting = act_as(m.user.clone().as_ref());
-            self.run_job(&mut m, policy.as_ref(), now_ms, persist)
+            self.run_job(&mut m, policy.as_ref(), now_ms, &mut |cur, persist| {
+                claim_progress(cur, &mut expected_m, persist)
+            })
+        }) else {
+            return false;
         };
-        let mut st = self.lock_state();
-        if removed {
-            if st.managed.get(key).is_some_and(|cur| {
-                (
-                    cur.policy_id.clone(),
-                    cur.state_entered_at_ms,
-                    cur.rt.initialized,
-                ) == marker
-            }) {
-                st.managed.remove(key);
+        let done = commit.commit(Box::new(|| {
+            let mut st = self.lock_state();
+            if !Self::matches_expected(&st, key, &expected_m, policy.as_ref()) {
+                return false;
             }
-        } else if let Some(cur) = st.managed.get_mut(key)
-            && (
-                cur.policy_id.clone(),
-                cur.state_entered_at_ms,
-                cur.rt.initialized,
-            ) == marker
-        {
-            *cur = m;
-        }
+            if removed {
+                st.managed.remove(key);
+            } else if let Some(cur) = st.managed.get_mut(key) {
+                *cur = m.clone();
+            }
+            st.cursor = key.to_owned();
+            true
+        }));
+        matches!(done, Ok(true))
     }
 
-    /// One run of one job. Returns `true` when the managed index is gone.
+    /// One run of one job. Returns `Some(true)` when the managed index is gone, `Some(false)`
+    /// to commit `m`, or `None` when the STARTING claim was rejected or failed to persist.
     fn run_job(
         &self,
         m: &mut ManagedIndex,
         policy: Option<&IsmPolicy>,
         now: u64,
-        persist: &dyn Fn(),
-    ) -> bool {
+        claim_progress: &mut dyn FnMut(&ManagedIndex, bool) -> bool,
+    ) -> Option<bool> {
         let Some(metrics) = self
             .backend
             .metrics(&m.target_index)
             .or_else(|| self.backend.metrics(&m.index_name))
         else {
-            return true;
+            return Some(true);
         };
         if metrics.deleted {
-            return true;
+            return Some(true);
         }
         if !m.rt.initialized {
             self.initialise(m, policy, &metrics, now);
-            return false;
+            return Some(false);
         }
         // An index that was deleted and created again under the same name is a new index.
         if m.target_index == m.index_name
@@ -681,15 +824,14 @@ impl IsmEngine {
             && !metrics.index_uuid.is_empty()
             && m.rt.index_uuid != metrics.index_uuid
         {
-            return true;
+            return Some(true);
         }
         if m.rt.policy_completed || m.rt.retry_failed {
             m.rt.disabled = true;
-            return false;
+            return Some(false);
         }
         let Some(policy) = policy else {
-            self.fail_job(m, "Fail to load policy", None, now);
-            return false;
+            return self.fail_job(m, "Fail to load policy", None, now, claim_progress);
         };
         if let Some(next) = m.rt.transition_to.take() {
             m.rt.state_name = next;
@@ -699,8 +841,7 @@ impl IsmEngine {
         }
         let Some(state) = policy.state(&m.rt.state_name) else {
             let reason = format!("State [{}] does not exist in the policy", m.rt.state_name);
-            self.fail_job(m, &reason, None, now);
-            return false;
+            return self.fail_job(m, &reason, None, now, claim_progress);
         };
 
         // Which action and step are next.
@@ -754,7 +895,7 @@ impl IsmEngine {
             _ => steps[0],
         };
         let Some(action) = m.rt.action.clone() else {
-            return false;
+            return Some(false);
         };
 
         if let Some(timeout) = options.timeout_ms
@@ -768,8 +909,7 @@ impl IsmEngine {
                 start_ms: now,
                 status: STATUS_TIMED_OUT.to_owned(),
             });
-            self.fail_job(m, "Action timed out", None, now);
-            return false;
+            return self.fail_job(m, "Action timed out", None, now, claim_progress);
         }
         if action.consumed_retries > 0
             && action.last_retry_ms > 0
@@ -778,7 +918,7 @@ impl IsmEngine {
                 .wait_ms(action.consumed_retries, options.delay_ms)
                 > now.saturating_sub(action.last_retry_ms)
         {
-            return false;
+            return Some(false);
         }
 
         let step_start = match &m.rt.step {
@@ -804,17 +944,24 @@ impl IsmEngine {
                 m.rt.info_cause = None;
                 m.rt.retry_failed = true;
                 m.rt.disabled = true;
+                if !claim_progress(m, false) {
+                    return None;
+                }
                 self.publish_error(m, policy, now);
-                return false;
+                return Some(false);
             }
-            // Written before the step runs: a restart in the middle finds the mark.
+            // Written before the step runs: a restart in the middle finds the mark, and a
+            // rejected or failed claim aborts the action before any side effect.
             m.rt.step = Some(StepMeta {
                 name: step_name.to_owned(),
                 start_ms: step_start,
                 status: STATUS_STARTING.to_owned(),
             });
-            self.store_progress(m);
-            persist();
+            if !claim_progress(m, true) {
+                return None;
+            }
+        } else if !is_transition && !claim_progress(m, false) {
+            return None;
         }
         let outcome = if is_transition {
             self.transition_step(m, &state.transitions, &metrics, now, step_start)
@@ -834,7 +981,7 @@ impl IsmEngine {
         m.rt.info_cause = None;
         match outcome {
             Outcome::Completed(message) | Outcome::NotMet(message) => m.rt.info = message,
-            Outcome::Deleted => return true,
+            Outcome::Deleted => return Some(true),
             Outcome::Failed(message, cause) => {
                 m.rt.info = message;
                 m.rt.info_cause = cause;
@@ -848,6 +995,9 @@ impl IsmEngine {
                     }
                     m.rt.retry_failed = true;
                     m.rt.disabled = true;
+                    if !claim_progress(m, false) {
+                        return None;
+                    }
                     self.publish_error(m, policy, now);
                 } else if let Some(a) = &mut m.rt.action {
                     a.consumed_retries += 1;
@@ -855,19 +1005,7 @@ impl IsmEngine {
                 }
             }
         }
-        false
-    }
-
-    /// Copies the progress of a running job into the shared state, unless the job was changed
-    /// (new policy, removed) while it ran.
-    fn store_progress(&self, m: &ManagedIndex) {
-        let mut st = self.lock_state();
-        if let Some(cur) = st.managed.get_mut(&m.index_name)
-            && cur.policy_id == m.policy_id
-            && cur.state_entered_at_ms == m.state_entered_at_ms
-        {
-            *cur = m.clone();
-        }
+        Some(false)
     }
 
     fn initialise(
@@ -902,15 +1040,26 @@ impl IsmEngine {
         }
     }
 
-    fn fail_job(&self, m: &mut ManagedIndex, message: &str, cause: Option<String>, now: u64) {
+    fn fail_job(
+        &self,
+        m: &mut ManagedIndex,
+        message: &str,
+        cause: Option<String>,
+        now: u64,
+        claim_progress: &mut dyn FnMut(&ManagedIndex, bool) -> bool,
+    ) -> Option<bool> {
         m.rt.info = message.to_owned();
         m.rt.info_cause = cause;
         m.rt.retry_failed = true;
         m.rt.disabled = true;
+        if !claim_progress(m, false) {
+            return None;
+        }
         let policy = self.lock_state().policies.get(&m.policy_id).cloned();
         if let Some(policy) = policy {
             self.publish_error(m, &policy, now);
         }
+        Some(false)
     }
 
     fn publish_error(&self, m: &mut ManagedIndex, policy: &IsmPolicy, _now: u64) {

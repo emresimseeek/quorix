@@ -181,6 +181,17 @@ impl PluginRouter for IsmPluginRouter {
         routes
     }
 
+    fn mutates_request(&self, req: &PluginRequest) -> bool {
+        let method = req.method.to_ascii_uppercase();
+        if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            return false;
+        }
+        !matches!(
+            parse_operation(&method, &req.path, &req.path_params),
+            Ok(IsmOp::Simulate | IsmOp::Explain(_))
+        )
+    }
+
     fn handle<'a>(
         &'a self,
         req: PluginRequest,
