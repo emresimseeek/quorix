@@ -3328,17 +3328,8 @@ mod resize_guard_tests {
             None,
         )
         .expect("follower");
-        let is_leader = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&is_leader);
-        let reconciler = spawn_resize_reconciler(
-            Arc::clone(&follower),
-            move || flag.load(Ordering::SeqCst),
-            || async { true },
-        );
-        // Note: simulate clustered mode by using a node_id different from owner and starting as follower.
-        // In standalone mode `orphaned_resize_targets` always checks `!state.is_clustered_state()`;
-        // so join a second node to make `is_clustered_state() == true` before starting reconciler.
-        reconciler.stop().await;
+        // On a node without a cluster every foreign target is an orphan, so two nodes have to be
+        // in the state before the reconciler starts.
         let _ = base
             .metadata_store()
             .apply_delta_sync(ClusterStateDelta::NodeJoined {
