@@ -24675,13 +24675,16 @@ mod tests {
         assert_eq!(start_b, 0);
 
         populate_and_search(&eng_a, "a");
-        populate_and_search(&eng_b, "b");
         let after_a = exact_fielddata(&br_a);
-        let after_b = exact_fielddata(&br_b);
         assert!(after_a > 0, "node A must bill its own filter/term caches");
+        assert_eq!(exact_fielddata(&br_b), 0, "the work of A is billed to B");
+        populate_and_search(&eng_b, "b");
+        let after_b = exact_fielddata(&br_b);
+        assert!(after_b > 0, "node B must bill its own filter/term caches");
         assert_eq!(
-            after_a, after_b,
-            "two engines in one process must bill their own fielddata breakers independently"
+            exact_fielddata(&br_a),
+            after_a,
+            "the work of B is billed to A"
         );
 
         // Merging retired segments drops their cached filter/request/term-dict entries.
