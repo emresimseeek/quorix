@@ -838,6 +838,47 @@ fn more_like_this_over_two_fields_table() {
 }
 
 #[test]
+fn pinned_inside_other_queries_finds_its_ids_in_every_window() {
+    // Four windows of 1,024 documents; only documents 0 and 2,000 match the organic query.
+    let docs: Vec<TestDoc> = (0..4_000_u32)
+        .map(|d| {
+            let term = if d % 2_000 == 0 { "rare" } else { "common" };
+            doc(term, &[term], None, 0, None, None, None)
+        })
+        .collect();
+    let seg = build_segment(&docs, &[1_500], &[1_600]);
+    let sec = dls_sec();
+    // Not in document order, on both sides of a window border, one id twice, and ids that are
+    // deleted, hidden or missing.
+    let pinned = r#"{"pinned": {
+        "ids": ["d3999", "d1024", "d1023", "d1500", "d1600", "nope", "d1024", "d2000"],
+        "organic": {"term": {"title": "rare"}}
+    }}"#;
+    let score = quorix_query::pinned_rank_score;
+    let expected = [
+        (3_999, score(0)),
+        (1_023, score(2)),
+        (1_024, score(6)),
+        (2_000, score(7)),
+    ];
+    for query in [
+        format!(r#"{{"bool": {{"must": [{pinned}]}}}}"#),
+        format!(r#"{{"bool": {{"should": [{pinned}]}}}}"#),
+        format!(r#"{{"dis_max": {{"queries": [{pinned}]}}}}"#),
+        format!(r#"{{"function_score": {{"query": {pinned}}}}}"#),
+    ] {
+        let hits = exec_docs(&seg, &query, &sec);
+        assert_eq!(hits.len(), 5, "{query}: {hits:?}");
+        assert_eq!(hits[..4], expected, "{query}");
+        assert_eq!(hits[4].0, 0, "{query}: the organic hit comes last");
+    }
+    let filter = format!(r#"{{"bool": {{"filter": [{pinned}]}}}}"#);
+    let mut found: Vec<u32> = exec_docs(&seg, &filter, &sec).iter().map(|h| h.0).collect();
+    found.sort_unstable();
+    assert_eq!(found, [0, 1_023, 1_024, 2_000, 3_999]);
+}
+
+#[test]
 fn pinned_ranks_ids_in_exact_order_above_arbitrarily_large_organic_scores() {
     let seg = build_segment(&mlt_docs(), &[5], &[]);
     let sec = SecurityContext::unrestricted();

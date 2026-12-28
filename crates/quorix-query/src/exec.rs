@@ -2934,6 +2934,9 @@ pub(crate) struct ResolvedSegmentPlan<'seg> {
     /// Pre-resolved sorted live doc IDs for each `Query::Ids` node in this segment, keyed by
     /// the node address, so window evaluation never repeats Bloom + `_id` index probes.
     ids_docs: FastHashMap<usize, Vec<u32>>,
+    /// Documents that each `Query::Pinned` node pins in this segment (see
+    /// [`pinned_docs_in_segment`]), keyed by the node address.
+    pinned_docs: FastHashMap<usize, Vec<(u32, usize)>>,
 }
 
 /// Range filter that is checked against the numeric doc-values column of the documents that
@@ -2974,6 +2977,7 @@ impl<'seg> ResolvedSegmentPlan<'seg> {
             bool_entries: FastHashMap::new(),
             verified_ranges: FastHashSet::default(),
             ids_docs: FastHashMap::new(),
+            pinned_docs: FastHashMap::new(),
         };
         let mut analyzed_cache: FastHashMap<(String, String), Vec<AnalyzedTerm>> =
             FastHashMap::new();
@@ -3826,6 +3830,9 @@ fn resolve_plan_node<'seg>(
             )?;
         }
         Query::Pinned(q) => {
+            out.pinned_docs
+                .entry(std::ptr::from_ref(q).addr())
+                .or_insert_with(|| pinned_docs_in_segment(q, segment, sec));
             resolve_plan_node(
                 &q.organic,
                 segment,
@@ -5475,23 +5482,25 @@ fn eval_query_window(
                 out_scores,
                 ctx,
             )?;
-            let id_index = ctx.segment.id_primary_index(ctx.sec);
-            if !id_index.is_present() {
-                return Ok(());
-            }
+            let looked_up;
+            let docs = match ctx
+                .resolved_plan
+                .and_then(|rp| rp.pinned_docs.get(&std::ptr::from_ref(q).addr()))
+            {
+                Some(docs) => docs,
+                None => {
+                    looked_up = pinned_docs_in_segment(q, ctx.segment, ctx.sec);
+                    &looked_up
+                }
+            };
             let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
-            let ids = q.pinned_ids();
-            for (rank, id) in ids.iter().enumerate() {
-                if let Some(entry) = id_index.lookup(id)
-                    && entry.doc_id >= base_doc
-                    && entry.doc_id < win_end
-                {
-                    let rel = (entry.doc_id - base_doc) as usize;
-                    if active_mask.is_set(rel) {
-                        out_mask.set(rel);
-                        if needs_score {
-                            out_scores.0[rel] = crate::specialized::pinned_rank_score(rank);
-                        }
+            let start = docs.partition_point(|&(doc_id, _)| doc_id < base_doc);
+            for &(doc_id, rank) in docs[start..].iter().take_while(|(d, _)| *d < win_end) {
+                let rel = (doc_id - base_doc) as usize;
+                if active_mask.is_set(rel) {
+                    out_mask.set(rel);
+                    if needs_score {
+                        out_scores.0[rel] = crate::specialized::pinned_rank_score(rank);
                     }
                 }
             }
@@ -13841,6 +13850,27 @@ fn lookup_ids_in_segment(
     }
     docs.sort_unstable();
     docs.dedup();
+    docs
+}
+
+/// Live documents of `segment` that `q` pins, with their rank in the request, in ascending order.
+/// An id that is given twice keeps both ranks, the later one last.
+fn pinned_docs_in_segment(
+    q: &crate::dsl::PinnedQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+) -> Vec<(u32, usize)> {
+    let id_index = segment.id_primary_index(sec);
+    if !id_index.is_present() {
+        return Vec::new();
+    }
+    let mut docs: Vec<(u32, usize)> = q
+        .pinned_ids()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(rank, id)| id_index.lookup(id).map(|entry| (entry.doc_id, rank)))
+        .collect();
+    docs.sort_unstable();
     docs
 }
 

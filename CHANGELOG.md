@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#148](https://github.com/emresimseeek/quorix/issues/148)). `_stats` and `_cat/indices` showed too little until the next refresh that succeeded,
   and a rollover by size could come late.
 
+### Changed
+
+- A `pinned` query inside another query, such as `bool`, looks up its ids once per segment instead of once per 1,024 documents
+  ([#151](https://github.com/emresimseeek/quorix/issues/151)).
+
 ## [1.1.1] - 2026-12-28
 
 Quorix on Kubernetes in production. Searches, the data format and the other ways to run Quorix stay as they are, so nodes with 1.1.0
