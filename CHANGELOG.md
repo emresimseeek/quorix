@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `_forcemerge` needs less than half of the CPU time and ends about a quarter sooner (5 GB, half of it long texts: 20 s of CPU instead
+  of 54 s). The files are about 2.5 % larger afterwards, because stored documents are no longer compressed a second time.
+
 ## [1.2.0] - 2026-12-29
 
 This version was not published: `_reindex` and `_delete_by_query` in a cluster were slower than in 1.1.2. There are no files, no image and no
@@ -918,6 +923,10 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - A `hybrid` query without a search pipeline is fused with `min_max` and `arithmetic_mean`, while OpenSearch 3.10.1 returns raw delimiter-framed marker scores.
 - A `hybrid` query with `explain: true` keeps the unmutated fused scores, while OpenSearch 3.10.1 alters scores during normalization because `MinMaxScoreNormalizationTechnique.explain()` mutates hit scores before `normalizeScores()` runs.
 - `icu_tokenizer` and `thai` use the ICU4X dictionaries instead of OpenSearch's ICU4J and JDK dictionaries, so word splits can still differ inside Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text (for example halfwidth voiced katakana `ｶﾞｷﾞ`, Thai words with `ๆ` or `ฯ`, and unknown Thai consonant runs such as `ฟฟฟฟฟ`). Token types, offsets, positions, and non-dictionary boundaries match OpenSearch 3.10.1.
+- Items of `_bulk` with a `version` but no external `version_type` are not refused: `update` ignores the version, `index` and `delete`
+  compare it ([#185](https://github.com/emresimseeek/quorix/issues/185)). Use `if_seq_no` and `if_primary_term`.
+- An `update` in `_bulk` that changes nothing reports `_shards` with zeros ([#186](https://github.com/emresimseeek/quorix/issues/186)).
+- `index.codec` (including `best_compression`) is accepted and returned, but stored fields use the same compression for every codec.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.0...HEAD
 [1.2.0]: https://github.com/emresimseeek/quorix/compare/v1.1.2...v1.2.0

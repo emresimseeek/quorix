@@ -31,8 +31,11 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 /// Default Zstd compression level for dictionary-trained force-merge blocks.
 pub const DEFAULT_ZSTD_DICT_LEVEL: i32 = 6;
 
-/// Zstd compression level used by explicit force merges when recompressing pays off.
-pub const FORCE_MERGE_ZSTD_DICT_LEVEL: i32 = 3;
+/// Zstd compression level used by explicit force merges when blocks must be recompressed.
+///
+/// Level 1 matches the flush and background-merge level so force merges reuse compatible
+/// shared-dictionary blocks verbatim without triggering a full level-3 recompression pass.
+pub const FORCE_MERGE_ZSTD_DICT_LEVEL: i32 = 1;
 
 /// Zstd compression level of dictionary blocks written by background merges.
 pub const MERGE_ZSTD_DICT_LEVEL: i32 = 1;

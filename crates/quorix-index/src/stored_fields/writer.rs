@@ -118,9 +118,9 @@ impl StoredFieldsConfig {
             .with_zstd_dict_reuse_source(true)
     }
 
-    /// Configuration of force-merge `ZstdDict` sections: level 3, `80 KiB` blocks, `1 MiB`
-    /// dictionary training, and reuse of a dominant source dictionary when its blocks are
-    /// already close in size to level 3.
+    /// Configuration of force-merge `ZstdDict` sections: level 1, `80 KiB` blocks, `1 MiB`
+    /// dictionary training, and reuse of a dominant source dictionary so compatible full live
+    /// blocks are copied verbatim.
     #[must_use]
     pub fn zstd_dict_force_merge() -> Self {
         Self::zstd_dict_with(FORCE_MERGE_ZSTD_DICT_LEVEL, ZSTD_DICT_FAST_TRAINING_BYTES)

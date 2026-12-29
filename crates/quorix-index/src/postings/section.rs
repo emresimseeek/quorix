@@ -1175,6 +1175,82 @@ impl<'a> PostingsSectionReader<'a> {
         ))
     }
 
+    /// Visits every `(doc_id, freq)` block of a term using caller-owned `[u32; BLOCK_LEN]`
+    /// buffers, avoiding the per-term `Box<PostingsCursor>` allocation and 1 KiB buffer copy for
+    /// short `VINT_TAIL` lists (`doc_freq < 128`).
+    pub fn visit_term_postings(
+        &self,
+        meta: TermPostingMeta,
+        doc_buf: &mut [u32; BLOCK_LEN],
+        tf_buf: &mut [u32; BLOCK_LEN],
+        mut f: impl FnMut(&[u32], &[u32]) -> quorix_common::QuorixResult<()>,
+    ) -> quorix_common::QuorixResult<()> {
+        match meta.container_mode {
+            CONTAINER_MODE_POSTINGS if !meta.has_skip_list() => {
+                if meta.doc_freq == 0 || meta.doc_freq > MAX_DOC_ID + 1 {
+                    return Err(PostingsError::InvalidDocCount {
+                        doc_freq: meta.doc_freq,
+                    }
+                    .into());
+                }
+                let start = self.local_offset(meta.posting_offset)?;
+                let decoded = decode_vint_tail(0, &self.data[start..], doc_buf, tf_buf)?;
+                if decoded.count != meta.doc_freq as usize {
+                    return Err(PostingsError::CorruptBlock {
+                        reason: "VINT_TAIL count disagrees with term doc_freq",
+                    }
+                    .into());
+                }
+                if decoded.has_freqs != meta.has_freqs {
+                    return Err(PostingsError::CorruptBlock {
+                        reason: "VINT_TAIL has_freqs flag disagrees with term metadata",
+                    }
+                    .into());
+                }
+                f(&doc_buf[..decoded.count], &tf_buf[..decoded.count])
+            }
+            CONTAINER_MODE_POSTINGS => {
+                let mut cursor = self.open_cursor(meta)?;
+                loop {
+                    let n = cursor.decode_current_block(doc_buf, tf_buf);
+                    if n == 0 {
+                        break;
+                    }
+                    f(&doc_buf[..n], &tf_buf[..n])?;
+                }
+                if let Some(err) = cursor.error() {
+                    return Err(err.clone().into());
+                }
+                Ok(())
+            }
+            CONTAINER_MODE_DENSE_BITSET => {
+                let mut cursor = self.open_dense_cursor(meta)?;
+                let mut len = 0usize;
+                loop {
+                    let doc = cursor.next_doc();
+                    if doc == NO_MORE_DOCS {
+                        break;
+                    }
+                    doc_buf[len] = doc;
+                    tf_buf[len] = cursor.freq();
+                    len += 1;
+                    if len == BLOCK_LEN {
+                        f(&doc_buf[..len], &tf_buf[..len])?;
+                        len = 0;
+                    }
+                }
+                if len > 0 {
+                    f(&doc_buf[..len], &tf_buf[..len])?;
+                }
+                if let Some(err) = cursor.error() {
+                    return Err(err.clone().into());
+                }
+                Ok(())
+            }
+            mode => Err(PostingsError::UnsupportedContainerMode { mode }.into()),
+        }
+    }
+
     /// Opens a unified [`TermPostingCursor`] dispatching on `meta.container_mode`.
     pub fn open_term_cursor(
         &self,
