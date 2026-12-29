@@ -81,6 +81,10 @@ Answers are compared with a real OpenSearch 3.10.1 node before each release. The
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).
 
+## Comparison with OpenSearch
+
+[benches/opensearch/README.md](benches/opensearch/README.md) compares single-node Quorix and OpenSearch 3.10.1 under identical CPU and memory limits and includes the scripts to reproduce the table from a fresh clone.
+
 ## Contributing
 
 Pick an [open issue](https://github.com/emresimseeek/quorix/issues?q=is%3Aopen+no%3Aassignee) and comment `/claim`; [CONTRIBUTING.md](CONTRIBUTING.md) has
