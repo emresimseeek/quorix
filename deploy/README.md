@@ -60,7 +60,7 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
 deletes the data. The nodes run the released image
-`ghcr.io/emresimseeek/quorix:1.2.0`; to use another one, set `QUORIX_IMAGE`.
+`ghcr.io/emresimseeek/quorix:1.1.2`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -98,7 +98,7 @@ done
 ### Kubernetes (Helm)
 
 ```bash
-helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.2.0 --set replicaCount=3
+helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.1.2 --set replicaCount=3
 kubectl rollout status statefulset/quorix
 ```
 
