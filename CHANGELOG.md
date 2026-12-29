@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   held the same documents. Requests to that index could get `503` meanwhile.
 - With two or more replicas, a new primary that crashed while it was taking over could leave two copies with different contents for a
   write that was never acknowledged. Failed copies are now taken out before the new primary changes anything.
+- During a rolling restart, a primary that was shutting down could mark healthy replicas as failed when its own connections closed,
+  leaving the index red until the stopped node came back. In-flight writes on a shutting-down primary now answer `503` (unknown
+  outcome) instead of acknowledged.
 
 ## [1.2.0] - 2026-12-29
 

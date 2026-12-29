@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,6 +66,7 @@ pub struct AdaptiveTransport {
     tcp: Option<Arc<TcpTransport>>,
     probe_timeout: Duration,
     selected: Mutex<HashMap<NodeId, SelectedTransport>>,
+    stopped: AtomicBool,
 }
 
 impl std::fmt::Debug for AdaptiveTransport {
@@ -112,6 +114,7 @@ impl AdaptiveTransport {
                     tcp: None,
                     probe_timeout,
                     selected: Mutex::new(HashMap::new()),
+                    stopped: AtomicBool::new(false),
                 }))
             }
             TransportMode::TcpOnly => {
@@ -122,6 +125,7 @@ impl AdaptiveTransport {
                     tcp: Some(tcp),
                     probe_timeout,
                     selected: Mutex::new(HashMap::new()),
+                    stopped: AtomicBool::new(false),
                 }))
             }
             TransportMode::AutoFallback => {
@@ -132,6 +136,7 @@ impl AdaptiveTransport {
                     tcp: Some(tcp),
                     probe_timeout,
                     selected: Mutex::new(HashMap::new()),
+                    stopped: AtomicBool::new(false),
                 }))
             }
         }
@@ -165,6 +170,7 @@ impl AdaptiveTransport {
                 tcp,
                 probe_timeout,
                 selected: Mutex::new(HashMap::new()),
+                stopped: AtomicBool::new(false),
             })),
         }
     }
@@ -457,9 +463,16 @@ impl AdaptiveTransport {
         }
     }
 
+    /// Returns `true` once [`Self::shutdown`] has started.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     /// Closes underlying transports and accept loops concurrently so TCP+TLS does not keep
     /// accepting fallback connections while QUIC waits in its close timeout.
     pub async fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
         match (&self.quic, &self.tcp) {
             (Some(quic), Some(tcp)) => {
                 tokio::join!(tcp.shutdown(), quic.shutdown());
@@ -478,6 +491,9 @@ impl QuorixNetwork for AdaptiveTransport {
         request: NodeCallRequest,
     ) -> BoxFuture<'_, Result<NodeCallResponse, NodeCallError>> {
         Box::pin(async move {
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(NodeCallError::unreachable("transport is shutting down"));
+            }
             let selected = self
                 .selected_for(&peer)
                 .await
@@ -506,9 +522,11 @@ impl QuorixNetwork for AdaptiveTransport {
                 Ok(response) => return Ok(response),
                 Err(attempt) => attempt,
             };
-            // The call is repeated only when the request never left this node. A request that may
-            // have been executed is never sent a second time.
+            // The call is repeated only when the request never left this node and the transport
+            // is not shutting down. A request that may have been executed is never sent a second
+            // time.
             if let Some(request) = request
+                && !self.stopped.load(Ordering::Acquire)
                 && !error.may_have_executed
                 && error.is_unreachable()
                 && self.mode == TransportMode::AutoFallback

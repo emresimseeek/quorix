@@ -726,11 +726,12 @@ impl ClusterCore {
         }
     }
 
-    /// `true` once shutdown started.
+    /// `true` once shutdown started or this node's transport was stopped.
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
+            || self.transport.is_stopped()
     }
 }
 

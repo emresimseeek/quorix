@@ -203,6 +203,18 @@ impl Replicator {
         let reports =
             collect_reports(tracker, targets.term, &index, &mut changes, &mut set).await?;
         let verdict = settle(tracker, reports);
+        if self.core.is_shutting_down() {
+            for (node, _) in &verdict.missed_joining {
+                tracker.cancel_recovering_target(node);
+            }
+            if !verdict.failed.is_empty()
+                || !verdict.missed_joining.is_empty()
+                || verdict.higher_term.is_some()
+            {
+                tracker.suspend();
+            }
+            return Err(unconfirmed(&index, "this node is shutting down"));
+        }
         if let Some(known) = verdict.higher_term {
             tracker.suspend();
             self.core.logger.warn(
@@ -224,6 +236,10 @@ impl Replicator {
         let mut failures = Vec::new();
         let deadline = Instant::now() + batch.timeout.unwrap_or(self.settings.write_timeout);
         for (node, error) in verdict.failed {
+            if self.core.is_shutting_down() {
+                tracker.suspend();
+                return Err(unconfirmed(&index, "this node is shutting down"));
+            }
             self.core.logger.warn(
                 "replication",
                 "copy_failed",
@@ -267,6 +283,11 @@ impl Replicator {
             });
         }
         for (node, error) in verdict.missed_joining {
+            if self.core.is_shutting_down() {
+                tracker.cancel_recovering_target(&node);
+                tracker.suspend();
+                return Err(unconfirmed(&index, "this node is shutting down"));
+            }
             self.core.logger.warn(
                 "replication",
                 "copy_failed",
@@ -334,6 +355,11 @@ impl Replicator {
         term: u64,
         deadline: Instant,
     ) -> QuorixResult<u64> {
+        if self.core.is_shutting_down() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "this node is shutting down".to_owned(),
+            });
+        }
         let delta = if self.core.state().placement_version > 0 {
             ClusterStateDelta::RenewRecoveries {
                 index_uuid: key.uuid,
@@ -386,6 +412,11 @@ impl Replicator {
         term: u64,
         deadline: Instant,
     ) -> QuorixResult<u64> {
+        if self.core.is_shutting_down() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "this node is shutting down".to_owned(),
+            });
+        }
         let timeout = deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
             return Err(QuorixError::Timeout {
@@ -421,7 +452,7 @@ impl Replicator {
     /// After a write: the engine of this node gets the global checkpoint, and the copies are
     /// told about it when no later write will.
     fn after_replication(&self, tracker: &Arc<ShardTracker>) {
-        if tracker.phase() != super::tracker::Phase::Active {
+        if tracker.phase() != super::tracker::Phase::Active || self.core.is_shutting_down() {
             return;
         }
         let global = tracker.global_checkpoint();
@@ -444,6 +475,9 @@ impl Replicator {
         wait_for_active_shards: Option<&str>,
         timeout: Option<Duration>,
     ) -> QuorixResult<WritePermit> {
+        if self.core.is_shutting_down() {
+            return Err(not_primary(index));
+        }
         let wait = timeout.unwrap_or(self.settings.write_timeout);
         let Some(tracker) = self.trackers.get(&key) else {
             return Err(not_primary(index));
@@ -458,6 +492,9 @@ impl Replicator {
             acquire_write_guard(&tracker, index, wanted, wait, |t| self.total_copies_for(t))?;
         // The lease is read after the wait: a promotion can take long.
         check_lease(&self.core, self.settings.lease)?;
+        if self.core.is_shutting_down() {
+            return Err(not_primary(index));
+        }
         Ok(WritePermit {
             term: guard.term(),
             guard: Box::new(guard),

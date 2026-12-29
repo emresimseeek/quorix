@@ -236,6 +236,11 @@ impl ConnectionPool {
         plane: Plane,
         gated: bool,
     ) -> QuorixResult<ConnectionLease> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "transport is shutting down".to_owned(),
+            });
+        }
         let addr = self.peer_addr(peer, plane)?;
         let entry = self.entry(peer).await;
         entry.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -257,6 +262,11 @@ impl ConnectionPool {
         gated: bool,
     ) -> QuorixResult<Arc<MuxConnection>> {
         let mut slot = entry.slot.lock().await;
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "transport is shutting down".to_owned(),
+            });
+        }
         let connected_to = *entry
             .connected_to
             .lock()
@@ -288,6 +298,12 @@ impl ConnectionPool {
         .await
         {
             Ok(connection) => {
+                if self.stopped.load(Ordering::Acquire) {
+                    connection.close();
+                    return Err(QuorixError::ServiceUnavailable {
+                        reason: "transport is shutting down".to_owned(),
+                    });
+                }
                 entry.backoff.record_success();
                 connection
             }
@@ -1067,8 +1083,11 @@ impl TcpTransport {
 
     /// Closes all pooled connections and stops the TCP accept loops.
     pub async fn shutdown(&self) {
-        // Stop accepting new connections before closing active pools so peers cannot fall back
-        // onto a shutting-down listener.
+        // Stop outbound dials and accept loops before closing active pools so a closing bulk
+        // stream cannot open a new control connection or accept a fallback peer.
+        self.control_pool.stopped.store(true, Ordering::Release);
+        self.search_pool.stopped.store(true, Ordering::Release);
+        self.bulk_pool.stopped.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         self.control_pool.stop_all().await;
         self.search_pool.stop_all().await;

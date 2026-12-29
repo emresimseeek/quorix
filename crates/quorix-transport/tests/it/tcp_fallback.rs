@@ -1213,3 +1213,88 @@ async fn shutdown_stops_tcp_accept_alongside_quic() {
     );
     shut_task.await.expect("shutdown join");
 }
+
+#[tokio::test]
+async fn adaptive_shutdown_refuses_outbound_node_calls_without_tcp_fallback() {
+    use quorix_transport::{CallClass, NodeCallRequest};
+
+    let certs = generate_loopback_certificates().expect("ephemeral loopback certs");
+    let (id_a, config_a) = node_config("out-shut-a", Duration::from_secs(3600), 0);
+    let (id_b, config_b) = node_config("out-shut-b", Duration::from_secs(3600), 0);
+    let a = AdaptiveTransport::bind(
+        config_a,
+        node_tls(&certs),
+        Arc::new(TestHandler::new(Vec::new())),
+        TransportMode::AutoFallback,
+    )
+    .await
+    .expect("bind AutoFallback A");
+    let b = AdaptiveTransport::bind(
+        config_b,
+        node_tls(&certs),
+        Arc::new(TestHandler::new(Vec::new())),
+        TransportMode::AutoFallback,
+    )
+    .await
+    .expect("bind AutoFallback B");
+    a.register_peer(id_b.clone(), b.control_addr(), b.data_addr());
+    b.register_peer(id_a, a.control_addr(), a.data_addr());
+
+    let net_a: Arc<dyn QuorixNetwork> = a.clone();
+    assert!(net_a.peer_capabilities(id_b.clone()).await.is_ok());
+
+    a.shutdown().await;
+
+    let req = NodeCallRequest::new(
+        CallClass::Control,
+        "test.ping",
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    let err = net_a
+        .node_call(id_b.clone(), req)
+        .await
+        .expect_err("adaptive node_call must fail after shutdown");
+    assert!(
+        err.is_unreachable(),
+        "expected unreachable error, got {err:?}"
+    );
+
+    let req_quic = NodeCallRequest::new(
+        CallClass::Control,
+        "test.ping",
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    let err_quic = a
+        .quic()
+        .expect("quic")
+        .node_call_attempt(id_b.clone(), req_quic)
+        .await
+        .expect_err("quic node_call must fail after shutdown");
+    assert!(
+        err_quic.error.is_unreachable(),
+        "expected quic unreachable error, got {:?}",
+        err_quic.error
+    );
+
+    let req_tcp = NodeCallRequest::new(
+        CallClass::Control,
+        "test.ping",
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    let err_tcp = a
+        .tcp()
+        .expect("tcp")
+        .node_call_attempt(id_b, req_tcp)
+        .await
+        .expect_err("tcp node_call must fail after shutdown");
+    assert!(
+        err_tcp.error.is_unreachable(),
+        "expected tcp unreachable error, got {:?}",
+        err_tcp.error
+    );
+
+    b.shutdown().await;
+}
