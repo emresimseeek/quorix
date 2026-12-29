@@ -782,3 +782,216 @@ fn pending_noops_acquire_non_blocking_permit_and_respect_faults() {
         ]
     );
 }
+
+struct ClusteredMock;
+
+impl crate::cluster_service::ClusterService for ClusteredMock {
+    fn local_node_id(&self) -> quorix_common::NodeId {
+        quorix_common::NodeId::new("n1").expect("node id")
+    }
+    fn cluster_manager(&self) -> Option<quorix_common::NodeId> {
+        None
+    }
+    fn is_clustered(&self) -> bool {
+        true
+    }
+    fn node_http(
+        &self,
+        _node: &quorix_common::NodeId,
+        _request: crate::cluster_service::NodeHttpRequest,
+    ) -> quorix_common::BoxFuture<'_, QuorixResult<crate::cluster_service::NodeHttpResponse>> {
+        Box::pin(std::future::ready(Err(QuorixError::IllegalState {
+            reason: "unused in test".to_owned(),
+        })))
+    }
+}
+
+#[test]
+fn finish_recovery_without_global_checkpoint_drops_ops_on_standalone_node() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let uuid = engine
+        .create_index(
+            "standalone",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("index")
+        .uuid;
+    engine
+        .finish_unit_recovery(
+            "standalone",
+            0,
+            -1,
+            2,
+            None,
+            vec![op(0, 1), op(1, 2), op(2, 2)],
+            false,
+        )
+        .expect("recover standalone");
+    assert_eq!(engine.untracked_retained_budget.used_bytes(), 0);
+    assert!(matches!(
+        engine.ops_above(&uuid, -1),
+        Err(QuorixError::Replication {
+            fault: ReplicationFault::OpsNotRetained,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn finish_recovery_without_global_checkpoint_keeps_logged_ops_and_forgets_through_hole() {
+    struct NoopHook;
+    impl crate::replication::ReplicationHook for NoopHook {
+        fn begin_write(
+            &self,
+            _uuid: &IndexUuid,
+            _index: &str,
+            _wait_for_active_shards: Option<&str>,
+        ) -> QuorixResult<crate::replication::WritePermit> {
+            Ok(crate::replication::WritePermit {
+                term: 1,
+                guard: Box::new(()),
+            })
+        }
+        fn replicate(&self, _batch: crate::replication::OpBatch) -> QuorixResult<ShardAck> {
+            Ok(ShardAck::single())
+        }
+    }
+
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine.set_cluster(Arc::new(ClusteredMock));
+    let clean = engine
+        .create_index(
+            "clean",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("clean index")
+        .uuid;
+    let holed = engine
+        .create_index(
+            "holed",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("holed index")
+        .uuid;
+
+    // Without a global checkpoint, contiguous logged operations are kept with their real terms,
+    // the global checkpoint stays unset (-1), and installing the replication hook keeps them.
+    engine
+        .finish_unit_recovery(
+            "clean",
+            0,
+            -1,
+            2,
+            None,
+            vec![op(0, 1), op(1, 2), op(2, 2)],
+            false,
+        )
+        .expect("recover clean");
+    // A committed seq missing from the WAL (seq 1) forces forgetting through that hole.
+    engine
+        .finish_unit_recovery("holed", 0, 2, 2, None, vec![op(0, 1), op(2, 2)], false)
+        .expect("recover holed");
+
+    engine
+        .set_replication_hook(Arc::new(NoopHook))
+        .expect("set hook");
+
+    assert_eq!(engine.checkpoints(&clean).expect("clean cp").global, -1);
+    let kept = engine.ops_above(&clean, -1).expect("clean ops above -1");
+    assert_eq!(
+        kept.iter()
+            .map(|o| (o.seq_no, o.primary_term))
+            .collect::<Vec<_>>(),
+        vec![(0, 1), (1, 2), (2, 2)]
+    );
+
+    assert_eq!(engine.checkpoints(&holed).expect("holed cp").global, -1);
+    assert!(matches!(
+        engine.ops_above(&holed, 0),
+        Err(QuorixError::Replication {
+            fault: ReplicationFault::OpsNotRetained,
+            ..
+        })
+    ));
+    let after_hole = engine.ops_above(&holed, 1).expect("holed ops above 1");
+    assert_eq!(
+        after_hole
+            .iter()
+            .map(|o| (o.seq_no, o.primary_term))
+            .collect::<Vec<_>>(),
+        vec![(2, 2)]
+    );
+}
+
+#[test]
+fn untracked_recovery_budget_caps_node_and_releases_on_checkpoint_close_and_delete() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine.set_cluster(Arc::new(ClusteredMock));
+    let ops = vec![op(0, 1), op(1, 2)];
+    let shard_bytes: usize = ops.iter().map(ReplicatedOp::heap_bytes).sum();
+    // Allow exactly two shards at once; the third must forget through top.
+    engine
+        .untracked_retained_budget
+        .set_max_for_test(shard_bytes * 2);
+
+    let u1 = engine
+        .create_index(
+            "u1",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("u1")
+        .uuid;
+    let u2 = engine
+        .create_index(
+            "u2",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("u2")
+        .uuid;
+    let u3 = engine
+        .create_index(
+            "u3",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("u3")
+        .uuid;
+
+    engine
+        .finish_unit_recovery("u1", 0, -1, 2, None, ops.clone(), false)
+        .expect("recover u1");
+    engine
+        .finish_unit_recovery("u2", 0, -1, 2, None, ops.clone(), false)
+        .expect("recover u2");
+    engine
+        .finish_unit_recovery("u3", 0, -1, 2, None, ops, false)
+        .expect("recover u3");
+
+    assert_eq!(
+        engine.untracked_retained_budget.used_bytes(),
+        shard_bytes * 2
+    );
+    assert_eq!(engine.ops_above(&u1, -1).expect("u1 ops").len(), 2);
+    assert_eq!(engine.ops_above(&u2, -1).expect("u2 ops").len(), 2);
+    assert!(matches!(
+        engine.ops_above(&u3, -1),
+        Err(QuorixError::Replication {
+            fault: ReplicationFault::OpsNotRetained,
+            ..
+        })
+    ));
+
+    // Advancing global_checkpoint releases the covered op on u1.
+    engine
+        .set_global_checkpoint(&u1, 0)
+        .expect("raise global checkpoint on u1");
+    assert_eq!(
+        engine.untracked_retained_budget.used_bytes(),
+        shard_bytes * 2 - op(0, 1).heap_bytes()
+    );
+    // Closing u1 releases its remaining op.
+    engine.close_index("u1").expect("close u1");
+    assert_eq!(engine.untracked_retained_budget.used_bytes(), shard_bytes);
+    // Deleting u2 drops its shard and releases the rest of the budget.
+    engine.delete_index("u2").expect("delete u2");
+    assert_eq!(engine.untracked_retained_budget.used_bytes(), 0);
+}

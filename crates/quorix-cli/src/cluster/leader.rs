@@ -14,7 +14,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::calls::{CallSpec, call_collect};
 use super::core::ClusterCore;
 use super::membership::commit_delta;
-use super::wire::{MAX_CONTROL_ANSWER, METHOD_PING, PingReply, decode};
+use super::wire::{MAX_CONTROL_ANSWER, METHOD_PING, PingReply, decode, encode_ping_request};
 
 /// How often leadership is looked at.
 const LEADERSHIP_POLL: Duration = Duration::from_millis(200);
@@ -108,11 +108,17 @@ fn release_blocker_sig(state: &quorix_common::ClusterState) -> u64 {
 
 /// Result of one ping.
 enum PingResult {
-    Alive(Box<ClusterNode>),
-    Failed { unreachable: bool, reason: String },
+    Alive(
+        Box<ClusterNode>,
+        Option<quorix_http::cluster_service::PrimaryOpenReport>,
+    ),
+    Failed {
+        unreachable: bool,
+        reason: String,
+    },
 }
 
-async fn ping(core: &ClusterCore, node: &ClusterNode) -> PingResult {
+async fn ping(core: &ClusterCore, node: &ClusterNode, body: Vec<u8>) -> PingResult {
     let timeout = core.settings.follower_check.timeout;
     let answer = call_collect(
         &core.network,
@@ -121,14 +127,16 @@ async fn ping(core: &ClusterCore, node: &ClusterNode) -> PingResult {
             class: CallClass::Control,
             method: METHOD_PING,
             header: Vec::new(),
-            body: Vec::new(),
+            body,
             timeout,
         },
         MAX_CONTROL_ANSWER,
     )
     .await;
     match answer.and_then(|bytes| decode::<PingReply>(&bytes)) {
-        Ok(reply) if reply.node.id == node.id => PingResult::Alive(Box::new(reply.node)),
+        Ok(reply) if reply.node.id == node.id => {
+            PingResult::Alive(Box::new(reply.node), reply.primary_open)
+        }
         Ok(reply) => PingResult::Failed {
             unreachable: true,
             reason: format!("address answers as node [{}]", reply.node.id),
@@ -143,6 +151,7 @@ async fn ping(core: &ClusterCore, node: &ClusterNode) -> PingResult {
 async fn follower_checks(core: Arc<ClusterCore>) {
     let config = core.settings.follower_check;
     let mut health: HashMap<NodeId, Health> = HashMap::new();
+    let mut round: u64 = 0;
     let mut ticker = tokio::time::interval(config.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -150,6 +159,8 @@ async fn follower_checks(core: Arc<ClusterCore>) {
         if !core.is_leader() {
             return;
         }
+        round = round.wrapping_add(1);
+        let term = core.metrics().current_term;
         let state = core.state();
         let others: Vec<Arc<ClusterNode>> = state
             .nodes
@@ -159,14 +170,26 @@ async fn follower_checks(core: Arc<ClusterCore>) {
             .collect();
         let listed: HashSet<&NodeId> = others.iter().map(|node| &node.id).collect();
         health.retain(|id, _| listed.contains(id));
+        core.retain_open_reports(&listed);
+
+        // On failover a new manager starts with the peer view it held as a follower (so healthy
+        // indices stay green), then replaces or drops entries as its own pings are answered.
+        core.scan_local_open_report();
+        let ping_body = encode_ping_request(
+            term,
+            round,
+            core.primary_open_reports(),
+            quorix_http::cluster_service::MAX_PING_OPEN_REPORTS_BYTES,
+        );
 
         // Pings run side by side; a slow node must not delay the others.
         let mut pings = JoinSet::new();
         for node in &others {
             let core = Arc::clone(&core);
             let node = Arc::clone(node);
+            let body = ping_body.clone();
             pings.spawn(async move {
-                let result = ping(&core, &node).await;
+                let result = ping(&core, &node, body).await;
                 (node, result)
             });
         }
@@ -192,7 +215,7 @@ async fn handle_result(
     // would compute other allocations; it is treated like a node that does not answer.
     let needed = core.state().placement_version;
     let result = match result {
-        PingResult::Alive(described) if described.placement_version < needed => {
+        PingResult::Alive(described, _) if described.placement_version < needed => {
             PingResult::Failed {
                 unreachable: true,
                 reason: format!("it runs a version without placement version [{needed}]"),
@@ -201,7 +224,17 @@ async fn handle_result(
         other => other,
     };
     match result {
-        PingResult::Alive(described) => {
+        PingResult::Alive(described, primary_open) => {
+            match primary_open {
+                Some(report) if report.unopened.is_some() => {
+                    core.merge_open_report(node.id.clone(), report);
+                }
+                _ => {
+                    // Older binary (1.1.2 / 1.2.0) sends no report: drop any previous entry so
+                    // its primaries do not remain INITIALIZING forever.
+                    core.drop_open_report(&node.id);
+                }
+            }
             health.failures = 0;
             health.absent_since = None;
             health.release_blocked_sig = None;

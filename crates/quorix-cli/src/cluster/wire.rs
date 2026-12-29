@@ -79,6 +79,96 @@ pub struct LeaveRequest {
     pub node_id: NodeId,
 }
 
+/// Request of [`METHOD_PING`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PingRequest {
+    /// Raft term of the sending manager.
+    #[serde(default)]
+    pub term: u64,
+    /// Monotonic ping round counter incremented by the manager on each tick.
+    #[serde(default)]
+    pub round: u64,
+    /// Complete ephemeral view of primary-open reports known to the manager; replaces the
+    /// follower's view of other nodes instead of merging into it.
+    #[serde(default)]
+    pub primary_open_reports:
+        std::collections::BTreeMap<NodeId, quorix_http::cluster_service::PrimaryOpenReport>,
+}
+
+/// Encodes a [`PingRequest`] whose serialized size stays within `max_bytes`.
+/// When the combined reports exceed `max_bytes`, the largest node reports are trimmed first
+/// (packing as many sorted entries as fit and setting `truncated = true`) so the body can never
+/// exceed the control request limit.
+pub fn encode_ping_request(
+    term: u64,
+    round: u64,
+    mut reports: std::collections::BTreeMap<
+        NodeId,
+        quorix_http::cluster_service::PrimaryOpenReport,
+    >,
+    max_bytes: usize,
+) -> Vec<u8> {
+    loop {
+        let req = PingRequest {
+            term,
+            round,
+            primary_open_reports: reports.clone(),
+        };
+        let encoded = encode(&req).unwrap_or_default();
+        if encoded.len() <= max_bytes || reports.is_empty() {
+            return encoded;
+        }
+        // Trim the node carrying the most unopened shard entries first.
+        let largest = reports
+            .iter()
+            .filter(|(_, r)| r.unopened.as_ref().is_some_and(|m| !m.is_empty()))
+            .max_by_key(|(_, r)| {
+                r.unopened
+                    .as_ref()
+                    .map_or(0, |m| m.values().map(Vec::len).sum::<usize>())
+            })
+            .map(|(id, _)| id.clone());
+        match largest {
+            Some(id) => {
+                if let Some(entry) = reports.get_mut(&id) {
+                    let prev_len = entry
+                        .unopened
+                        .as_ref()
+                        .map_or(0, |m| m.values().map(Vec::len).sum::<usize>());
+                    let target = prev_len / 2;
+                    let mut kept = std::collections::BTreeMap::new();
+                    let mut count = 0usize;
+                    if let Some(map) = entry.unopened.take() {
+                        for (uuid, mut units) in map {
+                            if count >= target {
+                                break;
+                            }
+                            let room = target - count;
+                            if units.len() > room {
+                                units.truncate(room);
+                            }
+                            count += units.len();
+                            if !units.is_empty() {
+                                kept.insert(uuid, units);
+                            }
+                        }
+                    }
+                    entry.unopened = Some(kept);
+                    entry.truncated = true;
+                }
+            }
+            None => {
+                return encode(&PingRequest {
+                    term,
+                    round,
+                    ..Default::default()
+                })
+                .unwrap_or_default();
+            }
+        }
+    }
+}
+
 /// Answer of [`METHOD_PING`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PingReply {
@@ -86,6 +176,9 @@ pub struct PingReply {
     pub node: ClusterNode,
     /// Cluster uuid the node knows.
     pub cluster_uuid: String,
+    /// Ephemeral report of primaries whose existing files are not open yet on this node.
+    #[serde(default)]
+    pub primary_open: Option<quorix_http::cluster_service::PrimaryOpenReport>,
 }
 
 /// Request of [`METHOD_REPO_VERIFY`].
@@ -268,5 +361,73 @@ mod tests {
             call_error(&gone),
             QuorixError::ServiceUnavailable { .. }
         ));
+    }
+
+    #[test]
+    fn ping_reply_ignores_unknown_fields_and_defaults_missing_primary_open() {
+        let id = NodeId::new("n1").expect("id");
+        let node = ClusterNode {
+            id: id.clone(),
+            raft_id: ClusterNode::raft_id_for(&id),
+            name: "n1".to_owned(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["data".to_owned()],
+            version: "1.2.0".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: 4,
+            process_id: "p1".to_owned(),
+        };
+        let raw = format!(
+            r#"{{"node":{},"cluster_uuid":"u1","future_field":123}}"#,
+            serde_json::to_string(&node).expect("node json")
+        );
+        let reply: PingReply = serde_json::from_str(&raw).expect("decode old PingReply");
+        assert!(reply.primary_open.is_none());
+        let req: PingRequest = serde_json::from_str("{}").expect("decode empty PingRequest");
+        assert!(req.primary_open_reports.is_empty());
+        assert_eq!(req.term, 0);
+        assert_eq!(req.round, 0);
+    }
+
+    #[test]
+    fn encode_ping_request_caps_total_body_below_limit() {
+        use quorix_http::cluster_service::PrimaryOpenReport;
+        let mut reports = std::collections::BTreeMap::new();
+        for n in 0..4u8 {
+            let mut unopened = std::collections::BTreeMap::new();
+            for i in 0..200u16 {
+                let mut bytes = [0u8; 16];
+                bytes[0] = n;
+                bytes[1..3].copy_from_slice(&i.to_le_bytes());
+                unopened.insert(quorix_common::IndexUuid::from_bytes(bytes), vec![0, 1, 2]);
+            }
+            reports.insert(
+                NodeId::new(format!("n{n}")).expect("id"),
+                PrimaryOpenReport {
+                    process_id: format!("p{n}"),
+                    seq: 1,
+                    unopened: Some(unopened),
+                    truncated: false,
+                },
+            );
+        }
+        let max_bytes = 8 * 1024;
+        let encoded = encode_ping_request(3, 7, reports, max_bytes);
+        assert!(
+            encoded.len() <= max_bytes,
+            "ping body {} exceeded cap {}",
+            encoded.len(),
+            max_bytes
+        );
+        let decoded: PingRequest = decode(&encoded).expect("decode capped PingRequest");
+        assert_eq!(decoded.term, 3);
+        assert_eq!(decoded.round, 7);
+        assert!(
+            decoded.primary_open_reports.values().any(|r| r.truncated),
+            "at least one trimmed report must be marked truncated"
+        );
     }
 }

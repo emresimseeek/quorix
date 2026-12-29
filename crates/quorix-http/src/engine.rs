@@ -5185,6 +5185,8 @@ pub struct SingleNodeEngine {
     pub(crate) doc_locks: Arc<quorix_index::DocIdLockTable>,
     /// Memory budget shared by all shards' `PublishedReaders::flushed` readers and summary Blooms.
     pub(crate) flushed_budget: Arc<FlushedReadersBudget>,
+    /// Node-wide memory budget for operations retained after recovery without a global checkpoint.
+    pub(crate) untracked_retained_budget: Arc<crate::replication::UntrackedBudget>,
     /// Number of `_bulk` requests currently waiting under real-memory pressure.
     pressure_waiters: AtomicUsize,
     #[cfg(test)]
@@ -5829,6 +5831,9 @@ impl SingleNodeEngine {
             CircuitBreakerRegistry::from_budget(&budget)
         };
         let flushed_budget = FlushedReadersBudget::for_breakers(&initial_breakers);
+        let untracked_retained_budget = Arc::new(crate::replication::UntrackedBudget::new(
+            crate::replication::UNTRACKED_RETAINED_MAX_BYTES,
+        ));
 
         let engine = Arc::new(Self {
             store,
@@ -5944,6 +5949,7 @@ impl SingleNodeEngine {
             ),
             doc_locks: Arc::new(quorix_index::DocIdLockTable::new()),
             flushed_budget,
+            untracked_retained_budget,
             pressure_waiters: AtomicUsize::new(0),
             #[cfg(test)]
             test_pressure_override: Mutex::new(None),

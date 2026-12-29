@@ -287,6 +287,9 @@ pub struct DiskNodePersistence {
     recoveries: RunningRecoveries,
     /// Returns `Some(number_of_shards)` for indices whose layout is split in cluster state.
     split_lookup: Mutex<Option<SplitLookup>>,
+    /// When `true` (clustered nodes), commits with `global_checkpoint == None` retain WAL
+    /// records from seq 0 so promotion can compare real operations after a restart.
+    keep_untracked_wal: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     test_faults: Arc<TestFaults>,
 }
@@ -414,9 +417,17 @@ impl DiskNodePersistence {
             deleted: Mutex::new(HashSet::new()),
             recoveries: RunningRecoveries::default(),
             split_lookup: Mutex::new(None),
+            keep_untracked_wal: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             test_faults: Arc::new(TestFaults::default()),
         }
+    }
+
+    /// Enables retaining WAL records above `-1` when a commit has no persisted global checkpoint
+    /// (used in cluster mode so restarts of unflushed indices keep ops for promotion).
+    pub fn set_keep_untracked_wal(&self, keep: bool) {
+        self.keep_untracked_wal
+            .store(keep, std::sync::atomic::Ordering::Release);
     }
 
     /// Installs the lookup used when creating or recovering a shard directory so split indices
@@ -730,8 +741,14 @@ impl DiskNodePersistence {
                 .map(SeqNo::as_i64);
             // The records above the commit are replayed; those above the global checkpoint of
             // a replicated index are also kept for the other copies.
-            let keep_above =
-                global_checkpoint.map_or(committed_max_seq, |global| global.min(committed_max_seq));
+            let keep_untracked = self
+                .keep_untracked_wal
+                .load(std::sync::atomic::Ordering::Acquire);
+            let keep_above = match global_checkpoint {
+                Some(global) => global.min(committed_max_seq),
+                None if keep_untracked => (-1_i64).min(committed_max_seq),
+                None => committed_max_seq,
+            };
             let mut wal_records = Vec::new();
             for entry in &state.wal_replay.entries {
                 for rec in &entry.records {
@@ -1001,9 +1018,14 @@ impl DiskNodePersistence {
                         .unwrap_or(i64::MAX)
                         .max(h.covered_max_seq_no);
                     // Operations above the global checkpoint stay in the log for the copies.
-                    let kept = h
-                        .global_checkpoint
-                        .map_or(claimed, |global| claimed.min(global));
+                    let keep_untracked = self
+                        .keep_untracked_wal
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let kept = match h.global_checkpoint {
+                        Some(global) => claimed.min(global),
+                        None if keep_untracked => claimed.min(-1),
+                        None => claimed,
+                    };
                     let floor = wal_floor_gen(&h.wal_gen_max_seq, kept, h.active_wal_gen);
                     (claimed, floor.max(h.covered_min_wal_gen))
                 }

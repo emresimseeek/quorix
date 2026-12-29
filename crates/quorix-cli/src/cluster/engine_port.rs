@@ -274,6 +274,35 @@ pub fn without_other_copies(allocation: &IndexAllocation, me: &NodeId) -> bool {
     allocation.in_sync.iter().all(|node| node == me)
 }
 
+/// Optional test hook: pauses opening an existing shard's files in `open_listed_copies`.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ShardOpenHold {
+    pub index_uuid: IndexUuid,
+    pub entered: tokio::sync::watch::Sender<bool>,
+    pub release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[doc(hidden)]
+pub static SHARD_OPEN_HOLD: std::sync::Mutex<Option<ShardOpenHold>> = std::sync::Mutex::new(None);
+
+fn wait_shard_open_hold(key: ShardKey) {
+    let hook = SHARD_OPEN_HOLD
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(hook) = hook
+        && hook.index_uuid == key.uuid
+    {
+        let _ = hook.entered.send(true);
+        let (lock, cv) = &*hook.release;
+        let mut open = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while !*open {
+            open = cv.wait(open).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
 /// Opens the shard copy from its files: segments, live documents and the log above the last
 /// commit. Returns the number of segments and of replayed log records.
 pub fn restore_local_index(
@@ -416,6 +445,7 @@ impl RealEngine {
                         is_sole_stale_primary(state, alloc, &me),
                     )
                 });
+            wait_shard_open_hold(key);
             if let Err(err) = restore_local_index_checked(
                 &self.engine,
                 &self.persistence,

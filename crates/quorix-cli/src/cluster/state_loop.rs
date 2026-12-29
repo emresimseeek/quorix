@@ -134,6 +134,7 @@ pub fn spawn(
                     Ok(Ok(())) => {
                         applied = Some((state.state_version, caught_up));
                         core.set_applied(Arc::clone(&state));
+                        core.mark_local_open_dirty();
                     }
                     Ok(Err(err)) => {
                         failed = true;

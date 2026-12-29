@@ -79,11 +79,17 @@ pub(crate) struct ClusterView {
 impl ClusterView {
     /// Reads the current state of `engine`.
     pub(crate) fn of(engine: &SingleNodeEngine) -> Self {
-        Self::from_parts_placed(
+        let local = engine.local_node();
+        let cluster = engine.cluster();
+        // `primary_open_reports()` already refreshes this node's own report via its registered
+        // hook, avoiding a second scan of local shards per view.
+        let reports = cluster.primary_open_reports();
+        Self::from_parts_with_reports(
             engine.metadata_store().current_state(),
-            engine.local_node(),
-            engine.cluster().cluster_manager(),
+            local,
+            cluster.cluster_manager(),
             Some(&engine.placement()),
+            &reports,
         )
     }
 
@@ -106,6 +112,19 @@ impl ClusterView {
         local: Arc<ClusterNode>,
         manager: Option<NodeId>,
         placement: Option<&crate::allocation::Placement>,
+    ) -> Self {
+        let empty = std::collections::BTreeMap::new();
+        Self::from_parts_with_reports(state, local, manager, placement, &empty)
+    }
+
+    /// Like [`Self::from_parts_placed`], marking primaries `Initializing` when their node
+    /// restarted without reporting yet or listed the unit as unopened.
+    pub(crate) fn from_parts_with_reports(
+        state: Arc<ClusterState>,
+        local: Arc<ClusterNode>,
+        manager: Option<NodeId>,
+        placement: Option<&crate::allocation::Placement>,
+        reports: &std::collections::BTreeMap<NodeId, crate::cluster_service::PrimaryOpenReport>,
     ) -> Self {
         let unregistered = state.nodes.is_empty();
         let lone_data_node = state.nodes.values().filter(|node| node.is_data()).count() <= 1;
@@ -152,6 +171,23 @@ impl ClusterView {
                             copy.node_id = None;
                             copy.state = ShardState::Unassigned;
                             copy.primary_term = PrimaryTerm::UNASSIGNED;
+                        }
+                    }
+                }
+                if !reports.is_empty() {
+                    for copy in routing
+                        .iter_mut()
+                        .filter(|copy| copy.primary && copy.state == ShardState::Started)
+                    {
+                        if let Some(node_id) = &copy.node_id
+                            && primary_is_initializing(
+                                state.node(node_id).map(Arc::as_ref),
+                                reports.get(node_id),
+                                meta.uuid,
+                                copy.shard_id.as_u32(),
+                            )
+                        {
+                            copy.state = ShardState::Initializing;
                         }
                     }
                 }
@@ -456,6 +492,35 @@ impl ClusterView {
     }
 }
 
+fn primary_is_initializing(
+    node: Option<&ClusterNode>,
+    report: Option<&crate::cluster_service::PrimaryOpenReport>,
+    uuid: IndexUuid,
+    unit: u32,
+) -> bool {
+    let Some(node) = node else {
+        return false;
+    };
+    let Some(report) = report else {
+        return false;
+    };
+    let Some(unopened) = report.unopened.as_ref() else {
+        return false;
+    };
+    if node.process_id.is_empty() {
+        return false;
+    }
+    if report.process_id != node.process_id {
+        return true;
+    }
+    // When `report.truncated` is true, only units that fit in `unopened` are reported as
+    // Initializing; unlisted (including newly created) indices stay Started so index creation is
+    // never delayed or returned with `shards_acknowledged: false`.
+    unopened
+        .get(&uuid)
+        .is_some_and(|units| units.binary_search(&unit).is_ok())
+}
+
 fn implied_routing(
     uuid: IndexUuid,
     shards: u32,
@@ -584,6 +649,134 @@ pub(crate) mod tests {
         assert!(!wildcard_match("node-2", "node-1"));
         assert!(wildcard_match("*", ""));
         assert!(!wildcard_match("a*b", "ab-c"));
+    }
+
+    #[test]
+    fn primary_open_reports_drive_initializing_state_and_keep_old_nodes_started() {
+        let mut n1 = node("n1", "n1", &data_roles(), 1);
+        n1.process_id = "p1".to_owned();
+        let base = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        let state = join(&base, n1.clone());
+        let state = create(&state, "logs", 0);
+        let uuid = state.index_by_name("logs").expect("logs").uuid;
+        let mk_view = |reports: &std::collections::BTreeMap<
+            NodeId,
+            crate::cluster_service::PrimaryOpenReport,
+        >| {
+            ClusterView::from_parts_with_reports(
+                Arc::clone(&state),
+                Arc::new(n1.clone()),
+                Some(n1.id.clone()),
+                None,
+                reports,
+            )
+        };
+        let mut reports = std::collections::BTreeMap::new();
+
+        // Empty list: all primaries started and green.
+        reports.insert(
+            n1.id.clone(),
+            crate::cluster_service::PrimaryOpenReport {
+                process_id: "p1".to_owned(),
+                seq: 1,
+                unopened: Some(std::collections::BTreeMap::new()),
+                truncated: false,
+            },
+        );
+        let v = mk_view(&reports);
+        assert_eq!(v.health(None).status, crate::cluster_health::Status::Green);
+
+        // Listed unit: that primary is Initializing (red), sibling shard stays Started.
+        reports.insert(
+            n1.id.clone(),
+            crate::cluster_service::PrimaryOpenReport {
+                process_id: "p1".to_owned(),
+                seq: 2,
+                unopened: Some(std::collections::BTreeMap::from([(uuid, vec![0])])),
+                truncated: false,
+            },
+        );
+        let v = mk_view(&reports);
+        assert_eq!(v.health(None).status, crate::cluster_health::Status::Red);
+        assert_eq!(v.health(None).counts.initializing, 1);
+
+        // Older binary sending `None`: behaves as today (Started / green).
+        reports.insert(
+            n1.id.clone(),
+            crate::cluster_service::PrimaryOpenReport {
+                process_id: "p1".to_owned(),
+                seq: 3,
+                unopened: None,
+                truncated: false,
+            },
+        );
+        assert_eq!(
+            mk_view(&reports).health(None).status,
+            crate::cluster_health::Status::Green
+        );
+
+        // Truncated list: packed units stay Initializing, unlisted/new indices stay Started so
+        // creating new indices is never delayed or answered `shards_acknowledged: false`.
+        reports.insert(
+            n1.id.clone(),
+            crate::cluster_service::PrimaryOpenReport {
+                process_id: "p1".to_owned(),
+                seq: 4,
+                unopened: Some(std::collections::BTreeMap::from([(uuid, vec![1])])),
+                truncated: true,
+            },
+        );
+        assert_eq!(mk_view(&reports).health(None).counts.initializing, 1);
+        reports.insert(
+            n1.id.clone(),
+            crate::cluster_service::PrimaryOpenReport {
+                process_id: "p1".to_owned(),
+                seq: 5,
+                unopened: Some(std::collections::BTreeMap::new()),
+                truncated: true,
+            },
+        );
+        assert_eq!(
+            mk_view(&reports).health(None).status,
+            crate::cluster_health::Status::Green
+        );
+
+        // Mismatched process_id (node restarted, no report for new process yet): Initializing.
+        reports.insert(
+            n1.id.clone(),
+            crate::cluster_service::PrimaryOpenReport {
+                process_id: "old-p0".to_owned(),
+                seq: 9,
+                unopened: Some(std::collections::BTreeMap::new()),
+                truncated: false,
+            },
+        );
+        assert_eq!(mk_view(&reports).health(None).counts.initializing, 2);
+
+        // Manager change with healthy reports stays green.
+        reports.insert(
+            n1.id.clone(),
+            crate::cluster_service::PrimaryOpenReport {
+                process_id: "p1".to_owned(),
+                seq: 10,
+                unopened: Some(std::collections::BTreeMap::new()),
+                truncated: false,
+            },
+        );
+        let mut n2 = node("n2", "n2", &data_roles(), 1);
+        n2.process_id = "p2".to_owned();
+        let state_with_n2 = join(&state, n2.clone());
+        let other_mgr = ClusterView::from_parts_with_reports(
+            state_with_n2,
+            Arc::new(n1.clone()),
+            Some(n2.id),
+            None,
+            &reports,
+        );
+        assert_eq!(
+            other_mgr.health(None).status,
+            crate::cluster_health::Status::Green
+        );
     }
 
     #[test]

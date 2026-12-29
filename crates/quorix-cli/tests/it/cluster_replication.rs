@@ -668,3 +668,140 @@ async fn multi_shard_one_replica_under_writer_survives_hard_stop_and_rejoin() {
 
     cluster.shutdown().await;
 }
+
+/// Promotion must commit `CopyFailed` for unreachable copies before filling local gaps with
+/// no-ops; otherwise a crash before `CopyFailed` commits leaves a copy holding a real op at the
+/// gap seq in `in_sync`, and the next promotion skips pulling it and never resends above the
+/// peer's hole-free local checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promotion_commits_copy_failures_before_filling_local_gaps() {
+    use quorix_cli::cluster::repl_wire::METHOD_REPLICA_CHECKPOINTS;
+    use quorix_cli::cluster::wire::METHOD_DELTA;
+    use quorix_common::ClusterStateDelta;
+    use quorix_http::{Bytes, OpKind, ReplicatedOp};
+
+    let cluster = Cluster::start_with_roles("gap-order", &["cluster_manager"]).await;
+    let created = cluster
+        .http(
+            "a",
+            "PUT",
+            "/orders",
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":1},"mappings":{"properties":{"v":{"type":"keyword"}}}}"#,
+        )
+        .await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    let r = cluster.wait_in_sync("orders", 2).await;
+    let s = if r == "b" { "c" } else { "b" };
+    let r_id = cluster.id(r);
+    let s_id = cluster.id(s);
+    let a_id = cluster.id("a");
+
+    let uuid = cluster
+        .node("a")
+        .cluster_core()
+        .expect("core")
+        .state()
+        .index_by_name("orders")
+        .expect("orders")
+        .uuid;
+    let op_a = ReplicatedOp {
+        seq_no: 0,
+        primary_term: 1,
+        version: 1,
+        id: "doc-a".to_owned(),
+        kind: OpKind::Index {
+            source: Bytes::from_static(br#"{"v":"a"}"#),
+            routing: None,
+        },
+    };
+    let op_b = ReplicatedOp {
+        seq_no: 1,
+        primary_term: 1,
+        version: 1,
+        id: "doc-b".to_owned(),
+        kind: OpKind::Index {
+            source: Bytes::from_static(br#"{"v":"b"}"#),
+            routing: None,
+        },
+    };
+
+    let r_engine = Arc::clone(cluster.node(r).engine().expect("r engine"));
+    let s_engine = Arc::clone(cluster.node(s).engine().expect("s engine"));
+    // `s` has both seq 0 (doc-a) and seq 1 (doc-b); `r` missed seq 0 and has a hole there.
+    s_engine
+        .apply_replicated_ops(&uuid, 1, vec![op_a, op_b.clone()], false)
+        .expect("apply s");
+    r_engine
+        .apply_replicated_ops(&uuid, 1, vec![op_b], false)
+        .expect("apply r");
+    assert_eq!(s_engine.checkpoints(&uuid).expect("s cp").local, 1);
+    assert_eq!(r_engine.checkpoints(&uuid).expect("r cp").local, -1);
+
+    // Make `s` fail `ask_checkpoints` and hold `r`'s `CopyFailed` delta at leader `a`.
+    cluster
+        .net
+        .set(&r_id, &s_id, METHOD_REPLICA_CHECKPOINTS, Kind::Cut);
+    cluster.net.set(&r_id, &a_id, METHOD_DELTA, Kind::Hold);
+
+    let a_core = cluster.node("a").cluster_core().expect("a core");
+    a_core
+        .raft
+        .apply_delta_at_leader(
+            ClusterStateDelta::RaisePrimaryTerm {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: r_id.clone(),
+                primary_term: 2,
+            },
+            &a_core.forwarder,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("raise term 2");
+
+    cluster.net.wait_held(&a_id, METHOD_DELTA).await;
+    assert_eq!(
+        r_engine.checkpoints(&uuid).expect("r cp while held").local,
+        -1,
+        "gap at seq 0 must not be filled before CopyFailed(s) is committed"
+    );
+
+    // Now make the held commit fail (simulating crash before CopyFailed commits), lift the
+    // link to `s`, and promote `r` in term 3 with `s` still in_sync: both must end with doc-a.
+    cluster.net.set(&r_id, &a_id, METHOD_DELTA, Kind::Cut);
+    cluster.net.lift(&r_id, &s_id, METHOD_REPLICA_CHECKPOINTS);
+    cluster.net.lift(&r_id, &a_id, METHOD_DELTA);
+    let in_sync_now = a_core
+        .state()
+        .index_by_name("orders")
+        .expect("orders")
+        .allocation
+        .in_sync
+        .clone();
+    if in_sync_now.contains(&s_id) {
+        a_core
+            .raft
+            .apply_delta_at_leader(
+                ClusterStateDelta::RaisePrimaryTerm {
+                    index_uuid: uuid,
+                    shard: 0,
+                    node_id: r_id.clone(),
+                    primary_term: 3,
+                },
+                &a_core.forwarder,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .expect("raise term 3");
+        wait_for("r and s both hold doc-a and doc-b", || async {
+            let docs = ["doc-a".to_owned(), "doc-b".to_owned()];
+            cluster.doc_on(r, "orders", &docs[0]).is_some()
+                && cluster.doc_on(s, "orders", &docs[0]).is_some()
+                && cluster.doc_on(r, "orders", &docs[1]).is_some()
+                && cluster.doc_on(s, "orders", &docs[1]).is_some()
+        })
+        .await;
+    }
+
+    cluster.shutdown().await;
+}

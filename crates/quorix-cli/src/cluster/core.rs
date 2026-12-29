@@ -90,6 +90,10 @@ pub type ConvertHook = Arc<
         + Sync,
 >;
 
+/// Hook returning this node's unopened primary units grouped by index uuid (sorted shard lists).
+pub type LocalUnopenedHook =
+    Arc<dyn Fn() -> std::collections::BTreeMap<IndexUuid, Vec<u32>> + Send + Sync>;
+
 /// Everything a clustered node runs with.
 pub struct ClusterCore {
     /// Settings of the node.
@@ -116,6 +120,22 @@ pub struct ClusterCore {
     pub local_http: OnceLock<LocalHttp>,
     /// Drives in-place shard conversion on unit-0 primaries once registered at startup.
     pub convert_hook: OnceLock<ConvertHook>,
+    /// Returns this node's currently unopened primary units; registered at startup.
+    pub local_unopened_hook: OnceLock<LocalUnopenedHook>,
+    /// Ephemeral primary-open reports per node id (shared over `METHOD_PING`).
+    primary_open: std::sync::Mutex<
+        std::collections::BTreeMap<NodeId, quorix_http::cluster_service::PrimaryOpenReport>,
+    >,
+    /// Local monotonic sequence counter for this node's primary-open reports.
+    primary_open_seq: std::sync::atomic::AtomicU64,
+    /// Set when local shard open state changed; cleared when `local_open_report` rebuilds.
+    local_open_dirty: std::sync::atomic::AtomicBool,
+    /// Held while the local report is built, see [`Self::local_open_report`].
+    local_open_rebuild: std::sync::Mutex<()>,
+    /// Ticked when any node's primary-open report changes in a way that affects health/routing.
+    primary_open_tx: watch::Sender<u64>,
+    /// `(term, round)` of the last leader ping whose view replaced peer open reports.
+    last_ping_epoch: std::sync::Mutex<(u64, u64)>,
     /// Sends state changes to the leader.
     pub forwarder: NodeCallDeltaForwarder,
     /// Logger.
@@ -304,6 +324,13 @@ impl ClusterCore {
             gate: OnceLock::new(),
             local_http: OnceLock::new(),
             convert_hook: OnceLock::new(),
+            local_unopened_hook: OnceLock::new(),
+            primary_open: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            primary_open_seq: std::sync::atomic::AtomicU64::new(0),
+            local_open_dirty: std::sync::atomic::AtomicBool::new(true),
+            local_open_rebuild: std::sync::Mutex::new(()),
+            primary_open_tx: watch::channel(0_u64).0,
+            last_ping_epoch: std::sync::Mutex::new((0, 0)),
             forwarder,
             logger,
             shutting_down: AtomicBool::new(false),
@@ -369,6 +396,211 @@ impl ClusterCore {
     /// Notes that the engine and its listeners follow `state`.
     pub fn set_applied(&self, state: Arc<ClusterState>) {
         self.applied.send_replace(Some(state));
+    }
+
+    /// Marks the cached local primary-open report out of date and wakes health waiters.
+    /// Rebuilding happens lazily on the next ping or health request so a burst of finished
+    /// recoveries triggers at most one scan instead of one per recovery.
+    pub fn mark_local_open_dirty(&self) {
+        self.local_open_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.primary_open_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// The local report after a scan, also when nothing marked it. Pings use it, so that a change
+    /// that nobody marked is wrong for one round and not until the next mark.
+    pub fn scan_local_open_report(&self) -> quorix_http::cluster_service::PrimaryOpenReport {
+        self.local_open_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.local_open_report()
+    }
+
+    /// Recomputes this node's ephemeral primary-open report when marked dirty (or not yet built),
+    /// bumping `seq` and waking health waiters when the list changes.
+    pub fn local_open_report(&self) -> quorix_http::cluster_service::PrimaryOpenReport {
+        // One scan at a time: of two at once the older one could be stored last, and with the mark
+        // already cleared its closed shards would stay in the report.
+        let _rebuild = self
+            .local_open_rebuild
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let has_cached = self
+            .primary_open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&self.node_id);
+        if !take_dirty_for_rebuild(&self.local_open_dirty, has_cached) {
+            return self
+                .primary_open
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&self.node_id)
+                .cloned()
+                .unwrap_or_default();
+        }
+        let raw = self
+            .local_unopened_hook
+            .get()
+            .map_or_else(std::collections::BTreeMap::new, |hook| hook());
+        let (unopened, truncated) = quorix_http::cluster_service::pack_unopened_primaries(
+            raw,
+            quorix_http::cluster_service::MAX_NODE_OPEN_REPORT_BYTES,
+        );
+        let pid = self.base_node.process_id.clone();
+        let mut map = self.primary_open.lock().unwrap_or_else(|p| p.into_inner());
+        let changed = map.get(&self.node_id).is_none_or(|prev| {
+            prev.process_id != pid
+                || prev.truncated != truncated
+                || prev.unopened.as_ref() != Some(&unopened)
+        });
+        if changed {
+            let seq = self
+                .primary_open_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            let report = quorix_http::cluster_service::PrimaryOpenReport {
+                process_id: pid,
+                seq,
+                unopened: Some(unopened),
+                truncated,
+            };
+            map.insert(self.node_id.clone(), report.clone());
+            drop(map);
+            self.primary_open_tx.send_modify(|v| *v = v.wrapping_add(1));
+            report
+        } else {
+            map.get(&self.node_id).cloned().unwrap_or_default()
+        }
+    }
+
+    /// Returns the last known primary-open report map across the cluster.
+    pub fn primary_open_reports(
+        &self,
+    ) -> std::collections::BTreeMap<NodeId, quorix_http::cluster_service::PrimaryOpenReport> {
+        let mut map = self
+            .primary_open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if self.local_unopened_hook.get().is_some() {
+            let mine = self.local_open_report();
+            map.insert(self.node_id.clone(), mine);
+        }
+        map
+    }
+
+    /// Watch receiver ticked whenever any node's primary-open report changes.
+    pub fn primary_open_watch(&self) -> watch::Receiver<u64> {
+        self.primary_open_tx.subscribe()
+    }
+
+    /// Merges a peer's primary-open report on the manager, ignoring older counters or late packets
+    /// from a prior `process_id` of the same node.
+    pub fn merge_open_report(
+        &self,
+        node_id: NodeId,
+        incoming: quorix_http::cluster_service::PrimaryOpenReport,
+    ) {
+        if node_id == self.node_id || incoming.unopened.is_none() {
+            return;
+        }
+        let current_pid = self
+            .state()
+            .node(&node_id)
+            .map(|n| n.process_id.clone())
+            .unwrap_or_default();
+        let mut map = self.primary_open.lock().unwrap_or_else(|p| p.into_inner());
+        let (accept, visible_change) = match map.get(&node_id) {
+            Some(prev) => {
+                if !should_accept_open_report(prev, &incoming, &current_pid) {
+                    (false, false)
+                } else {
+                    (
+                        true,
+                        prev.process_id != incoming.process_id
+                            || prev.truncated != incoming.truncated
+                            || prev.unopened != incoming.unopened,
+                    )
+                }
+            }
+            None => (true, true),
+        };
+        if accept {
+            map.insert(node_id, incoming);
+            drop(map);
+            if visible_change {
+                self.primary_open_tx.send_modify(|v| *v = v.wrapping_add(1));
+            }
+        }
+    }
+
+    /// Drops the stored report of `node_id` (used when an older binary answers without a list).
+    pub fn drop_open_report(&self, node_id: &NodeId) {
+        if *node_id == self.node_id {
+            return;
+        }
+        let removed = self
+            .primary_open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(node_id)
+            .is_some();
+        if removed {
+            self.primary_open_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    /// Drops peer reports for nodes no longer in `keep` (always keeps this node's own entry).
+    pub fn retain_open_reports(&self, keep: &std::collections::HashSet<&NodeId>) {
+        let mut map = self.primary_open.lock().unwrap_or_else(|p| p.into_inner());
+        let before = map.len();
+        map.retain(|id, _| *id == self.node_id || keep.contains(id));
+        let changed = map.len() != before;
+        drop(map);
+        if changed {
+            self.primary_open_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    /// Replaces the entire peer view with the snapshot sent by the current manager for
+    /// `(term, round)`. Late pings from an earlier manager or round are ignored.
+    pub fn replace_peer_open_reports(
+        &self,
+        term: u64,
+        round: u64,
+        reports: std::collections::BTreeMap<
+            NodeId,
+            quorix_http::cluster_service::PrimaryOpenReport,
+        >,
+    ) {
+        let mut epoch = self
+            .last_ping_epoch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut map = self.primary_open.lock().unwrap_or_else(|p| p.into_inner());
+        let changed =
+            apply_replace_peer_reports(&self.node_id, &mut epoch, &mut map, term, round, reports);
+        drop(map);
+        drop(epoch);
+        if changed {
+            self.primary_open_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    /// Clears all peer reports (preserving this node's own report) when the current manager sends
+    /// no report list (older binary) or an unreadable/oversized ping body.
+    pub fn clear_peer_open_reports(&self) {
+        *self
+            .last_ping_epoch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = (0, 0);
+        let mut map = self.primary_open.lock().unwrap_or_else(|p| p.into_inner());
+        let had_peers = map.keys().any(|id| *id != self.node_id);
+        map.retain(|id, _| *id == self.node_id);
+        drop(map);
+        if had_peers {
+            self.primary_open_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
     }
 
     /// Last cluster state that the engine has applied.
@@ -534,6 +766,73 @@ fn outbound_ip(target: SocketAddr) -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
+fn apply_replace_peer_reports(
+    self_id: &NodeId,
+    epoch: &mut (u64, u64),
+    map: &mut std::collections::BTreeMap<NodeId, quorix_http::cluster_service::PrimaryOpenReport>,
+    term: u64,
+    round: u64,
+    reports: std::collections::BTreeMap<NodeId, quorix_http::cluster_service::PrimaryOpenReport>,
+) -> bool {
+    if (term, round) < *epoch {
+        return false;
+    }
+    *epoch = (term, round);
+    let mine = map.remove(self_id);
+    let mut next: std::collections::BTreeMap<
+        NodeId,
+        quorix_http::cluster_service::PrimaryOpenReport,
+    > = reports
+        .into_iter()
+        .filter(|(id, rep)| id != self_id && rep.unopened.is_some())
+        .collect();
+    let changed = !same_visible_reports(map, &next);
+    if let Some(m) = mine {
+        next.insert(self_id.clone(), m);
+    }
+    *map = next;
+    changed
+}
+
+fn same_visible_reports(
+    a: &std::collections::BTreeMap<NodeId, quorix_http::cluster_service::PrimaryOpenReport>,
+    b: &std::collections::BTreeMap<NodeId, quorix_http::cluster_service::PrimaryOpenReport>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(id, ra)| {
+            b.get(id).is_some_and(|rb| {
+                ra.process_id == rb.process_id
+                    && ra.truncated == rb.truncated
+                    && ra.unopened == rb.unopened
+            })
+        })
+}
+
+fn should_accept_open_report(
+    prev: &quorix_http::cluster_service::PrimaryOpenReport,
+    incoming: &quorix_http::cluster_service::PrimaryOpenReport,
+    current_pid: &str,
+) -> bool {
+    if prev.process_id == incoming.process_id {
+        // A trimmed report keeps the original seq, so a complete report at the same seq must
+        // replace it; otherwise a follower promoted to manager stays stuck with the cut list.
+        incoming.seq > prev.seq
+            || (incoming.seq == prev.seq && prev.truncated && !incoming.truncated)
+    } else {
+        current_pid.is_empty() || prev.process_id != current_pid
+    }
+}
+
+/// Evaluates whether a dirty flag should trigger a rebuild and clears it before scanning so a
+/// concurrent mark during the scan stays visible for the next call.
+fn take_dirty_for_rebuild(dirty: &std::sync::atomic::AtomicBool, has_cached: bool) -> bool {
+    if has_cached && !dirty.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    dirty.store(false, std::sync::atomic::Ordering::Release);
+    true
+}
+
 /// `true` when `state` names `me` primary of a shard unit for which `applied` does not.
 fn primaries_missing(state: &ClusterState, applied: Option<&ClusterState>, me: &NodeId) -> bool {
     if applied.is_some_and(|applied| applied.state_version >= state.state_version) {
@@ -623,5 +922,256 @@ mod tests {
         split.state_version += 1;
         assert!(primaries_missing(&split, Some(&created), &me));
         assert!(!primaries_missing(&split, Some(&split), &me));
+    }
+
+    #[test]
+    fn open_report_merge_ignores_late_seq_old_pid_and_none() {
+        use quorix_http::cluster_service::PrimaryOpenReport;
+
+        let self_id = NodeId::new("a").expect("id");
+        let peer_id = NodeId::new("b").expect("id");
+        let mut peer = ClusterNode {
+            id: peer_id.clone(),
+            raft_id: ClusterNode::raft_id_for(&peer_id),
+            name: "b".to_owned(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["data".to_owned()],
+            version: "1.2.1".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: 4,
+            process_id: "b-2".to_owned(),
+        };
+        let state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c")
+            .apply_delta_pure(ClusterStateDelta::NodeJoined { node: peer.clone() })
+            .expect("join b-2")
+            .next_state;
+        let uuid = IndexUuid::from_bytes([9; 16]);
+        let mut map = std::collections::BTreeMap::new();
+        let merge = |map: &mut std::collections::BTreeMap<NodeId, PrimaryOpenReport>,
+                     incoming: PrimaryOpenReport| {
+            let current_pid = state
+                .node(&peer_id)
+                .map(|n| n.process_id.as_str())
+                .unwrap_or("");
+            if incoming.unopened.is_none() {
+                return;
+            }
+            let accept = match map.get(&peer_id) {
+                Some(prev) => should_accept_open_report(prev, &incoming, current_pid),
+                None => true,
+            };
+            if accept && peer_id != self_id {
+                map.insert(peer_id.clone(), incoming);
+            }
+        };
+
+        // Ignore `None` from old binaries.
+        merge(
+            &mut map,
+            PrimaryOpenReport {
+                process_id: "b-2".to_owned(),
+                seq: 1,
+                unopened: None,
+                truncated: false,
+            },
+        );
+        assert!(map.is_empty());
+
+        // Accept current process seq=2, ignore late seq=1, ignore late old process b-1.
+        merge(
+            &mut map,
+            PrimaryOpenReport {
+                process_id: "b-2".to_owned(),
+                seq: 2,
+                unopened: Some(std::collections::BTreeMap::from([(uuid, vec![0])])),
+                truncated: false,
+            },
+        );
+        merge(
+            &mut map,
+            PrimaryOpenReport {
+                process_id: "b-2".to_owned(),
+                seq: 1,
+                unopened: Some(std::collections::BTreeMap::new()),
+                truncated: false,
+            },
+        );
+        merge(
+            &mut map,
+            PrimaryOpenReport {
+                process_id: "b-1".to_owned(),
+                seq: 99,
+                unopened: Some(std::collections::BTreeMap::new()),
+                truncated: false,
+            },
+        );
+        assert_eq!(map[&peer_id].seq, 2);
+        assert_eq!(map[&peer_id].process_id, "b-2");
+
+        // Newer seq=3 with empty list wins.
+        merge(
+            &mut map,
+            PrimaryOpenReport {
+                process_id: "b-2".to_owned(),
+                seq: 3,
+                unopened: Some(std::collections::BTreeMap::new()),
+                truncated: false,
+            },
+        );
+        assert_eq!(
+            map[&peer_id].unopened,
+            Some(std::collections::BTreeMap::new())
+        );
+        peer.process_id = "b-3".to_owned();
+        let _ = peer;
+    }
+
+    #[test]
+    fn peer_view_replaces_drops_missing_nodes_and_ignores_stale_epochs() {
+        use quorix_http::cluster_service::PrimaryOpenReport;
+
+        let self_id = NodeId::new("a").expect("id");
+        let b_id = NodeId::new("b").expect("id");
+        let c_id = NodeId::new("c").expect("id");
+        let uuid = IndexUuid::from_bytes([7; 16]);
+        let mut epoch = (0u64, 0u64);
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            self_id.clone(),
+            PrimaryOpenReport {
+                process_id: "a-1".to_owned(),
+                seq: 1,
+                unopened: Some(std::collections::BTreeMap::new()),
+                truncated: false,
+            },
+        );
+
+        let snap1 = std::collections::BTreeMap::from([(
+            b_id.clone(),
+            PrimaryOpenReport {
+                process_id: "b-1".to_owned(),
+                seq: 1,
+                unopened: Some(std::collections::BTreeMap::from([(uuid, vec![0])])),
+                truncated: false,
+            },
+        )]);
+        assert!(apply_replace_peer_reports(
+            &self_id,
+            &mut epoch,
+            &mut map,
+            2,
+            5,
+            snap1.clone()
+        ));
+        assert!(map.contains_key(&b_id));
+        assert!(map.contains_key(&self_id));
+
+        // Stale round from same term and stale term are both ignored.
+        assert!(!apply_replace_peer_reports(
+            &self_id,
+            &mut epoch,
+            &mut map,
+            2,
+            4,
+            std::collections::BTreeMap::new()
+        ));
+        assert!(!apply_replace_peer_reports(
+            &self_id,
+            &mut epoch,
+            &mut map,
+            1,
+            99,
+            std::collections::BTreeMap::new()
+        ));
+        assert!(map.contains_key(&b_id));
+
+        // Newer snapshot without `b` (e.g. `b` downgraded to 1.1.2 and sent None) drops `b` while
+        // preserving `self` and adding `c`.
+        let snap2 = std::collections::BTreeMap::from([(
+            c_id.clone(),
+            PrimaryOpenReport {
+                process_id: "c-1".to_owned(),
+                seq: 1,
+                unopened: Some(std::collections::BTreeMap::new()),
+                truncated: false,
+            },
+        )]);
+        assert!(apply_replace_peer_reports(
+            &self_id, &mut epoch, &mut map, 2, 6, snap2
+        ));
+        assert!(!map.contains_key(&b_id), "removed peer must be dropped");
+        assert!(map.contains_key(&c_id));
+        assert!(map.contains_key(&self_id));
+
+        // Newer term (even lower round) replaces cleanly; empty map clears all peers (1a).
+        assert!(apply_replace_peer_reports(
+            &self_id,
+            &mut epoch,
+            &mut map,
+            3,
+            1,
+            std::collections::BTreeMap::new()
+        ));
+        assert!(!map.contains_key(&c_id));
+        assert!(map.contains_key(&self_id));
+    }
+
+    #[test]
+    fn cut_report_is_replaced_by_complete_report_with_same_seq() {
+        use quorix_http::cluster_service::PrimaryOpenReport;
+        let cut = PrimaryOpenReport {
+            process_id: "p1".to_owned(),
+            seq: 5,
+            unopened: Some(std::collections::BTreeMap::new()),
+            truncated: true,
+        };
+        let complete = PrimaryOpenReport {
+            process_id: "p1".to_owned(),
+            seq: 5,
+            unopened: Some(std::collections::BTreeMap::new()),
+            truncated: false,
+        };
+        assert!(
+            should_accept_open_report(&cut, &complete, "p1"),
+            "complete report at same seq must replace truncated report"
+        );
+        assert!(
+            !should_accept_open_report(&complete, &cut, "p1"),
+            "truncated report at same seq must not replace complete report"
+        );
+        assert!(!should_accept_open_report(&complete, &complete, "p1"));
+    }
+
+    #[test]
+    fn dirty_open_report_rebuilds_once_after_many_finishes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dirty = AtomicBool::new(true);
+        let calls = AtomicUsize::new(0);
+        let mut cached = false;
+        let mut rebuild_if_needed = || {
+            if take_dirty_for_rebuild(&dirty, cached) {
+                calls.fetch_add(1, Ordering::Relaxed);
+                cached = true;
+            }
+        };
+
+        // Initial call builds once; repeated reads hit the cache.
+        rebuild_if_needed();
+        rebuild_if_needed();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Many finished recoveries only set the dirty flag without scanning.
+        for _ in 0..10 {
+            dirty.store(true, Ordering::Release);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Next health/ping request rebuilds exactly once, then hits cache again.
+        rebuild_if_needed();
+        rebuild_if_needed();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

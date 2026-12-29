@@ -21,7 +21,8 @@ use super::replica_apply::wait_for_version;
 use super::wire::{
     DiscoverReply, DiscoverRequest, HttpAnswerHead, HttpCallHead, JoinRequest, LeaderRef,
     LeaveRequest, METHOD_DELTA, METHOD_DISCOVER, METHOD_HTTP, METHOD_JOIN, METHOD_LEAVE,
-    METHOD_PING, METHOD_RAFT, PingReply, decode, encode, encode_http_answer, respond_bytes,
+    METHOD_PING, METHOD_RAFT, PingReply, PingRequest, decode, encode, encode_http_answer,
+    respond_bytes,
 };
 
 /// Largest request of a small control call.
@@ -165,9 +166,27 @@ async fn dispatch(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
                     false,
                 ));
             }
+            let from_leader = core.leader_id().as_ref() == Some(&call.peer.node_id);
+            let read = call.body.collect(MAX_CONTROL_REQUEST).await;
+            let outcome = classify_ping_body(
+                read.as_deref().map_err(|err| err.to_string()),
+                from_leader,
+                &core.logger,
+                call.peer.node_id.as_str(),
+            );
+            match outcome {
+                PingBodyOutcome::Replace(req) => {
+                    core.replace_peer_open_reports(req.term, req.round, req.primary_open_reports);
+                }
+                PingBodyOutcome::ClearView => {
+                    core.clear_peer_open_reports();
+                }
+                PingBodyOutcome::KeepView => {}
+            }
             let reply = PingReply {
                 node: core.describe(),
                 cluster_uuid: core.cluster_uuid_text(),
+                primary_open: Some(core.scan_local_open_report()),
             };
             reply_json(&call.respond, &reply).await
         }
@@ -393,6 +412,62 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
     respond_bytes(&respond, &bytes).await
 }
 
+enum PingBodyOutcome {
+    Replace(PingRequest),
+    ClearView,
+    KeepView,
+}
+
+fn classify_ping_body(
+    read: Result<&[u8], String>,
+    from_leader: bool,
+    logger: &crate::NodeLogger,
+    peer: &str,
+) -> PingBodyOutcome {
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            // Read failure (transport or size) is transient: keep the current view and log so
+            // health cannot flash green while primaries are still closed; the next ping carries
+            // the full view again.
+            logger.warn(
+                "cluster",
+                "ping_body_read_failed",
+                &[("peer", peer), ("error", &err)],
+            );
+            return PingBodyOutcome::KeepView;
+        }
+    };
+    if bytes.is_empty() {
+        // Older manager (1.1.2 / 1.2.0) sends no primary-open reports: clear the peer view so
+        // everything counts as started instead of staying red.
+        return if from_leader {
+            PingBodyOutcome::ClearView
+        } else {
+            PingBodyOutcome::KeepView
+        };
+    }
+    match serde_json::from_slice::<PingRequest>(bytes) {
+        Ok(req) if from_leader && req.term > 0 => PingBodyOutcome::Replace(req),
+        Ok(_) => PingBodyOutcome::KeepView,
+        Err(err) => {
+            // Parse failure means the manager speaks another format and every later ping would
+            // fail the same way: clear the peer view so health falls back to pre-#183 behavior
+            // instead of staying red forever.
+            logger.warn(
+                "cluster",
+                "ping_body_invalid",
+                &[("peer", peer), ("error", &err.to_string())],
+            );
+            if from_leader {
+                PingBodyOutcome::ClearView
+            } else {
+                PingBodyOutcome::KeepView
+            }
+        }
+    }
+}
+
 /// Runs `work` unless `cancelled` completes first.
 async fn wait_until_ready<T>(
     cancelled: impl std::future::Future<Output = ()>,
@@ -422,5 +497,34 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert!(!ran.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn ping_body_read_error_keeps_view_while_parse_error_and_empty_clear() {
+        let logger = crate::NodeLogger::new("n1");
+        assert!(matches!(
+            classify_ping_body(Err("transport reset".to_owned()), true, &logger, "l1"),
+            PingBodyOutcome::KeepView
+        ));
+        assert!(matches!(
+            classify_ping_body(Ok(b"{bad-json"), true, &logger, "l1"),
+            PingBodyOutcome::ClearView
+        ));
+        assert!(matches!(
+            classify_ping_body(Ok(b""), true, &logger, "l1"),
+            PingBodyOutcome::ClearView
+        ));
+        assert!(matches!(
+            classify_ping_body(Ok(b"{bad-json"), false, &logger, "p1"),
+            PingBodyOutcome::KeepView
+        ));
+        assert!(matches!(
+            classify_ping_body(Ok(b""), false, &logger, "p1"),
+            PingBodyOutcome::KeepView
+        ));
+        assert!(matches!(
+            classify_ping_body(Ok(br#"{"term":2,"round":1}"#), true, &logger, "l1"),
+            PingBodyOutcome::Replace(req) if req.term == 2 && req.round == 1
+        ));
     }
 }

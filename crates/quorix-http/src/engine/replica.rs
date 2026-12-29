@@ -81,8 +81,11 @@ impl SingleNodeEngine {
             .collect();
         for shard in shards {
             if shard.repl.global().is_none() {
-                let max = shard.pool.live_version_map().max_seq_no().as_i64();
-                shard.repl.lock_retained().forget_through(max);
+                let mut retained = shard.repl.lock_retained();
+                if !retained.is_recovered() {
+                    let max = shard.pool.live_version_map().max_seq_no().as_i64();
+                    retained.forget_through(max);
+                }
             }
         }
         Ok(())
@@ -1220,6 +1223,14 @@ impl SingleNodeEngine {
         );
         {
             let mut retained = shard.repl.lock_retained();
+            let top = by_seq
+                .keys()
+                .next_back()
+                .map_or(committed_max_seq_no, |seq| {
+                    i64::try_from(*seq)
+                        .unwrap_or(i64::MAX)
+                        .max(committed_max_seq_no)
+                });
             match global_checkpoint {
                 Some(global) => {
                     shard.repl.raise_global(global);
@@ -1236,18 +1247,34 @@ impl SingleNodeEngine {
                         }
                     }
                 }
-                None => {
-                    let top = by_seq
-                        .keys()
-                        .next_back()
-                        .map_or(committed_max_seq_no, |seq| {
-                            i64::try_from(*seq)
-                                .unwrap_or(i64::MAX)
-                                .max(committed_max_seq_no)
-                        });
+                None if !self.cluster().is_clustered() => {
+                    // Nobody asks a standalone node for operations, so keep nothing from recovery.
                     retained.forget_through(top);
                 }
+                None => {
+                    // Treat an unset global checkpoint like -1 for retention (without raising the
+                    // global checkpoint itself), bounded by the node-wide untracked budget so
+                    // promotion can compare real operations and terms instead of dropping an equal
+                    // replica. Shards that do not fit forget through `top` and recover from files.
+                    let not_logged = (0..=committed_max_seq_no)
+                        .rev()
+                        .find(|seq| u64::try_from(*seq).is_ok_and(|s| !by_seq.contains_key(&s)));
+                    let floor = not_logged.unwrap_or(-1);
+                    let keep: Vec<&ReplicatedOp> = by_seq
+                        .values()
+                        .filter(|op| i64::try_from(op.seq_no).is_ok_and(|seq| seq > floor))
+                        .collect();
+                    if retained.reserve_untracked(&self.untracked_retained_budget, &keep, top) {
+                        retained.forget_through(floor);
+                        for op in keep {
+                            retained.insert(op.clone());
+                        }
+                    } else {
+                        retained.forget_through(top);
+                    }
+                }
             }
+            retained.mark_recovered();
         }
         let mut pending_dels: BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)> = BTreeMap::new();
         for op in by_seq.into_values() {

@@ -116,6 +116,16 @@ impl ClusterService for CoreClusterService {
         super::write_gate::check_lease(&self.core, lease).is_ok()
     }
 
+    fn primary_open_reports(
+        &self,
+    ) -> std::collections::BTreeMap<NodeId, quorix_http::cluster_service::PrimaryOpenReport> {
+        self.core.primary_open_reports()
+    }
+
+    fn primary_open_watch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.core.primary_open_watch())
+    }
+
     fn coordination(&self) -> Option<quorix_http::cluster_service::Coordination> {
         let state = self.core.state();
         let mut voters: Vec<NodeId> = self
@@ -401,4 +411,12 @@ pub fn register_shard_history(core: &Arc<ClusterCore>, engine: Arc<quorix_http::
 
     core.methods
         .register(METHOD_SHARD_HISTORY, Arc::new(Handler { engine }));
+}
+
+/// Wires this node's live unopened-primary check into `core` so ping replies carry it.
+pub fn register_open_report(core: &Arc<ClusterCore>, engine: Arc<quorix_http::SingleNodeEngine>) {
+    let _ = core
+        .local_unopened_hook
+        .set(Arc::new(move || engine.unopened_primaries()));
+    let _ = core.local_open_report();
 }
