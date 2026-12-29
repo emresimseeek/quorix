@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.2.1] - 2026-12-30
+## [1.2.1] - 2026-12-29
 
 The first published version since 1.1.2: it brings everything of [1.2.0](#120---2026-12-29) as well. Forced merges need less than half
 of the CPU time, by-query requests are faster, `_bulk` refuses the versions that OpenSearch refuses, and a node that restarts or shuts
