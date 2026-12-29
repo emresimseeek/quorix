@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-29
+
+Resizes, anomaly detectors, snapshot policies and by-query tasks survive the loss of the node that runs them, and hundreds of small
+indices fit into a small node. The data format stays as it is, and nodes with 1.1.2 and 1.2.0 work together during an upgrade.
+
+Before you update: the way back to 1.1.2 is open only until the first `_shrink`, `_split` or `_clone` with 1.2.0.
+
 ### Fixed
 
 - `_shrink`, `_split` and `_clone` leave no blocked target index behind when they are interrupted: the cluster knows which node runs
@@ -17,8 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /_tasks/{task_id}/_cancel` answers as OpenSearch: `200` with `node_failures` for tasks that are missing, finished or cannot
   be cancelled. A cancelled by-query task keeps the waiting time of its finished batches in `throttled_millis`, and the error of a
   stored task has no `root_cause`.
-- `_update_by_query`, `_delete_by_query` and `_reindex` now always route writes and refreshes to the current primary in a cluster,
-  so a running task finishes correctly when its node holds a replica or its copy moves away during the run.
+- `_update_by_query`, `_delete_by_query` and `_reindex` finish correctly when the copy on their node is removed or moves to another
+  node during the run. Before, they failed or left the copies different.
 - `_rethrottle` now matches OpenSearch: lowering `requests_per_second` leaves the current batch delay running and applies from the
   next batch, raising or repeating it scales the remaining wait by `old_rate / new_rate`, and `-1` wakes immediately without adding
   to `throttled_millis`.
@@ -907,7 +914,8 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - A `hybrid` query with `explain: true` keeps the unmutated fused scores, while OpenSearch 3.10.1 alters scores during normalization because `MinMaxScoreNormalizationTechnique.explain()` mutates hit scores before `normalizeScores()` runs.
 - `icu_tokenizer` and `thai` use the ICU4X dictionaries instead of OpenSearch's ICU4J and JDK dictionaries, so word splits can still differ inside Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text (for example halfwidth voiced katakana `ｶﾞｷﾞ`, Thai words with `ๆ` or `ฯ`, and unknown Thai consonant runs such as `ฟฟฟฟฟ`). Token types, offsets, positions, and non-dictionary boundaries match OpenSearch 3.10.1.
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/emresimseeek/quorix/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/emresimseeek/quorix/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/emresimseeek/quorix/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/emresimseeek/quorix/compare/v1.0.8...v1.1.0

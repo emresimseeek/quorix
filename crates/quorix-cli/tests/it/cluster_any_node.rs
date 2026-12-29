@@ -4112,9 +4112,13 @@ async fn single_node_takeover_retries_failed_placement_v1_before_adopting() {
         );
     }
     wait_green(&node, "solo_idx").await;
-    let doc = http_request(addr(&node), "GET", "/solo_idx/_doc/1", "").await;
-    assert_eq!(doc.status, 200, "doc: {}", doc.body);
-    assert_eq!(doc.json().expect("json")["_source"]["kept"], true);
+    // `wait_green` checks cluster state; wait until the restarted node's local shard finishes
+    // opening after takeover before reading the document.
+    wait_for("solo_idx readable after takeover", || async {
+        let doc = http_request(addr(&node), "GET", "/solo_idx/_doc/1", "").await;
+        doc.status == 200 && doc.json().is_ok_and(|v| v["_source"]["kept"] == true)
+    })
+    .await;
 
     stop(node).await;
 }
