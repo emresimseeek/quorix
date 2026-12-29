@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `_forcemerge` needs less than half of the CPU time and ends about a quarter sooner (5 GB, half of it long texts: 20 s of CPU instead
   of 54 s). The files are about 2.5 % larger afterwards, because stored documents are no longer compressed a second time.
 
+### Fixed
+
+- After a node restarts in a cluster, `_cluster/health` and `_cat/shards` now report primaries whose files are still opening as
+  `INITIALIZING` (`red`) until they open ([#183](https://github.com/emresimseeek/quorix/issues/183)).
+- When all nodes of a cluster restarted, a replica of an index that had never been flushed was thrown out and copied again although it
+  held the same documents. Requests to that index could get `503` meanwhile.
+- With two or more replicas, a new primary that crashed while it was taking over could leave two copies with different contents for a
+  write that was never acknowledged. Failed copies are now taken out before the new primary changes anything.
+
 ## [1.2.0] - 2026-12-29
 
 This version was not published: `_reindex` and `_delete_by_query` in a cluster were slower than in 1.1.2. There are no files, no image and no
@@ -915,8 +924,6 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)); `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive.
 - Targets of `_split`, `_shrink` or `_clone` that 1.1.2 or older left unfinished stay blocked for reads and writes; delete them and
   run the operation again.
-- For a short time after the restart of a node in a cluster, `_cluster/health` can be `green` although a primary on that node is still
-  opening its files; requests to it get `503` ([#183](https://github.com/emresimseeek/quorix/issues/183)). Repeat them, as the clients do.
 - Error texts differ in places while status and error type are the same. Some faulty requests that OpenSearch answers with
   HTTP 500 get HTTP 400.
 - Scores, distances and the text of `explain` can differ in the last digit.

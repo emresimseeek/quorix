@@ -316,6 +316,7 @@ impl RecoveryDriver {
             tasks.spawn(async move {
                 driver.run(key, Arc::clone(&run), shutdown).await;
                 driver.runs().remove(&key);
+                driver.core.mark_local_open_dirty();
                 driver.kicks.send_modify(|count| *count += 1);
             });
         }

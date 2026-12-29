@@ -222,6 +222,7 @@ impl QuorixNode {
             config.path_data.clone(),
             DEFAULT_WAL_SEGMENT_BYTES,
         ));
+        persistence.set_keep_untracked_wal(config.is_clustered());
         {
             let store_for_split = Arc::clone(&engine_store);
             persistence.set_split_lookup(Arc::new(move |uuid| {
@@ -266,6 +267,7 @@ impl QuorixNode {
         if let Some(core) = &cluster_core {
             crate::cluster::service::register_repo_verify(core, Arc::clone(&engine));
             crate::cluster::service::register_shard_history(core, Arc::clone(&engine));
+            crate::cluster::service::register_open_report(core, Arc::clone(&engine));
         }
         engine
             .snapshot_engine()

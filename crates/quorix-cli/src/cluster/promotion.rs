@@ -426,9 +426,9 @@ impl Promoter {
         // What the copies hold above that checkpoint is applied here.
         let mut broken: Vec<NodeId> = Vec::new();
         for (node, reply) in &survivors {
-            // Copies restored by 1.1.0/1.1.1 can have `global_checkpoint == -1` while already
-            // sharing the exact same contiguous history and sequence range; skip pulling below
-            // `max_seq_no` so the restarted node's `forget_through(max)` does not drop it.
+            // Copies restored by 1.1.0/1.1.1 start with an empty WAL and `global_checkpoint == -1`
+            // while already sharing the exact same contiguous history and sequence range; skip
+            // pulling below `max_seq_no` so `forget_through(max)` does not drop them.
             if same_untracked_files(&own, own_history, reply) {
                 continue;
             }
@@ -446,7 +446,14 @@ impl Promoter {
         }
         survivors.retain(|(node, _)| !broken.contains(node));
 
-        // 3. Close the holes, then give every copy what it lacks.
+        // 3. Commit failures from `ask_checkpoints` and `pull_operations` before closing local
+        // gaps: otherwise a crash after writing a gap-filling no-op (term N) leaves a copy holding
+        // a real operation at that seq (term < N) in `in_sync`, and the next promotion skips
+        // pulling the older op while `resend` sends nothing above the peer's hole-free local
+        // checkpoint.
+        let mut failed_nodes = self.commit_failures(key, term, &failed).await?;
+
+        // Close the holes, then give every surviving copy what it lacks.
         self.with_engine(move |engine| engine.shard_fill_gaps(key, term))
             .await?;
         let mine = self
@@ -455,13 +462,14 @@ impl Promoter {
         let (reached, resent, lagging) = self
             .resend(tracker, &survivors, term, version, started_from)
             .await?;
-        failed.extend(lagging);
 
-        // 4. Failures are committed before the copy list is read for the activation. Recoveries
-        // that began before are refused from now on: this node may have forgotten that it
-        // proposed their `CopyStarted` (a restart in the same term).
+        // 4. Commit any resend failures before the copy list is read for the activation.
+        // Recoveries that began before are refused from now on: this node may have forgotten that
+        // it proposed their `CopyStarted` (a restart in the same term).
         self.renew_recoveries(tracker, term).await?;
-        let failed_nodes = self.commit_failures(key, term, &failed).await?;
+        if !lagging.is_empty() {
+            failed_nodes.extend(self.commit_failures(key, term, &lagging).await?);
+        }
         let copy_locals: Vec<i64> = reached.iter().map(|copy| copy.local).collect();
         let global = promoted_checkpoint(started_from, mine.local, &copy_locals);
         self.activate(tracker, term, &failed_nodes, mine.local, global, &reached)

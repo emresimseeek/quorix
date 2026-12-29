@@ -4,8 +4,8 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hyper::body::Bytes;
 use quorix_common::{IndexUuid, QuorixError, QuorixResult, ReplicationFault, ShardKey};
@@ -231,6 +231,68 @@ pub(crate) const GLOBAL_CHECKPOINT_UNTRACKED: i64 = i64::MIN;
 /// dropped beyond it and the copies that need them recover from files instead.
 pub(crate) const RETAINED_OPS_MAX_BYTES: usize = 128 * 1024 * 1024;
 
+/// Node-wide cap for operations retained after a recovery without a global checkpoint.
+/// Shards that do not fit forget through their highest recovered sequence number and recover
+/// from files instead.
+pub(crate) const UNTRACKED_RETAINED_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Tracks node-wide memory held by operations recovered without a global checkpoint.
+#[derive(Debug)]
+pub(crate) struct UntrackedBudget {
+    used: AtomicUsize,
+    max: AtomicUsize,
+}
+
+impl UntrackedBudget {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            max: AtomicUsize::new(max_bytes),
+        }
+    }
+
+    pub(crate) fn try_reserve(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let max = self.max.load(Ordering::Acquire);
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > max {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    pub(crate) fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_for_test(&self, max_bytes: usize) {
+        self.max.store(max_bytes, Ordering::Release);
+    }
+}
+
 /// Operations above the global checkpoint, shared with the files that are kept for a restart.
 #[derive(Debug)]
 pub(crate) struct RetainedOps {
@@ -238,6 +300,15 @@ pub(crate) struct RetainedOps {
     bytes: usize,
     /// Operations up to this sequence number are not (or no longer) held.
     gone_through: i64,
+    /// `true` once `finish_unit_recovery` initialized retention from the WAL so
+    /// `set_replication_hook` does not discard those recovered operations.
+    recovered: bool,
+    /// Node-wide budget holding bytes reserved by recovery without a global checkpoint.
+    untracked_budget: Option<Arc<UntrackedBudget>>,
+    /// Bytes currently charged to `untracked_budget` for ops with `seq_no <= untracked_through`.
+    untracked_bytes: usize,
+    /// Highest sequence number covered by `untracked_bytes`.
+    untracked_through: i64,
 }
 
 impl RetainedOps {
@@ -246,6 +317,57 @@ impl RetainedOps {
             ops: BTreeMap::new(),
             bytes: 0,
             gone_through: -1,
+            recovered: false,
+            untracked_budget: None,
+            untracked_bytes: 0,
+            untracked_through: -1,
+        }
+    }
+
+    pub(crate) fn mark_recovered(&mut self) {
+        self.recovered = true;
+    }
+
+    pub(crate) fn is_recovered(&self) -> bool {
+        self.recovered
+    }
+
+    fn release_untracked(&mut self, bytes: usize) {
+        let take = bytes.min(self.untracked_bytes);
+        if take > 0 {
+            self.untracked_bytes -= take;
+            if let Some(budget) = &self.untracked_budget {
+                budget.release(take);
+            }
+        }
+    }
+
+    /// Reserves node-wide budget for operations recovered without a global checkpoint.
+    /// Returns `false` if the shard alone exceeds [`RETAINED_OPS_MAX_BYTES`] or the node budget.
+    pub(crate) fn reserve_untracked(
+        &mut self,
+        budget: &Arc<UntrackedBudget>,
+        ops: &[&ReplicatedOp],
+        through: i64,
+    ) -> bool {
+        let mut total = 0usize;
+        for op in ops {
+            total = total.saturating_add(op.heap_bytes());
+        }
+        if total > RETAINED_OPS_MAX_BYTES || !budget.try_reserve(total) {
+            return false;
+        }
+        self.release_untracked(self.untracked_bytes);
+        self.untracked_budget = Some(Arc::clone(budget));
+        self.untracked_bytes = total;
+        self.untracked_through = through;
+        true
+    }
+
+    /// Drops ops charged to the node-wide untracked budget and marks them forgotten.
+    pub(crate) fn clear_untracked(&mut self) {
+        if self.untracked_bytes > 0 {
+            self.forget_through(self.untracked_through);
         }
     }
 
@@ -263,16 +385,23 @@ impl RetainedOps {
         }
         self.bytes += op.heap_bytes();
         if let Some(old) = self.ops.insert(op.seq_no, op) {
-            self.bytes = self.bytes.saturating_sub(old.heap_bytes());
+            let old_bytes = old.heap_bytes();
+            self.bytes = self.bytes.saturating_sub(old_bytes);
+            if seq <= self.untracked_through {
+                self.release_untracked(old_bytes);
+            }
         }
         while self.bytes > RETAINED_OPS_MAX_BYTES {
             let Some((seq_no, old)) = self.ops.pop_first() else {
                 break;
             };
-            self.bytes = self.bytes.saturating_sub(old.heap_bytes());
-            self.gone_through = self
-                .gone_through
-                .max(i64::try_from(seq_no).unwrap_or(i64::MAX));
+            let old_bytes = old.heap_bytes();
+            let old_seq = i64::try_from(seq_no).unwrap_or(i64::MAX);
+            self.bytes = self.bytes.saturating_sub(old_bytes);
+            if old_seq <= self.untracked_through {
+                self.release_untracked(old_bytes);
+            }
+            self.gone_through = self.gone_through.max(old_seq);
         }
     }
 
@@ -283,9 +412,15 @@ impl RetainedOps {
         };
         let kept = self.ops.split_off(&next);
         let dropped = std::mem::replace(&mut self.ops, kept);
+        let mut released_untracked = 0usize;
         for op in dropped.values() {
-            self.bytes = self.bytes.saturating_sub(op.heap_bytes());
+            let op_bytes = op.heap_bytes();
+            self.bytes = self.bytes.saturating_sub(op_bytes);
+            if i64::try_from(op.seq_no).is_ok_and(|s| s <= self.untracked_through) {
+                released_untracked = released_untracked.saturating_add(op_bytes);
+            }
         }
+        self.release_untracked(released_untracked);
     }
 
     /// The operations with a sequence number above `seq_no`, in sequence order.
@@ -329,6 +464,12 @@ impl RetainedOps {
             });
         }
         Ok(())
+    }
+}
+
+impl Drop for RetainedOps {
+    fn drop(&mut self) {
+        self.release_untracked(self.untracked_bytes);
     }
 }
 

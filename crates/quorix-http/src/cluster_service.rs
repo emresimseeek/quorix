@@ -97,6 +97,107 @@ pub struct ShardHistoryInfo {
     pub history_id: Option<u64>,
 }
 
+/// Total JSON byte budget for all primary-open reports carried by one `METHOD_PING` request.
+/// Strictly below `MAX_CONTROL_REQUEST` (4 MiB) so a ping body can never be rejected for size.
+pub const MAX_PING_OPEN_REPORTS_BYTES: usize = 2 * 1024 * 1024;
+
+/// JSON byte budget for one node's own primary-open report inside `METHOD_PING`.
+pub const MAX_NODE_OPEN_REPORT_BYTES: usize = 1024 * 1024;
+
+/// Compact per-node report of primary shard units whose existing files on disk are not open yet.
+/// Grouping shard numbers under their index uuid keeps thousands of unopened shards far below
+/// [`MAX_NODE_OPEN_REPORT_BYTES`] and lets lookups run in `O(log I + log S)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct PrimaryOpenReport {
+    /// Process id of the reporting node when this report was produced.
+    pub process_id: String,
+    /// Strictly increasing counter within `process_id` so late reports cannot overwrite newer ones.
+    pub seq: u64,
+    /// Unopened primary shard units grouped by `index_uuid` (each `Vec<u32>` sorted).
+    /// `None` means the node did not report (older binary) and counts as open.
+    #[serde(default)]
+    pub unopened: Option<BTreeMap<IndexUuid, Vec<u32>>>,
+    /// `true` when `unopened` exceeded the byte cap. Packed entries still report `Initializing`,
+    /// while unlisted entries (including any newly created index) stay `Started` so index
+    /// creation is never delayed or returned with `shards_acknowledged: false`.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Packs sorted `(index_uuid -> shard units)` entries within `max_bytes` of JSON.
+/// Returns `(packed, truncated)`. Empty maps incur no serialization cost.
+#[must_use]
+pub fn pack_unopened_primaries(
+    unopened: BTreeMap<IndexUuid, Vec<u32>>,
+    max_bytes: usize,
+) -> (BTreeMap<IndexUuid, Vec<u32>>, bool) {
+    if unopened.is_empty() {
+        return (unopened, false);
+    }
+    let full_len = serde_json::to_vec(&unopened).map_or(usize::MAX, |v| v.len());
+    if full_len <= max_bytes {
+        return (unopened, false);
+    }
+    let mut packed = BTreeMap::new();
+    let mut used = 2usize; // `{}`
+    let mut truncated = false;
+    for (uuid, shards) in unopened {
+        // Rough upper bound per index entry: `"<36-char-uuid>":[...],` (~42 + 11 bytes per shard).
+        let entry_bytes = 42 + shards.iter().map(|s| digits_len(*s) + 1).sum::<usize>();
+        if used.saturating_add(entry_bytes) <= max_bytes {
+            used = used.saturating_add(entry_bytes);
+            packed.insert(uuid, shards);
+            continue;
+        }
+        // Pack as many shard numbers from this index as fit, then mark truncated.
+        let mut partial = Vec::new();
+        let mut partial_bytes = 42usize;
+        for shard in shards {
+            let need = digits_len(shard) + 1;
+            if used.saturating_add(partial_bytes + need) > max_bytes {
+                truncated = true;
+                break;
+            }
+            partial_bytes += need;
+            partial.push(shard);
+        }
+        if !partial.is_empty() {
+            used = used.saturating_add(partial_bytes);
+            packed.insert(uuid, partial);
+        } else {
+            truncated = true;
+        }
+        if truncated {
+            break;
+        }
+    }
+    (packed, true)
+}
+
+const fn digits_len(mut n: u32) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+/// Optional test hook counting callers that have entered health `wait_for_change`.
+#[doc(hidden)]
+pub static HEALTH_WAITERS: std::sync::Mutex<Option<tokio::sync::watch::Sender<usize>>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn note_health_waiter() {
+    if let Some(tx) = HEALTH_WAITERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+    {
+        tx.send_modify(|n| *n = n.saturating_add(1));
+    }
+}
+
 /// Progress callback invoked during in-place shard conversion: `(stage, done_units, total_units)`.
 pub type ConvertProgress = Arc<dyn Fn(&str, u32, u32) + Send + Sync>;
 
@@ -153,6 +254,17 @@ pub trait ClusterService: Send + Sync {
     /// within the lease. A manager that was cut off must not run jobs the new one runs as well.
     fn holds_manager_lease(&self) -> bool {
         true
+    }
+
+    /// Last known ephemeral primary-open reports keyed by node id.
+    fn primary_open_reports(&self) -> BTreeMap<NodeId, PrimaryOpenReport> {
+        BTreeMap::new()
+    }
+
+    /// Watch channel ticked when any node's primary-open report changes in a way that can affect
+    /// health or shard routing.
+    fn primary_open_watch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
     }
 
     /// Converts a whole index into one allocation unit per logical shard in place.

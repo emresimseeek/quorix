@@ -1192,8 +1192,9 @@ impl<F> AdminHttpHandler<F> {
         }
         let store = Arc::clone(self.engine.metadata_store());
         let mut versions = quorix_common::MetadataStore::subscribe(store.as_ref());
+        let mut open_watch = self.engine.cluster().primary_open_watch();
         let limit = timeout.unwrap_or(std::time::Duration::from_secs(3600));
-        crate::cluster_health::wait_for_change(&mut versions, limit, || {
+        crate::cluster_health::wait_for_change(&mut versions, open_watch.as_mut(), limit, || {
             if enough() { Ok(()) } else { Err(()) }
         })
         .await
@@ -1974,6 +1975,7 @@ impl<F> AdminHttpHandler<F> {
             crate::index_expr::options_of(ctx, crate::index_expr::open_and_closed())?;
         let store = Arc::clone(self.engine.metadata_store());
         let mut versions = quorix_common::MetadataStore::subscribe(store.as_ref());
+        let mut open_watch = self.engine.cluster().primary_open_watch();
         let engine = Arc::clone(&self.engine);
         // Names that do not exist yet are waited for; the answer is red until they do.
         #[allow(clippy::result_large_err)]
@@ -2001,7 +2003,14 @@ impl<F> AdminHttpHandler<F> {
         let (health, timed_out) = match wait.timeout {
             None => (probe().unwrap_or_else(|h| h), false),
             Some(timeout) => {
-                match crate::cluster_health::wait_for_change(&mut versions, timeout, probe).await {
+                match crate::cluster_health::wait_for_change(
+                    &mut versions,
+                    open_watch.as_mut(),
+                    timeout,
+                    probe,
+                )
+                .await
+                {
                     Ok(health) => (health, false),
                     Err(health) => (health, true),
                 }

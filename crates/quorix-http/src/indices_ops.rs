@@ -991,6 +991,11 @@ impl SingleNodeEngine {
         }
         let update = IndexSettingsUpdate::default().set_extra(INDEX_STATE_KEY, INDEX_STATE_CLOSED);
         self.update_settings(name, update)?;
+        if let Ok(units) = self.shard_units(name) {
+            for shard in units {
+                shard.repl.lock_retained().clear_untracked();
+            }
+        }
         Ok(())
     }
 

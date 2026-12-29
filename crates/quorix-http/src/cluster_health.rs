@@ -396,19 +396,40 @@ pub(crate) fn parse_active_shards(raw: &str) -> QuorixResult<Option<ActiveShards
 /// Calls `check` until it returns `Ok`, after every change of the state version, and gives up
 /// when `timeout` has passed. `Err` carries the latest result for the timeout answer.
 ///
-/// `versions` must be subscribed before the first `check`, so no change is missed.
+/// Waits until `check` returns `Ok`, or `timeout` passes.
+///
+/// `versions` (and `open_watch`, when given) must be subscribed before the first `check`, so no
+/// change is missed.
 pub(crate) async fn wait_for_change<T>(
     versions: &mut watch::Receiver<u64>,
+    mut open_watch: Option<&mut watch::Receiver<u64>>,
     timeout: Duration,
     mut check: impl FnMut() -> Result<T, T>,
 ) -> Result<T, T> {
     let deadline = Instant::now() + timeout;
+    let mut counted = false;
     loop {
         let latest = match check() {
             Ok(done) => return Ok(done),
             Err(latest) => latest,
         };
-        match tokio::time::timeout_at(deadline, versions.changed()).await {
+        if !counted {
+            crate::cluster_service::note_health_waiter();
+            counted = true;
+        }
+        let waited = match open_watch.as_deref_mut() {
+            Some(watch) => {
+                tokio::time::timeout_at(deadline, async {
+                    tokio::select! {
+                        res = versions.changed() => res,
+                        res = watch.changed() => res,
+                    }
+                })
+                .await
+            }
+            None => tokio::time::timeout_at(deadline, versions.changed()).await,
+        };
+        match waited {
             Ok(Ok(())) => {}
             Ok(Err(_)) | Err(_) => return Err(latest),
         }
@@ -689,7 +710,7 @@ mod tests {
             tx
         });
         let reader = Arc::clone(&current);
-        let result = wait_for_change(&mut rx, Duration::from_secs(60), || {
+        let result = wait_for_change(&mut rx, None, Duration::from_secs(60), || {
             let value = *reader.lock().unwrap();
             if value == 5 { Ok(value) } else { Err(value) }
         })
@@ -701,8 +722,70 @@ mod tests {
     #[tokio::test]
     async fn wait_gives_up_with_the_latest_value() {
         let (_tx, mut rx) = watch::channel(0_u64);
-        let result: Result<u64, u64> = wait_for_change(&mut rx, Duration::ZERO, || Err(7)).await;
+        let result: Result<u64, u64> =
+            wait_for_change(&mut rx, None, Duration::ZERO, || Err(7)).await;
         assert_eq!(result, Err(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_wakes_on_open_watch_and_new_index_is_green_without_ping() {
+        let (_vtx, mut vrx) = watch::channel(0_u64);
+        let (otx, mut orx) = watch::channel(0_u64);
+        let ready = Arc::new(Mutex::new(false));
+        let w = Arc::clone(&ready);
+        let notify = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            *w.lock().unwrap() = true;
+            otx.send(1).unwrap();
+            otx
+        });
+        let r = Arc::clone(&ready);
+        let before = tokio::time::Instant::now();
+        let res = wait_for_change(&mut vrx, Some(&mut orx), Duration::from_secs(60), || {
+            if *r.lock().unwrap() { Ok(1) } else { Err(0) }
+        })
+        .await;
+        assert_eq!(res, Ok(1));
+        assert_eq!(
+            tokio::time::Instant::now(),
+            before,
+            "open_watch wakeup must not wait for a timer tick"
+        );
+        drop(notify.await.unwrap());
+
+        // A newly created index whose node already reported an empty list is green immediately.
+        let mut n1 = node("n1", "n1", &data_roles(), 1);
+        n1.process_id = "p1".to_owned();
+        let state = join(&empty(), n1.clone());
+        let state = create(&state, "fresh", 0);
+        let mut reports = BTreeMap::new();
+        reports.insert(
+            n1.id.clone(),
+            crate::cluster_service::PrimaryOpenReport {
+                process_id: "p1".to_owned(),
+                seq: 1,
+                unopened: Some(BTreeMap::new()),
+                truncated: false,
+            },
+        );
+        let view = ClusterView::from_parts_with_reports(
+            state,
+            Arc::new(n1),
+            Some(NodeId::new("n1").unwrap()),
+            None,
+            &reports,
+        );
+        let before = tokio::time::Instant::now();
+        let res = wait_for_change(&mut vrx, Some(&mut orx), Duration::from_secs(30), || {
+            let s = view.health(Some(&["fresh".to_owned()])).status;
+            if s == Status::Green { Ok(s) } else { Err(s) }
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "fresh index must be green without waiting for a ping"
+        );
+        assert_eq!(tokio::time::Instant::now(), before);
     }
 
     #[test]

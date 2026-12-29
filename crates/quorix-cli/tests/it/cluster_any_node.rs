@@ -4122,3 +4122,186 @@ async fn single_node_takeover_retries_failed_placement_v1_before_adopting() {
 
     stop(node).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_waits_while_restarted_primary_files_are_opening() {
+    use quorix_cli::cluster::engine_port::{SHARD_OPEN_HOLD, ShardOpenHold};
+
+    struct ResetHold(Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>);
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            if let Some(release) = self.0.take() {
+                let (lock, cv) = &*release;
+                *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                cv.notify_all();
+            }
+            *SHARD_OPEN_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    let dir = TempDir::new("any-node-health-open");
+    let mut solo_cfg =
+        crate::cluster_support::config_with("a", &dir, Vec::new(), Ports::default(), &[], false);
+    solo_cfg.initial_cluster_manager_nodes.clear();
+    let solo = QuorixNode::start(solo_cfg).await.expect("start solo");
+    let r = http_request(
+        addr(&solo),
+        "PUT",
+        "/open_idx",
+        r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "create solo open_idx: {}", r.body);
+    let r = http_request(addr(&solo), "PUT", "/open_idx/_doc/1", r#"{"kept":true}"#).await;
+    assert_eq!(r.status, 201, "put solo doc: {}", r.body);
+    let open_uuid = solo
+        .engine()
+        .expect("solo engine")
+        .metadata_store()
+        .current_state()
+        .index_by_name("open_idx")
+        .expect("open_idx")
+        .uuid;
+    stop(solo).await;
+
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    *SHARD_OPEN_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some(ShardOpenHold {
+        index_uuid: open_uuid,
+        entered: entered_tx,
+        release: Arc::clone(&release),
+    });
+    let mut hold_guard = ResetHold(Some(Arc::clone(&release)));
+
+    let a_cfg =
+        crate::cluster_support::config_with("a", &dir, Vec::new(), Ports::default(), &[], false);
+    let a = QuorixNode::start(a_cfg).await.expect("start a");
+    let seed = seed_of(&a);
+    let b_cfg = crate::cluster_support::config_with(
+        "b",
+        &dir,
+        vec![seed.clone()],
+        Ports::default(),
+        &[],
+        false,
+    );
+    let c_cfg =
+        crate::cluster_support::config_with("c", &dir, vec![seed], Ports::default(), &[], false);
+    let b = QuorixNode::start(b_cfg).await.expect("start b");
+    let c = QuorixNode::start(c_cfg).await.expect("start c");
+    let nodes = [&a, &b, &c];
+
+    tokio::time::timeout(Duration::from_secs(30), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("founder must pause before opening open_idx from disk")
+        .expect("entered watch open");
+    wait_cluster_ready(&nodes).await;
+
+    // Every node must report open_idx red + INITIALIZING while open_idx files are still opening.
+    wait_for("all nodes report open_idx red and initializing", || async {
+        let mut all_ok = true;
+        for node in nodes {
+            let h = http_request(addr(node), "GET", "/_cluster/health/open_idx", "").await;
+            let s = http_request(addr(node), "GET", "/_cat/shards/open_idx?format=json", "").await;
+            let h_ok = h.status == 200
+                && h.json().is_ok_and(|v| {
+                    v["status"] == "red" && v["initializing_shards"].as_u64() == Some(1)
+                });
+            let s_ok = s.status == 200
+                && s.json().is_ok_and(|v| {
+                    v.as_array()
+                        .is_some_and(|arr| arr.iter().any(|row| row["state"] == "INITIALIZING"))
+                });
+            if !h_ok || !s_ok {
+                all_ok = false;
+            }
+        }
+        all_ok
+    })
+    .await;
+
+    let (hw_tx, mut hw_rx) = tokio::sync::watch::channel(0usize);
+    *quorix_http::cluster_service::HEALTH_WAITERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(hw_tx);
+    struct ResetHealthWaiters;
+    impl Drop for ResetHealthWaiters {
+        fn drop(&mut self) {
+            *quorix_http::cluster_service::HEALTH_WAITERS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+    let _hw_guard = ResetHealthWaiters;
+
+    let addr_a = addr(&a);
+    let addr_b = addr(&b);
+    let addr_c = addr(&c);
+    let wa = tokio::spawn(async move {
+        http_request(
+            addr_a,
+            "GET",
+            "/_cluster/health/open_idx?wait_for_status=green&timeout=15s",
+            "",
+        )
+        .await
+    });
+    let wb = tokio::spawn(async move {
+        http_request(
+            addr_b,
+            "GET",
+            "/_cluster/health/open_idx?wait_for_status=green&timeout=15s",
+            "",
+        )
+        .await
+    });
+    let wc = tokio::spawn(async move {
+        http_request(
+            addr_c,
+            "GET",
+            "/_cluster/health/open_idx?wait_for_status=green&timeout=15s",
+            "",
+        )
+        .await
+    });
+
+    // Wait deterministically until all three health requests have entered the wait loop.
+    tokio::time::timeout(Duration::from_secs(15), hw_rx.wait_for(|n| *n >= 3))
+        .await
+        .expect("all three health requests must enter wait_for_change")
+        .expect("health waiters watch open");
+    assert!(!wa.is_finished(), "health wait on a must still be waiting");
+    assert!(!wb.is_finished(), "health wait on b must still be waiting");
+    assert!(!wc.is_finished(), "health wait on c must still be waiting");
+
+    if let Some(rel) = hold_guard.0.take() {
+        let (lock, cv) = &*rel;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        cv.notify_all();
+    }
+    *SHARD_OPEN_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+
+    for (name, res) in [
+        ("a", wa.await.expect("wa")),
+        ("b", wb.await.expect("wb")),
+        ("c", wc.await.expect("wc")),
+    ] {
+        assert_eq!(res.status, 200, "wait green on {name}: {}", res.body);
+        assert_eq!(
+            res.json().expect("json")["status"],
+            "green",
+            "health on {name}"
+        );
+    }
+
+    // Immediately after green, reading on the opening node and on a peer succeeds with no retry.
+    for node in [&a, &c] {
+        let doc = http_request(addr(node), "GET", "/open_idx/_doc/1", "").await;
+        assert_eq!(doc.status, 200, "immediate GET: {}", doc.body);
+        assert_eq!(doc.json().expect("json")["_source"]["kept"], true);
+    }
+
+    stop(a).await;
+    stop(b).await;
+    stop(c).await;
+}

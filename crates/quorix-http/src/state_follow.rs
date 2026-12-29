@@ -577,19 +577,57 @@ impl SingleNodeEngine {
             .collect()
     }
 
+    /// Primary shard units assigned to this node whose existing files on disk are not open yet,
+    /// grouped by index uuid with sorted shard numbers. Brand-new `CopyRole::New` indices and
+    /// already-open replicas undergoing promotion are excluded.
+    #[must_use]
+    pub fn unopened_primaries(&self) -> std::collections::BTreeMap<IndexUuid, Vec<u32>> {
+        let state = self.store.current_state();
+        if state.nodes.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let me = self.cluster().local_node_id();
+        // Copy only shard keys under the read lock, then build the lookup set outside it.
+        let local_keys: Vec<ShardKey> = {
+            let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+            indices.values().flatten().map(|shard| shard.key).collect()
+        };
+        let local: HashSet<ShardKey> = local_keys.into_iter().collect();
+        let mut out = std::collections::BTreeMap::new();
+        for meta in state.indices.values() {
+            let units = self.unit_count_for(meta);
+            let mut missing = Vec::new();
+            for unit in 0..units {
+                let alloc = meta.unit_allocation(unit).unwrap_or(&meta.allocation);
+                if alloc.primary.as_ref() != Some(&me) {
+                    continue;
+                }
+                let key = ShardKey::new(meta.uuid, unit);
+                if local.contains(&key) {
+                    continue;
+                }
+                if self.copy_role_for_alloc(&state, meta, alloc, key, &me) == CopyRole::Recover {
+                    missing.push(unit);
+                }
+            }
+            if !missing.is_empty() {
+                out.insert(meta.uuid, missing);
+            }
+        }
+        out
+    }
+
     /// Shard units whose copy this node must obtain by recovery: `(key, name, primary term)`.
     #[must_use]
     pub fn pending_shard_recoveries(&self) -> Vec<(ShardKey, String, u64)> {
         let state = self.store.current_state();
         let me = self.cluster().local_node_id();
-        let local: HashSet<ShardKey> = self
-            .indices
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .flatten()
-            .map(|shard| shard.key)
-            .collect();
+        // Copy only shard keys under the read lock, then build the lookup set outside it.
+        let local_keys: Vec<ShardKey> = {
+            let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+            indices.values().flatten().map(|shard| shard.key).collect()
+        };
+        let local: HashSet<ShardKey> = local_keys.into_iter().collect();
         let mut out = Vec::new();
         for meta in state.indices.values() {
             let units = self.unit_count_for(meta);
