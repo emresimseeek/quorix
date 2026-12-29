@@ -633,6 +633,7 @@ impl LocalSearchCoordinator {
             analyzers,
             sec,
             force_shard_doc,
+            None,
         )
     }
 
@@ -800,12 +801,23 @@ impl LocalSearchCoordinator {
         analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
         force_shard_doc: bool,
+        cancel: Option<&CancellationToken>,
     ) -> QuorixResult<Vec<SearchHitDocument>> {
+        // Bound concurrent pre-projection buffers (compressed block + raw `_source`) to ordinary
+        // pages across at most `PARALLEL_MAX_THREADS` shards.
+        const PARALLEL_FETCH_MAX_HITS: usize = 100;
+
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
         let page = hits
             .into_iter()
             .map(|hit| winner_of(segments, shards, hit))
             .collect::<QuorixResult<Vec<SortCandidate>>>()?;
         let hits = if let [(_, request)] = shards {
+            if let Some(token) = cancel {
+                check_not_cancelled(token)?;
+            }
             fetch_hits(
                 segments,
                 request,
@@ -816,6 +828,7 @@ impl LocalSearchCoordinator {
                 sec,
             )?
         } else {
+            let total_hits = page.len();
             // Every hit is read with the request of its own index.
             let mut by_shard: Vec<(Vec<usize>, Vec<SortCandidate>)> =
                 shards.iter().map(|_| (Vec::new(), Vec::new())).collect();
@@ -827,11 +840,94 @@ impl LocalSearchCoordinator {
                     winners.push(winner);
                 }
             }
-            for (idx, (positions, winners)) in by_shard.into_iter().enumerate() {
-                if winners.is_empty() {
-                    continue;
+            let non_empty_shards = by_shard.iter().filter(|(_, w)| !w.is_empty()).count();
+            if non_empty_shards == 0 {
+                return Ok(Vec::new());
+            }
+            // Avoid job/mutex/pool overhead when only one shard has winning hits (e.g. `size: 1`).
+            if non_empty_shards == 1 {
+                if let Some(token) = cancel {
+                    check_not_cancelled(token)?;
                 }
-                let hits = fetch_hits(
+                if let Some((idx, (positions, winners))) = by_shard
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, (_, w))| !w.is_empty())
+                {
+                    let hits = fetch_hits(
+                        segments,
+                        shards[idx].1,
+                        winners,
+                        state.explain_plans.get(idx).and_then(Option::as_deref),
+                        FetchMode::root(force_shard_doc),
+                        analyzers,
+                        sec,
+                    )?;
+                    for (pos, hit) in positions.into_iter().zip(hits) {
+                        slots[pos] = Some(hit);
+                    }
+                }
+                return Ok(slots.into_iter().flatten().collect());
+            }
+            if total_hits > PARALLEL_FETCH_MAX_HITS || parallel_worker_count(non_empty_shards) <= 1
+            {
+                for (idx, (positions, winners)) in by_shard.into_iter().enumerate() {
+                    if winners.is_empty() {
+                        continue;
+                    }
+                    if let Some(token) = cancel {
+                        check_not_cancelled(token)?;
+                    }
+                    let hits = fetch_hits(
+                        segments,
+                        shards[idx].1,
+                        winners,
+                        state.explain_plans.get(idx).and_then(Option::as_deref),
+                        FetchMode::root(force_shard_doc),
+                        analyzers,
+                        sec,
+                    )?;
+                    for (pos, hit) in positions.into_iter().zip(hits) {
+                        slots[pos] = Some(hit);
+                    }
+                }
+                return Ok(slots.into_iter().flatten().collect());
+            }
+
+            struct StopOnDrop<'a>(&'a AtomicBool, bool);
+            impl Drop for StopOnDrop<'_> {
+                fn drop(&mut self) {
+                    if !self.1 {
+                        self.0.store(true, AtomicOrdering::Release);
+                    }
+                }
+            }
+
+            let jobs: Vec<(usize, Vec<usize>, std::sync::Mutex<Vec<SortCandidate>>)> = by_shard
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (_, winners))| !winners.is_empty())
+                .map(|(idx, (positions, winners))| (idx, positions, std::sync::Mutex::new(winners)))
+                .collect();
+            let stop = AtomicBool::new(false);
+            let fetch_one = |job_idx: usize| -> QuorixResult<Vec<SearchHitDocument>> {
+                if stop.load(AtomicOrdering::Acquire) {
+                    return Ok(Vec::new());
+                }
+                if let Some(token) = cancel
+                    && let Err(err) = check_not_cancelled(token)
+                {
+                    stop.store(true, AtomicOrdering::Release);
+                    return Err(err);
+                }
+                let mut guard = StopOnDrop(&stop, false);
+                let (idx, _, ref winners_cell) = jobs[job_idx];
+                let winners = std::mem::take(
+                    &mut *winners_cell
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                let res = fetch_hits(
                     segments,
                     shards[idx].1,
                     winners,
@@ -840,6 +936,13 @@ impl LocalSearchCoordinator {
                     analyzers,
                     sec,
                 )?;
+                guard.1 = true;
+                Ok(res)
+            };
+            let results = parallel_map_indices(jobs.len(), fetch_one);
+            // Scan in ascending shard order so the lowest failing shard's error always wins.
+            for ((_, positions, _), res) in jobs.into_iter().zip(results) {
+                let hits = res?;
                 for (pos, hit) in positions.into_iter().zip(hits) {
                     slots[pos] = Some(hit);
                 }
@@ -860,11 +963,12 @@ impl LocalSearchCoordinator {
         force_shard_doc: bool,
     ) -> QuorixResult<SearchResponse> {
         let start = Instant::now();
-        let (mut answer, state) =
-            self.query_shards(segments, shards, analyzers, sec, cancel, force_shard_doc)?;
         let Some(&(_, request)) = shards.first() else {
             return Err(no_index());
         };
+        let fetch_cancel = cancel.clone();
+        let (mut answer, state) =
+            self.query_shards(segments, shards, analyzers, sec, cancel, force_shard_doc)?;
         let page: Vec<Candidate> = answer
             .hits
             .drain(..)
@@ -879,6 +983,7 @@ impl LocalSearchCoordinator {
             analyzers,
             sec,
             force_shard_doc,
+            Some(&fetch_cancel),
         )?;
 
         let max_score = request.shown_max_score(answer.max_score);
@@ -1298,7 +1403,19 @@ impl LocalSearchCoordinator {
                 && parallel_worker_count(active_indices.len()) > 1
             {
                 let shared_ref = shared_threshold.as_deref();
-                let results = parallel_map_indices(active_indices.len(), |pos| {
+                let seed_first = order_by_extreme
+                    && sort_specs.len() == 1
+                    && !needs_score
+                    && search_after.is_none()
+                    && shared_ref
+                        .is_some_and(|sh| sh.total_hits_cap.is_some() && !sh.can_skip_uncounted())
+                    && can_seed_sorted_range_walk(
+                        segments[active_indices[0]].as_ref(),
+                        &sort_specs[0],
+                        plan.optimized_query(),
+                        sec,
+                    );
+                let eval_pos = |pos: usize| {
                     let seg_idx = active_indices[pos];
                     eval_single_segment_sorted(
                         seg_idx,
@@ -1324,13 +1441,34 @@ impl LocalSearchCoordinator {
                         analyzers,
                         eff_cancel,
                     )
-                });
+                };
                 let mut collected = Vec::with_capacity(active_indices.len());
-                for result in results {
-                    match result {
+                if seed_first {
+                    match eval_pos(0) {
                         Ok(seg_res) => collected.push(seg_res),
                         Err(err) if is_timeout(&err) => timed_out = true,
                         Err(err) => return Err(err),
+                    }
+                    let rest = if active_indices.len() == 2 {
+                        vec![eval_pos(1)]
+                    } else {
+                        parallel_map_indices(active_indices.len() - 1, |i| eval_pos(i + 1))
+                    };
+                    for result in rest {
+                        match result {
+                            Ok(seg_res) => collected.push(seg_res),
+                            Err(err) if is_timeout(&err) => timed_out = true,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                } else {
+                    let results = parallel_map_indices(active_indices.len(), eval_pos);
+                    for result in results {
+                        match result {
+                            Ok(seg_res) => collected.push(seg_res),
+                            Err(err) if is_timeout(&err) => timed_out = true,
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
                 collected
@@ -3905,6 +4043,71 @@ fn sortable_bounds_to_bkd_query(kind: BkdKeyKind, lo: u64, hi: u64) -> BkdRangeQ
     }
 }
 
+/// Returns `true` when `segment` can execute the bounded BKD range sort walk for `spec` and
+/// `query`, making it worthwhile to seed `shared_threshold` before parallelizing sibling segments.
+fn can_seed_sorted_range_walk(
+    segment: &dyn SegmentReader,
+    spec: &SortSpec,
+    query: &Query,
+    sec: &SecurityContext,
+) -> bool {
+    if spec.nested.is_some()
+        || spec.numeric_type.is_some()
+        || spec.scaled_float_factor.is_some()
+        || !matches!(spec.missing, SortMissing::First | SortMissing::Last)
+    {
+        return false;
+    }
+    let SortField::Field(sort_field_name) = &spec.field else {
+        return false;
+    };
+    let Some(sort_fid) = segment.field_id_by_name(sort_field_name, sec) else {
+        return false;
+    };
+    if segment
+        .field_info(sort_fid, sec)
+        .is_some_and(|fi| fi.field_type == "date_nanos")
+    {
+        return false;
+    }
+    let Some(dv_sort) = segment.doc_values(sort_fid, sec) else {
+        return false;
+    };
+    if dv_sort.is_multi_valued() {
+        return false;
+    }
+    let sort_kind = dv_sort.raw_column_kind();
+    if !matches!(
+        sort_kind,
+        ColumnKind::NumericI64 | ColumnKind::DateMillis | ColumnKind::NumericU64
+    ) {
+        return false;
+    }
+    let Some(bkd_sort) = segment.bkd_tree(sort_fid, sec) else {
+        return false;
+    };
+    let key_kind_ok = matches!(
+        (sort_kind, bkd_sort.key_kind()),
+        (
+            ColumnKind::NumericI64 | ColumnKind::DateMillis,
+            BkdKeyKind::I64 | BkdKeyKind::DateMillis
+        ) | (ColumnKind::NumericU64, BkdKeyKind::U64)
+    );
+    if !key_kind_ok || !bkd_sort.is_single_valued() || bkd_sort.leaf_count() == 0 {
+        return false;
+    }
+    let mut sort_ranges = Vec::new();
+    let mut raw_terms = Vec::new();
+    let mut always_empty = false;
+    extract_sorted_range_clauses(
+        query,
+        sort_field_name,
+        &mut sort_ranges,
+        &mut raw_terms,
+        &mut always_empty,
+    ) && !sort_ranges.is_empty()
+}
+
 /// Adaptive cost-based executor for single-field integer/date sorts combined with a `range` filter
 /// on the sort field and optional exact numeric/date `term` filters:
 /// - **Plan 1 (`ts-walk`)**: jumps to the starting leaf of `[walk_lo, walk_hi]` in the sort
@@ -4058,6 +4261,42 @@ fn eval_adaptive_sorted_range_filter<'a>(
         }
     }
 
+    let desc = matches!(spec.order, SortOrder::Desc);
+    let global_seg = seg_base + seg_idx;
+    let total_hits_cap = match track_total_hits {
+        TrackTotalHits::Accurate => None,
+        TrackTotalHits::Count(c) => Some(c),
+    };
+    let can_skip_now = shared_threshold.map_or(
+        total_hits_cap == Some(0),
+        SharedSortThreshold::can_skip_uncounted,
+    );
+    if can_skip_now && let Some(b) = shared_threshold.and_then(SharedSortThreshold::load_bottom) {
+        // A range filter on the sort field already excludes missing values, so the clamped
+        // range extreme is exact for skipping non-competitive segments.
+        let eff_extreme = if desc { walk_hi } else { walk_lo };
+        if key_strictly_worse(desc, eff_extreme, b.0) || (eff_extreme == b.0 && global_seg > b.1) {
+            return Ok(Some(SegmentHeapResult {
+                hits: Vec::new(),
+                matched_count: 0,
+                max_score: None,
+            }));
+        }
+        // Only hits that can beat `bottom` matter when the total-hit cap is already exceeded.
+        if desc {
+            walk_lo = walk_lo.max(b.0);
+        } else {
+            walk_hi = walk_hi.min(b.0);
+        }
+        if walk_lo > walk_hi {
+            return Ok(Some(SegmentHeapResult {
+                hits: Vec::new(),
+                matched_count: 0,
+                max_score: None,
+            }));
+        }
+    }
+
     let shortcut_max_doc = bkd_sort.point_count_shortcut();
     let range_est = if shortcut_max_doc.is_some() {
         let sort_bkd_q = sortable_bounds_to_bkd_query(bkd_sort.key_kind(), walk_lo, walk_hi);
@@ -4079,7 +4318,8 @@ fn eval_adaptive_sorted_range_filter<'a>(
     let mut p_others: f64 = 1.0;
     if let Some(max_doc) = shortcut_max_doc {
         let denom = max_doc.max(1) as f64;
-        for (i, f) in extra_filters.iter().enumerate() {
+        let mut kept = Vec::with_capacity(extra_filters.len());
+        for f in extra_filters {
             if let Some(cnt) = f.exact_count() {
                 if cnt == 0 {
                     return Ok(Some(SegmentHeapResult {
@@ -4088,19 +4328,22 @@ fn eval_adaptive_sorted_range_filter<'a>(
                         max_score: None,
                     }));
                 }
+                // Under `AllLive` + single-valued BKD, a filter matching every doc is a no-op;
+                // dropping it allows `exact_total_override` to answer from whole BKD cells.
+                if cnt == max_doc {
+                    continue;
+                }
                 if cnt < min_f_est {
                     min_f_est = cnt;
-                    rarest_idx = Some(i);
+                    rarest_idx = Some(kept.len());
                 }
                 p_others *= (cnt as f64 / denom).clamp(1.0 / denom, 1.0);
             }
+            kept.push(f);
         }
+        extra_filters = kept;
     }
 
-    let total_hits_cap = match track_total_hits {
-        TrackTotalHits::Accurate => None,
-        TrackTotalHits::Count(c) => Some(c),
-    };
     let exact_total_override = if extra_filters.is_empty() {
         range_est
     } else {
@@ -4115,27 +4358,42 @@ fn eval_adaptive_sorted_range_filter<'a>(
         if extra_filters.is_empty() {
             (true, u64::MAX)
         } else {
-            let need_hits = match total_hits_cap {
-                None => r_est,
-                Some(cap) => {
-                    let already =
-                        shared_threshold.map_or(0, |s| s.global_hits.load(AtomicOrdering::Relaxed));
-                    if already > cap {
-                        0
-                    } else {
-                        cap.saturating_add(1).saturating_sub(already).max(k as u64)
+            let need_hits = if can_skip_now {
+                0
+            } else {
+                match total_hits_cap {
+                    None => r_est,
+                    Some(cap) => {
+                        let already = shared_threshold
+                            .map_or(0, |s| s.global_hits.load(AtomicOrdering::Relaxed));
+                        if already > cap {
+                            0
+                        } else {
+                            cap.saturating_add(1).saturating_sub(already)
+                        }
                     }
                 }
             };
-            let est_walk = if total_hits_cap.is_none() {
+            let est_walk = if total_hits_cap.is_none() && !can_skip_now {
                 r_est
             } else {
-                let target_hits = need_hits.max(k as u64) as f64;
+                // Count only what the bounded walk does: `k` results when the cap is already
+                // exceeded, otherwise `max(k, need_hits)` divided by estimated filter selectivity.
+                let target_hits = if need_hits == 0 {
+                    k as u64
+                } else {
+                    need_hits.max(k as u64)
+                } as f64;
                 ((target_hits / p_others.max(1.0 / max_doc.max(1) as f64)).ceil() as u64).min(r_est)
             };
-            if est_walk <= min_f_est && est_walk <= ADAPTIVE_WALK_HARD_LIMIT {
-                let limit = min_f_est
-                    .min(est_walk.saturating_mul(2).max(ADAPTIVE_WALK_FALLBACK_LIMIT))
+            // Plan 2 collects all `min_f_est` doc IDs, sorts them, and performs random DV lookups,
+            // while Plan 1 reads sequential BKD leaves with zero sort/allocation overhead.
+            if est_walk <= min_f_est.saturating_mul(2) && est_walk <= ADAPTIVE_WALK_HARD_LIMIT {
+                let floor = ADAPTIVE_WALK_FALLBACK_LIMIT.min(min_f_est.saturating_mul(4).max(1));
+                let limit = est_walk
+                    .saturating_mul(2)
+                    .max(floor)
+                    .min(r_est)
                     .min(ADAPTIVE_WALK_HARD_LIMIT);
                 (true, limit)
             } else if plan2_eligible {
@@ -4147,9 +4405,6 @@ fn eval_adaptive_sorted_range_filter<'a>(
     } else {
         (true, ADAPTIVE_WALK_FALLBACK_LIMIT)
     };
-
-    let desc = matches!(spec.order, SortOrder::Desc);
-    let global_seg = seg_base + seg_idx;
     // Defer `shared_threshold` writes when Plan 1 may fall back to the bulk evaluator so counts
     // are never double-reported on a switch.
     let live_shared = if plan2_eligible {
@@ -4167,7 +4422,16 @@ fn eval_adaptive_sorted_range_filter<'a>(
 
     let can_skip_hits = |local_total: u64| -> bool {
         if let Some(sh) = shared_threshold {
-            sh.can_skip_uncounted()
+            if live_shared.is_some() {
+                sh.can_skip_uncounted()
+            } else if let Some(cap) = sh.total_hits_cap {
+                sh.global_hits
+                    .load(AtomicOrdering::Relaxed)
+                    .saturating_add(local_total)
+                    > cap
+            } else {
+                false
+            }
         } else if let Some(cap) = total_hits_cap {
             local_total > cap
         } else {
@@ -4227,7 +4491,7 @@ fn eval_adaptive_sorted_range_filter<'a>(
             };
             if skip_uncounted
                 && let (Some(ext), Some(b)) = (leaf_extreme, bottom)
-                && key_strictly_worse(desc, ext, b.0)
+                && (key_strictly_worse(desc, ext, b.0) || (ext == b.0 && global_seg > b.1))
             {
                 if held_hits > 0 {
                     committed_hits = committed_hits.saturating_add(held_hits);
@@ -4353,8 +4617,16 @@ fn eval_adaptive_sorted_range_filter<'a>(
                     || can_skip_hits(committed_hits.saturating_add(held_hits));
                 if skip_after
                     && let (Some(s), Some(b)) = (split, bottom)
-                    && key_strictly_worse(desc, s, b.0)
+                    && (key_strictly_worse(desc, s, b.0) || (s == b.0 && global_seg > b.1))
                 {
+                    if held_hits > 0 {
+                        committed_hits = committed_hits.saturating_add(held_hits);
+                        if exact_total_override.is_none()
+                            && let Some(sh) = live_shared
+                        {
+                            sh.record_hits(held_hits);
+                        }
+                    }
                     break;
                 }
                 if !plan2_eligible {
@@ -4393,6 +4665,14 @@ fn eval_adaptive_sorted_range_filter<'a>(
 
             if desc {
                 if cur_leaf == 0 {
+                    if held_hits > 0 {
+                        committed_hits = committed_hits.saturating_add(held_hits);
+                        if exact_total_override.is_none()
+                            && let Some(sh) = live_shared
+                        {
+                            sh.record_hits(held_hits);
+                        }
+                    }
                     break;
                 }
                 cur_leaf -= 1;
@@ -6157,5 +6437,134 @@ mod block_on_fetch_tests {
             .expect("block_on_fetch spun on the exhausted coop budget")
             .expect("fetch result");
         assert_eq!(total, (0..1000_u64).sum::<u64>());
+    }
+}
+
+#[cfg(test)]
+mod fetch_shards_tests {
+    use super::*;
+    use quorix_common::{PoolConfig, PrimaryTerm, SeqNo, ThreadPoolRegistryConfig};
+    use quorix_index::{
+        IdEntry, IdPrimaryIndexWriter, QsegReader, QsegSegmentReader, QsegWriter,
+        StoredFieldsWriter,
+    };
+
+    fn ulid_from_seed(seed: u64) -> SegmentUlid {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&seed.to_be_bytes());
+        bytes[8..].copy_from_slice(&seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+        SegmentUlid::from_bytes(bytes)
+    }
+
+    fn build_doc_segment(seed: u64, id: &str, source_json: &str) -> Arc<dyn SegmentReader> {
+        let mut qseg = QsegWriter::new(ulid_from_seed(seed), 1).expect("QsegWriter::new");
+        let mut sf = StoredFieldsWriter::with_defaults();
+        sf.append_raw_utf8(source_json.as_bytes())
+            .expect("append source");
+        sf.finish_into_qseg(&mut qseg).expect("write stored fields");
+
+        let mut idw = IdPrimaryIndexWriter::new();
+        let entry = IdEntry::new(0, 1, SeqNo::new(1).expect("seq_no"), PrimaryTerm::new(1))
+            .expect("id entry");
+        idw.add(id.to_owned(), entry).expect("add id");
+        idw.write_to_qseg(&mut qseg).expect("write id index");
+
+        let (raw, _) = qseg.into_bytes().expect("into_bytes");
+        let reader = Arc::new(QsegReader::open_bytes(raw).expect("open_bytes"));
+        Arc::new(QsegSegmentReader::from_qseg(reader, None, None).expect("from_qseg"))
+    }
+
+    fn make_coord() -> LocalSearchCoordinator {
+        let cfg = ThreadPoolRegistryConfig::default_for_cores(2)
+            .with_search(PoolConfig::new(2, 64).expect("pool config"));
+        LocalSearchCoordinator::new(Arc::new(ThreadPoolRegistry::new(cfg).expect("pools")))
+    }
+
+    #[test]
+    fn expired_deadline_still_fetches_all_hits_and_cancel_stops() {
+        let coord = make_coord();
+        let seg0 = build_doc_segment(1, "s0-d0", r#"{"shard":0}"#);
+        let seg1 = build_doc_segment(2, "s1-d0", r#"{"shard":1}"#);
+        let segments = vec![seg0, seg1];
+        let req0 = SearchRequest::new("idx0", Query::match_all());
+        let req1 = SearchRequest::new("idx1", Query::match_all());
+        let shards = vec![(0..1, &req0), (1..2, &req1)];
+        let state = QueryState::default();
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let hits = vec![
+            Candidate {
+                doc: DocRef {
+                    group: 0,
+                    segment: ulid_from_seed(1),
+                    doc_id: 0,
+                },
+                score: 2.0,
+                sort_keys: Vec::new(),
+                rescore_trace: None,
+            },
+            Candidate {
+                doc: DocRef {
+                    group: 1,
+                    segment: ulid_from_seed(2),
+                    doc_id: 0,
+                },
+                score: 1.0,
+                sort_keys: Vec::new(),
+                rescore_trace: None,
+            },
+        ];
+
+        let expired = CancellationToken::with_deadline(Instant::now());
+        let fetched = coord
+            .fetch_shards(
+                &segments,
+                &shards,
+                &state,
+                hits.clone(),
+                &analyzers,
+                &sec,
+                false,
+                Some(&expired),
+            )
+            .expect("expired deadline must not fail fetch");
+        let ids: Vec<&str> = fetched.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["s0-d0", "s1-d0"]);
+
+        let single_fetched = coord
+            .fetch_shards(
+                &segments,
+                &shards,
+                &state,
+                hits[..1].to_vec(),
+                &analyzers,
+                &sec,
+                false,
+                Some(&expired),
+            )
+            .expect("expired deadline must not fail single-shard fetch");
+        assert_eq!(
+            single_fetched
+                .iter()
+                .map(|h| h.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s0-d0"]
+        );
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = coord
+            .fetch_shards(
+                &segments,
+                &shards,
+                &state,
+                hits,
+                &analyzers,
+                &sec,
+                false,
+                Some(&cancelled),
+            )
+            .expect_err("real cancellation must stop fetch");
+        assert!(matches!(err, QuorixError::TaskCancelled { .. }));
     }
 }

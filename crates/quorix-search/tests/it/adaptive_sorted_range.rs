@@ -457,3 +457,360 @@ fn cross_shard_skipping_deletes_and_dls_match_reference() {
         }
     }
 }
+
+#[test]
+fn multi_age_segments_cursor_missing_deletes_and_total_hits_match_reference() {
+    // Build three segments of different age with overlapping boundaries, ties across segments,
+    // deleted docs, and missing values in both `@timestamp` and `status`.
+    let make_seg = |base_ts: i64, count: usize, status_fn: &dyn Fn(usize) -> Option<i64>| {
+        let mut ts = Vec::with_capacity(count);
+        let mut st = Vec::with_capacity(count);
+        for d in 0..count {
+            let t = if d % 29 == 0 {
+                None
+            } else if d % 17 == 0 {
+                // Shared boundary timestamp to force cross-segment ties.
+                Some(1_700_050_000_000)
+            } else {
+                Some(base_ts + ((d as i64) % 120) * 1_000)
+            };
+            ts.push(t);
+            st.push(status_fn(d));
+        }
+        (ts, st)
+    };
+    let (ts_old, st_old) = make_seg(1_700_000_000_000, 12_000, &|d| {
+        if d % 41 == 0 {
+            None
+        } else if d % 20 == 0 {
+            Some(404)
+        } else {
+            Some(200)
+        }
+    });
+    let (ts_mid, st_mid) = make_seg(1_700_040_000_000, 12_000, &|d| {
+        if d % 53 == 0 {
+            None
+        } else if d % 10 == 0 {
+            Some(404)
+        } else {
+            Some(200)
+        }
+    });
+    let (ts_new, st_new) = make_seg(1_700_080_000_000, 12_000, &|d| {
+        if d % 47 == 0 {
+            None
+        } else if d % 33 == 0 {
+            Some(404)
+        } else {
+            Some(200)
+        }
+    });
+    // Fourth segment where every live doc has status=200 (exercises trivial-filter drop and
+    // whole-cell BKD `count_range`).
+    let ts_all: Vec<Option<i64>> = (0..6_000)
+        .map(|d| Some(1_700_020_000_000 + (d as i64 % 50) * 1_000))
+        .collect();
+    let st_all: Vec<Option<i64>> = vec![Some(200); 6_000];
+
+    let del_old: Vec<u32> = (0..12_000).filter(|d| d % 13 == 0).collect();
+    let del_new: Vec<u32> = (0..12_000).filter(|d| d % 19 == 0).collect();
+    let segments = vec![
+        build_log_segment(101, &ts_old, &st_old, &del_old, &[]),
+        build_log_segment(102, &ts_mid, &st_mid, &[], &[]),
+        build_log_segment(103, &ts_new, &st_new, &del_new, &[]),
+        build_log_segment(104, &ts_all, &st_all, &[], &[]),
+    ];
+    let coord = make_coordinator(2);
+    let sec = SecurityContext::unrestricted();
+
+    // Cover both filtered (`status=200/404`) and pure range (`extra_filters.is_empty()`).
+    let range_only = Query::Range(RangeQuery {
+        field: "@timestamp".to_owned(),
+        lower: RangeBound::Included(RangeValue::DateMillis(1_700_000_000_000)),
+        upper: RangeBound::Included(RangeValue::DateMillis(1_700_200_000_000)),
+        boost: 1.0,
+        relation: quorix_query::RangeRelation::Intersects,
+    });
+    let queries = [
+        range_only,
+        filter_query(1_700_000_000_000, 1_700_200_000_000, 200),
+        filter_query(1_700_000_000_000, 1_700_200_000_000, 404),
+    ];
+
+    for query in &queries {
+        for order in [SortOrder::Desc, SortOrder::Asc] {
+            let sort = [SortSpec::field("@timestamp").with_order(order)];
+            for tth in [
+                TrackTotalHits::Accurate,
+                TrackTotalHits::Count(0),
+                TrackTotalHits::Count(15),
+                TrackTotalHits::Count(10_000),
+            ] {
+                for force_shard_doc in [false, true] {
+                    let mut cursor = None;
+                    for _page in 0..3 {
+                        let keys = assert_matches_reference(
+                            &coord,
+                            &segments,
+                            &sec,
+                            query,
+                            &sort,
+                            10,
+                            tth,
+                            cursor,
+                            force_shard_doc,
+                        );
+                        cursor = keys.last().cloned();
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn randomized_leaf_boundary_and_shard_parity_matches_reference() {
+    // Segment 0 matches the exact leaf-boundary early-exit case:
+    // 1,024 docs (512-point BKD leaves): 500x1, 1x2, 20x3, 503x4; all but last have status=200.
+    let mut ts0 = Vec::with_capacity(1024);
+    let mut st0 = Vec::with_capacity(1024);
+    for d in 0..1024usize {
+        let ts = if d < 500 {
+            1
+        } else if d == 500 {
+            2
+        } else if d < 521 {
+            3
+        } else {
+            4
+        };
+        ts0.push(Some(ts));
+        st0.push(Some(if d == 1023 { 404 } else { 200 }));
+    }
+
+    // Segment 1: 1,536 docs (3 leaves) with ties spanning leaf boundaries, missing values, deletes.
+    let mut ts1 = Vec::with_capacity(1536);
+    let mut st1 = Vec::with_capacity(1536);
+    let mut del1 = Vec::new();
+    for d in 0..1536usize {
+        let ts = if d < 500 {
+            10 + (d as i64 % 5)
+        } else if d < 530 {
+            20
+        } else if d < 1015 {
+            21 + ((d - 530) as i64 / 4)
+        } else if d < 1040 {
+            200
+        } else if d % 97 == 0 {
+            // Keep missing values sparse so BKD stays active on most checks.
+            ts1.push(None);
+            st1.push(Some(200));
+            continue;
+        } else {
+            210 + (d as i64 % 7)
+        };
+        let status = match d % 11 {
+            0..=6 => Some(200),
+            7..=8 => Some(301),
+            9 => Some(404),
+            _ => None,
+        };
+        ts1.push(Some(ts));
+        st1.push(status);
+        if d % 29 == 0 {
+            del1.push(d as u32);
+        }
+    }
+
+    // Segment 2: 600 docs, single status=200 (all-live).
+    let ts2: Vec<Option<i64>> = (0..600).map(|d| Some((d % 25) as i64)).collect();
+    let st2: Vec<Option<i64>> = vec![Some(200); 600];
+
+    // Segment 3 (second shard): 1,024 docs with ties and deletes.
+    let mut ts3 = Vec::with_capacity(1024);
+    let mut st3 = Vec::with_capacity(1024);
+    let mut del3 = Vec::new();
+    for d in 0..1024usize {
+        let ts = if d < 512 { 3 } else { 15 + (d as i64 % 8) };
+        ts3.push(Some(ts));
+        st3.push(Some(if d % 5 == 0 { 404 } else { 200 }));
+        if d % 17 == 0 {
+            del3.push(d as u32);
+        }
+    }
+
+    let segs = [
+        build_log_segment(201, &ts0, &st0, &[], &[]),
+        build_log_segment(202, &ts1, &st1, &del1, &[]),
+        build_log_segment(203, &ts2, &st2, &[], &[]),
+        build_log_segment(204, &ts3, &st3, &del3, &[]),
+    ];
+    let coord = make_coordinator(2);
+    let sec = SecurityContext::unrestricted();
+    let analyzers = AnalyzerRegistry::default();
+
+    // Direct regression check for the exact P1 leaf-boundary example.
+    let p1_q = filter_query(2, 3, 200);
+    let p1_sort = [SortSpec::field("@timestamp").with_order(SortOrder::Asc)];
+    assert_matches_reference(
+        &coord,
+        &segs[0..1],
+        &sec,
+        &p1_q,
+        &p1_sort,
+        1,
+        TrackTotalHits::Count(5),
+        None,
+        false,
+    );
+
+    // Deterministic xorshift64 over 2,500 cases including leaf-boundary borders.
+    let mut state = 0x5EED_CAFE_1234_5678_u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let borders: &[i64] = &[
+        0, 1, 2, 3, 4, 5, 9, 10, 14, 19, 20, 21, 24, 25, 199, 200, 201, 209, 210, 216, 220,
+    ];
+    let statuses: &[i64] = &[200, 301, 404, 500];
+    let tths = [
+        TrackTotalHits::Count(0),
+        TrackTotalHits::Count(1),
+        TrackTotalHits::Count(3),
+        TrackTotalHits::Count(5),
+        TrackTotalHits::Count(10),
+        TrackTotalHits::Count(15),
+        TrackTotalHits::Count(25),
+        TrackTotalHits::Count(10_000),
+        TrackTotalHits::Accurate,
+    ];
+
+    for case in 0..2500usize {
+        let a = borders[(next_u64() as usize) % borders.len()];
+        let b = borders[(next_u64() as usize) % borders.len()];
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let use_filter = (next_u64() & 3) != 0;
+        let query = if use_filter {
+            let st = statuses[(next_u64() as usize) % statuses.len()];
+            filter_query(lo, hi, st)
+        } else {
+            Query::Range(RangeQuery {
+                field: "@timestamp".to_owned(),
+                lower: RangeBound::Included(RangeValue::DateMillis(lo)),
+                upper: RangeBound::Included(RangeValue::DateMillis(hi)),
+                boost: 1.0,
+                relation: quorix_query::RangeRelation::Intersects,
+            })
+        };
+        let order = if (next_u64() & 1) == 0 {
+            SortOrder::Asc
+        } else {
+            SortOrder::Desc
+        };
+        let sort = vec![SortSpec::field("@timestamp").with_order(order)];
+        let size = ((next_u64() as usize) % 20) + 1;
+        let tth = tths[(next_u64() as usize) % tths.len()];
+        let force_shard_doc = (next_u64() & 1) == 1;
+        let layout = (next_u64() as usize) % 3;
+
+        let mut fast_req = SearchRequest::new("idx", query.clone());
+        fast_req.size = size;
+        fast_req.sort = sort;
+        fast_req.track_total_hits = tth;
+        let mut ref_req = fast_req.clone();
+        ref_req.track_scores = true;
+
+        let (slice, fast_groups, ref_groups): (&[_], Vec<SearchGroup>, Vec<SearchGroup>) =
+            match layout {
+                0 => (
+                    &segs[0..1],
+                    vec![SearchGroup {
+                        segments: 0..1,
+                        request: fast_req,
+                    }],
+                    vec![SearchGroup {
+                        segments: 0..1,
+                        request: ref_req,
+                    }],
+                ),
+                1 => (
+                    &segs[0..3],
+                    vec![SearchGroup {
+                        segments: 0..3,
+                        request: fast_req,
+                    }],
+                    vec![SearchGroup {
+                        segments: 0..3,
+                        request: ref_req,
+                    }],
+                ),
+                _ => (
+                    &segs[0..4],
+                    vec![
+                        SearchGroup {
+                            segments: 0..2,
+                            request: fast_req.clone(),
+                        },
+                        SearchGroup {
+                            segments: 2..4,
+                            request: fast_req,
+                        },
+                    ],
+                    vec![
+                        SearchGroup {
+                            segments: 0..2,
+                            request: ref_req.clone(),
+                        },
+                        SearchGroup {
+                            segments: 2..4,
+                            request: ref_req,
+                        },
+                    ],
+                ),
+            };
+        let fast = coord
+            .search_groups(
+                slice,
+                &fast_groups,
+                &analyzers,
+                &sec,
+                CancellationToken::new(),
+                force_shard_doc,
+            )
+            .expect("fast search");
+        let oracle = coord
+            .search_groups(
+                slice,
+                &ref_groups,
+                &analyzers,
+                &sec,
+                CancellationToken::new(),
+                force_shard_doc,
+            )
+            .expect("oracle search");
+        assert_eq!(
+            fast.total_hits, oracle.total_hits,
+            "case {case}: total_hits mismatch lo={lo} hi={hi} order={order:?} size={size} tth={tth:?} layout={layout}"
+        );
+        let fast_ids: Vec<&str> = fast.hits.iter().map(|h| h.id.as_str()).collect();
+        let oracle_ids: Vec<&str> = oracle.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            fast_ids, oracle_ids,
+            "case {case}: hit ids mismatch lo={lo} hi={hi} order={order:?} size={size} tth={tth:?} layout={layout}"
+        );
+        let fast_keys: Vec<&[SortValue]> = fast.hits.iter().map(|h| h.sort.as_slice()).collect();
+        let oracle_keys: Vec<&[SortValue]> =
+            oracle.hits.iter().map(|h| h.sort.as_slice()).collect();
+        assert_eq!(
+            fast_keys, oracle_keys,
+            "case {case}: sort keys mismatch lo={lo} hi={hi} order={order:?} size={size} tth={tth:?} layout={layout}"
+        );
+    }
+}
