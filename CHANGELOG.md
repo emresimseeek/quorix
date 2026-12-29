@@ -11,9 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `_forcemerge` needs less than half of the CPU time and ends about a quarter sooner (5 GB, half of it long texts: 20 s of CPU instead
   of 54 s). The files are about 2.5 % larger afterwards, because stored documents are no longer compressed a second time.
+- `_update_by_query` and `_delete_by_query` are faster: 200,000 small documents on one node take 1.9 s and 1.2 s instead of 2.8 s and
+  1.4 s with 1.1.2. `_reindex` takes as long as before (1.1 s).
+- `_bulk` refuses requests that OpenSearch refuses: with a `version` but no external `version_type`, with an `update` that has a version,
+  or with an external `version_type` without a version, the whole request answers `400` and nothing is executed. Before, an `update`
+  ignored the version and could overwrite a newer document ([#185](https://github.com/emresimseeek/quorix/issues/185)).
 
 ### Fixed
 
+- `_reindex` with an external `version_type` and a script that sets `ctx.op = 'delete'` answers `400`, as OpenSearch does.
+- `_reindex` with a script that deletes counts documents that are missing in the target as `deleted`, and no longer stops at them when
+  another node holds the target.
+- Operations of one `_bulk` request on the same document keep their order also when an ingest pipeline or an alias leads to it.
+- An item in `_bulk` that fails after an ingest pipeline changed its `_id` is reported with the new `_id`.
+- An `update` in `_bulk` that changes nothing reports the shard copies instead of zeros
+  ([#186](https://github.com/emresimseeek/quorix/issues/186)).
 - After a node restarts in a cluster, `_cluster/health` and `_cat/shards` now report primaries whose files are still opening as
   `INITIALIZING` (`red`) until they open ([#183](https://github.com/emresimseeek/quorix/issues/183)).
 - When all nodes of a cluster restarted, a replica of an index that had never been flushed was thrown out and copied again although it
@@ -933,9 +945,6 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - A `hybrid` query without a search pipeline is fused with `min_max` and `arithmetic_mean`, while OpenSearch 3.10.1 returns raw delimiter-framed marker scores.
 - A `hybrid` query with `explain: true` keeps the unmutated fused scores, while OpenSearch 3.10.1 alters scores during normalization because `MinMaxScoreNormalizationTechnique.explain()` mutates hit scores before `normalizeScores()` runs.
 - `icu_tokenizer` and `thai` use the ICU4X dictionaries instead of OpenSearch's ICU4J and JDK dictionaries, so word splits can still differ inside Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text (for example halfwidth voiced katakana `ｶﾞｷﾞ`, Thai words with `ๆ` or `ฯ`, and unknown Thai consonant runs such as `ฟฟฟฟฟ`). Token types, offsets, positions, and non-dictionary boundaries match OpenSearch 3.10.1.
-- Items of `_bulk` with a `version` but no external `version_type` are not refused: `update` ignores the version, `index` and `delete`
-  compare it ([#185](https://github.com/emresimseeek/quorix/issues/185)). Use `if_seq_no` and `if_primary_term`.
-- An `update` in `_bulk` that changes nothing reports `_shards` with zeros ([#186](https://github.com/emresimseeek/quorix/issues/186)).
 - `index.codec` (including `best_compression`) is accepted and returned, but stored fields use the same compression for every codec.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.0...HEAD

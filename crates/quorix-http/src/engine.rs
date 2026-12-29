@@ -2740,6 +2740,12 @@ pub(crate) struct BulkGroup<'a> {
     pub(crate) inputs: Vec<BulkIndexInput<'a>>,
 }
 
+/// One pre-validated delete item handed to the concurrent bulk delete fast path.
+pub(crate) struct BulkDeleteInput<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) concurrency: ConcurrencyCheck,
+}
+
 /// One `index`/`create` item handed to the concurrent bulk fast path.
 pub(crate) struct BulkIndexInput<'a> {
     pub(crate) source: Bytes,
@@ -12383,6 +12389,166 @@ impl SingleNodeEngine {
         };
         self.commit_bulk_outcomes(target, inputs, batch_started, &mut outcomes);
         self.resolve_bulk_outcomes(target, inputs, outcomes, wal_batch)
+    }
+
+    /// Executes a batch of pre-validated deletes targeting one shard unit through the same write
+    /// permit, metadata checks, WAL batch, and replication path as sequential deletes, parallelizing
+    /// `LiveVersionMap` mutations across the `write` pool when the batch is large enough.
+    pub(crate) fn bulk_delete_documents(
+        &self,
+        target: &Arc<BulkIndexTarget>,
+        inputs: &[BulkDeleteInput<'_>],
+        wal_batch: &mut WriteBatch,
+    ) -> Vec<(QuorixResult<WriteOutcome>, usize, bool)> {
+        // Matches `bulk_index_documents` (`MIN_DOCS_PER_WORKER = 128` since 1.1.2): parallel chunks
+        // can interleave `_seq_no` within one shard without changing any document outcome.
+        const MIN_DELETES_PER_WORKER: usize = 128;
+        if inputs.is_empty() {
+            return Vec::new();
+        }
+        if target.data_stream.is_some() {
+            let err = QuorixError::IllegalArgument {
+                reason: DATA_STREAM_CREATE_ONLY_ERR.to_owned(),
+            };
+            return inputs
+                .iter()
+                .map(|_| (Err(err.clone()), 0, false))
+                .collect();
+        }
+        if let Err(err) =
+            self.begin_primary_write(wal_batch, &target.shard, &WriteOptions::default())
+        {
+            return inputs
+                .iter()
+                .map(|_| (Err(err.clone()), 0, false))
+                .collect();
+        }
+        let flush_gen = wal_batch.flushes.len();
+        let shard = &target.shard;
+        {
+            let state = Self::lock(shard);
+            if let Err(err) = self.check_write_allowed(&state.metadata).and_then(|()| {
+                crate::doc_checks::check_append_only(&state.metadata, "DELETE", None)
+            }) {
+                return inputs
+                    .iter()
+                    .map(|_| (Err(err.clone()), flush_gen, false))
+                    .collect();
+            }
+        }
+        let primary_term = PrimaryTerm::new(shard.repl.term());
+        let vmap = shard.pool.live_version_map();
+        let pool = Arc::clone(&shard.pool);
+        let cores = quorix_query::parallel::available_cores().clamp(2, 8);
+        let workers = cores.min(inputs.len() / MIN_DELETES_PER_WORKER).max(1);
+        let results: Vec<QuorixResult<_>> = if workers <= 1 {
+            inputs
+                .iter()
+                .map(|input| pool.delete_document(input.id, primary_term, input.concurrency))
+                .collect()
+        } else {
+            let chunk_size = inputs.len().div_ceil(workers);
+            let chunks: Vec<Vec<(String, ConcurrencyCheck)>> = inputs
+                .chunks(chunk_size)
+                .map(|c| {
+                    c.iter()
+                        .map(|input| (input.id.to_owned(), input.concurrency))
+                        .collect()
+                })
+                .collect();
+            let slots: Arc<Vec<Mutex<Option<Vec<QuorixResult<_>>>>>> =
+                Arc::new((0..chunks.len()).map(|_| Mutex::new(None)).collect());
+            let chunks_ref = Arc::new(chunks);
+            let chunks_worker = Arc::clone(&chunks_ref);
+            let slots_ref = Arc::clone(&slots);
+            self.run_indexed_on_write_pool(chunks_ref.len(), workers, move |pos| {
+                let done: Vec<QuorixResult<_>> = chunks_worker[pos]
+                    .iter()
+                    .map(|(id, concurrency)| pool.delete_document(id, primary_term, *concurrency))
+                    .collect();
+                *slots_ref[pos].lock().unwrap_or_else(|p| p.into_inner()) = Some(done);
+            });
+            let mut merged = Vec::with_capacity(inputs.len());
+            for (pos, chunk) in chunks_ref.iter().enumerate() {
+                match slots[pos].lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    Some(done) => merged.extend(done),
+                    None => {
+                        for _ in chunk {
+                            merged.push(Err(internal("bulk delete worker panicked")));
+                        }
+                    }
+                }
+            }
+            merged
+        };
+        let fallback_seq_no = vmap
+            .max_seq_no()
+            .as_i64()
+            .max(SeqNo::NO_OPS_PERFORMED.as_i64());
+        let mut out = Vec::with_capacity(inputs.len());
+        let mut any_error = false;
+        let mut sequenced_count = 0u64;
+        let mut deleted_ids: Vec<&str> = Vec::new();
+        let mut total_bytes = 0u64;
+        for (input, res) in inputs.iter().zip(results) {
+            match res {
+                Ok(res) => {
+                    let assigned = res.seq_no.is_assigned();
+                    let seq_no = if assigned {
+                        res.seq_no.as_i64()
+                    } else {
+                        fallback_seq_no
+                    };
+                    let outcome = WriteOutcome {
+                        index: shard.name.clone(),
+                        shard: shard.key.shard,
+                        id: input.id.to_owned(),
+                        version: res.version,
+                        result: match res.result {
+                            DeleteResultKind::Deleted => WriteResult::Deleted,
+                            DeleteResultKind::NotFound => WriteResult::NotFound,
+                        },
+                        seq_no,
+                        primary_term: res.primary_term.as_u64(),
+                        forced_refresh: false,
+                        shards: ShardAck::single(),
+                    };
+                    if assigned {
+                        sequenced_count += 1;
+                        total_bytes += input.id.len() as u64 + 32;
+                        deleted_ids.push(input.id);
+                        wal_batch
+                            .touched
+                            .insert((shard.name.clone(), shard.key.shard));
+                        self.record_delete_op(wal_batch, shard, &outcome, true);
+                    }
+                    out.push((Ok(outcome), flush_gen, assigned));
+                }
+                Err(err) => {
+                    any_error = true;
+                    out.push((Err(err), flush_gen, false));
+                }
+            }
+        }
+        if !deleted_ids.is_empty() {
+            let mut state = Self::lock(shard);
+            if !state.pending.is_empty() {
+                for id in deleted_ids {
+                    state.pending.remove(id);
+                }
+            }
+        }
+        if sequenced_count > 0 {
+            shard.has_unrefreshed_writes.store(true, Ordering::Release);
+            shard
+                .delete_total
+                .fetch_add(sequenced_count, Ordering::Relaxed);
+            shard.stats.on_delete(Duration::ZERO, total_bytes);
+        }
+        if any_error {
+            self.record_burned_seq_nos(shard);
+        }
+        out
     }
 
     /// Splits `inputs` into `workers` contiguous chunks and runs them concurrently: all chunks

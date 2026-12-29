@@ -4120,7 +4120,7 @@ fn parse_update_body(body: &[u8]) -> QuorixResult<(UpdateRequest, Option<SourceF
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct BulkSourceRange {
+pub(crate) struct BulkSourceRange {
     start: usize,
     end: usize,
 }
@@ -4135,21 +4135,62 @@ impl BulkSourceRange {
     }
 }
 
-struct OwnedBulkItem<'a> {
-    op: BulkOp,
-    index: Option<std::borrow::Cow<'a, str>>,
-    id: Option<std::borrow::Cow<'a, str>>,
-    routing: Option<std::borrow::Cow<'a, str>>,
-    if_seq_no: Option<i64>,
-    if_primary_term: Option<u64>,
-    version: Option<u64>,
-    version_type: Option<std::borrow::Cow<'a, str>>,
-    retry_on_conflict: Option<u32>,
-    pipeline: Option<std::borrow::Cow<'a, str>>,
-    require_alias: Option<bool>,
-    source_filter: Option<std::borrow::Cow<'a, str>>,
-    source_loc: BulkSourceRange,
-    parse_error: Option<String>,
+#[derive(Clone)]
+pub(crate) enum BulkItemSource {
+    Payload(BulkSourceRange),
+    Bytes(Bytes),
+}
+
+impl BulkItemSource {
+    fn get<'a>(&'a self, payload: &'a Bytes) -> &'a [u8] {
+        match self {
+            Self::Payload(range) => range.get(payload),
+            Self::Bytes(bytes) => bytes.as_ref(),
+        }
+    }
+
+    fn slice(&self, payload: &Bytes) -> Bytes {
+        match self {
+            Self::Payload(range) => range.slice(payload),
+            Self::Bytes(bytes) => bytes.clone(),
+        }
+    }
+
+    fn as_utf8<'a>(&'a self, payload_str: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Payload(range) => Some(&payload_str[range.start..range.end]),
+            Self::Bytes(bytes) => std::str::from_utf8(bytes).ok(),
+        }
+    }
+}
+
+pub(crate) struct OwnedBulkItem<'a> {
+    pub(crate) op: BulkOp,
+    pub(crate) index: Option<std::borrow::Cow<'a, str>>,
+    pub(crate) id: Option<std::borrow::Cow<'a, str>>,
+    pub(crate) routing: Option<std::borrow::Cow<'a, str>>,
+    pub(crate) if_seq_no: Option<i64>,
+    pub(crate) if_primary_term: Option<u64>,
+    pub(crate) version: Option<u64>,
+    pub(crate) version_type: Option<std::borrow::Cow<'a, str>>,
+    pub(crate) retry_on_conflict: Option<u32>,
+    pub(crate) pipeline: Option<std::borrow::Cow<'a, str>>,
+    pub(crate) require_alias: Option<bool>,
+    pub(crate) source_filter: Option<std::borrow::Cow<'a, str>>,
+    pub(crate) source: BulkItemSource,
+    pub(crate) parse_error: Option<String>,
+}
+
+/// Outcome of one item returned by [`execute_bulk_structured`].
+#[derive(Debug)]
+pub(crate) struct StructuredBulkItem {
+    pub(crate) index: String,
+    pub(crate) status: u16,
+    pub(crate) result: Option<WriteResult>,
+    pub(crate) error: Option<QuorixError>,
+    /// `true` once the local shard accepted the write into memory/WAL; `false` when the item
+    /// failed before mutating anything (e.g. `NotPrimary` / `NoLocalCopy` at `begin_primary_write`).
+    pub(crate) executed: bool,
 }
 
 fn extract_named_queries(body: &[u8]) -> Vec<(String, Query)> {
@@ -4243,49 +4284,101 @@ fn collect_named_query_clauses(val: &serde_json::Value, out: &mut Vec<(String, Q
     }
 }
 
-fn bulk_item_concurrency(item: &OwnedBulkItem<'_>) -> QuorixResult<ConcurrencyCheck> {
-    match (item.if_seq_no, item.if_primary_term) {
-        (Some(seq), Some(term)) => {
-            return Ok(ConcurrencyCheck::IfSeqNoAndTerm {
+fn validate_bulk_versions(items: &[OwnedBulkItem<'_>]) -> QuorixResult<Vec<ConcurrencyCheck>> {
+    // OpenSearch rejects any `update` carrying `version`/`version_type` immediately while parsing
+    // action headers, ahead of collected validation failures on `index`/`create`/`delete`.
+    let mut errors: Vec<String> = Vec::new();
+    let mut concurrencies = Vec::with_capacity(items.len());
+    let mut first_unknown_vt: Option<&str> = None;
+    for item in items {
+        if item.parse_error.is_some() {
+            concurrencies.push(ConcurrencyCheck::None);
+            continue;
+        }
+        if item.op == BulkOp::Update {
+            if item.version.is_some() || item.version_type.is_some() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "Update requests do not support versioning. Please use `if_seq_no` and `if_primary_term` instead".to_owned(),
+                });
+            }
+            concurrencies.push(ConcurrencyCheck::None);
+            continue;
+        }
+        let version_type = match item.version_type.as_deref() {
+            None | Some("internal") => VersionType::Internal,
+            Some("external" | "external_gt") => VersionType::External,
+            Some("external_gte") => VersionType::ExternalGte,
+            Some(other) => {
+                first_unknown_vt.get_or_insert(other);
+                concurrencies.push(ConcurrencyCheck::None);
+                continue;
+            }
+        };
+        if item.op == BulkOp::Create {
+            if version_type != VersionType::Internal {
+                errors.push(
+                    "create operations only support internal versioning. use index instead"
+                        .to_owned(),
+                );
+            } else if item.version.is_some() {
+                errors.push(
+                    "create operations do not support explicit versions. use index instead"
+                        .to_owned(),
+                );
+            }
+            concurrencies.push(ConcurrencyCheck::None);
+            continue;
+        }
+        if item.version.is_some() && version_type == VersionType::Internal {
+            errors.push(
+                "internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead".to_owned(),
+            );
+            concurrencies.push(ConcurrencyCheck::None);
+            continue;
+        } else if item.version.is_none() && version_type != VersionType::Internal {
+            let label = match version_type {
+                VersionType::ExternalGte => "EXTERNAL_GTE",
+                _ => "EXTERNAL",
+            };
+            errors.push(format!(
+                "illegal version value [-3] for version type [{label}]"
+            ));
+            concurrencies.push(ConcurrencyCheck::None);
+            continue;
+        }
+        let check = match (item.if_seq_no, item.if_primary_term) {
+            (Some(seq), Some(term)) => ConcurrencyCheck::IfSeqNoAndTerm {
                 if_seq_no: seq,
                 if_primary_term: term,
-            });
-        }
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(QuorixError::ActionRequestValidation {
-                reason: "Validation Failed: 1: ifSeqNo is set, but primary term is [0];".to_owned(),
-            });
-        }
-        (None, None) => {}
+            },
+            (Some(_), None) | (None, Some(_)) => {
+                errors.push("ifSeqNo is set, but primary term is [0]".to_owned());
+                ConcurrencyCheck::None
+            }
+            (None, None) => match item.version {
+                Some(version) => ConcurrencyCheck::Version {
+                    version,
+                    version_type,
+                },
+                None => ConcurrencyCheck::None,
+            },
+        };
+        concurrencies.push(check);
     }
-    let version_type = match item.version_type.as_deref() {
-        None | Some("internal") => VersionType::Internal,
-        Some("external" | "external_gt") => VersionType::External,
-        Some("external_gte") => VersionType::ExternalGte,
-        Some(other) => {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!("No version type match [{other}]"),
-            });
-        }
-    };
-    if item.version.is_some() && version_type == VersionType::Internal {
-        return Err(QuorixError::ActionRequestValidation {
-            reason: "Validation Failed: 1: internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead;".to_owned(),
+    if let Some(other) = first_unknown_vt {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("No version type match [{other}]"),
         });
     }
-    match item.version {
-        Some(version) => Ok(ConcurrencyCheck::Version {
-            version,
-            version_type,
-        }),
-        None if version_type != VersionType::Internal => {
-            Err(QuorixError::ActionRequestValidation {
-                reason: "Validation Failed: 1: version type is set but version is missing;"
-                    .to_owned(),
-            })
+    if !errors.is_empty() {
+        let mut reason = String::from("Validation Failed: ");
+        for (i, msg) in errors.iter().enumerate() {
+            use std::fmt::Write;
+            let _ = write!(reason, "{}: {msg};", i + 1);
         }
-        None => Ok(ConcurrencyCheck::None),
+        return Err(QuorixError::ActionRequestValidation { reason });
     }
+    Ok(concurrencies)
 }
 
 /// Permissions of the user for the items of one `_bulk` request, checked once per index and
@@ -4512,7 +4605,6 @@ fn execute_bulk(
             format!("invalid UTF-8: {err}"),
         )
     })?;
-    let mut pool = DocArenaPool::new();
     let mut items: Vec<OwnedBulkItem<'_>> = Vec::new();
     parse_bulk_ndjson_framed(payload_str, |meta, doc_range| {
         let source_loc = match doc_range {
@@ -4546,11 +4638,127 @@ fn execute_bulk(
             version_type: meta.version_type.clone(),
             retry_on_conflict: meta.retry_on_conflict,
             pipeline: meta.pipeline.clone(),
-            source_loc,
+            source: BulkItemSource::Payload(source_loc),
             parse_error: None,
         });
         Ok(())
     })?;
+    let mut out = Vec::new();
+    execute_bulk_items(
+        engine,
+        payload,
+        payload_str,
+        &mut items,
+        default_index,
+        default_pipeline,
+        default_routing,
+        refresh,
+        require_alias,
+        wait_for_active_shards,
+        timeout,
+        sec,
+        default_source,
+        error_trace,
+        pipeline_done,
+        resize_copy_target,
+        generated_ids,
+        started,
+        Some(&mut out),
+        None,
+    )?;
+    Ok(out)
+}
+
+/// Runs pre-parsed bulk items through the exact same primary execution path as HTTP `_bulk`
+/// (validation, permissions, pipelines, dynamic mapping, blocks, append-only, routing, aliases,
+/// data streams, write permits, `wait_for_active_shards`, WAL flush, replication, and refresh),
+/// returning typed per-item outcomes without NDJSON parsing or JSON response encoding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_bulk_structured(
+    engine: &SingleNodeEngine,
+    items: &mut [OwnedBulkItem<'_>],
+    refresh: RefreshPolicy,
+    wait_for_active_shards: Option<String>,
+    timeout: Option<std::time::Duration>,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<StructuredBulkItem>> {
+    let empty = Bytes::new();
+    let empty_ids = BTreeSet::new();
+    let mut structured = Vec::with_capacity(items.len());
+    execute_bulk_items(
+        engine,
+        &empty,
+        "",
+        items,
+        None,
+        None,
+        None,
+        refresh,
+        false,
+        wait_for_active_shards,
+        timeout,
+        sec,
+        &SourceFilter::None,
+        false,
+        false,
+        None,
+        &empty_ids,
+        Instant::now(),
+        None,
+        Some(&mut structured),
+    )?;
+    Ok(structured)
+}
+
+fn collect_sequential_ids<'a>(
+    is_eligible: &[bool],
+    doc_counts: &hashbrown::HashMap<(quorix_common::IndexUuid, &str), u32>,
+    cand_uuids: &[Option<quorix_common::IndexUuid>],
+    cand_ids: &[Option<&'a str>],
+    raw_ids: &[Option<&'a str>],
+) -> hashbrown::HashSet<&'a str> {
+    let mut sequential_ids: hashbrown::HashSet<&'a str> = hashbrown::HashSet::new();
+    for idx in 0..is_eligible.len() {
+        if !is_eligible[idx] {
+            if let Some(id) = cand_ids[idx] {
+                sequential_ids.insert(id);
+            }
+            if let Some(id) = raw_ids[idx] {
+                sequential_ids.insert(id);
+            }
+        } else if let (Some(u), Some(id)) = (cand_uuids[idx], cand_ids[idx])
+            && doc_counts.get(&(u, id)).copied().unwrap_or(0) > 1
+        {
+            sequential_ids.insert(id);
+        }
+    }
+    sequential_ids
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_bulk_items<'a>(
+    engine: &SingleNodeEngine,
+    payload: &Bytes,
+    payload_str: &str,
+    items: &mut [OwnedBulkItem<'a>],
+    default_index: Option<&str>,
+    default_pipeline: Option<&str>,
+    default_routing: Option<&'a str>,
+    refresh: RefreshPolicy,
+    require_alias: bool,
+    wait_for_active_shards: Option<String>,
+    timeout: Option<std::time::Duration>,
+    sec: &SecurityContext,
+    default_source: &SourceFilter,
+    error_trace: bool,
+    pipeline_done: bool,
+    resize_copy_target: Option<quorix_common::IndexUuid>,
+    generated_ids: &BTreeSet<usize>,
+    started: Instant,
+    json_out: Option<&mut Vec<u8>>,
+    mut structured_out: Option<&mut Vec<StructuredBulkItem>>,
+) -> QuorixResult<()> {
+    let mut pool = DocArenaPool::new();
     if let Some(routing) = default_routing {
         // The `routing` of the URL is the default of every item that names none.
         for item in items.iter_mut().filter(|item| item.routing.is_none()) {
@@ -4563,12 +4771,12 @@ fn execute_bulk(
         });
     }
     // Preserve `validate_bulk_items` parity: malformed doc JSON suppresses action-line errors.
-    for item in &mut items {
+    for item in items.iter_mut() {
         let needs_check = item.index.as_deref().or(default_index).is_none()
             || (matches!(item.op, BulkOp::Update | BulkOp::Delete) && item.id.is_none())
             || item.id.as_deref().is_some_and(|id| id.len() > 512);
         if needs_check && item.op.requires_source_line() {
-            let src = item.source_loc.get(payload);
+            let src = item.source.get(payload);
             if let Err(err) = parse_document_dedup(src, &mut pool) {
                 let reason = match err {
                     QuorixError::Parsing { reason, .. } => reason
@@ -4590,7 +4798,8 @@ fn execute_bulk(
             item.id.as_deref(),
         )
     }))?;
-    for item in &items {
+    let concurrencies = validate_bulk_versions(items)?;
+    for item in items.iter() {
         if item.parse_error.is_none()
             && let Some(idx) = item.index.as_deref().or(default_index)
         {
@@ -4609,8 +4818,7 @@ fn execute_bulk(
     // Pass 1.5: batch ingest pipeline execution for `index`/`create` items sharing the same
     // `(initial_pipeline, final_pipeline)` so `text_embedding` and `sparse_encoding` coalesce
     // across the entire `_bulk` request into batched `NeuralInferenceProvider` calls.
-    type PreprocessedBulkItem =
-        QuorixResult<(String, Option<String>, Option<String>, Vec<u8>, bool)>;
+    type PreprocessedBulkItem = QuorixResult<(String, Option<String>, Option<String>, Bytes, bool)>;
     // A denied item never reaches a pipeline or a write path: it already has its result.
     let mut preprocessed: Vec<Option<PreprocessedBulkItem>> =
         denied.into_iter().map(|denied| denied.map(Err)).collect();
@@ -4661,7 +4869,7 @@ fn execute_bulk(
                 for &idx in &idxs {
                     let item = &items[idx];
                     let index = item.index.as_deref().or(default_index).unwrap_or("");
-                    let src = item.source_loc.get(payload);
+                    let src = item.source.get(payload);
                     match crate::ingest::IngestDoc::from_json_source(
                         index.to_owned(),
                         item.id.as_deref().map(str::to_owned),
@@ -4748,7 +4956,7 @@ fn execute_bulk(
                     if let Some(err) = err_opt {
                         preprocessed[idx] = Some(Err(err));
                     } else {
-                        let bytes = doc.source_to_json_bytes();
+                        let bytes = Bytes::from(doc.source_to_json_bytes());
                         preprocessed[idx] =
                             Some(Ok((doc.index, doc.id, doc.routing, bytes, doc.dropped)));
                     }
@@ -4762,7 +4970,11 @@ fn execute_bulk(
     // Pass 2: execute with strict per-item partial-success semantics. Eligible `index`/`create`
     // items targeting one existing index run through the concurrent hoisted-target fast path;
     // the remaining items fall back to the sequential write path.
-    let mut results: Vec<u8> = Vec::with_capacity(items.len() * 160);
+    let mut results: Vec<u8> = if json_out.is_some() {
+        Vec::with_capacity(items.len() * 160)
+    } else {
+        Vec::new()
+    };
     let mut errors = false;
     let mut wal_batch = crate::engine::WriteBatch {
         wait_for_active_shards,
@@ -4778,74 +4990,175 @@ fn execute_bulk(
         QuorixResult<WriteOutcome>,
         Option<quorix_common::ShardKey>,
         usize,
+        bool,
     );
     let mut precomputed: Vec<Option<PrecomputedItem>> = (0..items.len()).map(|_| None).collect();
+    // Per-document dependency fast path:
+    // 1. Resolve every item's concrete index (`IndexUuid`) and final `_id` after pipelines,
+    //    aliases, write index, and data streams.
+    // 2. Count occurrences of each `(IndexUuid, final_id)` across ALL items (including `update`,
+    //    routing, parse errors, and denied items). Any document touched more than once stays on
+    //    the sequential path in exact item order so no operation can overtake another.
+    // 3. Independent `index`/`create` items go into `fast_groups` and independent `delete` items
+    //    go into `delete_groups`, including in mixed batches (e.g. replication workloads).
+    //    Sequence numbers between independent documents in a large batch may differ from request
+    //    order, as in `bulk_index_documents` since 1.1.2; no document outcome changes.
+    // 4. Small mixed batches (< 256 items) stay sequential to match OpenSearch `_seq_no` ordering
+    //    in `bulk_delete_diff.py`.
+    const SMALL_MIXED_BATCH_LIMIT: usize = 256;
+    let is_pure_index = items
+        .iter()
+        .all(|item| matches!(item.op, BulkOp::Index | BulkOp::Create));
+    let is_pure_delete = !is_pure_index && items.iter().all(|item| item.op == BulkOp::Delete);
+    if resize_copy_target.is_none()
+        && (is_pure_index || is_pure_delete || items.len() >= SMALL_MIXED_BATCH_LIMIT)
     {
-        let mut raw_targets: hashbrown::HashMap<
-            &str,
-            Option<Vec<Arc<crate::engine::BulkIndexTarget>>>,
-        > = hashbrown::HashMap::new();
-        let mut candidate = vec![false; items.len()];
-        let mut sequential_ids: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
         let alias_state = items
             .iter()
             .any(|item| item.require_alias.unwrap_or(require_alias))
             .then(|| engine.metadata_store().current_state());
-        // Pass A: identify fast-path candidates and collect `_id`s touched by sequential ops so
-        // per-id ordering is always preserved.
-        for (idx, item) in items.iter().enumerate() {
-            let item_index = item.index.as_deref().or(default_index);
-            let missing_required_alias = item.op != BulkOp::Delete
-                && item.require_alias.unwrap_or(require_alias)
-                && item_index.is_some_and(|name| {
-                    alias_state
-                        .as_ref()
-                        .is_some_and(|state| state.alias(name).is_none())
-                });
-            let eligible = resize_copy_target.is_none()
-                && item.parse_error.is_none()
-                && !missing_required_alias
-                && preprocessed[idx].is_none()
-                && matches!(item.op, BulkOp::Index | BulkOp::Create)
-                && item.routing.is_none()
-                && item_index.is_some();
-            if eligible {
-                let index = item_index.expect("eligible index present");
-                let target_opt = raw_targets
-                    .entry(index)
-                    .or_insert_with(|| engine.prepare_bulk_targets(index).ok().flatten());
-                if let Some(targets) = target_opt
-                    && (item.op == BulkOp::Create || targets[0].data_stream.is_none())
-                    && bulk_item_concurrency(item).is_ok()
-                {
-                    candidate[idx] = true;
-                    continue;
-                }
-            }
-            if let Some(id) = item.id.as_deref() {
-                sequential_ids.insert(id);
-            }
-        }
-        // Pass B: group candidates by resolved shard unit, generating auto ids before routing.
+        let mut raw_targets: hashbrown::HashMap<
+            &str,
+            Option<Vec<Arc<crate::engine::BulkIndexTarget>>>,
+        > = hashbrown::HashMap::new();
         let mut auto_ids: Vec<Option<quorix_index::id_index::FlakeId>> = Vec::new();
-        let mut fast_groups: BTreeMap<
+        // Per-item classification: `None` means sequential; `Some((uuid, is_delete, idx_name))`
+        // identifies an independent candidate whose target shard is resolved once below.
+        let mut doc_counts: hashbrown::HashMap<(quorix_common::IndexUuid, &str), u32> =
+            hashbrown::HashMap::with_capacity(items.len());
+        struct Candidate {
+            is_delete: bool,
+            from_pipeline: bool,
+            index_name_idx: usize,
+        }
+        let mut cand_names: Vec<&str> = Vec::with_capacity(items.len());
+        let mut cand_ids: Vec<Option<&str>> = Vec::with_capacity(items.len());
+        let mut cand_uuids: Vec<Option<quorix_common::IndexUuid>> = Vec::with_capacity(items.len());
+        let mut candidates: Vec<Option<Candidate>> = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let (eff_index, eff_id, eff_routing, from_pipeline, pre_blocked) =
+                match preprocessed[idx].as_ref() {
+                    Some(Ok((i_name, i_id, i_routing, _bytes, dropped))) => (
+                        Some(i_name.as_str()),
+                        i_id.as_deref(),
+                        i_routing.as_deref(),
+                        true,
+                        *dropped,
+                    ),
+                    Some(Err(_)) => (
+                        item.index.as_deref().or(default_index),
+                        item.id.as_deref(),
+                        item.routing.as_deref(),
+                        false,
+                        true,
+                    ),
+                    None => (
+                        item.index.as_deref().or(default_index),
+                        item.id.as_deref(),
+                        item.routing.as_deref(),
+                        false,
+                        false,
+                    ),
+                };
+            let uuid = eff_index.and_then(|name| {
+                raw_targets
+                    .entry(name)
+                    .or_insert_with(|| engine.prepare_bulk_targets(name).ok().flatten())
+                    .as_ref()
+                    .map(|ts| ts[0].shard.key.uuid)
+            });
+            if let (Some(u), Some(id)) = (uuid, eff_id) {
+                *doc_counts.entry((u, id)).or_insert(0) += 1;
+            }
+            let name_pos = cand_names.len();
+            cand_names.push(eff_index.unwrap_or(""));
+            cand_ids.push(eff_id);
+            cand_uuids.push(uuid);
+
+            let eligible = if let (false, false, None, Some(index_name), Some(_)) = (
+                pre_blocked,
+                item.parse_error.is_some(),
+                eff_routing,
+                eff_index,
+                uuid,
+            ) {
+                let targets = raw_targets
+                    .get(index_name)
+                    .and_then(Option::as_ref)
+                    .expect("uuid implies targets");
+                match item.op {
+                    BulkOp::Index | BulkOp::Create => {
+                        let missing_required_alias = item.require_alias.unwrap_or(require_alias)
+                            && alias_state
+                                .as_ref()
+                                .is_some_and(|state| state.alias(index_name).is_none());
+                        if !missing_required_alias
+                            && (item.op == BulkOp::Create || targets[0].data_stream.is_none())
+                        {
+                            Some(Candidate {
+                                is_delete: false,
+                                from_pipeline,
+                                index_name_idx: name_pos,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    BulkOp::Delete => {
+                        let valid_id = eff_id.is_some_and(|id| !id.is_empty() && id.len() <= 512);
+                        let unsplit_multi = targets[0].unit_count <= 1
+                            && targets[0]
+                                .shard
+                                .metadata_snapshot
+                                .load()
+                                .settings
+                                .number_of_shards
+                                > 1;
+                        if valid_id && targets[0].data_stream.is_none() && !unsplit_multi {
+                            Some(Candidate {
+                                is_delete: true,
+                                from_pipeline,
+                                index_name_idx: name_pos,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    BulkOp::Update => None,
+                }
+            } else {
+                None
+            };
+            candidates.push(eligible);
+        }
+
+        let is_eligible: Vec<bool> = candidates.iter().map(Option::is_some).collect();
+        let raw_ids: Vec<Option<&str>> = items.iter().map(|it| it.id.as_deref()).collect();
+        let sequential_ids =
+            collect_sequential_ids(&is_eligible, &doc_counts, &cand_uuids, &cand_ids, &raw_ids);
+
+        type FastGroup = (Arc<crate::engine::BulkIndexTarget>, Vec<(usize, bool)>);
+        let mut fast_groups: BTreeMap<quorix_common::ShardKey, FastGroup> = BTreeMap::new();
+        let mut delete_groups: BTreeMap<
             quorix_common::ShardKey,
             (Arc<crate::engine::BulkIndexTarget>, Vec<usize>),
         > = BTreeMap::new();
-        for (idx, item) in items.iter().enumerate() {
-            if !candidate[idx] {
+        for (idx, cand) in candidates.into_iter().enumerate() {
+            let Some(cand) = cand else {
                 continue;
-            }
-            if let Some(id) = item.id.as_deref()
-                && sequential_ids.contains(id)
+            };
+            // Keep 1.1.2's global `_id` guard beside `(uuid, id)` counts: if an alias moves
+            // between grouping and execution, a sequential item with the same `_id` must not be
+            // overtaken by a fast-path write naming the destination index directly.
+            if cand_ids[idx].is_some_and(|id| sequential_ids.contains(id))
+                || items[idx]
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| sequential_ids.contains(id))
             {
                 continue;
             }
-            let index = item
-                .index
-                .as_deref()
-                .or(default_index)
-                .expect("candidate index present");
+            let index = cand_names[cand.index_name_idx];
             let Some(Some(targets)) = raw_targets.get(index) else {
                 continue;
             };
@@ -4859,12 +5172,13 @@ fn execute_bulk(
                             }),
                             None,
                             0,
+                            false,
                         ));
                         continue;
                     }
                 }
             } else {
-                let picked = if let Some(id) = item.id.as_deref() {
+                let picked = if let Some(id) = cand_ids[idx] {
                     crate::engine::SingleNodeEngine::pick_bulk_target(targets, id, None)
                 } else {
                     if auto_ids.is_empty() {
@@ -4878,64 +5192,56 @@ fn execute_bulk(
                 match picked {
                     Ok(t) => t,
                     Err(err) => {
-                        precomputed[idx] = Some((Err(err), None, 0));
+                        precomputed[idx] = Some((Err(err), None, 0, false));
                         continue;
                     }
                 }
             };
-            fast_groups
-                .entry(target.shard.key)
-                .or_insert_with(|| (target, Vec::new()))
-                .1
-                .push(idx);
+            if cand.is_delete {
+                delete_groups
+                    .entry(target.shard.key)
+                    .or_insert_with(|| (target, Vec::new()))
+                    .1
+                    .push(idx);
+            } else {
+                fast_groups
+                    .entry(target.shard.key)
+                    .or_insert_with(|| (target, Vec::new()))
+                    .1
+                    .push((idx, cand.from_pipeline));
+            }
         }
+
         let mut ready_groups: Vec<(Vec<usize>, crate::engine::BulkGroup<'_>)> =
             Vec::with_capacity(fast_groups.len());
         let mut total_fast_docs = 0usize;
-        for (_, (target, group_indices)) in fast_groups {
-            let duplicate_id = if group_indices.len() <= 1 {
-                false
-            } else if group_indices.len() <= 16 {
-                let mut dup = false;
-                'dup: for (a, &idx_a) in group_indices.iter().enumerate() {
-                    let Some(id_a) = items[idx_a].id.as_deref() else {
+        for (_, (target, group_entries)) in fast_groups {
+            let mut group_indices = Vec::with_capacity(group_entries.len());
+            let mut inputs = Vec::with_capacity(group_entries.len());
+            for (idx, from_pipeline) in group_entries {
+                let item = &items[idx];
+                let (source, source_str, id) = if from_pipeline {
+                    let Some(Ok((_, ref eff_id, _, ref eff_bytes, false))) = preprocessed[idx]
+                    else {
                         continue;
                     };
-                    for &idx_b in &group_indices[a + 1..] {
-                        if items[idx_b].id.as_deref() == Some(id_a) {
-                            dup = true;
-                            break 'dup;
-                        }
-                    }
-                }
-                dup
-            } else {
-                let mut seen_ids: hashbrown::HashSet<&str> =
-                    hashbrown::HashSet::with_capacity(group_indices.len());
-                let mut dup = false;
-                for &idx in &group_indices {
-                    if let Some(id) = items[idx].id.as_deref()
-                        && !seen_ids.insert(id)
-                    {
-                        dup = true;
-                        break;
-                    }
-                }
-                dup
-            };
-            if duplicate_id {
-                continue;
-            }
-            let mut inputs = Vec::with_capacity(group_indices.len());
-            for &idx in &group_indices {
-                let item = &items[idx];
-                let Ok(concurrency) = bulk_item_concurrency(item) else {
-                    continue;
+                    (
+                        eff_bytes.clone(),
+                        std::str::from_utf8(eff_bytes.as_ref()).ok(),
+                        eff_id.as_deref().map(std::borrow::Cow::Borrowed),
+                    )
+                } else {
+                    (
+                        item.source.slice(payload),
+                        item.source.as_utf8(payload_str),
+                        item.id.as_deref().map(std::borrow::Cow::Borrowed),
+                    )
                 };
+                group_indices.push(idx);
                 inputs.push(crate::engine::BulkIndexInput {
-                    source: item.source_loc.slice(payload),
-                    source_str: Some(&payload_str[item.source_loc.start..item.source_loc.end]),
-                    id: item.id.as_deref().map(std::borrow::Cow::Borrowed),
+                    source,
+                    source_str,
+                    id,
                     auto_id: auto_ids.get(idx).copied().flatten(),
                     generated_id: generated_ids.contains(&idx),
                     create_only: item.op == BulkOp::Create,
@@ -4943,10 +5249,10 @@ fn execute_bulk(
                     if_primary_term: item.if_primary_term,
                     version: item.version,
                     version_type: item.version_type.as_deref().map(str::to_owned),
-                    concurrency,
+                    concurrency: concurrencies[idx],
                 });
             }
-            if inputs.len() != group_indices.len() {
+            if inputs.is_empty() {
                 continue;
             }
             total_fast_docs += inputs.len();
@@ -4969,7 +5275,10 @@ fn execute_bulk(
                             })
                         }
                     };
-                    precomputed[idx] = Some((result, Some(key), flush_gen));
+                    let wrote_wal = result.as_ref().is_ok_and(|o| {
+                        matches!(o.result, WriteResult::Created | WriteResult::Updated)
+                    });
+                    precomputed[idx] = Some((result, Some(key), flush_gen, wrote_wal));
                 }
             };
         if ready_groups.len() > 1 && total_fast_docs >= 64 {
@@ -4995,10 +5304,36 @@ fn execute_bulk(
                 store_outcomes(&mut precomputed, &group_indices, key, outcomes);
             }
         }
+        for (key, (target, group_indices)) in delete_groups {
+            let mut inputs = Vec::with_capacity(group_indices.len());
+            for &idx in &group_indices {
+                if let Some(id) = cand_ids[idx] {
+                    inputs.push(crate::engine::BulkDeleteInput {
+                        id,
+                        concurrency: concurrencies[idx],
+                    });
+                }
+            }
+            if inputs.len() != group_indices.len() {
+                continue;
+            }
+            let outcomes = engine.bulk_delete_documents(&target, &inputs, &mut wal_batch);
+            for (&idx, (result, flush_gen, wrote_wal)) in group_indices.iter().zip(outcomes) {
+                precomputed[idx] = Some((result, Some(key), flush_gen, wrote_wal));
+            }
+        }
     }
     // Items that took part in a write, in order: where their `_shards` goes, so that the answer
     // of the copies can be written after the operations were replicated.
     let mut marks: Vec<ItemMark> = Vec::new();
+    struct StructMark {
+        pos: usize,
+        key: Option<quorix_common::ShardKey>,
+        flush_gen: usize,
+        wrote_wal: bool,
+    }
+    let mut struct_marks: Vec<StructMark> = Vec::new();
+    let emit_json = json_out.is_some();
     // Read `action.auto_create_index` lazily, at most once per bulk request, and cache the
     // decision per missing index name.
     let mut auto_create_state: Option<(
@@ -5008,78 +5343,126 @@ fn execute_bulk(
     let mut auto_create_missing: hashbrown::HashMap<&str, Option<QuorixError>> =
         hashbrown::HashMap::new();
     for (i, item) in items.iter().enumerate() {
-        if i > 0 {
+        if emit_json && i > 0 {
             results.push(b',');
         }
-        let source = item.source_loc.get(payload);
+        let source = item.source.get(payload);
         let action = item.op.as_str();
         let index = item.index.as_deref().or(default_index);
         let item_start = results.len();
-        results.push(b'{');
-        write_key(&mut results, action);
+        if emit_json {
+            results.push(b'{');
+            write_key(&mut results, action);
+        }
         let mut update_get: Option<Vec<u8>> = None;
         let mut item_key: Option<quorix_common::ShardKey> = None;
         let mut item_wrote_wal = false;
+        let mut eff_err_id: Option<String> = None;
+        let mut eff_err_index: Option<String> = None;
         let item_flush_gen;
         let outcome: QuorixResult<WriteOutcome> = if let Some(ref parse_reason) = item.parse_error {
             errors = true;
             let err_index = index.unwrap_or("");
-            results.push(b'{');
-            write_key(&mut results, "_index");
-            write_json_str(&mut results, err_index);
-            results.push(b',');
-            write_key(&mut results, "_id");
             let auto_id = if item.id.is_none() && matches!(item.op, BulkOp::Index | BulkOp::Create)
             {
                 Some(engine.next_auto_id(index))
             } else {
                 None
             };
-            match item.id.as_deref().or(auto_id.as_deref()) {
-                Some(id) => write_json_str(&mut results, id),
-                None => results.extend_from_slice(b"null"),
+            if let Some(out) = structured_out.as_deref_mut() {
+                out.push(StructuredBulkItem {
+                    index: err_index.to_owned(),
+                    status: 400,
+                    result: None,
+                    error: Some(QuorixError::Parsing {
+                        reason: parse_reason.clone(),
+                        line: None,
+                        col: None,
+                        caused_by: None,
+                    }),
+                    executed: false,
+                });
             }
-            results.extend_from_slice(
-                b",\"status\":400,\"error\":{\"type\":\"mapper_parsing_exception\",\"reason\":\"failed to parse\",\"caused_by\":{\"type\":\"json_parse_exception\",\"reason\":",
-            );
-            write_json_str(&mut results, parse_reason);
-            results.extend_from_slice(b"}}}}");
+            if emit_json {
+                results.push(b'{');
+                write_key(&mut results, "_index");
+                write_json_str(&mut results, err_index);
+                results.push(b',');
+                write_key(&mut results, "_id");
+                match item.id.as_deref().or(auto_id.as_deref()) {
+                    Some(id) => write_json_str(&mut results, id),
+                    None => results.extend_from_slice(b"null"),
+                }
+                results.extend_from_slice(
+                    b",\"status\":400,\"error\":{\"type\":\"mapper_parsing_exception\",\"reason\":\"failed to parse\",\"caused_by\":{\"type\":\"json_parse_exception\",\"reason\":",
+                );
+                write_json_str(&mut results, parse_reason);
+                results.extend_from_slice(b"}}}}");
+            }
             continue;
-        } else if let Some((result, key, flush_gen)) = precomputed[i].take() {
+        } else if let Some((result, key, flush_gen, wrote_wal)) = precomputed[i].take() {
+            if let Some(Ok((eff_idx, eff_id, _, _, false))) = preprocessed[i].take() {
+                eff_err_index = Some(eff_idx);
+                eff_err_id = eff_id;
+            }
+            // Never read the shared `last_key`/`last_wal_key` for precomputed items; each
+            // precomputed item carries its own exact `key` and `wrote_wal` flag.
+            wal_batch.last_key = None;
+            wal_batch.last_wal_key = None;
             item_key = key;
-            item_wrote_wal = result.is_ok();
+            item_wrote_wal = wrote_wal;
             item_flush_gen = flush_gen;
             result
         } else if item.op != BulkOp::Delete
             && item.require_alias.unwrap_or(require_alias)
-            && let Some(idx_name) = index
+            && let Some((check_idx, check_id)) = match preprocessed[i].as_ref() {
+                Some(Ok((eff_index, eff_id, _, _, dropped))) if !*dropped => {
+                    Some((eff_index.as_str(), eff_id.as_deref().or(item.id.as_deref())))
+                }
+                Some(Ok(_)) | Some(Err(_)) => None,
+                None => index.map(|name| (name, item.id.as_deref())),
+            }
             && engine
                 .metadata_store()
                 .current_state()
-                .alias(idx_name)
+                .alias(check_idx)
                 .is_none()
         {
             errors = true;
             let reason = format!(
-                "no such index [{idx_name}] and [require_alias] request flag is [true] and [{idx_name}] is not an alias"
+                "no such index [{check_idx}] and [require_alias] request flag is [true] and [{check_idx}] is not an alias"
             );
-            results.push(b'{');
-            write_key(&mut results, "_index");
-            write_json_str(&mut results, idx_name);
-            results.push(b',');
-            write_key(&mut results, "_id");
-            match item.id.as_deref() {
-                Some(id) => write_json_str(&mut results, id),
-                None => results.extend_from_slice(b"null"),
+            if let Some(out) = structured_out.as_deref_mut() {
+                out.push(StructuredBulkItem {
+                    index: check_idx.to_owned(),
+                    status: 404,
+                    result: None,
+                    error: Some(QuorixError::IndexNotFound {
+                        index: check_idx.to_owned(),
+                        index_uuid: None,
+                    }),
+                    executed: false,
+                });
             }
-            results.extend_from_slice(
-                b",\"status\":404,\"error\":{\"type\":\"index_not_found_exception\",\"reason\":",
-            );
-            write_json_str(&mut results, &reason);
-            results.extend_from_slice(b",\"index_uuid\":\"_na_\",\"index\":");
-            write_json_str(&mut results, idx_name);
-            results.extend_from_slice(b"}}");
-            results.push(b'}');
+            if emit_json {
+                results.push(b'{');
+                write_key(&mut results, "_index");
+                write_json_str(&mut results, check_idx);
+                results.push(b',');
+                write_key(&mut results, "_id");
+                match check_id {
+                    Some(id) => write_json_str(&mut results, id),
+                    None => results.extend_from_slice(b"null"),
+                }
+                results.extend_from_slice(
+                    b",\"status\":404,\"error\":{\"type\":\"index_not_found_exception\",\"reason\":",
+                );
+                write_json_str(&mut results, &reason);
+                results.extend_from_slice(b",\"index_uuid\":\"_na_\",\"index\":");
+                write_json_str(&mut results, check_idx);
+                results.extend_from_slice(b"}}");
+                results.push(b'}');
+            }
             continue;
         } else {
             wal_batch.last_key = None;
@@ -5104,6 +5487,8 @@ fn execute_bulk(
                                 shards: crate::replication::ShardAck::single(),
                             }),
                             Ok((eff_index, eff_id, eff_routing, eff_bytes, false)) => {
+                                eff_err_id.clone_from(&eff_id);
+                                eff_err_index = Some(eff_index.clone());
                                 let opts = WriteOptions {
                                     create_only: item.op == BulkOp::Create,
                                     if_seq_no: item.if_seq_no,
@@ -5293,57 +5678,75 @@ fn execute_bulk(
         };
         match outcome {
             Ok(o) => {
-                results.push(b'{');
-                write_key(&mut results, "_index");
-                write_json_str(&mut results, &o.index);
-                results.push(b',');
-                write_key(&mut results, "_id");
-                write_json_str(&mut results, &o.id);
-                results.extend_from_slice(b",\"_version\":");
-                write_u64(&mut results, o.version);
-                results.extend_from_slice(b",\"result\":\"");
-                results.extend_from_slice(o.result.as_str().as_bytes());
-                results.extend_from_slice(b"\",");
-                let shards_at = if o.result == WriteResult::Noop {
-                    results.extend_from_slice(
-                        b"\"_shards\":{\"total\":0,\"successful\":0,\"failed\":0}",
-                    );
-                    None
-                } else {
-                    Some(results.len())
-                };
-                results.extend_from_slice(b",\"_seq_no\":");
-                crate::json_out::write_i64(&mut results, o.seq_no);
-                results.extend_from_slice(b",\"_primary_term\":");
-                write_u64(&mut results, o.primary_term);
-                if refresh == RefreshPolicy::Immediate
-                    && (o.http_status() < 400 || o.result == WriteResult::NotFound)
-                    && o.result != WriteResult::Noop
-                {
-                    results.extend_from_slice(b",\"forced_refresh\":true");
-                }
-                results.extend_from_slice(b",\"status\":");
-                write_u64(&mut results, u64::from(o.http_status()));
-                if let Some(get) = &update_get {
-                    results.extend_from_slice(b",\"get\":");
-                    results.extend_from_slice(get);
-                }
-                results.push(b'}');
-                if let Some(shards_at) = shards_at {
-                    marks.push(ItemMark {
-                        start: item_start,
-                        shards_at,
-                        end: results.len() + 1,
+                let status = o.http_status();
+                let key = item_key.or_else(|| wal_batch.last_key.take());
+                let wrote_wal = item_wrote_wal || wal_batch.last_wal_key.take().is_some();
+                if let Some(out) = structured_out.as_deref_mut() {
+                    let pos = out.len();
+                    out.push(StructuredBulkItem {
                         index: o.index.clone(),
-                        key: item_key.or_else(|| wal_batch.last_key.take()),
-                        flush_gen: item_flush_gen,
-                        wrote_wal: item_wrote_wal || wal_batch.last_wal_key.take().is_some(),
-                        action,
-                        id: o.id.clone(),
-                        ack: o.shards.clone(),
+                        status,
+                        result: Some(o.result),
+                        error: None,
+                        executed: o.result != WriteResult::Noop,
                     });
+                    if o.result != WriteResult::Noop {
+                        struct_marks.push(StructMark {
+                            pos,
+                            key,
+                            flush_gen: item_flush_gen,
+                            wrote_wal,
+                        });
+                    }
                 }
-                if o.http_status() >= 400 && o.result != WriteResult::NotFound {
+                if emit_json {
+                    results.push(b'{');
+                    write_key(&mut results, "_index");
+                    write_json_str(&mut results, &o.index);
+                    results.push(b',');
+                    write_key(&mut results, "_id");
+                    write_json_str(&mut results, &o.id);
+                    results.extend_from_slice(b",\"_version\":");
+                    write_u64(&mut results, o.version);
+                    results.extend_from_slice(b",\"result\":\"");
+                    results.extend_from_slice(o.result.as_str().as_bytes());
+                    results.extend_from_slice(b"\",");
+                    // Match OpenSearch 3.10.1: noop updates in `_bulk` carry the copies of the
+                    // shard request rather than zeros.
+                    let shards_at = Some(results.len());
+                    results.extend_from_slice(b",\"_seq_no\":");
+                    crate::json_out::write_i64(&mut results, o.seq_no);
+                    results.extend_from_slice(b",\"_primary_term\":");
+                    write_u64(&mut results, o.primary_term);
+                    if refresh == RefreshPolicy::Immediate
+                        && (status < 400 || o.result == WriteResult::NotFound)
+                        && o.result != WriteResult::Noop
+                    {
+                        results.extend_from_slice(b",\"forced_refresh\":true");
+                    }
+                    results.extend_from_slice(b",\"status\":");
+                    write_u64(&mut results, u64::from(status));
+                    if let Some(get) = &update_get {
+                        results.extend_from_slice(b",\"get\":");
+                        results.extend_from_slice(get);
+                    }
+                    results.push(b'}');
+                    if let Some(shards_at) = shards_at {
+                        marks.push(ItemMark {
+                            start: item_start,
+                            shards_at,
+                            end: results.len() + 1,
+                            index: o.index.clone(),
+                            key,
+                            flush_gen: item_flush_gen,
+                            wrote_wal,
+                            action,
+                            id: o.id.clone(),
+                            ack: o.shards.clone(),
+                        });
+                    }
+                }
+                if status >= 400 && o.result != WriteResult::NotFound {
                     errors = true;
                 }
             }
@@ -5399,40 +5802,53 @@ fn execute_bulk(
                         .unwrap_or_else(|| raw.to_owned())
                 });
                 let outer_index = if matches!(err, QuorixError::IndexClosed { .. }) {
-                    index.unwrap_or_default()
+                    eff_err_index.as_deref().or(index).unwrap_or_default()
                 } else {
-                    err_index.as_str()
+                    eff_err_index.as_deref().unwrap_or(err_index.as_str())
                 };
-                results.push(b'{');
-                write_key(&mut results, "_index");
-                write_json_str(&mut results, outer_index);
-                results.push(b',');
-                write_key(&mut results, "_id");
-                match item.id.as_deref() {
-                    Some(id) => write_json_str(&mut results, id),
-                    None => results.extend_from_slice(b"null"),
-                }
-                results.extend_from_slice(b",\"status\":");
-                let mut err_json = Vec::new();
-                let status = write_quorix_error(&mut err_json, &err);
-                write_u64(&mut results, u64::from(status));
-                results.extend_from_slice(b",\"error\":");
-                if error_trace {
-                    let is_expr = matches!(
-                        &err,
-                        QuorixError::ResourceNotFound { resource_type, .. }
-                            if resource_type == "index_expression"
-                    );
-                    results.extend_from_slice(&crate::doc_reads::item_error_json(
-                        &err, &err_index, true, true, is_expr,
-                    ));
+                if let Some(out) = structured_out.as_deref_mut() {
+                    let status = crate::server::err_to_http_envelope(&err).status;
+                    out.push(StructuredBulkItem {
+                        index: outer_index.to_owned(),
+                        status,
+                        result: None,
+                        error: Some(err),
+                        executed: false,
+                    });
                 } else {
-                    results.extend_from_slice(&err_json);
+                    results.push(b'{');
+                    write_key(&mut results, "_index");
+                    write_json_str(&mut results, outer_index);
+                    results.push(b',');
+                    write_key(&mut results, "_id");
+                    match eff_err_id.as_deref().or(item.id.as_deref()) {
+                        Some(id) => write_json_str(&mut results, id),
+                        None => results.extend_from_slice(b"null"),
+                    }
+                    results.extend_from_slice(b",\"status\":");
+                    let mut err_json = Vec::new();
+                    let status = write_quorix_error(&mut err_json, &err);
+                    write_u64(&mut results, u64::from(status));
+                    results.extend_from_slice(b",\"error\":");
+                    if error_trace {
+                        let is_expr = matches!(
+                            &err,
+                            QuorixError::ResourceNotFound { resource_type, .. }
+                                if resource_type == "index_expression"
+                        );
+                        results.extend_from_slice(&crate::doc_reads::item_error_json(
+                            &err, &err_index, true, true, is_expr,
+                        ));
+                    } else {
+                        results.extend_from_slice(&err_json);
+                    }
+                    results.push(b'}');
                 }
-                results.push(b'}');
             }
         }
-        results.push(b'}');
+        if emit_json {
+            results.push(b'}');
+        }
     }
 
     // Group-commit all remaining buffered WAL entries (one fsync per touched shard unit)
@@ -5442,8 +5858,40 @@ fn execute_bulk(
     wal_batch.refresh = refresh.refreshes();
     flushes.push(engine.flush_wal_batch(wal_batch)?);
     let state_after_flush = engine.metadata_store().current_state();
-    let (results, replication_failed) =
-        with_shard_answers(results, &marks, &flushes, &state_after_flush);
+    if let Some(out) = structured_out {
+        for mark in &struct_marks {
+            let flushed = flushes.get(mark.flush_gen);
+            if mark.wrote_wal
+                && let Some(key) = mark.key
+                && let Some(flushed) = flushed
+                && let Some(err) = flushed.wal_errors.get(&key)
+            {
+                let item = &mut out[mark.pos];
+                item.status = crate::server::err_to_http_envelope(err).status;
+                item.result = None;
+                item.error = Some(err.clone());
+                item.executed = true;
+                errors = true;
+                continue;
+            }
+            if let Some(Err(err)) = mark
+                .key
+                .and_then(|key| flushed.and_then(|f| f.acks.get(&key)))
+            {
+                let item = &mut out[mark.pos];
+                item.status = crate::server::err_to_http_envelope(err).status;
+                item.result = None;
+                item.error = Some(err.clone());
+                item.executed = true;
+                errors = true;
+            }
+        }
+    }
+    let (results, replication_failed) = if emit_json {
+        with_shard_answers(results, &marks, &flushes, &state_after_flush)
+    } else {
+        (Vec::new(), false)
+    };
     errors |= replication_failed;
 
     if refresh.refreshes() {
@@ -5462,20 +5910,22 @@ fn execute_bulk(
         engine.refresh_units_parallel(&to_refresh)?;
     }
 
-    let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let mut out = Vec::with_capacity(results.len() + 64);
-    out.extend_from_slice(b"{\"took\":");
-    write_u64(&mut out, took);
-    if let Some(ms) = ingest_took {
-        out.extend_from_slice(b",\"ingest_took\":");
-        write_u64(&mut out, ms);
+    if let Some(out) = json_out {
+        let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        out.reserve(results.len() + 64);
+        out.extend_from_slice(b"{\"took\":");
+        write_u64(out, took);
+        if let Some(ms) = ingest_took {
+            out.extend_from_slice(b",\"ingest_took\":");
+            write_u64(out, ms);
+        }
+        out.extend_from_slice(b",\"errors\":");
+        write_bool(out, errors);
+        out.extend_from_slice(b",\"items\":[");
+        out.extend_from_slice(&results);
+        out.extend_from_slice(b"]}");
     }
-    out.extend_from_slice(b",\"errors\":");
-    write_bool(&mut out, errors);
-    out.extend_from_slice(b",\"items\":[");
-    out.extend_from_slice(&results);
-    out.extend_from_slice(b"]}");
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6086,5 +6536,1302 @@ mod shard_answer_tests {
             assert_eq!(ok_count, crate::engine::MAX_PRESSURE_WAITERS);
             assert_eq!(engine.pressure_waiters_count(), 0);
         });
+    }
+
+    #[test]
+    fn bulk_delete_matches_opensearch_for_missing_versions_and_repeated_ids() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine.create_index("del_t", b"{}").expect("create");
+        let a = engine
+            .index_doc("del_t", Some("a"), br#"{"n":1}"#, &WriteOptions::default())
+            .expect("index a");
+        let b = engine
+            .index_doc("del_t", Some("b"), br#"{"n":2}"#, &WriteOptions::default())
+            .expect("index b");
+        engine
+            .index_doc("del_t", Some("c"), br#"{"n":3}"#, &WriteOptions::default())
+            .expect("index c");
+        engine.refresh_index("del_t").expect("refresh");
+
+        // 1) Missing doc (404 not_found, errors=false).
+        let payload_missing = Bytes::from_static(
+            br#"{"delete":{"_index":"del_t","_id":"missing"}}
+{"delete":{"_index":"del_t","_id":"a"}}
+"#,
+        );
+        let raw = run_bulk(
+            &engine,
+            &payload_missing,
+            None,
+            &SecurityContext::unrestricted(),
+        )
+        .expect("bulk missing");
+        let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(v["errors"], false, "{v}");
+        assert_eq!(v["items"][0]["delete"]["status"], 404, "{v}");
+        assert_eq!(v["items"][0]["delete"]["result"], "not_found", "{v}");
+        assert_eq!(v["items"][1]["delete"]["status"], 200, "{v}");
+        assert_eq!(v["items"][1]["delete"]["result"], "deleted", "{v}");
+        let _ = a;
+
+        // 2) Wrong if_seq_no / version (409, errors=true) alongside matching delete.
+        let payload_ver = Bytes::from(format!(
+            "{{\"delete\":{{\"_index\":\"del_t\",\"_id\":\"b\",\"if_seq_no\":{},\"if_primary_term\":{}}}}}\n\
+{{\"delete\":{{\"_index\":\"del_t\",\"_id\":\"c\",\"version\":999,\"version_type\":\"external\"}}}}\n",
+            b.seq_no + 99,
+            b.primary_term
+        ));
+        let raw = run_bulk(
+            &engine,
+            &payload_ver,
+            None,
+            &SecurityContext::unrestricted(),
+        )
+        .expect("bulk ver");
+        let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(v["errors"], true, "{v}");
+        assert_eq!(v["items"][0]["delete"]["status"], 409, "{v}");
+        assert_eq!(v["items"][1]["delete"]["status"], 200, "{v}");
+
+        // 3) Repeated ids within one batch: index -> delete -> index and delete -> delete.
+        let payload_rep = Bytes::from_static(
+            br#"{"index":{"_index":"del_t","_id":"r1"}}
+{"n":10}
+{"delete":{"_index":"del_t","_id":"r1"}}
+{"index":{"_index":"del_t","_id":"r1"}}
+{"n":20}
+{"delete":{"_index":"del_t","_id":"b"}}
+{"delete":{"_index":"del_t","_id":"b"}}
+"#,
+        );
+        let raw = run_bulk(
+            &engine,
+            &payload_rep,
+            None,
+            &SecurityContext::unrestricted(),
+        )
+        .expect("bulk rep");
+        let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(v["errors"], false, "{v}");
+        assert_eq!(v["items"][0]["index"]["result"], "created", "{v}");
+        assert_eq!(v["items"][1]["delete"]["result"], "deleted", "{v}");
+        assert_eq!(v["items"][2]["index"]["result"], "created", "{v}");
+        assert_eq!(v["items"][3]["delete"]["result"], "deleted", "{v}");
+        assert_eq!(v["items"][4]["delete"]["result"], "not_found", "{v}");
+        assert_eq!(v["items"][4]["delete"]["status"], 404, "{v}");
+        engine.refresh_index("del_t").expect("refresh after");
+        let got = engine
+            .get_doc("del_t", "r1", true, false)
+            .expect("get r1")
+            .expect("r1 present");
+        let src: serde_json::Value = serde_json::from_slice(&got.source).expect("src");
+        assert_eq!(src["n"], 20);
+    }
+
+    #[test]
+    fn bulk_mixed_and_missing_deletes_all_report_failed_wal_flush() {
+        use quorix_common::{LocalWalMetadataStore, SegmentUlid, ShardKey, ThreadPoolRegistry};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailWal(Arc<AtomicBool>);
+        impl crate::engine::NodePersistence for FailWal {
+            fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+                Ok(())
+            }
+            fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+                Ok(())
+            }
+            fn on_wal_record(
+                &self,
+                _index: &str,
+                _key: ShardKey,
+                _op: &crate::engine::WalOp<'_>,
+            ) -> QuorixResult<()> {
+                if self.0.load(Ordering::Acquire) {
+                    return Err(QuorixError::Io {
+                        reason: "simulated wal failure".to_owned(),
+                        caused_by: None,
+                    });
+                }
+                Ok(())
+            }
+            fn on_wal_records_batch(
+                &self,
+                _index: &str,
+                _key: ShardKey,
+                _primary_term: u64,
+                _records: Vec<crate::engine::WalBatchEntry>,
+            ) -> QuorixResult<()> {
+                if self.0.load(Ordering::Acquire) {
+                    return Err(QuorixError::Io {
+                        reason: "simulated wal batch failure".to_owned(),
+                        caused_by: None,
+                    });
+                }
+                Ok(())
+            }
+            fn on_segment_flushed(
+                &self,
+                _index: &str,
+                _key: ShardKey,
+                _ulid: SegmentUlid,
+                _doc_count: u32,
+                _qseg_bytes: &[u8],
+                _file_xxh3_128: u128,
+                _active_segments: &[(SegmentUlid, u32, u64, u128)],
+                _max_seq_no: u64,
+                _primary_term: u64,
+            ) -> QuorixResult<()> {
+                Ok(())
+            }
+        }
+
+        let fail = Arc::new(AtomicBool::new(false));
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            crate::engine::fresh_uuid(),
+            "wal-fail-test",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            8 * 1024 * 1024,
+            Some(Arc::new(FailWal(Arc::clone(&fail)))),
+        )
+        .expect("engine");
+        engine.create_index("wf", b"{}").expect("create");
+        engine
+            .index_doc("wf", Some("d_del"), br#"{"n":1}"#, &WriteOptions::default())
+            .expect("seed d_del");
+        engine
+            .index_doc("wf", Some("d_upd"), br#"{"n":2}"#, &WriteOptions::default())
+            .expect("seed d_upd");
+        engine.refresh_index("wf").expect("refresh");
+        fail.store(true, Ordering::Release);
+
+        let payload = Bytes::from_static(
+            br#"{"delete":{"_index":"wf","_id":"missing_1"}}
+{"delete":{"_index":"wf","_id":"missing_2"}}
+{"delete":{"_index":"wf","_id":"d_del"}}
+{"index":{"_index":"wf","_id":"d_idx"}}
+{"n":3}
+{"create":{"_index":"wf","_id":"d_crt"}}
+{"n":4}
+{"update":{"_index":"wf","_id":"d_upd"}}
+{"doc":{"n":5}}
+"#,
+        );
+        let raw = run_bulk(&engine, &payload, None, &SecurityContext::unrestricted())
+            .expect("bulk answer");
+        let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(v["errors"], true, "{v}");
+        let items = v["items"].as_array().expect("items");
+        assert_eq!(items.len(), 6, "{v}");
+        for (idx, (op, item)) in ["delete", "delete", "delete", "index", "create", "update"]
+            .into_iter()
+            .zip(items)
+            .enumerate()
+        {
+            let entry = &item[op];
+            assert!(
+                entry.get("error").is_some() && entry["status"].as_u64().unwrap_or(0) >= 500,
+                "item {idx} ({op}) hid WAL failure: {item}"
+            );
+        }
+
+        // Same guarantee for structured bulk used by by-query / reindex.
+        let mut s_items = vec![
+            OwnedBulkItem {
+                op: BulkOp::Delete,
+                index: Some(std::borrow::Cow::Borrowed("wf")),
+                id: Some(std::borrow::Cow::Borrowed("missing_a")),
+                routing: None,
+                if_seq_no: None,
+                if_primary_term: None,
+                version: None,
+                version_type: None,
+                retry_on_conflict: None,
+                pipeline: None,
+                require_alias: None,
+                source_filter: None,
+                source: BulkItemSource::Bytes(Bytes::new()),
+                parse_error: None,
+            },
+            OwnedBulkItem {
+                op: BulkOp::Delete,
+                index: Some(std::borrow::Cow::Borrowed("wf")),
+                id: Some(std::borrow::Cow::Borrowed("missing_b")),
+                routing: None,
+                if_seq_no: None,
+                if_primary_term: None,
+                version: None,
+                version_type: None,
+                retry_on_conflict: None,
+                pipeline: None,
+                require_alias: None,
+                source_filter: None,
+                source: BulkItemSource::Bytes(Bytes::new()),
+                parse_error: None,
+            },
+        ];
+        let s_out = execute_bulk_structured(
+            &engine,
+            &mut s_items,
+            RefreshPolicy::None,
+            None,
+            None,
+            &SecurityContext::unrestricted(),
+        )
+        .expect("structured bulk");
+        for (idx, item) in s_out.iter().enumerate() {
+            assert!(
+                item.error.is_some() && item.status >= 500,
+                "structured missing delete {idx} hid WAL failure: {item:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_bulk_preserves_seq_no_order_across_index_delete_and_update() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index("seq_ord", br#"{"settings":{"number_of_shards":1}}"#)
+            .expect("create");
+        engine
+            .index_doc(
+                "seq_ord",
+                Some("u"),
+                br#"{"n":1}"#,
+                &WriteOptions::default(),
+            )
+            .expect("seed u");
+        let body = Bytes::from_static(
+            concat!(
+                r#"{"update":{"_index":"seq_ord","_id":"u"}}"#,
+                "\n",
+                r#"{"doc":{"n":2}}"#,
+                "\n",
+                r#"{"delete":{"_index":"seq_ord","_id":"d1"}}"#,
+                "\n",
+                r#"{"index":{"_index":"seq_ord","_id":"i1"}}"#,
+                "\n",
+                r#"{"n":3}"#,
+                "\n",
+                r#"{"delete":{"_index":"seq_ord","_id":"d2"}}"#,
+                "\n",
+            )
+            .as_bytes(),
+        );
+        let raw = execute_bulk(
+            &engine,
+            &body,
+            None,
+            None,
+            None,
+            RefreshPolicy::None,
+            false,
+            None,
+            None,
+            &SecurityContext::unrestricted(),
+            &SourceFilter::None,
+            false,
+            false,
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("bulk");
+        let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        let items = v["items"].as_array().expect("items");
+        let seqs: Vec<i64> = items
+            .iter()
+            .map(|entry| {
+                let inner = entry.as_object().unwrap().values().next().unwrap();
+                inner["_seq_no"].as_i64().unwrap()
+            })
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4], "{v}");
+    }
+
+    #[test]
+    fn bulk_refuses_internal_and_update_versions_before_executing() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index("bv", br#"{"settings":{"number_of_shards":1}}"#)
+            .expect("create");
+        engine
+            .index_doc("bv", Some("ok0"), br#"{"n":0}"#, &WriteOptions::default())
+            .expect("seed ok0");
+        engine.refresh_index("bv").expect("refresh");
+
+        let run = |ndjson: &str| {
+            let body = Bytes::from(ndjson.to_owned());
+            execute_bulk(
+                &engine,
+                &body,
+                None,
+                None,
+                None,
+                RefreshPolicy::Immediate,
+                false,
+                None,
+                None,
+                &SecurityContext::unrestricted(),
+                &SourceFilter::None,
+                false,
+                false,
+                None,
+                &BTreeSet::new(),
+            )
+        };
+
+        // Sound item mixed with internal version index/delete -> 400, nothing written.
+        let err = run(concat!(
+            r#"{"index":{"_index":"bv","_id":"s1"}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+            r#"{"index":{"_index":"bv","_id":"v1","version":1}}"#,
+            "\n",
+            r#"{"n":2}"#,
+            "\n",
+        ))
+        .expect_err("index internal version");
+        assert!(
+            matches!(err, QuorixError::ActionRequestValidation { ref reason }
+            if reason == "Validation Failed: 1: internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead;")
+        );
+
+        let err = run(concat!(
+            r#"{"index":{"_index":"bv","_id":"s2"}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+            r#"{"delete":{"_index":"bv","_id":"ok0","version":1,"version_type":"internal"}}"#,
+            "\n",
+        ))
+        .expect_err("delete explicit internal version");
+        assert!(
+            matches!(err, QuorixError::ActionRequestValidation { ref reason }
+            if reason.starts_with("Validation Failed: 1: internal versioning can not be used"))
+        );
+
+        // Multiple index/delete internal version errors are numbered and collected.
+        let err = run(concat!(
+            r#"{"index":{"_index":"bv","_id":"m1","version":1}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+            r#"{"delete":{"_index":"bv","_id":"m2","version":2}}"#,
+            "\n",
+        ))
+        .expect_err("multi internal versions");
+        assert!(
+            matches!(err, QuorixError::ActionRequestValidation { ref reason }
+            if reason == "Validation Failed: 1: internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead;2: internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead;")
+        );
+
+        // Update with any version or version_type fails immediately ahead of index/delete checks.
+        for bad_upd in [
+            concat!(
+                r#"{"index":{"_index":"bv","_id":"m5","version":1}}"#,
+                "\n",
+                r#"{"n":1}"#,
+                "\n",
+                r#"{"update":{"_index":"bv","_id":"ok0","version":1}}"#,
+                "\n",
+                r#"{"doc":{"n":2}}"#,
+                "\n"
+            ),
+            concat!(
+                r#"{"update":{"_index":"bv","_id":"ok0","version":1,"version_type":"internal"}}"#,
+                "\n",
+                r#"{"doc":{"n":2}}"#,
+                "\n"
+            ),
+            concat!(
+                r#"{"update":{"_index":"bv","_id":"ok0","version":5,"version_type":"external"}}"#,
+                "\n",
+                r#"{"doc":{"n":2}}"#,
+                "\n"
+            ),
+            concat!(
+                r#"{"update":{"_index":"bv","_id":"ok0","version_type":"external_gte"}}"#,
+                "\n",
+                r#"{"doc":{"n":2}}"#,
+                "\n"
+            ),
+        ] {
+            let err = run(bad_upd).expect_err("update version");
+            assert!(matches!(err, QuorixError::IllegalArgument { ref reason }
+                if reason == "Update requests do not support versioning. Please use `if_seq_no` and `if_primary_term` instead"));
+        }
+
+        // Create refuses explicit version and external version_type.
+        let err = run(concat!(
+            r#"{"create":{"_index":"bv","_id":"c1","version":1}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+        ))
+        .expect_err("create version");
+        assert!(
+            matches!(err, QuorixError::ActionRequestValidation { ref reason }
+            if reason == "Validation Failed: 1: create operations do not support explicit versions. use index instead;")
+        );
+        let err = run(concat!(
+            r#"{"create":{"_index":"bv","_id":"c2","version":5,"version_type":"external"}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+        ))
+        .expect_err("create external");
+        assert!(
+            matches!(err, QuorixError::ActionRequestValidation { ref reason }
+            if reason == "Validation Failed: 1: create operations only support internal versioning. use index instead;")
+        );
+
+        // External version_type without version and unknown version_type are refused.
+        let err = run(concat!(
+            r#"{"delete":{"_index":"bv","_id":"ok0","version_type":"external"}}"#,
+            "\n",
+        ))
+        .expect_err("external missing version");
+        assert!(
+            matches!(err, QuorixError::ActionRequestValidation { ref reason }
+            if reason == "Validation Failed: 1: illegal version value [-3] for version type [EXTERNAL];")
+        );
+        let err = run(concat!(
+            r#"{"index":{"_index":"bv","_id":"f1","version":1,"version_type":"force"}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+        ))
+        .expect_err("unknown version type");
+        assert!(matches!(err, QuorixError::IllegalArgument { ref reason }
+            if reason == "No version type match [force]"));
+
+        // Nothing from the refused requests was written; explicit internal without version succeeds.
+        engine.refresh_index("bv").expect("refresh");
+        let count_before = engine
+            .count(
+                &["bv".to_owned()],
+                &quorix_search::CountRequest::new(Query::match_all()),
+            )
+            .expect("count")
+            .response
+            .count;
+        assert_eq!(count_before, 1);
+
+        let ok = run(concat!(
+            r#"{"index":{"_index":"bv","_id":"ni1","version_type":"internal"}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+        ))
+        .expect("internal without version");
+        let v: serde_json::Value = serde_json::from_slice(&ok).expect("json");
+        assert_eq!(v["items"][0]["index"]["status"], 201);
+    }
+
+    #[test]
+    fn bulk_noop_update_reports_shard_copies() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index("noop_s", br#"{"settings":{"number_of_replicas":0}}"#)
+            .expect("create");
+        engine
+            .index_doc("noop_s", Some("1"), br#"{"n":1}"#, &WriteOptions::default())
+            .expect("seed");
+        let body = Bytes::from_static(
+            concat!(
+                r#"{"update":{"_index":"noop_s","_id":"1"}}"#,
+                "\n",
+                r#"{"doc":{"n":1}}"#,
+                "\n",
+            )
+            .as_bytes(),
+        );
+        let raw = execute_bulk(
+            &engine,
+            &body,
+            None,
+            None,
+            None,
+            RefreshPolicy::None,
+            false,
+            None,
+            None,
+            &SecurityContext::unrestricted(),
+            &SourceFilter::None,
+            false,
+            false,
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("bulk");
+        let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        let upd = &v["items"][0]["update"];
+        assert_eq!(upd["result"], "noop", "{v}");
+        assert_eq!(
+            upd["_shards"],
+            serde_json::json!({"total": 1, "successful": 1, "failed": 0}),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn bulk_pipeline_reroute_and_alias_keep_item_order() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index("pa", br#"{"settings":{"number_of_shards":1}}"#)
+            .expect("create pa");
+        engine
+            .create_index("pb", br#"{"settings":{"number_of_shards":1}}"#)
+            .expect("create pb");
+        engine
+            .update_aliases(vec![quorix_common::AliasAction::Add {
+                index: "pb".to_owned(),
+                alias: "pb_alias".to_owned(),
+                definition: quorix_common::AliasDefinition::default(),
+            }])
+            .expect("alias");
+        engine
+            .store()
+            .apply_delta_sync(quorix_common::ClusterStateDelta::PutIngestPipeline(
+                quorix_common::IngestPipelineMetadata {
+                    id: "reroute_pb".to_owned(),
+                    description: None,
+                    version: None,
+                    definition_json: r#"{"processors":[{"set":{"field":"_index","value":"pb"}},{"set":{"field":"_id","value":"moved"}}]}"#.to_owned(),
+                },
+            ))
+            .expect("pipeline");
+
+        let run = |ndjson: &str| {
+            let body = Bytes::from(ndjson.to_owned());
+            execute_bulk(
+                &engine,
+                &body,
+                None,
+                None,
+                None,
+                RefreshPolicy::Immediate,
+                false,
+                None,
+                None,
+                &SecurityContext::unrestricted(),
+                &SourceFilter::None,
+                false,
+                false,
+                None,
+                &BTreeSet::new(),
+            )
+            .expect("bulk")
+        };
+
+        // 1) Pipeline reroutes `pa/1` -> `pb/moved`, followed by `delete pb/moved`: must end deleted.
+        run(concat!(
+            r#"{"index":{"_index":"pa","_id":"1","pipeline":"reroute_pb"}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+            r#"{"delete":{"_index":"pb","_id":"moved"}}"#,
+            "\n",
+        ));
+        assert!(
+            engine
+                .get_doc("pb", "moved", true, false)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2) Pipeline reroutes `pa/1` -> `pb/moved`, followed by `index pb/moved`: later doc wins.
+        run(concat!(
+            r#"{"index":{"_index":"pa","_id":"1","pipeline":"reroute_pb"}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+            r#"{"index":{"_index":"pb","_id":"moved"}}"#,
+            "\n",
+            r#"{"n":2}"#,
+            "\n",
+        ));
+        let doc = engine
+            .get_doc("pb", "moved", true, false)
+            .unwrap()
+            .expect("pb/moved");
+        assert!(String::from_utf8_lossy(&doc.source).contains(r#""n":2"#));
+
+        // 3) Alias and concrete index targeting same doc in pure-delete batch stay ordered.
+        run(concat!(
+            r#"{"index":{"_index":"pb","_id":"a1"}}"#,
+            "\n",
+            r#"{"n":10}"#,
+            "\n",
+        ));
+        let raw = run(concat!(
+            r#"{"delete":{"_index":"pb_alias","_id":"a1"}}"#,
+            "\n",
+            r#"{"delete":{"_index":"pb","_id":"a1"}}"#,
+            "\n",
+        ));
+        let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(v["items"][0]["delete"]["result"], "deleted", "{v}");
+        assert_eq!(v["items"][1]["delete"]["result"], "not_found", "{v}");
+
+        // 4) Alias and concrete index mixed `delete` + `index` keeps exact order.
+        run(concat!(
+            r#"{"delete":{"_index":"pb_alias","_id":"a2"}}"#,
+            "\n",
+            r#"{"index":{"_index":"pb","_id":"a2"}}"#,
+            "\n",
+            r#"{"n":20}"#,
+            "\n",
+        ));
+        assert!(engine.get_doc("pb", "a2", true, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn bulk_pipeline_error_reports_rewritten_id() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index(
+                "pe_idx",
+                br#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"n":{"type":"integer"}}}}"#,
+            )
+            .expect("create");
+        engine
+            .store()
+            .apply_delta_sync(quorix_common::ClusterStateDelta::PutIngestPipeline(
+                quorix_common::IngestPipelineMetadata {
+                    id: "rewrite_id".to_owned(),
+                    description: None,
+                    version: None,
+                    definition_json: r#"{"processors":[{"set":{"field":"_id","value":"new_id"}}]}"#
+                        .to_owned(),
+                },
+            ))
+            .expect("pipeline");
+        let body = Bytes::from_static(
+            concat!(
+                r#"{"index":{"_index":"pe_idx","_id":"old_id","pipeline":"rewrite_id"}}"#,
+                "\n",
+                r#"{"n":"not_an_int"}"#,
+                "\n",
+            )
+            .as_bytes(),
+        );
+        let raw = execute_bulk(
+            &engine,
+            &body,
+            None,
+            None,
+            None,
+            RefreshPolicy::Immediate,
+            false,
+            None,
+            None,
+            &SecurityContext::unrestricted(),
+            &SourceFilter::None,
+            false,
+            false,
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("bulk");
+        let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        let item = &v["items"][0]["index"];
+        assert_eq!(item["status"], 400, "{v}");
+        assert_eq!(item["_id"], "new_id", "{v}");
+    }
+
+    #[test]
+    fn bulk_mixed_randomized_matches_sequential_model() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn range(&mut self, n: usize) -> usize {
+                (self.next_u64() as usize) % n
+            }
+        }
+        let setup = || {
+            let engine = SingleNodeEngine::new().expect("engine");
+            engine
+                .create_index("ma", br#"{"settings":{"number_of_shards":1}}"#)
+                .expect("create ma");
+            engine
+                .create_index("mb", br#"{"settings":{"number_of_shards":1}}"#)
+                .expect("create mb");
+            engine
+                .update_aliases(vec![quorix_common::AliasAction::Add {
+                    index: "mb".to_owned(),
+                    alias: "mb_alias".to_owned(),
+                    definition: quorix_common::AliasDefinition::default(),
+                }])
+                .expect("alias");
+            engine
+                .store()
+                .apply_delta_sync(quorix_common::ClusterStateDelta::PutIngestPipeline(
+                    quorix_common::IngestPipelineMetadata {
+                        id: "move_to_mb".to_owned(),
+                        description: None,
+                        version: None,
+                        definition_json: r#"{"processors":[{"set":{"field":"_index","value":"mb"}},{"set":{"field":"_id","value":"p_target"}}]}"#.to_owned(),
+                    },
+                ))
+                .expect("pipeline");
+            engine
+        };
+        type ItemSummary = (String, String, String, u64, Option<String>, Option<u64>);
+        let run_one = |engine: &SingleNodeEngine, body: &str| -> Vec<ItemSummary> {
+            let bytes = Bytes::from(body.to_owned());
+            let raw = execute_bulk(
+                engine,
+                &bytes,
+                None,
+                None,
+                None,
+                RefreshPolicy::None,
+                false,
+                None,
+                None,
+                &SecurityContext::unrestricted(),
+                &SourceFilter::None,
+                false,
+                false,
+                None,
+                &BTreeSet::new(),
+            )
+            .expect("bulk");
+            let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+            v["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|entry| {
+                    let (op, inner) = entry.as_object().unwrap().iter().next().unwrap();
+                    (
+                        op.clone(),
+                        inner["_index"].as_str().unwrap_or("").to_owned(),
+                        inner["_id"].as_str().unwrap_or("").to_owned(),
+                        inner["status"].as_u64().unwrap_or(0),
+                        inner["result"].as_str().map(str::to_owned),
+                        inner["_version"].as_u64(),
+                    )
+                })
+                .collect()
+        };
+        let snapshot_docs =
+            |engine: &SingleNodeEngine| -> BTreeMap<(String, String), (u64, String)> {
+                let mut out = BTreeMap::new();
+                for idx in ["ma", "mb"] {
+                    engine.refresh_index(idx).expect("refresh");
+                    let mut req = quorix_search::SearchRequest::new(idx, Query::match_all());
+                    req.size = 5000;
+                    let hits = engine.search(&[idx.to_owned()], &req).expect("search");
+                    for hit in hits.response.hits {
+                        if let Some(doc) = engine.get_doc(idx, &hit.id, true, false).unwrap() {
+                            let src_s = String::from_utf8_lossy(&doc.source).into_owned();
+                            out.insert((idx.to_owned(), hit.id), (doc.version, src_s));
+                        }
+                    }
+                }
+                out
+            };
+
+        let mut rng = Lcg(0x5EED_CAFE_2026);
+        let engine = setup();
+        // Independent in-test model: (concrete_index, id) -> (alive, version, source).
+        // Never calls `execute_bulk` as its reference so shared bugs cannot hide.
+        let mut model: BTreeMap<(String, String), (bool, u64, String)> = BTreeMap::new();
+        let apply_model = |model: &mut BTreeMap<(String, String), (bool, u64, String)>,
+                           op: &str,
+                           concrete_idx: &str,
+                           id: &str,
+                           ext_ver: Option<u64>,
+                           src: &str|
+         -> ItemSummary {
+            let key = (concrete_idx.to_owned(), id.to_owned());
+            let cur = model.get(&key).cloned();
+            match op {
+                "index" => match ext_ver {
+                    Some(ver) => {
+                        if let Some((_, cur_v, _)) = cur
+                            && ver < cur_v
+                        {
+                            return (
+                                op.to_owned(),
+                                concrete_idx.to_owned(),
+                                id.to_owned(),
+                                409,
+                                None,
+                                None,
+                            );
+                        }
+                        let exists = matches!(cur, Some((true, _, _)));
+                        model.insert(key, (true, ver, src.to_owned()));
+                        (
+                            op.to_owned(),
+                            concrete_idx.to_owned(),
+                            id.to_owned(),
+                            if exists { 200 } else { 201 },
+                            Some(if exists { "updated" } else { "created" }.to_owned()),
+                            Some(ver),
+                        )
+                    }
+                    None => {
+                        let (exists, next_v) = match cur {
+                            Some((true, v, _)) => (true, v + 1),
+                            Some((false, v, _)) => (false, v + 1),
+                            None => (false, 1),
+                        };
+                        model.insert(key, (true, next_v, src.to_owned()));
+                        (
+                            op.to_owned(),
+                            concrete_idx.to_owned(),
+                            id.to_owned(),
+                            if exists { 200 } else { 201 },
+                            Some(if exists { "updated" } else { "created" }.to_owned()),
+                            Some(next_v),
+                        )
+                    }
+                },
+                "create" => {
+                    if matches!(cur, Some((true, _, _))) {
+                        return (
+                            op.to_owned(),
+                            concrete_idx.to_owned(),
+                            id.to_owned(),
+                            409,
+                            None,
+                            None,
+                        );
+                    }
+                    let next_v = match cur {
+                        Some((false, v, _)) => v + 1,
+                        _ => 1,
+                    };
+                    model.insert(key, (true, next_v, src.to_owned()));
+                    (
+                        op.to_owned(),
+                        concrete_idx.to_owned(),
+                        id.to_owned(),
+                        201,
+                        Some("created".to_owned()),
+                        Some(next_v),
+                    )
+                }
+                "delete" => match ext_ver {
+                    Some(ver) => {
+                        if let Some((_, cur_v, _)) = cur
+                            && ver < cur_v
+                        {
+                            return (
+                                op.to_owned(),
+                                concrete_idx.to_owned(),
+                                id.to_owned(),
+                                409,
+                                None,
+                                None,
+                            );
+                        }
+                        let exists = matches!(cur, Some((true, _, _)));
+                        model.insert(key, (false, ver, String::new()));
+                        (
+                            op.to_owned(),
+                            concrete_idx.to_owned(),
+                            id.to_owned(),
+                            if exists { 200 } else { 404 },
+                            Some(if exists { "deleted" } else { "not_found" }.to_owned()),
+                            Some(ver),
+                        )
+                    }
+                    None => {
+                        let (exists, next_v) = match cur {
+                            Some((true, v, _)) => (true, v + 1),
+                            Some((false, v, _)) => (false, v + 1),
+                            None => (false, 1),
+                        };
+                        model.insert(key, (false, next_v, String::new()));
+                        (
+                            op.to_owned(),
+                            concrete_idx.to_owned(),
+                            id.to_owned(),
+                            if exists { 200 } else { 404 },
+                            Some(if exists { "deleted" } else { "not_found" }.to_owned()),
+                            Some(next_v),
+                        )
+                    }
+                },
+                "update" => match cur {
+                    Some((true, v, cur_src)) => {
+                        if cur_src == src {
+                            (
+                                op.to_owned(),
+                                concrete_idx.to_owned(),
+                                id.to_owned(),
+                                200,
+                                Some("noop".to_owned()),
+                                Some(v),
+                            )
+                        } else {
+                            let next_v = v + 1;
+                            model.insert(key, (true, next_v, src.to_owned()));
+                            (
+                                op.to_owned(),
+                                concrete_idx.to_owned(),
+                                id.to_owned(),
+                                200,
+                                Some("updated".to_owned()),
+                                Some(next_v),
+                            )
+                        }
+                    }
+                    _ => (
+                        op.to_owned(),
+                        concrete_idx.to_owned(),
+                        id.to_owned(),
+                        404,
+                        None,
+                        None,
+                    ),
+                },
+                _ => unreachable!("op"),
+            }
+        };
+
+        // Sizes span 1..=2000 including mixed large batches (>= 256) and heavy/light ID collisions.
+        // Modes: 0 = full mix, 1 = pipeline writes into delete-only target index (exposes pre-pipeline
+        // grouping inversion), 2 = alias writes mixed with concrete-index deletes.
+        let configs = [
+            (1usize, 4usize, 0u8),
+            (17, 6, 0),
+            (120, 20, 0),
+            (300, 12, 0),
+            (350, 200, 0),
+            (600, 30, 0),
+            (1000, 800, 0),
+            (2000, 120, 0),
+            (40, 200, 1),
+            (300, 500, 1),
+            (30, 12, 2),
+            (300, 40, 2),
+        ];
+        for (round, (len, id_space, mode)) in configs.into_iter().enumerate() {
+            let mut full = String::new();
+            let mut expected = Vec::with_capacity(len);
+            let mut next_ext_ver = 10u64 + round as u64 * 10_000;
+            let mut p_target_deleted = false;
+            for step in 0..len {
+                let id_num = rng.range(id_space);
+                let id = if mode == 0 && rng.range(10) == 0 {
+                    "p_target".to_owned()
+                } else {
+                    format!("r{round}_k{id_num}")
+                };
+                let src = format!(r#"{{"n":{step}}}"#);
+                if mode == 1 {
+                    if step == 0 || (step < len / 2 && rng.range(12) == 0) {
+                        full.push_str(&format!(
+                            "{{\"index\":{{\"_index\":\"ma\",\"_id\":\"{id}\",\"pipeline\":\"move_to_mb\"}}}}\n{src}\n"
+                        ));
+                        expected.push(apply_model(
+                            &mut model, "index", "mb", "p_target", None, &src,
+                        ));
+                    } else if !p_target_deleted && step >= len / 2 {
+                        p_target_deleted = true;
+                        full.push_str("{\"delete\":{\"_index\":\"mb\",\"_id\":\"p_target\"}}\n");
+                        expected.push(apply_model(
+                            &mut model, "delete", "mb", "p_target", None, "",
+                        ));
+                    } else {
+                        full.push_str(&format!(
+                            "{{\"delete\":{{\"_index\":\"mb\",\"_id\":\"{id}\"}}}}\n"
+                        ));
+                        expected.push(apply_model(&mut model, "delete", "mb", &id, None, ""));
+                    }
+                    continue;
+                }
+                if mode == 2 {
+                    if rng.range(2) == 0 {
+                        full.push_str(&format!(
+                            "{{\"index\":{{\"_index\":\"mb_alias\",\"_id\":\"{id}\"}}}}\n{src}\n"
+                        ));
+                        expected.push(apply_model(&mut model, "index", "mb", &id, None, &src));
+                    } else {
+                        full.push_str(&format!(
+                            "{{\"delete\":{{\"_index\":\"mb\",\"_id\":\"{id}\"}}}}\n"
+                        ));
+                        expected.push(apply_model(&mut model, "delete", "mb", &id, None, ""));
+                    }
+                    continue;
+                }
+                let idx = match rng.range(3) {
+                    0 => "ma",
+                    1 => "mb",
+                    _ => "mb_alias",
+                };
+                let use_ext = rng.range(4) == 0;
+                let (ext_ver, ext_fields) = if use_ext {
+                    next_ext_ver += rng.range(3) as u64 + 1;
+                    let ver = if rng.range(3) == 0 && next_ext_ver > 3 {
+                        next_ext_ver - 2
+                    } else {
+                        next_ext_ver
+                    };
+                    (
+                        Some(ver),
+                        format!(r#","version":{ver},"version_type":"external_gte""#),
+                    )
+                } else {
+                    (None, String::new())
+                };
+                if rng.range(12) == 0 {
+                    full.push_str(&format!(
+                        "{{\"index\":{{\"_index\":\"ma\",\"_id\":\"{id}\",\"pipeline\":\"move_to_mb\"{ext_fields}}}}}\n{src}\n"
+                    ));
+                    expected.push(apply_model(
+                        &mut model, "index", "mb", "p_target", ext_ver, &src,
+                    ));
+                } else {
+                    let concrete = if idx == "mb_alias" { "mb" } else { idx };
+                    match rng.range(4) {
+                        0 => {
+                            full.push_str(&format!(
+                                "{{\"index\":{{\"_index\":\"{idx}\",\"_id\":\"{id}\"{ext_fields}}}}}\n{src}\n"
+                            ));
+                            expected.push(apply_model(
+                                &mut model, "index", concrete, &id, ext_ver, &src,
+                            ));
+                        }
+                        1 => {
+                            full.push_str(&format!(
+                                "{{\"create\":{{\"_index\":\"{idx}\",\"_id\":\"{id}\"}}}}\n{src}\n"
+                            ));
+                            expected
+                                .push(apply_model(&mut model, "create", concrete, &id, None, &src));
+                        }
+                        2 => {
+                            full.push_str(&format!(
+                                "{{\"delete\":{{\"_index\":\"{idx}\",\"_id\":\"{id}\"{ext_fields}}}}}\n"
+                            ));
+                            expected.push(apply_model(
+                                &mut model, "delete", concrete, &id, ext_ver, "",
+                            ));
+                        }
+                        _ => {
+                            full.push_str(&format!(
+                                "{{\"update\":{{\"_index\":\"{idx}\",\"_id\":\"{id}\"}}}}\n{{\"doc\":{src}}}\n"
+                            ));
+                            expected
+                                .push(apply_model(&mut model, "update", concrete, &id, None, &src));
+                        }
+                    }
+                }
+            }
+            let got = run_one(&engine, &full);
+            assert_eq!(got, expected, "item mismatch in round {round} (len={len})");
+            let expected_docs: BTreeMap<(String, String), (u64, String)> = model
+                .iter()
+                .filter(|(_, (alive, _, _))| *alive)
+                .map(|(k, (_, ver, src))| (k.clone(), (*ver, src.clone())))
+                .collect();
+            assert_eq!(
+                snapshot_docs(&engine),
+                expected_docs,
+                "document mismatch in round {round} (len={len})"
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_require_alias_checks_post_pipeline_index_on_both_paths() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index("ra_src", br#"{"settings":{"number_of_shards":1}}"#)
+            .expect("create ra_src");
+        engine
+            .create_index("ra_dst", br#"{"settings":{"number_of_shards":1}}"#)
+            .expect("create ra_dst");
+        engine
+            .update_aliases(vec![
+                quorix_common::AliasAction::Add {
+                    index: "ra_src".to_owned(),
+                    alias: "ra_src_alias".to_owned(),
+                    definition: quorix_common::AliasDefinition::default(),
+                },
+                quorix_common::AliasAction::Add {
+                    index: "ra_dst".to_owned(),
+                    alias: "ra_dst_alias".to_owned(),
+                    definition: quorix_common::AliasDefinition::default(),
+                },
+            ])
+            .expect("aliases");
+        for (id, target) in [
+            ("to_dst_alias", "ra_dst_alias"),
+            ("to_dst_concrete", "ra_dst"),
+            ("to_missing", "ra_missing"),
+        ] {
+            engine
+                .store()
+                .apply_delta_sync(quorix_common::ClusterStateDelta::PutIngestPipeline(
+                    quorix_common::IngestPipelineMetadata {
+                        id: id.to_owned(),
+                        description: None,
+                        version: None,
+                        definition_json: format!(
+                            r#"{{"processors":[{{"set":{{"field":"_index","value":"{target}"}}}}]}}"#
+                        ),
+                    },
+                ))
+                .expect("pipeline");
+        }
+        let run = |ndjson: &str| {
+            let body = Bytes::from(ndjson.to_owned());
+            let raw = execute_bulk(
+                &engine,
+                &body,
+                None,
+                None,
+                None,
+                RefreshPolicy::Immediate,
+                false,
+                None,
+                None,
+                &SecurityContext::unrestricted(),
+                &SourceFilter::None,
+                false,
+                false,
+                None,
+                &BTreeSet::new(),
+            )
+            .expect("bulk");
+            serde_json::from_slice::<serde_json::Value>(&raw).expect("json")
+        };
+
+        // Test both sequential path (1 item) and fast path (300 items with an unrelated delete).
+        for (label, pad_count) in [("sequential", 0usize), ("fast", 300usize)] {
+            let mut pad = String::new();
+            for i in 0..pad_count {
+                pad.push_str(&format!(
+                    "{{\"index\":{{\"_index\":\"ra_src\",\"_id\":\"pad_{label}_{i}\"}}}}\n{{\"n\":{i}}}\n"
+                ));
+            }
+            for (case, src, pipe, expect_status, expect_idx) in [
+                ("c2a", "ra_src", "to_dst_alias", 201u64, "ra_dst"),
+                ("m2a", "ra_missing", "to_dst_alias", 201, "ra_dst"),
+                ("a2c", "ra_src_alias", "to_dst_concrete", 404, "ra_dst"),
+                ("a2m", "ra_src_alias", "to_missing", 404, "ra_missing"),
+            ] {
+                let id = format!("{label}_{case}");
+                let body = format!(
+                    "{pad}{{\"index\":{{\"_index\":\"{src}\",\"_id\":\"{id}\",\"require_alias\":true,\"pipeline\":\"{pipe}\"}}}}\n{{\"n\":1}}\n"
+                );
+                let v = run(&body);
+                let item = &v["items"][pad_count]["index"];
+                assert_eq!(item["status"], expect_status, "{label} {case}: {item}");
+                assert_eq!(item["_index"], expect_idx, "{label} {case}: {item}");
+                assert_eq!(item["_id"], id, "{label} {case}: {item}");
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_sequential_item_id_prevents_alias_move_reordering() {
+        // Verify that a sequential item (e.g. `routing` on `mb_alias/shared_id`) keeps any other
+        // item naming `shared_id` (even on a different concrete index) off the fast path.
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index("sm_a", br#"{"settings":{"number_of_shards":1}}"#)
+            .expect("create sm_a");
+        engine
+            .create_index("sm_b", br#"{"settings":{"number_of_shards":1}}"#)
+            .expect("create sm_b");
+        engine
+            .update_aliases(vec![quorix_common::AliasAction::Add {
+                index: "sm_a".to_owned(),
+                alias: "sm_alias".to_owned(),
+                definition: quorix_common::AliasDefinition::default(),
+            }])
+            .expect("alias");
+
+        // Run a 300-item mixed batch where `sm_alias/x` has `routing:"r1"` (sequential) and `sm_b/x`
+        // names the same `_id` on a different index; both must stay sequential so moving `sm_alias`
+        // to `sm_b` mid-batch can never let `sm_b/x` overtake `sm_alias/x`.
+        let mut body = String::new();
+        for i in 0..298 {
+            body.push_str(&format!(
+                "{{\"index\":{{\"_index\":\"sm_a\",\"_id\":\"p{i}\"}}}}\n{{\"n\":{i}}}\n"
+            ));
+        }
+        // Item 298: sequential `sm_alias/x` (routing); Item 299: `sm_b/x` (same _id).
+        body.push_str(concat!(
+            r#"{"index":{"_index":"sm_alias","_id":"x","routing":"r1"}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+            r#"{"index":{"_index":"sm_b","_id":"x"}}"#,
+            "\n",
+            r#"{"n":2}"#,
+            "\n",
+        ));
+        let bytes = Bytes::from(body);
+        let raw = execute_bulk(
+            &engine,
+            &bytes,
+            None,
+            None,
+            None,
+            RefreshPolicy::Immediate,
+            false,
+            None,
+            None,
+            &SecurityContext::unrestricted(),
+            &SourceFilter::None,
+            false,
+            false,
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("bulk");
+        let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(v["items"][298]["index"]["status"], 201);
+        assert_eq!(v["items"][299]["index"]["status"], 201);
+        // Exercise the exact production `collect_sequential_ids` guard: even when `sm_alias`
+        // (index uuid A) and `sm_b` (index uuid B) look distinct at grouping time, the sequential
+        // item on `sm_alias/x` must put `"x"` into `sequential_ids` so `sm_b/x` cannot overtake it
+        // if `sm_alias` moves to `sm_b` mid-batch.
+        let uuid_a = engine
+            .metadata_store()
+            .current_state()
+            .index_by_name("sm_a")
+            .unwrap()
+            .uuid;
+        let uuid_b = engine
+            .metadata_store()
+            .current_state()
+            .index_by_name("sm_b")
+            .unwrap()
+            .uuid;
+        let mut counts = hashbrown::HashMap::new();
+        counts.insert((uuid_a, "x"), 1);
+        counts.insert((uuid_b, "x"), 1);
+        let seq_ids = collect_sequential_ids(
+            &[false, true],
+            &counts,
+            &[Some(uuid_a), Some(uuid_b)],
+            &[Some("x"), Some("x")],
+            &[Some("x"), Some("x")],
+        );
+        assert!(
+            seq_ids.contains("x"),
+            "sequential item _id must guard same _id on other indices"
+        );
     }
 }

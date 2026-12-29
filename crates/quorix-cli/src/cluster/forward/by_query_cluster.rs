@@ -321,7 +321,90 @@ fn choose_scroll_node(
     read_node(me, &unit_copies, &state.data_order, 0, present, excluded)
 }
 
+impl NodeByQuery {
+    fn local_fresh(&self) -> bool {
+        let lease = Duration::from_millis(
+            self.runner
+                .core
+                .settings
+                .raft_timing
+                .election_timeout_max_ms,
+        );
+        self.runner.core.is_caught_up()
+            && crate::cluster::write_gate::check_lease(&self.runner.core, lease).is_ok()
+    }
+}
+
 impl ClusterByQuery for NodeByQuery {
+    fn can_write_local(&self, indices: &[&str]) -> bool {
+        if self.resize_copy_target.is_some() || indices.is_empty() {
+            return false;
+        }
+        let me = self.runner.me();
+        let state = self.runner.core.state();
+        let present = |n: &NodeId| is_present(&state, n);
+        for &name in indices {
+            let Some(Ok(concrete)) = super::placement::write_index_ref(&state, name) else {
+                return false;
+            };
+            let Some(meta) = state.index_by_name(concrete) else {
+                return false;
+            };
+            if meta.is_split() {
+                let all_local = meta.unit_allocations().all(|(unit, _)| {
+                    matches!(
+                        super::placement::write_target_unit(&state, name, unit, present),
+                        super::placement::UnitWriteTarget::Primary { node, .. } if &node == me
+                    )
+                });
+                if !all_local {
+                    return false;
+                }
+            } else if !matches!(
+                super::placement::write_target(&state, name, present),
+                super::placement::WriteTarget::Primary { node, .. } if &node == me
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn wait_local_primaries(&self, timeout: Duration) -> BoxFuture<'_, ()> {
+        let core = Arc::clone(&self.runner.core);
+        Box::pin(async move {
+            core.wait_primaries_applied(Instant::now() + timeout).await;
+        })
+    }
+
+    fn can_read_local(&self, targets: &quorix_index::ResolvedTarget) -> bool {
+        if targets.indices.is_empty() {
+            return false;
+        }
+        let me = self.runner.me().clone();
+        let local_fresh = self.local_fresh();
+        if !local_fresh {
+            return false;
+        }
+        let state = self.runner.core.state();
+        let copies: Vec<super::placement::IndexCopies> = targets
+            .indices
+            .iter()
+            .filter_map(|name| state.index_by_name(name))
+            .map(|meta| super::placement::IndexCopies {
+                name: meta.name.clone(),
+                primary: meta.allocation.primary.clone(),
+                in_sync: meta.allocation.in_sync.clone(),
+                recovering: meta.allocation.recovering.clone(),
+            })
+            .collect();
+        if copies.len() != targets.indices.len() {
+            return false;
+        }
+        choose_scroll_node(&me, &state, &copies, local_fresh, |n| is_present(&state, n)).as_ref()
+            == Some(&me)
+    }
+
     fn scroll_first(
         &self,
         expr: &str,
@@ -342,15 +425,7 @@ impl ClusterByQuery for NodeByQuery {
                 });
             }
             let me = self.runner.me().clone();
-            let lease = Duration::from_millis(
-                self.runner
-                    .core
-                    .settings
-                    .raft_timing
-                    .election_timeout_max_ms,
-            );
-            let local_fresh = self.runner.core.is_caught_up()
-                && crate::cluster::write_gate::check_lease(&self.runner.core, lease).is_ok();
+            let local_fresh = self.local_fresh();
             let (single, copies, send_filters_header) = {
                 let state = self.runner.core.state();
                 let copies: Vec<super::placement::IndexCopies> = targets

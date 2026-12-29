@@ -378,6 +378,246 @@ pub fn validate_split_bulk_items(text: &str, actions: &[Action]) -> Result<(), S
     Err(reason)
 }
 
+/// Zero-allocation fast scanner for the common `_bulk` version/seq_no fields on an action line.
+/// Returns `None` when the line needs full `serde_json` parsing (e.g. escaped keys or unexpected
+/// value shapes).
+fn scan_version_meta_fast<'a>(
+    line: &'a str,
+    op: &str,
+) -> Option<(bool, Option<&'a str>, bool, bool, bool)> {
+    // Require exact `{"<op>":{...}}` without backslash escapes.
+    if line.as_bytes().contains(&b'\\') {
+        return None;
+    }
+    let after_op = line
+        .strip_prefix('{')?
+        .trim_start()
+        .strip_prefix('"')?
+        .strip_prefix(op)?;
+    let rest = after_op
+        .strip_prefix('"')?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let inner = rest.strip_prefix('{')?;
+    let mut has_version = false;
+    let mut version_type: Option<&'a str> = None;
+    let mut has_seq = false;
+    let mut has_term = false;
+    let mut is_create = op == "create";
+    let mut seen: u8 = 0;
+    let mut s = inner;
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix('}') {
+            let after_close = rest.trim_start();
+            return after_close.starts_with('}').then_some((
+                has_version,
+                version_type,
+                has_seq,
+                has_term,
+                is_create,
+            ));
+        }
+        if let Some(t) = s.strip_prefix(',') {
+            s = t.trim_start();
+        }
+        let s_after_q = s.strip_prefix('"')?;
+        let key_end = s_after_q.find('"')?;
+        let key = &s_after_q[..key_end];
+        // Repeated keys fall back to serde_json so last-value semantics always match.
+        let bit = match key {
+            "version" => 1,
+            "version_type" => 2,
+            "if_seq_no" => 4,
+            "if_primary_term" => 8,
+            "op_type" => 16,
+            _ => 0,
+        };
+        if bit != 0 {
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+        }
+        let val_part = s_after_q[key_end + 1..]
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start();
+        if let Some(after_vq) = val_part.strip_prefix('"') {
+            let v_end = after_vq.find('"')?;
+            let val = &after_vq[..v_end];
+            match key {
+                "version_type" => version_type = Some(val),
+                "op_type" if op == "index" && val == "create" => is_create = true,
+                "version" => has_version = true,
+                "if_seq_no" => has_seq = true,
+                "if_primary_term" => has_term = true,
+                _ => {}
+            }
+            s = &after_vq[v_end + 1..];
+        } else if let Some(after_null) = val_part.strip_prefix("null") {
+            s = after_null;
+        } else if let Some(after_bool) = val_part
+            .strip_prefix("true")
+            .or_else(|| val_part.strip_prefix("false"))
+        {
+            s = after_bool;
+        } else {
+            let num_end = val_part
+                .find(|c: char| {
+                    !c.is_ascii_digit() && c != '-' && c != '+' && c != '.' && c != 'e' && c != 'E'
+                })
+                .unwrap_or(val_part.len());
+            if num_end == 0 {
+                return None;
+            }
+            match key {
+                "version" => has_version = true,
+                "if_seq_no" => has_seq = true,
+                "if_primary_term" => has_term = true,
+                "version_type" => return None,
+                _ => {}
+            }
+            s = &val_part[num_end..];
+        }
+    }
+}
+
+/// Validates whole-request `_bulk` invariants up front on the coordinating node before any split,
+/// auto-create, pipeline, or shard write runs, matching `core_handler`'s validation rules and
+/// OpenSearch 3.10.1 error types/messages.
+pub fn validate_split_bulk_request(
+    text: &str,
+    actions: &[Action],
+) -> Result<(), quorix_common::QuorixError> {
+    use quorix_common::QuorixError;
+    if let Err(reason) = validate_split_bulk_items(text, actions) {
+        return Err(QuorixError::ActionRequestValidation { reason });
+    }
+    let needs_meta = |line: &str| {
+        line.contains("\"version\"")
+            || line.contains("\"version_type\"")
+            || line.contains("\"if_seq_no\"")
+            || line.contains("\"if_primary_term\"")
+            || line.contains("\"op_type\"")
+    };
+    let mut errors: Vec<String> = Vec::new();
+    let mut first_unknown_vt: Option<String> = None;
+    let mut push_check = |op: &str,
+                          has_version: bool,
+                          version_type: Option<&str>,
+                          has_seq: bool,
+                          has_term: bool,
+                          is_create: bool|
+     -> Result<(), QuorixError> {
+        if op == "update" {
+            if has_version || version_type.is_some() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "Update requests do not support versioning. Please use `if_seq_no` and `if_primary_term` instead".to_owned(),
+                });
+            }
+            return Ok(());
+        }
+        match version_type {
+            None | Some("internal") => {
+                if is_create && has_version {
+                    errors.push(
+                        "create operations do not support explicit versions. use index instead"
+                            .to_owned(),
+                    );
+                } else if !is_create && has_version {
+                    errors.push(
+                        "internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead".to_owned(),
+                    );
+                }
+            }
+            Some("external" | "external_gt" | "external_gte") => {
+                if is_create {
+                    errors.push(
+                        "create operations only support internal versioning. use index instead"
+                            .to_owned(),
+                    );
+                } else if !has_version {
+                    let label = if version_type == Some("external_gte") {
+                        "EXTERNAL_GTE"
+                    } else {
+                        "EXTERNAL"
+                    };
+                    errors.push(format!(
+                        "illegal version value [-3] for version type [{label}]"
+                    ));
+                }
+            }
+            Some(other) => {
+                first_unknown_vt.get_or_insert_with(|| other.to_owned());
+            }
+        }
+        if has_seq != has_term {
+            errors.push("ifSeqNo is set, but primary term is [0]".to_owned());
+        }
+        Ok(())
+    };
+    for action in actions {
+        let line = text.get(action.line.clone()).unwrap_or("");
+        let has_escape = line.as_bytes().contains(&b'\\');
+        if !has_escape && !needs_meta(line) {
+            continue;
+        }
+        if !has_escape
+            && let Some((has_version, version_type, has_seq, has_term, is_create)) =
+                scan_version_meta_fast(line, action.op)
+        {
+            push_check(
+                action.op,
+                has_version,
+                version_type,
+                has_seq,
+                has_term,
+                is_create,
+            )?;
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(meta) = value.get(action.op) else {
+            continue;
+        };
+        let is_create = action.op == "create"
+            || (action.op == "index"
+                && meta
+                    .get("op_type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|v| v == "create"));
+        let has_version = meta.get("version").is_some_and(|v| !v.is_null());
+        let version_type = meta.get("version_type").and_then(serde_json::Value::as_str);
+        let has_seq = meta.get("if_seq_no").is_some_and(|v| !v.is_null());
+        let has_term = meta.get("if_primary_term").is_some_and(|v| !v.is_null());
+        push_check(
+            action.op,
+            has_version,
+            version_type,
+            has_seq,
+            has_term,
+            is_create,
+        )?;
+    }
+    if let Some(other) = first_unknown_vt {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("No version type match [{other}]"),
+        });
+    }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let mut reason = String::from("Validation Failed: ");
+    for (n, error) in errors.iter().enumerate() {
+        reason.push_str(&format!("{}: {error};", n + 1));
+    }
+    Err(QuorixError::ActionRequestValidation { reason })
+}
+
 /// Builds a bulk body from `positions`, substituting rewritten action lines and rewritten
 /// `_source` lines (from pre-routing ingest pipelines).
 #[must_use]
@@ -1019,5 +1259,114 @@ mod tests {
             r#"{"index":{"_index":"a","_id":"1","if_seq_no":7,"if_primary_term":2}}"#
         ));
         assert!(!has_if_seq_no(r#"{"index":{"_index":"a","_id":"1"}}"#));
+    }
+
+    #[test]
+    fn validate_split_bulk_request_rejects_versions_and_partial_seq_no() {
+        let check = |body: &str| {
+            let actions = parse_actions(body, None).expect("parsed");
+            validate_split_bulk_request(body, &actions)
+        };
+        assert!(
+            check(concat!(
+                r#"{"index":{"_index":"a","_id":"1"}}"#,
+                "\n",
+                r#"{"n":1}"#,
+                "\n",
+                r#"{"delete":{"_index":"b","_id":"2","version":7}}"#,
+                "\n",
+            ))
+            .is_err()
+        );
+        let upd_err = check(concat!(
+            r#"{"index":{"_index":"a","_id":"1","version":1}}"#,
+            "\n",
+            r#"{"n":1}"#,
+            "\n",
+            r#"{"update":{"_index":"b","_id":"2","version":1}}"#,
+            "\n",
+            r#"{"doc":{"n":2}}"#,
+            "\n",
+        ))
+        .expect_err("update version");
+        assert!(matches!(
+            upd_err,
+            quorix_common::QuorixError::IllegalArgument { ref reason }
+                if reason.contains("Update requests do not support versioning")
+        ));
+        assert!(
+            check(concat!(
+                r#"{"index":{"_index":"a","_id":"1","if_seq_no":0}}"#,
+                "\n",
+                r#"{"n":1}"#,
+                "\n",
+            ))
+            .is_err()
+        );
+        assert!(
+            check(concat!(
+                r#"{"create":{"_index":"a","_id":"1","version":1}}"#,
+                "\n",
+                r#"{"n":1}"#,
+                "\n",
+            ))
+            .is_err()
+        );
+        assert!(
+            check(concat!(
+                r#"{"delete":{"_index":"a","_id":"1","version_type":"external"}}"#,
+                "\n",
+            ))
+            .is_err()
+        );
+        assert!(
+            check(concat!(
+                r#"{"index":{"_index":"a","_id":"1","version":5,"version_type":"external"}}"#,
+                "\n",
+                r#"{"n":1}"#,
+                "\n",
+                r#"{"delete":{"_index":"b","_id":"2","if_seq_no":0,"if_primary_term":1}}"#,
+                "\n",
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_split_bulk_request_repeated_and_escaped_keys() {
+        let check = |body: &str| {
+            let actions = parse_actions(body, None).expect("parsed");
+            validate_split_bulk_request(body, &actions)
+        };
+        // Repeated key falls back to serde_json (last value `null` clears version 5).
+        assert!(
+            check(concat!(
+                r#"{"index":{"_index":"a","_id":"1","version":5,"version":null}}"#,
+                "\n",
+                r#"{"n":1}"#,
+                "\n",
+            ))
+            .is_ok()
+        );
+        // Repeated key with final numeric value must still be rejected.
+        assert!(
+            check(concat!(
+                r#"{"index":{"_index":"a","_id":"1","version":null,"version":5}}"#,
+                "\n",
+                r#"{"n":1}"#,
+                "\n",
+            ))
+            .is_err()
+        );
+        // Escaped key `\u0076ersion` must bypass fast scan and be refused before split.
+        assert!(
+            check(concat!(
+                r#"{"index":{"_index":"a","_id":"1","\u0076ersion":5}}"#,
+                "\n",
+                r#"{"n":1}"#,
+                "\n",
+            ))
+            .is_err()
+        );
     }
 }
