@@ -583,9 +583,9 @@ impl<F> CoreHttpHandler<F> {
                 StatusCode::NOT_FOUND
             }));
         }
-        let mut out = Vec::with_capacity(256);
         match snap {
             None => {
+                let mut out = Vec::with_capacity(256);
                 write_missing_doc(&mut out, &index, &id);
                 Ok(ok_json(StatusCode::NOT_FOUND, out))
             }
@@ -606,6 +606,12 @@ impl<F> CoreHttpHandler<F> {
                     let meta = engine2.get_index_metadata(&snap.index).ok()?;
                     stored_fields_json(&meta, &snap.source, names)
                 });
+                let cap = projected
+                    .as_ref()
+                    .map_or(0, Bytes::len)
+                    .saturating_add(fields.as_deref().map_or(0, <[u8]>::len))
+                    .saturating_add(256);
+                let mut out = Vec::with_capacity(cap);
                 write_get_doc(&mut out, &snap, projected.as_ref(), fields.as_deref());
                 Ok(ok_json(StatusCode::OK, out))
             }

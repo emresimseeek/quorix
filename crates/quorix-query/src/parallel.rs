@@ -247,38 +247,47 @@ where
     }
 
     let next = AtomicUsize::new(0);
-    let per_worker = parallel_run_workers(workers, |_| {
-        let mut local = Vec::new();
+    let slots: Vec<std::sync::Mutex<Option<QuorixResult<T>>>> = (0..item_count)
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let _ = parallel_run_workers(workers, |_| {
         loop {
             let idx = next.fetch_add(1, Ordering::Relaxed);
             if idx >= item_count {
                 break;
             }
-            local.push((idx, f(idx)));
-        }
-        Ok(local)
-    });
-
-    let mut slots: Vec<Option<QuorixResult<T>>> = (0..item_count).map(|_| None).collect();
-    for batch in per_worker.into_iter().flatten() {
-        for (idx, result) in batch {
-            if let Some(slot) = slots.get_mut(idx) {
-                *slot = Some(result);
-            }
-        }
-    }
-    slots
-        .into_iter()
-        .enumerate()
-        .map(|(idx, slot)| {
-            slot.unwrap_or_else(|| {
-                Err(QuorixError::Internal {
+            let result = match catch_unwind(AssertUnwindSafe(|| f(idx))) {
+                Ok(res) => res,
+                Err(_) => Err(QuorixError::Internal {
                     reason: format!(
                         "parallel segment worker panicked while processing index {idx}"
                     ),
                     caused_by: None,
+                }),
+            };
+            if let Some(slot) = slots.get(idx) {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+            }
+        }
+        Ok(())
+    });
+
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(|| {
+                    Err(QuorixError::Internal {
+                        reason: format!(
+                            "parallel segment worker panicked while processing index {idx}"
+                        ),
+                        caused_by: None,
+                    })
                 })
-            })
         })
         .collect()
 }
@@ -310,6 +319,46 @@ mod tests {
         assert!(matches!(out[0], Ok(0)));
         assert!(matches!(out[1], Ok(1)));
         assert!(matches!(out[2], Err(QuorixError::Internal { .. })));
+    }
+
+    #[test]
+    fn parallel_map_indices_keeps_prior_results_and_errors_when_another_item_panics() {
+        // Every worker grabs at least two items when item_count exceeds PARALLEL_MAX_THREADS * 2.
+        // Record the thread that handled item 0 (an Err), then panic when that same thread runs
+        // a later item. Without per-item catch_unwind, the panic discards item 0's Err and
+        // reports a false panic on index 0.
+        let err_thread = std::sync::OnceLock::new();
+        let panicked = std::sync::atomic::AtomicBool::new(false);
+        let items = (PARALLEL_MAX_THREADS * 2) + 4;
+        let out = parallel_map_indices(items, |idx| {
+            if idx == 0 {
+                let _ = err_thread.set(thread::current().id());
+                return Err(QuorixError::IllegalArgument {
+                    reason: "item 0 error".to_owned(),
+                });
+            }
+            if idx >= PARALLEL_MAX_THREADS
+                && err_thread.get() == Some(&thread::current().id())
+                && !panicked.swap(true, Ordering::AcqRel)
+            {
+                panic!("boom on {idx}");
+            }
+            Ok(idx)
+        });
+        assert_eq!(out.len(), items);
+        assert!(
+            matches!(&out[0], Err(QuorixError::IllegalArgument { reason }) if reason == "item 0 error"),
+            "item 0 lost its real error: {:?}",
+            out[0]
+        );
+        let panic_count = out
+            .iter()
+            .filter(|r| matches!(r, Err(QuorixError::Internal { reason, .. }) if reason.contains("panicked")))
+            .count();
+        assert_eq!(
+            panic_count, 1,
+            "expected exactly 1 panicked item, got {panic_count}: {out:?}"
+        );
     }
 
     #[test]
