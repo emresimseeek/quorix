@@ -437,6 +437,11 @@ fn worker_loop(shared: &PoolShared) {
     loop {
         if let Some(task) = shared.queue.pop() {
             run_task(shared, task);
+            // Under continuous ingest workers rarely park, so serve a rate-limited trim request
+            // between tasks before thread-local allocator heaps accumulate dead pages.
+            if crate::memory_trim::pressure_active() && crate::memory_trim::collect_requested() {
+                crate::memory_trim::run_requested_collect();
+            }
             continue;
         }
 

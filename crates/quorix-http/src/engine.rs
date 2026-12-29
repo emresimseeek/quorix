@@ -5049,6 +5049,35 @@ impl RequestCache {
     }
 }
 
+/// Maximum number of `_bulk` requests allowed to wait concurrently under real-memory pressure.
+pub(crate) const MAX_PRESSURE_WAITERS: usize = 64;
+
+/// RAII slot in [`SingleNodeEngine::pressure_waiters`], released even if the future is cancelled.
+pub(crate) struct PressureWaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for PressureWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Non-sleeping outcome of one real-memory pressure check and optional relief step.
+pub(crate) enum MemoryPressureAction {
+    /// Usage is normal; proceed immediately.
+    Proceed,
+    /// Usage is at `Soft`; sleep asynchronously for the duration, then proceed.
+    Pace(Duration),
+    /// Usage stayed at `Hard`; sleep asynchronously and retry until deadline or reject with `429`.
+    WaitHard { used: u64, limit: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressureFlushOutcome {
+    Flushed(usize),
+    Busy,
+    NothingFound,
+}
+
 /// Real single-node engine managing live indices, mappings, settings, and shard segments.
 pub struct SingleNodeEngine {
     pub(crate) store: Arc<EngineMetadataStore>,
@@ -5152,8 +5181,20 @@ pub struct SingleNodeEngine {
     pub(crate) indexing_buffer_bytes: usize,
     /// Write-buffer memory shared by the DWPT pools of all indices of this node.
     pub(crate) write_budget: Arc<quorix_index::NodeWriteBudget>,
+    /// Node-wide `docIdLock` table shared by all shards (avoids `128 KiB` per empty index).
+    pub(crate) doc_locks: Arc<quorix_index::DocIdLockTable>,
     /// Memory budget shared by all shards' `PublishedReaders::flushed` readers and summary Blooms.
     pub(crate) flushed_budget: Arc<FlushedReadersBudget>,
+    /// Number of `_bulk` requests currently waiting under real-memory pressure.
+    pressure_waiters: AtomicUsize,
+    #[cfg(test)]
+    test_pressure_override: Mutex<Option<(quorix_common::MemoryPressureLevel, u64, u64)>>,
+    #[cfg(test)]
+    test_pressure_gate: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    #[cfg(test)]
+    test_pressure_waiters_full: tokio::sync::Notify,
+    #[cfg(test)]
+    test_before_pressure_flush: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     started: Instant,
 }
 
@@ -5800,7 +5841,7 @@ impl SingleNodeEngine {
             async_searches: crate::async_search::AsyncSearchStore::default(),
             coordinator: LocalSearchCoordinator::new(Arc::clone(&pools)),
             pools: Arc::clone(&pools),
-            analyzers: Arc::new(AnalyzerRegistry::with_builtins()),
+            analyzers: AnalyzerRegistry::shared_builtins(),
             index_analyzers: RwLock::new(BTreeMap::new()),
             knn_cache: Arc::new(quorix_index::KnnGraphCache::from_profile(
                 quorix_common::MemoryProfile::Balanced,
@@ -5901,7 +5942,17 @@ impl SingleNodeEngine {
             write_budget: quorix_index::NodeWriteBudget::new(
                 indexing_buffer_bytes.max(1024 * 1024),
             ),
+            doc_locks: Arc::new(quorix_index::DocIdLockTable::new()),
             flushed_budget,
+            pressure_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_pressure_override: Mutex::new(None),
+            #[cfg(test)]
+            test_pressure_gate: Mutex::new(None),
+            #[cfg(test)]
+            test_pressure_waiters_full: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            test_before_pressure_flush: Mutex::new(None),
             started: Instant::now(),
         });
         #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
@@ -6619,27 +6670,27 @@ impl SingleNodeEngine {
         &self,
         extra: &BTreeMap<String, String>,
     ) -> QuorixResult<Arc<AnalyzerRegistry>> {
+        let Some(raw) = extra.get("__quorix_analysis") else {
+            return Ok(Arc::clone(&self.analyzers));
+        };
         let mut registry = (*self.analyzers).clone();
-        if let Some(raw) = extra.get("__quorix_analysis") {
-            let value: serde_json::Value =
-                serde_json::from_str(raw).map_err(|err| QuorixError::MapperParsing {
-                    reason: format!("failed to parse index analysis settings: {err}"),
-                    index: None,
-                    caused_by: None,
-                })?;
-            registry
-                .apply_index_settings_json(&value)
-                .map_err(|err| match err {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|err| QuorixError::MapperParsing {
+                reason: format!("failed to parse index analysis settings: {err}"),
+                index: None,
+                caused_by: None,
+            })?;
+        registry
+            .apply_index_settings_json(&value)
+            .map_err(|err| match err {
+                QuorixError::IllegalArgument { reason } | QuorixError::Parsing { reason, .. } => {
                     QuorixError::IllegalArgument { reason }
-                    | QuorixError::Parsing { reason, .. } => {
-                        QuorixError::IllegalArgument { reason }
-                    }
-                    other @ QuorixError::Typed { .. } => other,
-                    other => QuorixError::IllegalArgument {
-                        reason: other.to_string(),
-                    },
-                })?;
-        }
+                }
+                other @ QuorixError::Typed { .. } => other,
+                other => QuorixError::IllegalArgument {
+                    reason: other.to_string(),
+                },
+            })?;
         Ok(Arc::new(registry))
     }
 
@@ -7046,6 +7097,8 @@ impl SingleNodeEngine {
         let config = DwptPoolConfig::new(name, ShardId::new(key.shard), self.indexing_buffer_bytes)
             .with_index_uuid(uuid.to_hyphenated_string())
             .with_max_active_dwpts(max_dwpts)
+            .with_version_map_shards(16)
+            .with_shared_doc_locks(Arc::clone(&self.doc_locks))
             .with_node_budget(Arc::clone(&self.write_budget));
         let sink_dyn: Arc<dyn DwptFlushSink> = Arc::clone(&sink) as Arc<dyn DwptFlushSink>;
         #[cfg(not(miri))]
@@ -7116,6 +7169,7 @@ impl SingleNodeEngine {
             }
         }
         let pool = Arc::new(pool_inner);
+        pool.register_with_node_budget();
         let readers = Arc::new(PublishedReaders::new(Arc::clone(&self.flushed_budget)));
         pool.live_version_map()
             .set_published_lookup(Arc::clone(&readers) as Arc<dyn PublishedIdLookup>);
@@ -7181,10 +7235,12 @@ impl SingleNodeEngine {
         readers.set_filter_cache_slot(Arc::new(self.segment_filter_cache.clone()));
         readers.set_request_cache(Arc::downgrade(&self.request_cache));
         readers.set_breakers(self.breaker_registry());
-        self.index_analyzers
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(name.to_owned(), index_analyzers);
+        if !Arc::ptr_eq(&index_analyzers, &self.analyzers) {
+            self.index_analyzers
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(name.to_owned(), index_analyzers);
+        }
         Ok(IndexShard {
             name: name.to_owned(),
             uuid,
@@ -11722,6 +11778,259 @@ impl SingleNodeEngine {
         }
     }
 
+    /// Flushes up to `max_flushes` idle buffers from the largest non-empty pools across the node,
+    /// scanning all shards directly so tiny pools that never crossed a bucket boundary are still
+    /// found under memory pressure. Holds one node-wide [`quorix_index::NodeFlushPermit`] for the
+    /// whole flush call so slow flushes that outlive an HTTP timeout cannot pile up.
+    fn flush_largest_active_pools(&self, max_flushes: usize) -> PressureFlushOutcome {
+        let Some(_permit) = self.write_budget.try_acquire_flush_permit() else {
+            return PressureFlushOutcome::Busy;
+        };
+        let shards: Vec<_> = {
+            let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+            let mut active: Vec<(Arc<IndexShard>, usize)> = indices
+                .values()
+                .flat_map(|s| s.iter())
+                .filter_map(|s| {
+                    let bytes = s.pool.active_buffered_bytes();
+                    (bytes > 0).then(|| (Arc::clone(s), bytes))
+                })
+                .collect();
+            active.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+            active.into_iter().map(|(s, _)| s).collect()
+        };
+        if shards.is_empty() {
+            return PressureFlushOutcome::NothingFound;
+        }
+        #[cfg(test)]
+        let hook = self
+            .test_before_pressure_flush
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        let mut flushed = 0usize;
+        for shard in shards {
+            if flushed >= max_flushes {
+                break;
+            }
+            match shard.pool.flush_largest() {
+                Ok(Some(_)) => flushed += 1,
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!(
+                        "component=engine event=pressure_flush_failed index={} shard={} err={err}",
+                        shard.name, shard.key.shard,
+                    );
+                }
+            }
+        }
+        if flushed > 0 {
+            PressureFlushOutcome::Flushed(flushed)
+        } else {
+            PressureFlushOutcome::NothingFound
+        }
+    }
+
+    /// Computes progressive writer pacing between `Soft` (`65%`) and `Hard` (`80%`) so ingest
+    /// slows down smoothly before hitting `Hard` rejection (`5 ms` to `40 ms`).
+    const fn soft_pressure_pace_ms(used_bytes: u64, limit_bytes: u64) -> u64 {
+        const MIN_PACE_MS: u64 = 5;
+        const MAX_PACE_MS: u64 = 40;
+        if limit_bytes == 0 {
+            return 0;
+        }
+        let soft = ((limit_bytes as u128) * (quorix_common::REAL_MEMORY_SOFT_RATIO_PCT as u128)
+            / 100) as u64;
+        let hard = ((limit_bytes as u128) * (quorix_common::REAL_MEMORY_HARD_RATIO_PCT as u128)
+            / 100) as u64;
+        let span = hard.saturating_sub(soft);
+        if span == 0 || used_bytes < soft {
+            return 0;
+        }
+        let over_raw = used_bytes.saturating_sub(soft);
+        let over = if over_raw < span { over_raw } else { span };
+        MIN_PACE_MS
+            + ((over as u128) * ((MAX_PACE_MS - MIN_PACE_MS) as u128) / (span as u128)) as u64
+    }
+
+    fn request_rate_limited_pressure_trim(&self) {
+        static ANCHOR: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+        const COOLDOWN_MS: u64 = 100;
+
+        let now_ms = u64::try_from(ANCHOR.get_or_init(Instant::now).elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let prev = LAST_TRIM_MS.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < COOLDOWN_MS {
+            return;
+        }
+        if LAST_TRIM_MS
+            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            quorix_common::memory_trim::request_collect();
+            self.pools.wake_for_trim();
+        }
+    }
+
+    /// Samples real-memory pressure (or the test override when set).
+    #[inline]
+    pub(crate) fn sample_bulk_memory_pressure(
+        &self,
+        refresh: bool,
+    ) -> (quorix_common::MemoryPressureLevel, u64, u64) {
+        #[cfg(test)]
+        if let Some(forced) = *self
+            .test_pressure_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return forced;
+        }
+        let breakers = self.breaker_registry();
+        if refresh {
+            breakers.refresh_memory_pressure_level()
+        } else {
+            breakers.memory_pressure_level()
+        }
+    }
+
+    /// Returns `true` while any shard still holds write-buffer bytes or has a cooperative flush
+    /// in flight; when nothing can be freed, pressure checks let writes proceed so a node can
+    /// never reject writes forever.
+    pub(crate) fn has_freeable_write_memory(&self) -> bool {
+        #[cfg(test)]
+        if self
+            .test_pressure_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            return true;
+        }
+        self.write_budget.has_freeable_memory()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_pressure_override(
+        &self,
+        override_val: Option<(quorix_common::MemoryPressureLevel, u64, u64)>,
+    ) {
+        *self
+            .test_pressure_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = override_val;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_pressure_gate(&self, rx: Option<tokio::sync::watch::Receiver<bool>>) {
+        *self
+            .test_pressure_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = rx;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pressure_gate(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.test_pressure_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn test_pressure_waiters_full(&self) -> &tokio::sync::Notify {
+        &self.test_pressure_waiters_full
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pressure_waiters_count(&self) -> usize {
+        self.pressure_waiters.load(Ordering::Acquire)
+    }
+
+    /// Acquires one slot in the bounded queue of `_bulk` requests waiting under real-memory
+    /// pressure; beyond [`MAX_PRESSURE_WAITERS`] rejects immediately with HTTP `429`.
+    pub(crate) fn try_acquire_pressure_waiter(&self) -> QuorixResult<PressureWaiterGuard<'_>> {
+        let mut cur = self.pressure_waiters.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_PRESSURE_WAITERS {
+                return Err(QuorixError::RejectedExecution {
+                    reason: format!(
+                        "bulk memory-pressure wait queue is full ({MAX_PRESSURE_WAITERS}); retry bulk request"
+                    ),
+                });
+            }
+            match self.pressure_waiters.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    #[cfg(test)]
+                    if cur + 1 == MAX_PRESSURE_WAITERS {
+                        self.test_pressure_waiters_full.notify_one();
+                    }
+                    return Ok(PressureWaiterGuard(&self.pressure_waiters));
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Performs one non-sleeping real-memory pressure check and optional relief step (rate-limited
+    /// allocator trim and flushing up to `max_flushes` idle buffers from the largest active pools).
+    /// Waiting/pacing must happen asynchronously in `op_bulk` so `spawn_blocking` threads never
+    /// sleep and searches cannot starve.
+    pub(crate) fn check_bulk_memory_pressure_once(
+        &self,
+        max_flushes: usize,
+    ) -> MemoryPressureAction {
+        let (mut level, _, limit) = self.sample_bulk_memory_pressure(false);
+        if level == quorix_common::MemoryPressureLevel::Normal || !self.has_freeable_write_memory()
+        {
+            return MemoryPressureAction::Proceed;
+        }
+        self.request_rate_limited_pressure_trim();
+        quorix_common::memory_trim::run_requested_collect();
+        let mut used;
+        (level, used, _) = self.sample_bulk_memory_pressure(true);
+        if level == quorix_common::MemoryPressureLevel::Normal || !self.has_freeable_write_memory()
+        {
+            return MemoryPressureAction::Proceed;
+        }
+        if max_flushes > 0 {
+            let outcome = self.flush_largest_active_pools(max_flushes);
+            if outcome == PressureFlushOutcome::NothingFound
+                && self.write_budget.in_flight_flushes() == 0
+            {
+                return MemoryPressureAction::Proceed;
+            }
+            if matches!(outcome, PressureFlushOutcome::Flushed(_)) {
+                self.request_rate_limited_pressure_trim();
+                quorix_common::memory_trim::run_requested_collect();
+            }
+            (level, used, _) = self.sample_bulk_memory_pressure(true);
+        }
+        if !self.has_freeable_write_memory() {
+            return MemoryPressureAction::Proceed;
+        }
+        match level {
+            quorix_common::MemoryPressureLevel::Normal => MemoryPressureAction::Proceed,
+            quorix_common::MemoryPressureLevel::Soft => MemoryPressureAction::Pace(
+                Duration::from_millis(Self::soft_pressure_pace_ms(used, limit)),
+            ),
+            quorix_common::MemoryPressureLevel::Hard => {
+                MemoryPressureAction::WaitHard { used, limit }
+            }
+        }
+    }
+
     /// Indexes multiple shard groups of one `_bulk` request concurrently on the bounded `Write`
     /// pool. Permits are acquired in waves on the coordinator thread so a wait on one shard
     /// always flushes and releases previously held permits first (never blocking a drain).
@@ -11818,6 +12127,11 @@ impl SingleNodeEngine {
                                 started,
                                 &mut out,
                             );
+                            if quorix_common::memory_trim::pressure_active()
+                                && quorix_common::memory_trim::collect_requested()
+                            {
+                                quorix_common::memory_trim::run_requested_collect();
+                            }
                             out
                         })
                         .collect()
@@ -11875,6 +12189,11 @@ impl SingleNodeEngine {
                                 started,
                                 &mut out,
                             );
+                            if quorix_common::memory_trim::pressure_active()
+                                && quorix_common::memory_trim::collect_requested()
+                            {
+                                quorix_common::memory_trim::run_requested_collect();
+                            }
                             out
                         })
                         .collect()
@@ -27459,5 +27778,145 @@ mod tests {
             count, 1_000,
             "all 200 * 5 flushed documents must remain searchable"
         );
+    }
+
+    #[test]
+    fn hard_pressure_flushes_sub_bucket_small_pools_and_proceeds_when_empty() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        for i in 0..4 {
+            let idx = format!("tiny-{i}");
+            engine
+                .create_index(&idx, br#"{"settings":{"refresh_interval":"-1"}}"#)
+                .expect("create");
+            engine
+                .index_doc(&idx, Some("1"), br#"{"m":"x"}"#, &WriteOptions::default())
+                .expect("index");
+        }
+        assert!(engine.write_budget.buffered() > 0);
+        assert_eq!(engine.write_budget.largest_active_pool_ids(16).len(), 4);
+
+        let limit = 1024 * 1024 * 1024u64;
+        engine.set_test_pressure_override(Some((
+            quorix_common::MemoryPressureLevel::Hard,
+            limit * 9 / 10,
+            limit,
+        )));
+
+        // Without refresh, two pressure steps of max_flushes=2 must flush all four tiny pools.
+        let _ = engine.check_bulk_memory_pressure_once(2);
+        let _ = engine.check_bulk_memory_pressure_once(2);
+        let remaining_active: usize = (0..4)
+            .map(|i| {
+                let idx = format!("tiny-{i}");
+                engine
+                    .shard(&idx)
+                    .expect("shard")
+                    .pool
+                    .active_buffered_bytes()
+            })
+            .sum();
+        assert_eq!(
+            remaining_active, 0,
+            "all four small pools must be flushed without refresh under Hard pressure"
+        );
+
+        // Safety net: with no flushable candidates and no flush in flight, requests proceed.
+        assert!(matches!(
+            engine.check_bulk_memory_pressure_once(2),
+            MemoryPressureAction::Proceed
+        ));
+    }
+
+    #[test]
+    fn pressure_flush_holds_node_permit_and_never_exceeds_limit() {
+        use std::sync::Condvar;
+
+        let engine = Arc::new(SingleNodeEngine::new().expect("engine"));
+        let max_flushes = engine.write_budget.max_concurrent_flushes();
+        let total_indices = max_flushes + 2;
+        for i in 0..total_indices {
+            let idx = format!("slow-{i}");
+            engine
+                .create_index(&idx, br#"{"settings":{"refresh_interval":"-1"}}"#)
+                .expect("create");
+            engine
+                .index_doc(&idx, Some("1"), br#"{"m":"x"}"#, &WriteOptions::default())
+                .expect("index");
+        }
+        let limit = 1024 * 1024 * 1024u64;
+        engine.set_test_pressure_override(Some((
+            quorix_common::MemoryPressureLevel::Hard,
+            limit * 9 / 10,
+            limit,
+        )));
+
+        let gate = Arc::new((Mutex::new((0usize, 0usize, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let eng_hook = Arc::downgrade(&engine);
+        *engine
+            .test_before_pressure_flush
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move || {
+            let observed = eng_hook
+                .upgrade()
+                .map_or(0, |e| e.write_budget.in_flight_flushes());
+            let (lock, cv) = &*gate_hook;
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            st.0 += 1;
+            st.1 = st.1.max(observed);
+            cv.notify_all();
+            while !st.2 {
+                st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+        }));
+
+        std::thread::scope(|s| {
+            let mut held_handles = Vec::new();
+            for _ in 0..max_flushes {
+                let eng = Arc::clone(&engine);
+                held_handles.push(s.spawn(move || eng.check_bulk_memory_pressure_once(1)));
+            }
+            {
+                let (lock, cv) = &*gate;
+                let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                while st.0 < max_flushes {
+                    st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+                assert_eq!(st.0, max_flushes);
+                assert!(
+                    st.1 <= max_flushes,
+                    "peak in-flight flushes ({}) exceeded max ({max_flushes})",
+                    st.1
+                );
+            }
+            // While all node permits are held by slow flushes, extra pressure requests must wait
+            // immediately without starting any additional flush.
+            for _ in 0..2 {
+                let action = engine.check_bulk_memory_pressure_once(1);
+                assert!(
+                    matches!(action, MemoryPressureAction::WaitHard { .. }),
+                    "extra request must wait when no flush permit is free"
+                );
+            }
+            assert_eq!(engine.write_budget.in_flight_flushes(), max_flushes);
+            {
+                let (lock, cv) = &*gate;
+                let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                assert_eq!(
+                    st.0, max_flushes,
+                    "no extra flush may enter while permits are full"
+                );
+                st.2 = true;
+                cv.notify_all();
+            }
+            for h in held_handles {
+                let _ = h.join().expect("join");
+            }
+        });
+        assert_eq!(engine.write_budget.in_flight_flushes(), 0);
+        *engine
+            .test_before_pressure_flush
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
     }
 }

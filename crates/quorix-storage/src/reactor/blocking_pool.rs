@@ -27,7 +27,10 @@ use std::thread::JoinHandle;
 use quorix_common::{QuorixError, QuorixResult};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
-use super::{ReactorConfig, ReactorStats, io_error_to_quorix, io_error_with_context};
+use super::{
+    ReactorConfig, ReactorStats, acquire_prealloc_permit, io_error_to_quorix,
+    io_error_with_context, run_blocking_io,
+};
 use crate::aligned_buf::{AlignedBuf, PAGE_SIZE};
 use crate::mmap_slice::{FileAdvice, MmapSlice, advise_raw_fd};
 use crate::traits::{OpenFlags, RandomReadWrite, StorageIo, SyncMode};
@@ -95,16 +98,11 @@ impl StorageIo for BlockingStorageIo {
 
     async fn open_direct(&self, path: &Path, flags: OpenFlags) -> QuorixResult<Self::File> {
         let path_owned = path.to_path_buf();
-        let (fd, direct_io) =
-            tokio::task::spawn_blocking(move || open_platform_file(&path_owned, flags, true))
-                .await
-                .map_err(|err| QuorixError::Internal {
-                    reason: format!("open_direct worker panicked: {err}"),
-                    caused_by: None,
-                })?
-                .map_err(|err| {
-                    io_error_with_context(format!("open_direct '{}'", path.display()), err)
-                })?;
+        let (fd, direct_io) = run_blocking_io("open_direct", move || {
+            open_platform_file(&path_owned, flags, true)
+        })
+        .await?
+        .map_err(|err| io_error_with_context(format!("open_direct '{}'", path.display()), err))?;
         Ok(BlockingFile {
             fd: Arc::new(fd),
             direct_io,
@@ -114,16 +112,11 @@ impl StorageIo for BlockingStorageIo {
 
     async fn open_buffered(&self, path: &Path, flags: OpenFlags) -> QuorixResult<Self::File> {
         let path_owned = path.to_path_buf();
-        let (fd, direct_io) =
-            tokio::task::spawn_blocking(move || open_platform_file(&path_owned, flags, false))
-                .await
-                .map_err(|err| QuorixError::Internal {
-                    reason: format!("open_buffered worker panicked: {err}"),
-                    caused_by: None,
-                })?
-                .map_err(|err| {
-                    io_error_with_context(format!("open_buffered '{}'", path.display()), err)
-                })?;
+        let (fd, direct_io) = run_blocking_io("open_buffered", move || {
+            open_platform_file(&path_owned, flags, false)
+        })
+        .await?
+        .map_err(|err| io_error_with_context(format!("open_buffered '{}'", path.display()), err))?;
         Ok(BlockingFile {
             fd: Arc::new(fd),
             direct_io,
@@ -133,15 +126,14 @@ impl StorageIo for BlockingStorageIo {
 
     async fn mmap_read_only(&self, path: &Path) -> QuorixResult<MmapSlice> {
         let path_owned = path.to_path_buf();
-        tokio::task::spawn_blocking(move || MmapSlice::map_read_only(&path_owned))
-            .await
-            .map_err(|err| QuorixError::Internal {
-                reason: format!("mmap_read_only worker panicked: {err}"),
-                caused_by: None,
-            })?
+        run_blocking_io("mmap_read_only", move || {
+            MmapSlice::map_read_only(&path_owned)
+        })
+        .await?
     }
 
     async fn preallocate_zeroed(&self, file: &Self::File, len: u64) -> QuorixResult<()> {
+        let _prealloc = acquire_prealloc_permit().await?;
         let mut buf = AlignedBuf::new_unpooled(PREALLOC_CHUNK_BYTES);
         let mut offset = 0u64;
         while offset < len {
@@ -170,13 +162,11 @@ impl StorageIo for BlockingStorageIo {
         drop(buf);
 
         let fd = Arc::clone(&file.fd);
-        tokio::task::spawn_blocking(move || fd_truncate(&fd, len))
-            .await
-            .map_err(|err| QuorixError::Internal {
-                reason: format!("preallocate_zeroed ftruncate worker panicked: {err}"),
-                caused_by: None,
-            })?
-            .map_err(|err| io_error_with_context("preallocate_zeroed ftruncate", err))?;
+        run_blocking_io("preallocate_zeroed ftruncate", move || {
+            fd_truncate(&fd, len)
+        })
+        .await?
+        .map_err(|err| io_error_with_context("preallocate_zeroed ftruncate", err))?;
 
         file.fsync().await
     }
@@ -188,23 +178,21 @@ impl StorageIo for BlockingStorageIo {
     async fn atomic_rename(&self, from: &Path, to: &Path) -> QuorixResult<()> {
         let from_owned = from.to_path_buf();
         let to_owned = to.to_path_buf();
-        tokio::task::spawn_blocking(move || std::fs::rename(&from_owned, &to_owned))
-            .await
-            .map_err(|err| QuorixError::Internal {
-                reason: format!("atomic_rename worker panicked: {err}"),
-                caused_by: None,
-            })?
-            .map_err(|err| {
-                io_error_with_context(
-                    format!("rename '{}' -> '{}'", from.display(), to.display()),
-                    err,
-                )
-            })
+        run_blocking_io("atomic_rename", move || {
+            std::fs::rename(&from_owned, &to_owned)
+        })
+        .await?
+        .map_err(|err| {
+            io_error_with_context(
+                format!("rename '{}' -> '{}'", from.display(), to.display()),
+                err,
+            )
+        })
     }
 
     async fn read_dir(&self, dir: &Path) -> QuorixResult<Vec<PathBuf>> {
         let dir_owned = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || -> io::Result<Vec<PathBuf>> {
+        run_blocking_io("read_dir", move || -> io::Result<Vec<PathBuf>> {
             let mut entries = Vec::new();
             for entry in std::fs::read_dir(&dir_owned)? {
                 entries.push(entry?.path());
@@ -212,22 +200,14 @@ impl StorageIo for BlockingStorageIo {
             entries.sort();
             Ok(entries)
         })
-        .await
-        .map_err(|err| QuorixError::Internal {
-            reason: format!("read_dir worker panicked: {err}"),
-            caused_by: None,
-        })?
+        .await?
         .map_err(|err| io_error_with_context(format!("read_dir '{}'", dir.display()), err))
     }
 
     async fn remove_file(&self, path: &Path) -> QuorixResult<()> {
         let path_owned = path.to_path_buf();
-        tokio::task::spawn_blocking(move || std::fs::remove_file(&path_owned))
-            .await
-            .map_err(|err| QuorixError::Internal {
-                reason: format!("remove_file worker panicked: {err}"),
-                caused_by: None,
-            })?
+        run_blocking_io("remove_file", move || std::fs::remove_file(&path_owned))
+            .await?
             .map_err(|err| io_error_with_context(format!("remove_file '{}'", path.display()), err))
     }
 }
@@ -328,12 +308,8 @@ impl RandomReadWrite for BlockingFile {
 
     async fn len(&self) -> QuorixResult<u64> {
         let fd = Arc::clone(&self.fd);
-        tokio::task::spawn_blocking(move || fd_len(&fd))
-            .await
-            .map_err(|err| QuorixError::Internal {
-                reason: format!("len fstat worker panicked: {err}"),
-                caused_by: None,
-            })?
+        run_blocking_io("len fstat", move || fd_len(&fd))
+            .await?
             .map_err(|err| io_error_with_context("fstat", err))
     }
 

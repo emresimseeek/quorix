@@ -527,6 +527,25 @@ impl Default for AnalyzerRegistry {
 }
 
 impl AnalyzerRegistry {
+    /// Returns a process-wide shared registry containing all built-in components and analyzers.
+    #[must_use]
+    pub fn shared_builtins() -> Arc<Self> {
+        static BUILTINS: std::sync::LazyLock<Arc<AnalyzerRegistry>> =
+            std::sync::LazyLock::new(|| Arc::new(AnalyzerRegistry::with_builtins()));
+        Arc::clone(&BUILTINS)
+    }
+
+    /// Returns the shared built-in `"standard"` analyzer without rebuilding the full registry.
+    #[must_use]
+    pub fn default_standard_analyzer() -> Arc<Analyzer> {
+        static STANDARD: std::sync::LazyLock<Arc<Analyzer>> = std::sync::LazyLock::new(|| {
+            AnalyzerRegistry::shared_builtins()
+                .get("standard")
+                .expect("built-in standard analyzer must exist")
+        });
+        Arc::clone(&STANDARD)
+    }
+
     /// Creates a registry pre-populated with all built-in components and analyzers
     /// (`standard`, `simple`, `whitespace`, `keyword`, `stop`, and `default` -> `standard`).
     #[must_use]

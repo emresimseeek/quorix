@@ -31,8 +31,8 @@ pub use norms::{
 };
 pub use pool::{
     DEFAULT_FLUSH_THRESHOLD_RATIO, DEFAULT_MAX_ACTIVE_DWPTS, DwptPool, DwptPoolConfig,
-    DwptPoolStats, IndexOpResult, NodeWriteBudget, ReplicatedStamp, ResolvedRealtimeRead,
-    WriteScope,
+    DwptPoolStats, IndexOpResult, NodeFlushPermit, NodeWriteBudget, ReplicatedStamp,
+    ResolvedRealtimeRead, WriteScope,
 };
 pub use version_map::{
     CommittedWrite, ConcurrencyCheck, DEFAULT_VERSION_MAP_SHARDS, DeleteOpResult, DeleteResultKind,

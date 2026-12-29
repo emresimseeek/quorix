@@ -18,11 +18,28 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static COLLECTOR: OnceLock<fn()> = OnceLock::new();
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Updates whether the node is currently under real-memory pressure so busy workers only serve
+/// collect requests inline when memory is actually tight.
+#[inline]
+pub fn set_pressure_active(active: bool) {
+    if PRESSURE_ACTIVE.load(Ordering::Relaxed) != active {
+        PRESSURE_ACTIVE.store(active, Ordering::Release);
+    }
+}
+
+/// Returns `true` when the most recent real-memory sample crossed the soft pressure mark.
+#[inline]
+#[must_use]
+pub fn pressure_active() -> bool {
+    PRESSURE_ACTIVE.load(Ordering::Acquire)
+}
 
 thread_local! {
     /// Epoch this thread already collected for. New threads start at the current epoch because

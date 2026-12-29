@@ -6,12 +6,12 @@
 //! `CONT_END` commits the whole segment via `SyncMode::Dsync` (incomplete or reordered chains are
 //! discarded by CRC/XXH3/LSN checks during replay).
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossbeam_queue::ArrayQueue;
 use quorix_common::{QuorixError, QuorixResult};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -602,7 +602,10 @@ struct AppendRequest {
 
 struct GroupCommitShared<S: StorageIo> {
     pool: Arc<WalSegmentPool<S>>,
-    queue: ArrayQueue<AppendRequest>,
+    /// Bounded growable queue so idle shards hold zero heap bytes instead of preallocating
+    /// `queue_capacity` slots up front.
+    queue: Mutex<VecDeque<AppendRequest>>,
+    queue_capacity: usize,
     writer_notify: Notify,
     space_notify: Notify,
     closed: AtomicBool,
@@ -625,7 +628,13 @@ struct GroupCommitShared<S: StorageIo> {
 impl<S: StorageIo> GroupCommitShared<S> {
     /// Queues a request for the writer task; gives it back when the queue is full.
     fn submit(&self, req: AppendRequest) -> Result<(), AppendRequest> {
-        self.queue.push(req)?;
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            if q.len() >= self.queue_capacity {
+                return Err(req);
+            }
+            q.push_back(req);
+        }
         self.writer_notify.notify_one();
         // The end of the task sets the flag before it empties the queue, and here the push comes
         // before the look at the flag. So one of the two sees the request in every order.
@@ -635,9 +644,20 @@ impl<S: StorageIo> GroupCommitShared<S> {
         Ok(())
     }
 
+    fn pop(&self) -> Option<AppendRequest> {
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let item = q.pop_front();
+        if q.is_empty() && q.capacity() > 64 {
+            q.shrink_to(0);
+        }
+        item
+    }
+
     /// Drops the queued requests, which answers their senders with the closed error.
     fn refuse_queued(&self) {
-        while self.queue.pop().is_some() {}
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.clear();
+        q.shrink_to(0);
     }
 
     fn stats(&self) -> GroupCommitStats {
@@ -736,7 +756,8 @@ impl<S: StorageIo + 'static> GroupCommitWal<S> {
         let initial_lsn = writer.last_committed_lsn();
         let shared = Arc::new(GroupCommitShared {
             pool: Arc::clone(writer.pool()),
-            queue: ArrayQueue::new(config.queue_capacity),
+            queue: Mutex::new(VecDeque::new()),
+            queue_capacity: config.queue_capacity,
             writer_notify: Notify::new(),
             space_notify: Notify::new(),
             closed: AtomicBool::new(false),
@@ -992,14 +1013,14 @@ async fn run_group_commit_loop<S: StorageIo + 'static>(
     loop {
         let first = if let Some(req) = carried.take() {
             req
-        } else if let Some(req) = shared.queue.pop() {
+        } else if let Some(req) = shared.pop() {
             req
         } else {
             let notified = shared.writer_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Some(req) = shared.queue.pop() {
+            if let Some(req) = shared.pop() {
                 req
             } else if shared.closed.load(Ordering::Acquire) {
                 break;
@@ -1016,7 +1037,7 @@ async fn run_group_commit_loop<S: StorageIo + 'static>(
         let is_oversized = batch_payload.len() > max_batch_payload || batch_records > max_batch_ops;
 
         if !is_oversized {
-            while let Some(next) = shared.queue.pop() {
+            while let Some(next) = shared.pop() {
                 if can_coalesce(
                     batch_term,
                     batch_records,
@@ -1050,7 +1071,7 @@ async fn run_group_commit_loop<S: StorageIo + 'static>(
                     tokio::pin!(notified);
                     notified.as_mut().enable();
 
-                    while let Some(next) = shared.queue.pop() {
+                    while let Some(next) = shared.pop() {
                         if can_coalesce(
                             batch_term,
                             batch_records,
@@ -1566,7 +1587,13 @@ mod tests {
             let running = append(0);
             gate.wait_paused().await;
             let queued = append(1);
-            while wal.shared.queue.is_empty() {
+            while wal
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+            {
                 tokio::task::yield_now().await;
             }
             // The queue holds one request, so this one waits for space.

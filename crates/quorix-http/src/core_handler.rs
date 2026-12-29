@@ -134,12 +134,90 @@ where
     T: Send + 'static,
     Fun: FnOnce() -> QuorixResult<T> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(f).await {
+    match tokio::task::spawn_blocking(move || {
+        let out = f();
+        if quorix_common::memory_trim::pressure_active()
+            && quorix_common::memory_trim::collect_requested()
+        {
+            quorix_common::memory_trim::run_requested_collect();
+        }
+        out
+    })
+    .await
+    {
         Ok(res) => res,
         Err(err) => Err(QuorixError::Internal {
             reason: format!("engine task failed: {err}"),
             caused_by: None,
         }),
+    }
+}
+
+async fn await_bulk_memory_pressure(engine: &Arc<SingleNodeEngine>) -> QuorixResult<()> {
+    use crate::engine::MemoryPressureAction;
+    if engine.sample_bulk_memory_pressure(false).0 == quorix_common::MemoryPressureLevel::Normal
+        || !engine.has_freeable_write_memory()
+    {
+        return Ok(());
+    }
+    let _waiter = engine.try_acquire_pressure_waiter()?;
+    #[cfg(test)]
+    if let Some(mut rx) = engine.test_pressure_gate() {
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    let deadline = Instant::now() + std::time::Duration::from_millis(2_000);
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    let mut flush_attempts = 0usize;
+    loop {
+        let max_flushes = if flush_attempts < 8 {
+            flush_attempts += 1;
+            2
+        } else {
+            0
+        };
+        let eng = Arc::clone(engine);
+        let action = match tokio::time::timeout_at(
+            tokio_deadline,
+            blocking(move || Ok(eng.check_bulk_memory_pressure_once(max_flushes))),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_elapsed) => {
+                let (_, used, limit) = engine.sample_bulk_memory_pressure(false);
+                return Err(QuorixError::RejectedExecution {
+                    reason: format!(
+                        "real memory pressure exceeded hard limit ({used}/{limit} bytes); retry bulk request"
+                    ),
+                });
+            }
+        };
+        match action {
+            MemoryPressureAction::Proceed => return Ok(()),
+            MemoryPressureAction::Pace(dur) => {
+                if !dur.is_zero() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(dur.min(remaining)).await;
+                }
+                return Ok(());
+            }
+            MemoryPressureAction::WaitHard { used, limit } => {
+                if Instant::now() >= deadline {
+                    return Err(QuorixError::RejectedExecution {
+                        reason: format!(
+                            "real memory pressure exceeded hard limit ({used}/{limit} bytes); retry bulk request"
+                        ),
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(remaining.min(std::time::Duration::from_millis(25))).await;
+            }
+        }
     }
 }
 
@@ -713,6 +791,7 @@ impl<F> CoreHttpHandler<F> {
                     .collect()
             })
             .unwrap_or_default();
+        await_bulk_memory_pressure(&engine).await?;
         let body = blocking(move || {
             execute_bulk(
                 &engine,
@@ -5920,5 +5999,92 @@ mod shard_answer_tests {
         assert_eq!(u0_second.1[0].0, u0_ids[1]);
         assert!(u0_second.1[0].1 > st.replicated[0].1[0].1);
         assert_eq!(hook.live_permits.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn paced_bulk_writers_do_not_starve_search_and_bound_waiters() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("single-blocking runtime");
+
+        rt.block_on(async {
+            let engine = SingleNodeEngine::new().expect("engine");
+            engine
+                .create_index("search_ok", br#"{}"#)
+                .expect("create index");
+            // Hold pressure deterministically with a switch so every waiter stays parked without
+            // relying on wall-clock sleeps or timeouts.
+            let limit = 1024 * 1024 * 1024u64;
+            let used = limit * 79 / 100;
+            let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+            engine.set_test_pressure_override(Some((
+                quorix_common::MemoryPressureLevel::Soft,
+                used,
+                limit,
+            )));
+            engine.set_test_pressure_gate(Some(release_rx));
+
+            let mut handles = Vec::with_capacity(crate::engine::MAX_PRESSURE_WAITERS);
+            for _ in 0..crate::engine::MAX_PRESSURE_WAITERS {
+                let eng = Arc::clone(&engine);
+                handles.push(tokio::spawn(async move {
+                    await_bulk_memory_pressure(&eng).await
+                }));
+            }
+            engine.test_pressure_waiters_full().notified().await;
+            assert_eq!(
+                engine.pressure_waiters_count(),
+                crate::engine::MAX_PRESSURE_WAITERS
+            );
+
+            // While all 64 waiters are held, 8 more requests must all be rejected immediately.
+            let mut rejected_count = 0usize;
+            for _ in 0..8 {
+                match await_bulk_memory_pressure(&engine).await {
+                    Err(QuorixError::RejectedExecution { .. }) => rejected_count += 1,
+                    other => panic!("expected RejectedExecution while queue full, got {other:?}"),
+                }
+            }
+            assert_eq!(rejected_count, 8);
+
+            // With max_blocking_threads(1), a blocking search task must still run and answer
+            // while all 64 writers are parked asynchronously.
+            let search_eng = Arc::clone(&engine);
+            let search_res = blocking(move || {
+                let mut out = Vec::new();
+                run_search(
+                    &search_eng,
+                    Some("search_ok"),
+                    br#"{"query":{"match_all":{}}}"#,
+                    &BTreeMap::new(),
+                    &SecurityContext::unrestricted(),
+                    &mut out,
+                    None,
+                )?;
+                Ok(out)
+            })
+            .await
+            .expect("search ok");
+            let parsed: serde_json::Value = serde_json::from_slice(&search_res).expect("json");
+            assert_eq!(parsed["hits"]["total"]["value"], 0);
+
+            // Release pressure switch and verify every queued waiter completes cleanly.
+            let _ = release_tx.send(true);
+            engine.set_test_pressure_gate(None);
+            engine.set_test_pressure_override(None);
+
+            let mut ok_count = 0usize;
+            for h in handles {
+                match h.await.expect("join") {
+                    Ok(()) => ok_count += 1,
+                    Err(other) => panic!("unexpected error: {other}"),
+                }
+            }
+            assert_eq!(ok_count, crate::engine::MAX_PRESSURE_WAITERS);
+            assert_eq!(engine.pressure_waiters_count(), 0);
+        });
     }
 }
