@@ -1,10 +1,11 @@
 //! Requests that only the leader answers: joining, leaving, and committing state changes.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quorix_common::{
-    ApplyOutcome, ClusterNode, ClusterStateDelta, MetadataStore, NodeId, QuorixError, QuorixResult,
+    ApplyOutcome, ClusterNode, ClusterState, ClusterStateDelta, MetadataStore, NodeId, QuorixError,
+    QuorixResult,
 };
 use quorix_raft::QuorixRaftNode;
 use quorix_transport::{CallPeer, NodeCallError};
@@ -43,13 +44,103 @@ pub async fn commit_delta(
     core: &ClusterCore,
     delta: ClusterStateDelta,
 ) -> QuorixResult<ApplyOutcome> {
-    match tokio::time::timeout(core.settings.manager_timeout, core.raft.apply_delta(delta)).await {
+    commit_delta_until(core, delta, Instant::now() + core.settings.manager_timeout).await
+}
+
+/// Commits `delta` through this node before `deadline`.
+pub(super) async fn commit_delta_until(
+    core: &ClusterCore,
+    delta: ClusterStateDelta,
+    deadline: Instant,
+) -> QuorixResult<ApplyOutcome> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(QuorixError::Timeout {
+            reason: "the cluster state change did not finish in time; its outcome is unknown"
+                .to_owned(),
+        });
+    }
+    match tokio::time::timeout(remaining, core.raft.apply_delta(delta)).await {
         Ok(result) => result,
         Err(_) => Err(QuorixError::Timeout {
             reason: "the cluster state change did not finish in time; its outcome is unknown"
                 .to_owned(),
         }),
     }
+}
+
+fn is_index_creation(delta: &ClusterStateDelta) -> bool {
+    matches!(
+        delta,
+        ClusterStateDelta::CreateIndex { .. }
+            | ClusterStateDelta::CreateSplitIndex { .. }
+            | ClusterStateDelta::CreateDataStream { .. }
+            | ClusterStateDelta::CreateSplitDataStream { .. }
+            | ClusterStateDelta::CreateResizeTarget { .. }
+    )
+}
+
+fn should_wait_for_placement_v1(state: &ClusterState) -> bool {
+    if !state.indices.is_empty() {
+        return false;
+    }
+    // If any known member (including an absent one) supports only placement version 0,
+    // version 1 cannot be committed; let index creation proceed as before.
+    if state
+        .nodes
+        .values()
+        .any(|node| node.placement_version < quorix_common::PLACEMENT_VERSION)
+    {
+        return false;
+    }
+    // Also wait until every present node has restored its process_id after the 0 -> 1 switch
+    // (which clears process_id); otherwise a CreateIndex committed in that window gets its
+    // primary_term bumped 1 -> 2 when NodeJoined arrives before the shard is created.
+    state.placement_version < quorix_common::PLACEMENT_VERSION
+        || state
+            .nodes
+            .values()
+            .any(|node| node.present && node.process_id.is_empty())
+}
+
+/// Waits until placement version 1 is committed before creating an index on a fresh cluster so
+/// no index is placed at version 0 or hits the `0 -> 1` `process_id` clear. Upgrades that already
+/// hold indices at version 0 are not blocked.
+pub(super) async fn wait_for_placement_v1(
+    core: &ClusterCore,
+    delta: &ClusterStateDelta,
+    deadline: Instant,
+) -> QuorixResult<()> {
+    if !is_index_creation(delta) || !should_wait_for_placement_v1(&core.state()) {
+        return Ok(());
+    }
+    let _waiter = super::discovery::note_placement_v1_waiter();
+    let mut versions = core.raft.subscribe();
+    while should_wait_for_placement_v1(&core.state()) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(QuorixError::ClusterManagerNotDiscovered {
+                reason: "placement version 1 is not committed yet; index creation timed out"
+                    .to_owned(),
+            });
+        }
+        match tokio::time::timeout(remaining, versions.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: "cluster state stream closed while waiting for placement version 1"
+                        .to_owned(),
+                });
+            }
+            Err(_) => {
+                return Err(QuorixError::ClusterManagerNotDiscovered {
+                    reason: "placement version 1 is not committed yet; index creation timed out"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_joining(node: &ClusterNode, peer: &CallPeer) -> Result<(), NodeCallError> {
@@ -220,5 +311,92 @@ mod tests {
         assert!(reason.contains("standalone metadata"), "{reason}");
         assert_eq!(join_refusal_reason(&me, &me, true), None);
         assert_eq!(join_refusal_reason(&me, &other, false), None);
+    }
+
+    #[test]
+    fn placement_v1_wait_only_blocks_fresh_v0_clusters() {
+        let empty_v0 = ClusterState::empty(quorix_common::IndexUuid::from_bytes([1; 16]), "c");
+        assert_eq!(empty_v0.placement_version, 0);
+        assert!(empty_v0.indices.is_empty());
+        assert!(should_wait_for_placement_v1(&empty_v0));
+
+        // An upgraded cluster that already holds an index at version 0 is not blocked.
+        let with_index = empty_v0
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                uuid: quorix_common::IndexUuid::from_bytes([2; 16]),
+                name: "existing".to_owned(),
+                settings: quorix_common::IndexSettings::new(1, 0),
+                mapping: quorix_common::IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create")
+            .next_state;
+        assert!(!should_wait_for_placement_v1(&with_index));
+
+        let mut empty_v1 = empty_v0;
+        empty_v1.placement_version = quorix_common::PLACEMENT_VERSION;
+        assert!(!should_wait_for_placement_v1(&empty_v1));
+
+        // Present node with cleared process_id right after 0 -> 1 must still wait.
+        let mut node = ClusterNode {
+            id: NodeId::new("a").expect("id"),
+            raft_id: ClusterNode::raft_id_for(&NodeId::new("a").expect("id")),
+            name: "a".to_owned(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+            version: "1".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: quorix_common::PLACEMENT_VERSION,
+            process_id: String::new(),
+        };
+        let cleared = empty_v1
+            .apply_delta_pure(ClusterStateDelta::NodeJoined { node: node.clone() })
+            .expect("join cleared")
+            .next_state;
+        assert!(should_wait_for_placement_v1(&cleared));
+
+        node.process_id = "a-1".to_owned();
+        let restored = cleared
+            .apply_delta_pure(ClusterStateDelta::NodeJoined { node })
+            .expect("join restored")
+            .next_state;
+        assert!(!should_wait_for_placement_v1(&restored));
+
+        // A cluster with any known member (present or absent) reporting only version 0 must not
+        // wait because version 1 cannot be committed.
+        let v0_base = ClusterState::empty(quorix_common::IndexUuid::from_bytes([3; 16]), "v0");
+        let v0_node = ClusterNode {
+            id: NodeId::new("old").expect("id"),
+            raft_id: ClusterNode::raft_id_for(&NodeId::new("old").expect("id")),
+            name: "old".to_owned(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+            version: "1.0.0".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: 0,
+            process_id: String::new(),
+        };
+        let with_old_present = v0_base
+            .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                node: v0_node.clone(),
+            })
+            .expect("join old")
+            .next_state;
+        assert!(!should_wait_for_placement_v1(&with_old_present));
+
+        let with_old_absent = with_old_present
+            .apply_delta_pure(ClusterStateDelta::NodeLeft {
+                node_id: v0_node.id,
+            })
+            .expect("leave old")
+            .next_state;
+        assert!(!should_wait_for_placement_v1(&with_old_absent));
     }
 }

@@ -14,7 +14,9 @@ use quorix_transport::{
 };
 
 use super::core::ClusterCore;
-use super::membership::{commit_delta, handle_join, handle_leave, not_leader};
+use super::membership::{
+    commit_delta_until, handle_join, handle_leave, not_leader, wait_for_placement_v1,
+};
 use super::replica_apply::wait_for_version;
 use super::wire::{
     DiscoverReply, DiscoverRequest, HttpAnswerHead, HttpCallHead, JoinRequest, LeaderRef,
@@ -304,7 +306,11 @@ async fn apply_delta(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(
         };
         return Err(NodeCallError::from_quorix(&err, false));
     }
-    let reply = match commit_delta(core, delta).await {
+    let deadline = std::time::Instant::now() + core.settings.manager_timeout;
+    if let Err(err) = wait_for_placement_v1(core, &delta, deadline).await {
+        return Err(NodeCallError::from_quorix(&err, false));
+    }
+    let reply = match commit_delta_until(core, delta, deadline).await {
         Ok(outcome) => RaftDeltaReply::Ok(outcome),
         Err(err) if is_transient(&err) => {
             let executed = matches!(err, QuorixError::Timeout { .. });

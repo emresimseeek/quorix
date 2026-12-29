@@ -49,14 +49,20 @@ impl ClusterStore {
         deadline: Option<Instant>,
     ) -> QuorixResult<ApplyOutcome> {
         let custom_outcome = expected_leader.is_some() || deadline.is_some();
+        let effective_deadline =
+            deadline.unwrap_or_else(|| Instant::now() + self.core.settings.manager_timeout);
+        super::membership::wait_for_placement_v1(&self.core, &delta, effective_deadline).await?;
         let outcome = if forward {
+            let remaining = effective_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(QuorixError::ClusterManagerNotDiscovered {
+                    reason: "placement version 1 is not committed yet; index creation timed out"
+                        .to_owned(),
+                });
+            }
             self.core
                 .raft
-                .apply_delta_at_leader(
-                    delta,
-                    &self.core.forwarder,
-                    self.core.settings.manager_timeout,
-                )
+                .apply_delta_at_leader(delta, &self.core.forwarder, remaining)
                 .await?
         } else if custom_outcome {
             self.core

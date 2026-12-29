@@ -29,6 +29,54 @@ const KEEPER_INTERVAL: Duration = Duration::from_secs(1);
 const LEADER_WAIT: Duration = Duration::from_secs(30);
 const ADOPTION_RETRY: Duration = Duration::from_secs(30);
 
+/// Optional test hook: pauses the founder right before committing `SetPlacementVersion(1)` so
+/// tests can issue index creation requests during the founding window without timing sleeps.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PlacementV1Hold {
+    pub entered: tokio::sync::watch::Sender<bool>,
+    pub release: tokio::sync::watch::Receiver<bool>,
+    pub waiters: tokio::sync::watch::Sender<usize>,
+    pub fail_once: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[doc(hidden)]
+pub static PLACEMENT_V1_HOLD: std::sync::Mutex<Option<PlacementV1Hold>> =
+    std::sync::Mutex::new(None);
+
+async fn wait_placement_v1_hold() {
+    let hook = PLACEMENT_V1_HOLD
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        let _ = hook.entered.send(true);
+        let mut release = hook.release;
+        let _ = release.wait_for(|open| *open).await;
+    }
+}
+
+fn take_fail_v1_once() -> bool {
+    PLACEMENT_V1_HOLD
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|hook| {
+            hook.fail_once
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        })
+}
+
+pub(super) fn note_placement_v1_waiter() -> Option<tokio::sync::watch::Sender<usize>> {
+    let tx = PLACEMENT_V1_HOLD
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|hook| hook.waiters.clone())?;
+    tx.send_modify(|n| *n = n.saturating_add(1));
+    Some(tx)
+}
+
 /// A node found at a seed address.
 #[derive(Debug)]
 struct Found {
@@ -240,40 +288,179 @@ async fn founding(core: &Arc<ClusterCore>, probe: &Probe, round: u64) -> Step {
         "cluster_founded",
         &[("node", &settings.node_name)],
     );
-    if !wait_for_leadership(core).await {
-        core.logger
-            .warn("discovery", "no_leader_after_founding", &[]);
-        return Step::Retry;
-    }
-    name_cluster(core).await;
-    if let Err(err) = commit_delta(
-        core,
-        ClusterStateDelta::NodeJoined {
-            node: core.describe(),
-        },
-    )
-    .await
     {
-        core.logger.warn(
-            "discovery",
-            "self_join_failed",
-            &[("error", &err.to_string())],
-        );
+        // Hold the membership lock from founding until the fresh cluster commits NodeJoined,
+        // steps placement_version 0 -> 1, and restores the founder's process_id. Otherwise peers
+        // can join at placement_version 0 while OpenRaft leadership settles, and the later
+        // 0 -> 1 switch clears every process_id and bumps primary_term 1 -> 2 on newly created
+        // indices, leaving an uncreated sole copy permanently stuck in Recover.
+        let _guard = core.membership_lock.lock().await;
+        if !wait_for_leadership(core).await {
+            core.logger
+                .warn("discovery", "no_leader_after_founding", &[]);
+            return Step::Retry;
+        }
+        let deadline = tokio::time::Instant::now() + LEADER_WAIT;
+        if core.state().cluster_uuid.is_nil()
+            && let Err(err) = commit_founding_delta(
+                core,
+                || ClusterStateDelta::SetClusterUuid {
+                    cluster_uuid: core.own_cluster_uuid,
+                },
+                deadline,
+            )
+            .await
+        {
+            core.logger.warn(
+                "discovery",
+                "cluster_not_named",
+                &[("error", &err.to_string())],
+            );
+        }
+        if let Err(err) = commit_founding_delta(
+            core,
+            || ClusterStateDelta::NodeJoined {
+                node: core.describe(),
+            },
+            deadline,
+        )
+        .await
+        {
+            core.logger.warn(
+                "discovery",
+                "self_join_failed",
+                &[("error", &err.to_string())],
+            );
+        } else {
+            let state = core.state();
+            if state.placement_version == 0
+                && state.nodes.len() == 1
+                && next_placement_version(&state) == Some(quorix_common::PLACEMENT_VERSION)
+            {
+                let nodes: Vec<NodeId> = state.nodes.keys().cloned().collect();
+                wait_placement_v1_hold().await;
+                match commit_founding_v1(core, &nodes, deadline).await {
+                    Ok(_) => {
+                        core.logger.info(
+                            "cluster",
+                            "placement_version_set",
+                            &[("version", &quorix_common::PLACEMENT_VERSION.to_string())],
+                        );
+                        if let Err(err) = commit_founding_delta(
+                            core,
+                            || ClusterStateDelta::NodeJoined {
+                                node: core.describe(),
+                            },
+                            deadline,
+                        )
+                        .await
+                        {
+                            core.logger.warn(
+                                "discovery",
+                                "self_join_failed",
+                                &[("error", &err.to_string())],
+                            );
+                        }
+                    }
+                    Err(err) => core.logger.warn(
+                        "cluster",
+                        "placement_version_failed",
+                        &[("error", &err.to_string())],
+                    ),
+                }
+            }
+        }
     }
-    match takeover::run(core).await {
-        Ok(0) => {}
-        Ok(count) => core.logger.info(
-            "discovery",
-            "standalone_state_adopted",
-            &[("changes", &count.to_string())],
-        ),
-        Err(err) => core.logger.error(
-            "discovery",
-            "takeover_failed",
-            &[("error", &err.to_string())],
-        ),
+    if placement_ready_for_takeover(&core.state()) {
+        match takeover::run(core).await {
+            Ok(0) => {}
+            Ok(count) => core.logger.info(
+                "discovery",
+                "standalone_state_adopted",
+                &[("changes", &count.to_string())],
+            ),
+            Err(err) => core.logger.error(
+                "discovery",
+                "takeover_failed",
+                &[("error", &err.to_string())],
+            ),
+        }
     }
     Step::Done
+}
+
+async fn commit_founding_v1(
+    core: &ClusterCore,
+    nodes: &[NodeId],
+    deadline: tokio::time::Instant,
+) -> Result<quorix_common::ApplyOutcome, quorix_common::QuorixError> {
+    loop {
+        if take_fail_v1_once() {
+            core.logger.warn(
+                "cluster",
+                "placement_version_failed",
+                &[("error", "injected placement v1 failure")],
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        let delta = ClusterStateDelta::SetPlacementVersion {
+            version: quorix_common::PLACEMENT_VERSION,
+            nodes: nodes.to_vec(),
+        };
+        match commit_delta(core, delta).await {
+            Ok(state) => return Ok(state),
+            Err(err)
+                if (err.error_type() == quorix_common::NO_LEADER_ERROR_TYPE
+                    || matches!(
+                        err,
+                        quorix_common::QuorixError::ServiceUnavailable { .. }
+                            | quorix_common::QuorixError::Timeout { .. }
+                            | quorix_common::QuorixError::Io { .. }
+                    ))
+                    && !core.is_shutting_down()
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn placement_ready_for_takeover(state: &ClusterState) -> bool {
+    if state
+        .nodes
+        .values()
+        .any(|node| node.placement_version < quorix_common::PLACEMENT_VERSION)
+    {
+        return true;
+    }
+    state.placement_version >= quorix_common::PLACEMENT_VERSION
+        && !state
+            .nodes
+            .values()
+            .any(|node| node.present && node.process_id.is_empty())
+}
+
+async fn commit_founding_delta(
+    core: &ClusterCore,
+    mut make_delta: impl FnMut() -> ClusterStateDelta,
+    deadline: tokio::time::Instant,
+) -> Result<quorix_common::ApplyOutcome, quorix_common::QuorixError> {
+    loop {
+        match commit_delta(core, make_delta()).await {
+            Ok(state) => return Ok(state),
+            Err(err)
+                if err.error_type() == quorix_common::NO_LEADER_ERROR_TYPE
+                    && !core.is_shutting_down()
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Gives a cluster that has no uuid yet the one of this node, which must lead. Usually the
@@ -509,16 +696,32 @@ async fn raise_placement_version(core: &ClusterCore) {
         let Some(version) = next_placement_version(&state) else {
             return;
         };
+        if version == quorix_common::PLACEMENT_VERSION {
+            wait_placement_v1_hold().await;
+        }
         let delta = ClusterStateDelta::SetPlacementVersion {
             version,
             nodes: state.nodes.keys().cloned().collect(),
         };
         match commit_delta(core, delta).await {
-            Ok(_) => core.logger.info(
-                "cluster",
-                "placement_version_set",
-                &[("version", &version.to_string())],
-            ),
+            Ok(_) => {
+                core.logger.info(
+                    "cluster",
+                    "placement_version_set",
+                    &[("version", &version.to_string())],
+                );
+                // Switching 0 -> 1 clears every node's process_id; restore the leader's own
+                // entry right away so it does not stay cleared until the next keeper tick.
+                if version == quorix_common::PLACEMENT_VERSION {
+                    let _ = commit_delta(
+                        core,
+                        ClusterStateDelta::NodeJoined {
+                            node: core.describe(),
+                        },
+                    )
+                    .await;
+                }
+            }
             Err(err) => {
                 core.logger.warn(
                     "cluster",
@@ -539,6 +742,7 @@ fn adoption_due(core: &ClusterCore) -> bool {
         && takeover::has_untaken_metadata(&core.state_dir)
         && core.leader_id().is_some()
         && !core.state().cluster_uuid.is_nil()
+        && placement_ready_for_takeover(&core.state())
         // The copies are placed by the order in which nodes got data: this node comes first.
         && core
             .state()

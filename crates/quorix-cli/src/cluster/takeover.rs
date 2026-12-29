@@ -578,7 +578,23 @@ pub async fn run(core: &ClusterCore) -> QuorixResult<usize> {
         caused_by: None,
     })??;
     let deltas = takeover_deltas_with_terms(&local, &commit_terms)?;
-    ensure_takeover_safe(&core.state(), &core.node_id, &deltas)?;
+    let state = core.state();
+    if state
+        .nodes
+        .values()
+        .all(|node| node.placement_version >= quorix_common::PLACEMENT_VERSION)
+        && (state.placement_version < quorix_common::PLACEMENT_VERSION
+            || state
+                .nodes
+                .values()
+                .any(|node| node.present && node.process_id.is_empty()))
+    {
+        return Err(QuorixError::ServiceUnavailable {
+            reason: "waiting for placement version 1 before taking over standalone metadata"
+                .to_owned(),
+        });
+    }
+    ensure_takeover_safe(&state, &core.node_id, &deltas)?;
     let count = deltas.len();
     for delta in deltas {
         let is_stream = is_data_stream_delta(&delta);

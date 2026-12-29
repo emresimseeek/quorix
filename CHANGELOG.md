@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `_rethrottle` now matches OpenSearch: lowering `requests_per_second` leaves the current batch delay running and applies from the
   next batch, raising or repeating it scales the remaining wait by `old_rate / new_rate`, and `-1` wakes immediately without adding
   to `throttled_millis`.
+- An index that is created in the first seconds of a new cluster no longer stays red. Creating an index waits until the cluster is
+  founded, and answers `503` when that takes longer than the timeout ([#179](https://github.com/emresimseeek/quorix/issues/179)).
 - Anomaly detectors keep their models after a restart and when another node becomes the cluster manager
   ([#172](https://github.com/emresimseeek/quorix/issues/172)). The models are stored in `.opendistro-anomaly-checkpoints` and
   deleted with the detector or when they are older than seven days and three intervals; what is missing is learned again from the

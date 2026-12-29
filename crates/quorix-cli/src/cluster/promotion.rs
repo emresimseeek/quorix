@@ -49,6 +49,8 @@ const OPS_PAGE_BYTES: u64 = 16 * 1024 * 1024;
 /// First pause before a failed promotion is tried again, and the longest one.
 const RETRY_FIRST: Duration = Duration::from_millis(100);
 const RETRY_LONGEST: Duration = Duration::from_secs(5);
+/// Longest pause when a node holds no local copy of the shard it was asked to promote.
+const NO_COPY_RETRY_LONGEST: Duration = Duration::from_secs(30);
 /// Longest pause between two looks at the state while the tracker waits for a newer one.
 const STATE_SLICE: Duration = Duration::from_millis(250);
 /// How often the activation reads the state again when a newer state arrived meanwhile.
@@ -261,6 +263,8 @@ impl Promoter {
     /// Promotes until it worked or the state wants something else.
     async fn run(&self, tracker: &Arc<ShardTracker>, term: u64) {
         let mut pause = RETRY_FIRST;
+        let mut no_copy_pause: Option<Duration> = None;
+        let mut logged_no_copy = false;
         while self.still_wanted(tracker, term) {
             // Before the cluster knows this process the term is the one of the former life; the
             // join raises it and starts this again.
@@ -285,17 +289,34 @@ impl Promoter {
                     break;
                 }
                 Err(err) => {
-                    self.core.logger.warn(
-                        "promotion",
-                        "attempt_failed",
-                        &[
-                            ("index", tracker.name()),
-                            ("term", &term.to_string()),
-                            ("error", &err.to_string()),
-                        ],
-                    );
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(RETRY_LONGEST);
+                    let is_no_copy = matches!(err, QuorixError::NoLocalCopy { .. });
+                    if !is_no_copy || !logged_no_copy {
+                        self.core.logger.warn(
+                            "promotion",
+                            "attempt_failed",
+                            &[
+                                ("index", tracker.name()),
+                                ("term", &term.to_string()),
+                                ("error", &err.to_string()),
+                            ],
+                        );
+                        if is_no_copy {
+                            logged_no_copy = true;
+                        }
+                    }
+                    let sleep_for = if is_no_copy {
+                        pause = RETRY_FIRST;
+                        let current = no_copy_pause.unwrap_or(RETRY_FIRST);
+                        no_copy_pause = Some((current * 2).min(NO_COPY_RETRY_LONGEST));
+                        current
+                    } else {
+                        no_copy_pause = None;
+                        logged_no_copy = false;
+                        let current = pause;
+                        pause = (pause * 2).min(RETRY_LONGEST);
+                        current
+                    };
+                    tokio::time::sleep(sleep_for).await;
                 }
             }
         }

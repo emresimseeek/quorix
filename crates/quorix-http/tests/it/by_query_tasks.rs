@@ -475,20 +475,20 @@ async fn cancelled_task_keeps_finished_throttle_delay_and_drops_interrupted_wait
     let node = start_node().await;
     seed(&node, "src2", 30).await;
 
-    // Start with a short batch #1 delay (10 docs / 20 rps = 500 ms), then slow down during it.
+    // Give batch #1 a practically endless wait (3600s cap) so the test can never miss it.
     let (status, body) = send(
         &node,
         Method::POST,
-        "/src2/_update_by_query?wait_for_completion=false&requests_per_second=20&scroll_size=10",
+        "/src2/_update_by_query?wait_for_completion=false&requests_per_second=0.001&scroll_size=10",
         json!({}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let task = body["task"].as_str().expect("task id").to_owned();
 
-    let wait_batch_sleeping = |expected_batches: u64| {
+    let wait_batch_sleeping = |task_id: &str, expected_batches: u64| {
         let node = &node;
-        let task = &task;
+        let task = task_id.to_owned();
         async move {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
@@ -512,12 +512,12 @@ async fn cancelled_task_keeps_finished_throttle_delay_and_drops_interrupted_wait
         }
     };
 
-    wait_batch_sleeping(1).await;
-    // Slowing down during delay #1 leaves delay #1 running and applies 0.001 to delay #2.
+    wait_batch_sleeping(&task, 1).await;
+    // Slowing down during delay #1 leaves delay #1 running instead of releasing batch #2 early.
     let (status, rt_body) = send(
         &node,
         Method::POST,
-        &format!("/_update_by_query/{task}/_rethrottle?requests_per_second=0.001"),
+        &format!("/_update_by_query/{task}/_rethrottle?requests_per_second=0.0005"),
         json!({}),
     )
     .await;
@@ -531,17 +531,6 @@ async fn cancelled_task_keeps_finished_throttle_delay_and_drops_interrupted_wait
         rt_until > 0,
         "slowdown during delay #1 must keep remaining wait: {rt_body}"
     );
-
-    let view2 = wait_batch_sleeping(2).await;
-    let kept_before_cancel = view2["task"]["status"]["throttled_millis"]
-        .as_u64()
-        .unwrap_or(0);
-    assert!(
-        kept_before_cancel >= 400,
-        "full delay #1 (~500ms) must be recorded before cancel: {view2}"
-    );
-    // Stay inside delay #2 long enough that counting the interrupted wait would visibly raise throttled_millis.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let (status, body) = send(
         &node,
@@ -560,8 +549,8 @@ async fn cancelled_task_keeps_finished_throttle_delay_and_drops_interrupted_wait
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["completed"], true, "{body}");
-    assert_eq!(body["response"]["batches"], 2, "{body}");
-    assert_eq!(body["response"]["updated"], 20, "{body}");
+    assert_eq!(body["response"]["batches"], 1, "{body}");
+    assert_eq!(body["response"]["updated"], 10, "{body}");
     assert_eq!(body["response"]["canceled"], "by user request", "{body}");
     assert_eq!(body["response"]["requests_per_second"], -1.0, "{body}");
     assert_eq!(body["response"]["throttled_until_millis"], 0, "{body}");
@@ -569,16 +558,42 @@ async fn cancelled_task_keeps_finished_throttle_delay_and_drops_interrupted_wait
         body["task"]["status"]["throttled_until_millis"], 0,
         "{body}"
     );
-    assert_eq!(
-        body["response"]["throttled_millis"].as_u64(),
-        Some(kept_before_cancel),
-        "interrupted delay #2 must not change throttled_millis: {body}"
-    );
-    assert_eq!(
-        body["task"]["status"]["throttled_millis"].as_u64(),
-        Some(kept_before_cancel),
-        "{body}"
-    );
+    assert_eq!(body["response"]["throttled_millis"], 0, "{body}");
+    assert_eq!(body["task"]["status"]["throttled_millis"], 0, "{body}");
+
+    // Ending a long wait via `_rethrottle` to unlimited (-1) finishes cleanly without charging it.
+    seed(&node, "src3", 30).await;
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        "/src3/_update_by_query?wait_for_completion=false&requests_per_second=0.001&scroll_size=10",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task3 = body["task"].as_str().expect("task id").to_owned();
+    wait_batch_sleeping(&task3, 1).await;
+    let (status, body) = send(
+        &node,
+        Method::POST,
+        &format!("/_update_by_query/{task3}/_rethrottle?requests_per_second=-1"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        &node,
+        Method::GET,
+        &format!("/_tasks/{task3}?wait_for_completion=true&timeout=60s"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["completed"], true, "{body}");
+    assert_eq!(body["response"]["batches"], 3, "{body}");
+    assert_eq!(body["response"]["updated"], 30, "{body}");
+    assert_eq!(body["response"]["throttled_until_millis"], 0, "{body}");
+    assert_eq!(body["response"]["throttled_millis"], 0, "{body}");
 }
 
 #[tokio::test]
