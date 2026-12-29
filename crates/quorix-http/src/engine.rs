@@ -18436,6 +18436,23 @@ impl SingleNodeEngine {
         quorix_search::list_all_pits(&self.search_contexts).pits
     }
 
+    /// Lists all open PIT contexts together with their caller attachments under one lock.
+    pub fn list_pit_snapshots_with_attachments(
+        &self,
+    ) -> Vec<(
+        quorix_search::PitSnapshotMeta,
+        Option<quorix_search::SnapshotAttachment>,
+    )> {
+        self.search_contexts.list_pit_metadata_with_attachments()
+    }
+
+    /// Deletes every open local PIT context atomically with its caller attachment.
+    pub fn delete_all_pit_ids_with_attachments(
+        &self,
+    ) -> Vec<(String, Option<quorix_search::SnapshotAttachment>)> {
+        self.search_contexts.remove_all_pits_with_attachments()
+    }
+
     /// Type of `field` in one index, looking through field aliases.
     fn resolved_field_type(&self, index: &str, field: &str) -> Option<FieldType> {
         let meta = self.index_metadata_from_state(index).ok()?;

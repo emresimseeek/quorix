@@ -712,14 +712,32 @@ impl<T> Contexts<T> {
         now: Instant,
         resource: &str,
     ) -> QuorixResult<Vec<T>> {
+        self.take_all_matching_authorized(owner, allow_all, now, resource, |_| true)
+    }
+
+    /// Sweeps expired contexts and drains entries matching `pred` if `allow_all` is `true` or
+    /// every matching entry belongs to `owner`. Returns `403 Forbidden` without removing anything
+    /// if a matching entry belongs to another owner.
+    pub fn take_all_matching_authorized<F>(
+        &self,
+        owner: ContextOwner<'_>,
+        allow_all: bool,
+        now: Instant,
+        resource: &str,
+        mut pred: F,
+    ) -> QuorixResult<Vec<T>>
+    where
+        F: FnMut(&T) -> bool,
+    {
         let mut held = self.lock();
         let expired = take_expired(&mut held, now);
         if !allow_all
             && let Some((&id, _)) = held.iter().find(|(_, entry)| {
-                entry.user != owner.user
-                    || entry.tenant != *owner.tenant
-                    || entry.security_epoch != owner.security_epoch
-                    || entry.node != owner.node
+                pred(&entry.value)
+                    && (entry.user != owner.user
+                        || entry.tenant != *owner.tenant
+                        || entry.security_epoch != owner.security_epoch
+                        || entry.node != owner.node)
             })
         {
             drop(held);
@@ -731,7 +749,10 @@ impl<T> Contexts<T> {
                 ),
             });
         }
-        let out = held.drain().map(|(_, h)| h.value).collect();
+        let out = held
+            .extract_if(|_, entry| pred(&entry.value))
+            .map(|(_, h)| h.value)
+            .collect();
         drop(held);
         drop(expired);
         Ok(out)

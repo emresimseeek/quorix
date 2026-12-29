@@ -77,7 +77,7 @@ Answers are compared with a real OpenSearch 3.10.1 node before each release. The
   `Character.UnicodeBlock`, `Character.UnicodeScript`, `StackTraceElement`, and calendars other than ISO; texts of dates and
   numbers know the English names and the signs of common locales
 - machine learning models are called over remote connectors; models on the node itself, training, tools and agents are not supported
-- searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1; `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive
+- searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after` and `_shard_doc`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1; as in OpenSearch 3.10.1, `GET/DELETE /_search/point_in_time/_all` handles local and mixed contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than `scroll` (ask for a longer `scroll` time or use a point in time with `search_after`)
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).
 

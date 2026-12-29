@@ -227,6 +227,9 @@ pub type SnapshotAttachment = Arc<dyn std::any::Any + Send + Sync>;
 
 struct PitEntry {
     attachment: Option<SnapshotAttachment>,
+    /// Optional cross-cluster mixed-PIT metadata stored alongside the local snapshot so
+    /// `GET/DELETE /_search/point_in_time/_all` reads and drains it under the same lock.
+    mixed_pit: Option<SnapshotAttachment>,
     indices: Vec<String>,
     segments: PinnedSnapshot,
     owner: ContextOwner,
@@ -373,6 +376,7 @@ impl SnapshotContextRegistry {
             pit_id.clone(),
             PitEntry {
                 attachment: None,
+                mixed_pit: None,
                 indices,
                 segments,
                 owner: ContextOwner::from_security(sec),
@@ -481,24 +485,62 @@ impl SnapshotContextRegistry {
         inner.pits.drain().map(|(id, _)| id).collect()
     }
 
+    /// Stores mixed cross-cluster PIT metadata alongside an open local PIT context.
+    pub fn set_pit_mixed_state(&self, pit_id: &str, mixed: SnapshotAttachment) {
+        if let Ok(mut inner) = self.lock_inner()
+            && let Some(entry) = inner.pits.get_mut(pit_id)
+        {
+            entry.mixed_pit = Some(mixed);
+        }
+    }
+
+    /// Removes all PIT contexts atomically with their mixed cross-cluster PIT metadata.
+    pub fn remove_all_pits_with_attachments(&self) -> Vec<(String, Option<SnapshotAttachment>)> {
+        let Ok(mut inner) = self.lock_inner() else {
+            return Vec::new();
+        };
+        inner
+            .pits
+            .drain()
+            .map(|(id, entry)| (id, entry.mixed_pit))
+            .collect()
+    }
+
     /// Lists metadata for all non-expired PIT contexts.
     #[must_use]
     pub fn list_pit_metadata(&self) -> Vec<PitSnapshotMeta> {
+        self.list_pit_metadata_with_attachments()
+            .into_iter()
+            .map(|(meta, _)| meta)
+            .collect()
+    }
+
+    /// Lists metadata and mixed cross-cluster PIT metadata for all non-expired PIT contexts
+    /// under one lock.
+    #[must_use]
+    pub fn list_pit_metadata_with_attachments(
+        &self,
+    ) -> Vec<(PitSnapshotMeta, Option<SnapshotAttachment>)> {
         let now = self.now_ms();
         let Ok(mut inner) = self.lock_inner() else {
             return Vec::new();
         };
         sweep_inner_locked(&mut inner, now);
-        let mut entries: Vec<PitSnapshotMeta> = inner
+        let mut entries: Vec<(PitSnapshotMeta, Option<SnapshotAttachment>)> = inner
             .pits
             .iter()
-            .map(|(pit_id, entry)| PitSnapshotMeta {
-                pit_id: pit_id.clone(),
-                creation_time_ms: entry.creation_time_ms,
-                keep_alive_ms: entry.keep_alive_ms,
+            .map(|(pit_id, entry)| {
+                (
+                    PitSnapshotMeta {
+                        pit_id: pit_id.clone(),
+                        creation_time_ms: entry.creation_time_ms,
+                        keep_alive_ms: entry.keep_alive_ms,
+                    },
+                    entry.mixed_pit.clone(),
+                )
             })
             .collect();
-        entries.sort_by(|a, b| {
+        entries.sort_by(|(a, _), (b, _)| {
             a.creation_time_ms
                 .cmp(&b.creation_time_ms)
                 .then_with(|| a.pit_id.cmp(&b.pit_id))

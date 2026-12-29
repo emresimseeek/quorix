@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Searches over remote clusters (`remote:index`) support `_shard_doc` sorting with point in time and `search_after` across multiple clusters and visit every document once with accurate totals, where OpenSearch 3.10.1 can lose documents at page boundaries ([#193](https://github.com/emresimseeek/quorix/issues/193)).
+- `GET /_search/point_in_time/_all` and `DELETE /_search/point_in_time/_all` now report and close mixed (local and remote) point-in-time contexts completely; purely remote contexts stay untouched, matching OpenSearch 3.10.1 ([#193](https://github.com/emresimseeek/quorix/issues/193)).
+- Deleting a point in time or clearing a scroll by id after a remote cluster alias was removed closes the remaining clusters and reports the missing one as unsuccessful instead of failing with `400` ([#193](https://github.com/emresimseeek/quorix/issues/193)).
+
 ### Changed
 
 - Searches that sort a range by time do less work: alone, 4,560 instead of 3,886 of them run per second on 3 GB of logs, and the slowest
@@ -951,7 +957,7 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
 - Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true` and `fixed_char_length` chunking are refused. A field that is set to `null`, emptied or removed also loses its
   `*_semantic_info`, which OpenSearch keeps.
-- Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)); `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive.
+- Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after` and `_shard_doc`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)). `_shard_doc` visits every document once across clusters, where OpenSearch 3.10.1 can lose documents at page boundaries; as in OpenSearch 3.10.1, `GET/DELETE /_search/point_in_time/_all` handles local and mixed contexts only. An idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive; ask for a `scroll` time that is longer than one cluster can deliver alone, or use a point in time with `search_after`.
 - Targets of `_split`, `_shrink` or `_clone` that 1.1.2 or older left unfinished stay blocked for reads and writes; delete them and
   run the operation again.
 - Error texts differ in places while status and error type are the same. Some faulty requests that OpenSearch answers with

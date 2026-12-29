@@ -569,13 +569,17 @@ async fn op_delete_pit(
 
 fn op_get_all_pits(engine: &Arc<SingleNodeEngine>) -> QuorixResult<Resp> {
     let pits: Vec<Value> = engine
-        .list_pit_snapshots()
+        .list_pit_snapshots_with_attachments()
         .into_iter()
-        .map(|p| {
+        .map(|(meta, attachment)| {
+            let mixed = attachment
+                .as_ref()
+                .and_then(|att| att.downcast_ref::<crate::remote_clusters::RemotePitState>());
+            let pit_id = mixed.map_or(meta.pit_id.as_str(), |st| st.client_id());
             json!({
-                "pit_id": p.pit_id,
-                "creation_time": p.creation_time,
-                "keep_alive": p.keep_alive
+                "pit_id": pit_id,
+                "creation_time": meta.creation_time_ms,
+                "keep_alive": meta.keep_alive_ms
             })
         })
         .collect();
@@ -587,7 +591,8 @@ async fn op_delete_all_pits(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let sec = &ctx.security_context;
-    let drained = if engine.is_security_enforced() {
+    // OpenSearch `_all` deletes local and mixed PITs only; purely remote PITs are left open.
+    let auth_drained = if engine.is_security_enforced() {
         let allow_all = sec.allows_cluster("*");
         let owner = crate::remote_search::ContextOwner {
             user: &sec.principal.username,
@@ -595,19 +600,44 @@ async fn op_delete_all_pits(
             security_epoch: sec.security_epoch,
             node: "",
         };
-        engine.remote_pit_contexts().take_all_authorized(
+        Some(engine.remote_pit_contexts().take_all_matching_authorized(
             owner,
             allow_all,
             std::time::Instant::now(),
             "pit",
-        )?
+            |st| st.local_id().is_some(),
+        )?)
     } else {
-        engine.remote_pit_contexts().take_all()
+        None
     };
-    let mut pits = crate::remote_clusters::close_drained_pit_states(engine, drained).await;
-    let out = engine.delete_all_pit_ids();
-    for p in &out.pits {
-        pits.push(json!({ "pit_id": p.pit_id, "successful": p.successful }));
+    let local_drained = engine.delete_all_pit_ids_with_attachments();
+    let mut mixed_states = Vec::new();
+    let mut pure_local_ids = Vec::new();
+    let mut seen_local_ids = std::collections::HashSet::new();
+    for (local_id, attachment) in local_drained {
+        if let Some(mixed) = attachment
+            .as_ref()
+            .and_then(|att| att.downcast_ref::<crate::remote_clusters::RemotePitState>())
+        {
+            seen_local_ids.insert(local_id);
+            mixed_states.push(mixed.clone());
+        } else {
+            pure_local_ids.push(local_id);
+        }
+    }
+    let mut pits = crate::remote_clusters::close_drained_pit_states(engine, mixed_states).await;
+    if let Some(extra) = auth_drained {
+        // Close any mixed remote halves whose local snapshot had already expired.
+        let unattached: Vec<_> = extra
+            .into_iter()
+            .filter(|st| st.local_id().is_none_or(|id| !seen_local_ids.contains(id)))
+            .collect();
+        if !unattached.is_empty() {
+            let _ = crate::remote_clusters::close_drained_pit_states(engine, unattached).await;
+        }
+    }
+    for local_id in pure_local_ids {
+        pits.push(json!({ "pit_id": local_id, "successful": true }));
     }
     json_ok(StatusCode::OK, json!({ "pits": pits }))
 }
