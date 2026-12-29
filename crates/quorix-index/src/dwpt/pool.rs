@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use quorix_analysis::{Analyzer, AnalyzerRegistry};
 use quorix_common::{
@@ -52,24 +52,69 @@ const BATCH_MAX_DELTA_BYTES: usize = 4 * 1024 * 1024;
 /// Local byte growth threshold before flushing accounting to shared atomics inside [`DwptBatch`].
 const BATCH_COMMIT_DELTA_BYTES: usize = 1024 * 1024;
 
+/// Default timeout a writer waits when the shared node write budget is at its hard limit before
+/// rejecting with `429 rejected_execution_exception`.
+const DEFAULT_NODE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Maximum concurrent cooperative node-budget flushes when not overridden.
+const DEFAULT_MAX_NODE_FLUSHES: usize = 2;
+
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeFlushDecision {
+    None,
+    Flush,
+    FlushLargest,
+    WaitForRoom,
+}
+
+#[derive(Debug, Default)]
+struct NodeBudgetPools {
+    /// Per-pool `(active_bytes, last_write_gen)` used to pick the largest active pools first.
+    active: HashMap<u64, (usize, u64)>,
+    /// Weak handles to registered pools so a small or new pool can flush the globally largest
+    /// idle pool itself when the node is over its hard limit with no flush in flight.
+    flushers: HashMap<u64, Weak<DwptPool>>,
+}
+
+/// RAII permit bounding concurrent cooperative and memory-pressure flushes across a node.
+#[must_use]
+pub struct NodeFlushPermit<'a> {
+    budget: &'a NodeWriteBudget,
+}
+
+impl Drop for NodeFlushPermit<'_> {
+    fn drop(&mut self) {
+        self.budget.in_flight_flushes.fetch_sub(1, Ordering::AcqRel);
+        self.budget.notify_waiters();
+    }
+}
 
 /// Write-buffer memory shared by all [`DwptPool`]s of a node.
 ///
 /// Every pool applies its own `indexing_buffer_bytes` ceiling; with many indices written at once
 /// those ceilings add up. A pool that carries a node budget also reports its buffered bytes
 /// (active plus flushing) here, and flushes its largest buffer while the node total is above the
-/// flush threshold, so the buffers of all indices together stay near `limit`.
+/// flush threshold, so the buffers of all indices together stay near `limit`. Cooperative flushes
+/// are capped to avoid flushing hundreds of small indices simultaneously, and writers pause (or
+/// return `RejectedExecution` after `wait_timeout`) when `active + flushing` reaches `limit`.
 #[derive(Debug)]
 pub struct NodeWriteBudget {
     limit: usize,
     flush_threshold: usize,
     buffered: AtomicUsize,
     active: AtomicUsize,
+    in_flight_flushes: AtomicUsize,
+    max_concurrent_flushes: usize,
+    waiters: AtomicUsize,
+    wait_lock: Mutex<()>,
+    wait_cv: Condvar,
+    wait_timeout: std::time::Duration,
+    last_trim_ms: AtomicU64,
     write_gen: AtomicU64,
-    /// Per-pool `(active_bytes, last_write_gen)` used to flush the largest active pools first
-    /// once `active` reaches `flush_threshold`.
-    pools: Mutex<HashMap<u64, (usize, u64)>>,
+    /// Per-pool active byte counts, write generations, and weak pool handles.
+    pools: Mutex<NodeBudgetPools>,
 }
 
 impl NodeWriteBudget {
@@ -77,13 +122,46 @@ impl NodeWriteBudget {
     /// [`DEFAULT_FLUSH_THRESHOLD_RATIO`] of it.
     #[must_use]
     pub fn new(limit: usize) -> Arc<Self> {
+        let max_concurrent_flushes = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(1, DEFAULT_MAX_NODE_FLUSHES))
+            .unwrap_or(DEFAULT_MAX_NODE_FLUSHES);
         Arc::new(Self {
             limit,
             flush_threshold: ((limit as f64) * DEFAULT_FLUSH_THRESHOLD_RATIO) as usize,
             buffered: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
+            in_flight_flushes: AtomicUsize::new(0),
+            max_concurrent_flushes,
+            waiters: AtomicUsize::new(0),
+            wait_lock: Mutex::new(()),
+            wait_cv: Condvar::new(),
+            wait_timeout: DEFAULT_NODE_WAIT_TIMEOUT,
+            last_trim_ms: AtomicU64::new(0),
             write_gen: AtomicU64::new(0),
-            pools: Mutex::new(HashMap::new()),
+            pools: Mutex::new(NodeBudgetPools::default()),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_limits_for_test(
+        limit: usize,
+        max_concurrent_flushes: usize,
+        wait_timeout: std::time::Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            flush_threshold: ((limit as f64) * DEFAULT_FLUSH_THRESHOLD_RATIO) as usize,
+            buffered: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            in_flight_flushes: AtomicUsize::new(0),
+            max_concurrent_flushes: max_concurrent_flushes.max(1),
+            waiters: AtomicUsize::new(0),
+            wait_lock: Mutex::new(()),
+            wait_cv: Condvar::new(),
+            wait_timeout,
+            last_trim_ms: AtomicU64::new(0),
+            write_gen: AtomicU64::new(0),
+            pools: Mutex::new(NodeBudgetPools::default()),
         })
     }
 
@@ -105,9 +183,198 @@ impl NodeWriteBudget {
         self.active.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when any pool still holds buffered bytes or a cooperative flush is running,
+    /// so real-memory pressure checks know something can still be freed.
+    #[must_use]
+    pub fn has_freeable_memory(&self) -> bool {
+        self.buffered() > 0 || self.in_flight_flushes.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns the number of cooperative / pressure flushes currently holding a node permit.
+    #[must_use]
+    pub fn in_flight_flushes(&self) -> usize {
+        self.in_flight_flushes.load(Ordering::Acquire)
+    }
+
+    /// Returns the maximum number of concurrent cooperative / pressure flushes allowed.
+    #[must_use]
+    pub const fn max_concurrent_flushes(&self) -> usize {
+        self.max_concurrent_flushes
+    }
+
+    fn register_flusher(&self, pool_id: u64, pool: Weak<DwptPool>) {
+        let mut state = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+        state.flushers.insert(pool_id, pool);
+    }
+
+    fn unregister_pool(&self, pool_id: u64) {
+        let mut state = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+        state.active.remove(&pool_id);
+        state.flushers.remove(&pool_id);
+    }
+
+    fn flush_largest_other(
+        &self,
+        exclude_pool_id: u64,
+    ) -> QuorixResult<Option<FlushedSegmentInfo>> {
+        let candidates: Vec<Arc<DwptPool>> = {
+            let state = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+            let mut ranked: Vec<(u64, usize)> = state
+                .active
+                .iter()
+                .filter_map(|(&id, &(bytes, _))| {
+                    (id != exclude_pool_id && bytes > 0 && state.flushers.contains_key(&id))
+                        .then_some((id, bytes))
+                })
+                .collect();
+            ranked.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+            ranked
+                .into_iter()
+                .filter_map(|(id, _)| state.flushers.get(&id).and_then(Weak::upgrade))
+                .collect()
+        };
+        for pool in candidates {
+            match pool.flush_largest_for_node_budget() {
+                Ok(Some(info)) => return Ok(Some(info)),
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "component=node_write_budget event=flush_largest_failed index={} shard={} err={err}",
+                        pool.config.index_name,
+                        pool.config.shard_id.as_u32(),
+                    );
+                }
+            }
+        }
+        Ok(None)
+    }
+
     #[cfg(test)]
     fn over_flush_threshold(&self) -> bool {
         self.buffered() >= self.flush_threshold
+    }
+
+    /// Returns up to `limit` non-empty pools ordered by descending active buffered byte count.
+    #[must_use]
+    pub fn largest_active_pool_ids(&self, limit: usize) -> Vec<(u64, usize)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let state = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+        let mut active: Vec<(u64, usize)> = state
+            .active
+            .iter()
+            .filter_map(|(&id, &(bytes, _))| (bytes > 0).then_some((id, bytes)))
+            .collect();
+        if active.len() > limit {
+            active.select_nth_unstable_by(limit, |a, b| b.1.cmp(&a.1));
+            active.truncate(limit);
+        }
+        active.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        active
+    }
+
+    fn should_request_trim(&self) -> bool {
+        static ANCHOR: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now_ms = u64::try_from(
+            ANCHOR
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let prev = self.last_trim_ms.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < 250 {
+            return false;
+        }
+        self.last_trim_ms
+            .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn notify_waiters(&self) {
+        if self.waiters.load(Ordering::Acquire) > 0 {
+            let _guard = self.wait_lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.wait_cv.notify_all();
+        }
+    }
+
+    /// Acquires one node-wide flush permit if below `max_concurrent_flushes`, keeping it until
+    /// dropped so pressure flushes that outlive an HTTP timeout cannot pile up on slow storage.
+    pub fn try_acquire_flush_permit(&self) -> Option<NodeFlushPermit<'_>> {
+        let mut cur = self.in_flight_flushes.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_concurrent_flushes {
+                return None;
+            }
+            match self.in_flight_flushes.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(NodeFlushPermit { budget: self }),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn wait_for_room_or_permit(
+        &self,
+        deadline: std::time::Instant,
+        wait_for_permit: bool,
+    ) -> QuorixResult<()> {
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let ready = || {
+            if self.buffered() < self.limit {
+                return true;
+            }
+            let in_flight = self.in_flight_flushes.load(Ordering::Acquire);
+            if wait_for_permit {
+                in_flight < self.max_concurrent_flushes
+            } else {
+                // Caller is waiting for active flush(es) to free room rather than for a flush
+                // permit; waking on `in_flight < max_concurrent_flushes` busy-spins whenever
+                // fewer than `max_concurrent_flushes` pools are eligible to flush.
+                in_flight == 0
+            }
+        };
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(QuorixError::RejectedExecution {
+                reason: format!(
+                    "node write buffer limit ({} bytes) exceeded while waiting for flushes",
+                    self.limit
+                ),
+            });
+        }
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter = WaiterGuard(&self.waiters);
+        let guard = self.wait_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // Re-check after registering as waiter and locking `wait_lock` to avoid missed wakeups.
+        if ready() {
+            return Ok(());
+        }
+        let wait = (deadline - now).min(std::time::Duration::from_millis(25));
+        let _ = self
+            .wait_cv
+            .wait_timeout(guard, wait)
+            .unwrap_or_else(|p| p.into_inner());
+        if ready() || std::time::Instant::now() < deadline {
+            Ok(())
+        } else {
+            Err(QuorixError::RejectedExecution {
+                reason: format!(
+                    "node write buffer limit ({} bytes) exceeded while waiting for flushes",
+                    self.limit
+                ),
+            })
+        }
     }
 
     fn min_flush_floor(&self, over_hard_limit: bool) -> usize {
@@ -124,8 +391,13 @@ impl NodeWriteBudget {
             self.buffered
                 .fetch_add(current - previous, Ordering::AcqRel);
         } else {
-            self.buffered
-                .fetch_sub(previous - current, Ordering::AcqRel);
+            let new_buffered = self
+                .buffered
+                .fetch_sub(previous - current, Ordering::AcqRel)
+                .saturating_sub(previous - current);
+            if new_buffered < self.limit {
+                self.notify_waiters();
+            }
         }
     }
 
@@ -141,39 +413,100 @@ impl NodeWriteBudget {
         };
         let bucket = (self.limit / 64).clamp(1, NODE_HARD_FLUSH_MIN_BYTES);
         let crossed_bucket = current / bucket != previous / bucket;
-        if (current == 0 && previous != 0) || crossed_bucket || new_total >= self.flush_threshold {
-            let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+        if (current == 0 && previous != 0)
+            || (previous == 0 && current != 0)
+            || crossed_bucket
+            || new_total >= self.flush_threshold
+        {
+            let mut state = self.pools.lock().unwrap_or_else(|p| p.into_inner());
             if current == 0 {
-                pools.remove(&pool_id);
+                state.active.remove(&pool_id);
             } else {
                 let write_gen = if current > previous {
                     self.write_gen.fetch_add(1, Ordering::Relaxed) + 1
                 } else {
                     self.write_gen.load(Ordering::Relaxed)
                 };
-                pools.insert(pool_id, (current, write_gen));
+                state.active.insert(pool_id, (current, write_gen));
             }
         }
     }
 
-    fn should_flush_pool(&self, pool_id: u64, pool_active: usize, extra_active: usize) -> bool {
+    fn flush_decision(
+        &self,
+        pool_id: u64,
+        pool_active: usize,
+        extra_active: usize,
+    ) -> NodeFlushDecision {
         let node_active = self.active().saturating_add(extra_active);
+        let node_buffered = self.buffered().saturating_add(extra_active);
+        let over_hard_limit = node_buffered >= self.limit;
+        let in_flight = self.in_flight_flushes.load(Ordering::Acquire);
         if node_active < self.flush_threshold {
-            return false;
+            // Do not emit tiny cooperative flushes while in-flight flushes already hold the
+            // buffer above the threshold; pause only if real node-budget flushes are running.
+            if over_hard_limit && in_flight > 0 {
+                return NodeFlushDecision::WaitForRoom;
+            }
+            return NodeFlushDecision::None;
         }
-        let over_hard_limit = node_active >= self.limit;
+        let allow_tiny_for_progress = over_hard_limit && in_flight == 0;
+        if allow_tiny_for_progress {
+            // Over the hard limit with no flush in flight: let even a small or new pool flush
+            // the globally largest pool (idle or not) instead of returning `None`.
+            let (other_best, has_other_flusher) = {
+                let state = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+                let mut best = 0usize;
+                let mut has_flusher = false;
+                for (&pid, &(active, _)) in &state.active {
+                    if pid == pool_id || active == 0 {
+                        continue;
+                    }
+                    if active > best {
+                        best = active;
+                    }
+                    if state
+                        .flushers
+                        .get(&pid)
+                        .is_some_and(|w| w.strong_count() > 0)
+                    {
+                        has_flusher = true;
+                    }
+                }
+                (best, has_flusher)
+            };
+            if has_other_flusher && (pool_active == 0 || other_best > pool_active) {
+                return NodeFlushDecision::FlushLargest;
+            }
+            if other_best > pool_active {
+                return NodeFlushDecision::None;
+            }
+            if pool_active > 0 {
+                return NodeFlushDecision::Flush;
+            }
+            return NodeFlushDecision::None;
+        }
+        if pool_active == 0 {
+            if over_hard_limit && in_flight > 0 {
+                return NodeFlushDecision::WaitForRoom;
+            }
+            return NodeFlushDecision::None;
+        }
         let floor = self.min_flush_floor(over_hard_limit);
         if pool_active < floor {
-            return false;
+            if over_hard_limit && in_flight > 0 {
+                return NodeFlushDecision::WaitForRoom;
+            }
+            return NodeFlushDecision::None;
         }
         let now_gen = self.write_gen.load(Ordering::Relaxed);
         let largest = {
-            let pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
-            let window = (pools.len() as u64)
+            let state = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+            let window = (state.active.len() as u64)
                 .saturating_mul(16)
                 .max(IDLE_POOL_GEN_WINDOW);
             let mut best = pool_active;
-            for (&pid, &(active, last_gen)) in pools.iter() {
+            for (&pid, &(active, last_gen)) in &state.active {
                 if pid == pool_id {
                     continue;
                 }
@@ -185,9 +518,19 @@ impl NodeWriteBudget {
             }
             best
         };
-        // Flush pools within 2x of the largest active pool first; once only small pools remain,
-        // `largest` drops with them so they flush down to `floor`.
-        pool_active >= (largest / 2).max(floor)
+        let target = (largest.saturating_mul(3) / 4).max(floor);
+        // Flush only the largest active pools first until node usage falls back below threshold.
+        if pool_active >= target {
+            if over_hard_limit && in_flight >= self.max_concurrent_flushes {
+                NodeFlushDecision::WaitForRoom
+            } else {
+                NodeFlushDecision::Flush
+            }
+        } else if over_hard_limit && in_flight > 0 {
+            NodeFlushDecision::WaitForRoom
+        } else {
+            NodeFlushDecision::None
+        }
     }
 }
 
@@ -247,6 +590,8 @@ pub struct DwptPoolConfig {
     pub max_docs_per_dwpt: u32,
     /// Number of cache-line-isolated `docIdLock` stripes (power of two in `1..=4096`).
     pub doc_lock_stripes: usize,
+    /// Optional shared node-wide [`DocIdLockTable`] avoiding a `128 KiB` lock table per shard.
+    pub shared_doc_locks: Option<Arc<DocIdLockTable>>,
     /// Number of cache-line-isolated shards in [`LiveVersionMap`] (power of two in `1..=1024`).
     pub version_map_shards: usize,
     /// Whether analyzed `Text` fields buffer term positions and UTF-16 offsets.
@@ -278,6 +623,7 @@ impl DwptPoolConfig {
             max_active_dwpts,
             max_docs_per_dwpt: MAX_QSEG_DOC_COUNT,
             doc_lock_stripes: DEFAULT_DOC_LOCK_STRIPES,
+            shared_doc_locks: None,
             version_map_shards: DEFAULT_VERSION_MAP_SHARDS,
             store_positions_offsets: true,
             schema_version: 1,
@@ -342,6 +688,13 @@ impl DwptPoolConfig {
     #[must_use]
     pub const fn with_positions_offsets(mut self, enabled: bool) -> Self {
         self.store_positions_offsets = enabled;
+        self
+    }
+
+    /// Shares a node-wide [`DocIdLockTable`] across pools instead of allocating one per shard.
+    #[must_use]
+    pub fn with_shared_doc_locks(mut self, doc_locks: Arc<DocIdLockTable>) -> Self {
+        self.shared_doc_locks = Some(doc_locks);
         self
     }
 
@@ -477,6 +830,7 @@ pub struct DwptPoolStats {
 
 #[derive(Debug)]
 enum DwptSlot {
+    Empty,
     Idle(Box<DwptBuffer>),
     CheckedOut,
 }
@@ -552,7 +906,7 @@ pub struct DwptPool {
     clock: Arc<dyn QuorixClock>,
     ulid_rng: Mutex<DynRng>,
     flake_gen: FlakeIdGenerator<DynClock, DynRng>,
-    doc_locks: DocIdLockTable,
+    doc_locks: Arc<DocIdLockTable>,
     live_version_map: Arc<LiveVersionMap>,
     flush_sink: Arc<dyn DwptFlushSink>,
     default_analyzer_name: String,
@@ -618,7 +972,10 @@ impl DwptPool {
     ) -> QuorixResult<Self> {
         config.validate()?;
 
-        let doc_locks = DocIdLockTable::with_stripes(config.doc_lock_stripes)?;
+        let doc_locks = match config.shared_doc_locks.clone() {
+            Some(shared) => shared,
+            None => Arc::new(DocIdLockTable::with_stripes(config.doc_lock_stripes)?),
+        };
         let mut live_map = LiveVersionMap::with_shards(
             config.index_name.clone(),
             config.shard_id,
@@ -629,25 +986,13 @@ impl DwptPool {
         }
         let live_version_map = Arc::new(live_map);
 
-        let registry = AnalyzerRegistry::with_builtins();
-        let default_analyzer = registry
-            .get("standard")
-            .expect("built-in standard analyzer must exist");
+        let default_analyzer = AnalyzerRegistry::default_standard_analyzer();
         let default_analyzer_name = "standard".to_owned();
 
-        let mut ulid_rng_adapter = DynRng(ulid_rng);
-        let mut slots = Vec::with_capacity(config.max_active_dwpts);
-        for _ in 0..config.max_active_dwpts {
-            let ulid = SegmentUlid::generate(&DynClock(Arc::clone(&clock)), &mut ulid_rng_adapter);
-            let dwpt = DwptBuffer::with_analyzer(
-                ulid,
-                default_analyzer_name.clone(),
-                Arc::clone(&default_analyzer),
-            )
-            .with_schema_version(config.schema_version)
-            .with_positions_offsets(config.store_positions_offsets);
-            slots.push(DwptSlot::Idle(Box::new(dwpt)));
-        }
+        let ulid_rng_adapter = DynRng(ulid_rng);
+        let slots: Vec<DwptSlot> = (0..config.max_active_dwpts)
+            .map(|_| DwptSlot::Empty)
+            .collect();
 
         let flush_threshold_bytes = config.flush_threshold_bytes();
         let flake_gen = FlakeIdGenerator::new(DynClock(Arc::clone(&clock)), DynRng(flake_rng));
@@ -963,7 +1308,7 @@ impl DwptPool {
             .iter()
             .map(|slot| match slot {
                 DwptSlot::Idle(buf) => buf.estimated_bytes(),
-                DwptSlot::CheckedOut => 0,
+                DwptSlot::Empty | DwptSlot::CheckedOut => 0,
             })
             .collect()
     }
@@ -1035,6 +1380,7 @@ impl DwptPool {
                     DwptSlot::CheckedOut => {
                         any_busy = true;
                     }
+                    DwptSlot::Empty => {}
                 }
             }
             for buf in state.failed_sealed.iter().rev() {
@@ -1267,7 +1613,7 @@ impl DwptPool {
         previous_version: u64,
         segment_location: Option<(SegmentUlid, u32)>,
     ) -> QuorixResult<Option<DeleteOpResult>> {
-        let _lock = self.doc_locks.lock(id);
+        let _lock = self.doc_locks.lock_salted(self.pool_id, id);
         self.doc_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
         let _in_flight = self.begin_op();
         let applied = self.live_version_map.apply_replicated_delete(
@@ -1346,7 +1692,7 @@ impl DwptPool {
         let _doc_lock = if is_auto_fast_path {
             None
         } else {
-            let guard = self.doc_locks.lock(&id_string);
+            let guard = self.doc_locks.lock_salted(self.pool_id, &id_string);
             self.doc_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
             if forced.is_none() {
                 let (version, _, probed) = self.live_version_map.validate_write_probe(
@@ -1361,7 +1707,10 @@ impl DwptPool {
         };
 
         // Ensure backpressure bounds peak RAM strictly under `indexing_buffer_bytes`.
-        let (mut pre_flushed, mut auto_flushed_bytes) = self.apply_backpressure_if_needed()?;
+        // Replicated / WAL-replay writes (`forced.is_some()`) are already durable in the WAL and
+        // must never fail with `RejectedExecution`.
+        let (mut pre_flushed, mut auto_flushed_bytes) =
+            self.apply_backpressure_if_needed(forced.is_none())?;
 
         let mut checkout = self.checkout_dwpt();
         let extra_src = doc.raw_source.len().saturating_add(1).saturating_add(
@@ -1592,7 +1941,7 @@ impl DwptPool {
         // The `docIdLock` comes first: a writer that holds it may wait at the refresh barrier,
         // which in turn waits for the deletes that are registered, so registering while
         // waiting for the lock could deadlock.
-        let _lock = self.doc_locks.lock(id);
+        let _lock = self.doc_locks.lock_salted(self.pool_id, id);
         self.doc_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
         let _in_flight = self.begin_op();
         let res = if let Some(pre_wal) = pre_wal {
@@ -1657,6 +2006,7 @@ impl DwptPool {
             match slot {
                 DwptSlot::CheckedOut => floor = floor.min(state.checked_out_floors[idx]),
                 DwptSlot::Idle(buf) => floor = floor.min(buf.seq_no_floor()),
+                DwptSlot::Empty => {}
             }
         }
         for in_flight in &state.inflight_floors {
@@ -1700,9 +2050,47 @@ impl DwptPool {
             .prune_deleted_through(gc_deletes_ms, settled)
     }
 
+    /// Returns the unique identifier assigned to this pool instance.
+    #[inline]
+    #[must_use]
+    pub const fn pool_id(&self) -> u64 {
+        self.pool_id
+    }
+
+    /// Registers this pool with its [`NodeWriteBudget`] so other pools can flush its largest
+    /// idle buffer directly when the node hits its hard limit with no flush in flight.
+    pub fn register_with_node_budget(self: &Arc<Self>) {
+        if let Some(budget) = &self.config.node_budget {
+            budget.register_flusher(self.pool_id, Arc::downgrade(self));
+        }
+    }
+
     /// Deterministically seals and flushes the largest idle non-empty DWPT buffer.
     pub fn flush_largest(&self) -> QuorixResult<Option<FlushedSegmentInfo>> {
         self.flush_largest_internal(false)
+    }
+
+    fn flush_largest_for_node_budget(&self) -> QuorixResult<Option<FlushedSegmentInfo>> {
+        let sealed = {
+            let mut state = self
+                .pool_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(buf) = self.take_failed_sealed_one(&mut state) {
+                buf
+            } else {
+                match self.take_largest_idle_non_empty(&mut state, None) {
+                    Some((_idx, buf)) => {
+                        state.in_flight_flushes += 1;
+                        buf
+                    }
+                    None => return Ok(None),
+                }
+            }
+        };
+        let info = self.execute_sealed_flush(sealed)?;
+        self.auto_flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(info))
     }
 
     /// Flushes all idle non-empty DWPT buffers through the configured [`DwptFlushSink`] to make
@@ -1797,6 +2185,7 @@ impl DwptPool {
             || state.slots.iter().any(|slot| match slot {
                 DwptSlot::Idle(buf) => !buf.is_empty(),
                 DwptSlot::CheckedOut => true,
+                DwptSlot::Empty => false,
             })
     }
 
@@ -2050,19 +2439,79 @@ impl DwptPool {
     }
 
     /// Flushes buffers while the pool is over its limits. Returns the last flushed segment and the
-    /// total `.qseg` bytes of all segments flushed here.
-    fn apply_backpressure_if_needed(&self) -> QuorixResult<(Option<FlushedSegmentInfo>, u64)> {
+    /// total `.qseg` bytes of all segments flushed here. When `allow_reject` is `false` (already
+    /// durable replica/WAL-replay ops), this may start a flush but never rejects with `429`.
+    fn apply_backpressure_if_needed(
+        &self,
+        allow_reject: bool,
+    ) -> QuorixResult<(Option<FlushedSegmentInfo>, u64)> {
         let mut last_flushed = None;
         let mut flushed_bytes = 0u64;
+        let mut node_wait_deadline: Option<std::time::Instant> = None;
         loop {
             let active = self.active_buffered_bytes.load(Ordering::Acquire);
             let total = active.saturating_add(self.flushing_bytes.load(Ordering::Acquire));
-            if active < self.flush_threshold_bytes
-                && total < self.config.indexing_buffer_bytes
-                && !self.node_wants_flush()
-            {
+            let own_over_threshold = active >= self.flush_threshold_bytes;
+            let own_over_hard = total >= self.config.indexing_buffer_bytes;
+            let node_decision = if own_over_threshold || own_over_hard {
+                NodeFlushDecision::None
+            } else {
+                self.node_flush_decision(0)
+            };
+            if !own_over_threshold && !own_over_hard && node_decision == NodeFlushDecision::None {
                 break;
             }
+            if node_decision == NodeFlushDecision::WaitForRoom {
+                if !allow_reject {
+                    break;
+                }
+                let budget = self.config.node_budget.as_ref().expect("node budget set");
+                let deadline = *node_wait_deadline
+                    .get_or_insert_with(|| std::time::Instant::now() + budget.wait_timeout);
+                budget.wait_for_room_or_permit(deadline, false)?;
+                continue;
+            }
+            let node_permit = if matches!(
+                node_decision,
+                NodeFlushDecision::Flush | NodeFlushDecision::FlushLargest
+            ) {
+                let budget = self.config.node_budget.as_ref().expect("node budget set");
+                match budget.try_acquire_flush_permit() {
+                    Some(permit) => Some(permit),
+                    None => {
+                        if allow_reject && budget.buffered() >= budget.limit() {
+                            let deadline = *node_wait_deadline.get_or_insert_with(|| {
+                                std::time::Instant::now() + budget.wait_timeout
+                            });
+                            budget.wait_for_room_or_permit(deadline, true)?;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
+            if node_decision == NodeFlushDecision::FlushLargest {
+                let budget = self.config.node_budget.as_ref().expect("node budget set");
+                let flushed = budget.flush_largest_other(self.pool_id)?;
+                drop(node_permit);
+                if let Some(info) = flushed {
+                    if quorix_common::memory_trim::pressure_active() && budget.should_request_trim()
+                    {
+                        quorix_common::memory_trim::request_collect();
+                        quorix_common::memory_trim::run_requested_collect();
+                    }
+                    flushed_bytes = flushed_bytes.saturating_add(info.qseg_bytes_len);
+                    last_flushed = Some(info);
+                    continue;
+                }
+                if !own_over_threshold && !own_over_hard {
+                    break;
+                }
+                continue;
+            }
+            let is_node_flush = node_permit.is_some();
             let sealed = {
                 let mut state = self
                     .pool_state
@@ -2070,22 +2519,33 @@ impl DwptPool {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let active = self.active_buffered_bytes.load(Ordering::Acquire);
                 let total = active.saturating_add(self.flushing_bytes.load(Ordering::Acquire));
-                let over_threshold =
-                    active >= self.flush_threshold_bytes || self.node_wants_flush();
+                let over_threshold = active >= self.flush_threshold_bytes || is_node_flush;
                 let over_hard_limit = total >= self.config.indexing_buffer_bytes;
                 if !over_threshold && !over_hard_limit {
                     break;
                 }
+                let allow_tiny_node_flush = is_node_flush
+                    && self
+                        .config
+                        .node_budget
+                        .as_ref()
+                        .is_some_and(|b| b.buffered() >= b.limit());
+                let min_bytes = if allow_tiny_node_flush {
+                    None
+                } else {
+                    Some(self.flush_min_bytes(active))
+                };
                 if let Some(buf) = self.take_failed_sealed_one(&mut state) {
                     Some(buf)
                 } else if over_threshold
-                    && let Some((_idx, buf)) = self
-                        .take_largest_idle_non_empty(&mut state, Some(self.flush_min_bytes(active)))
+                    && let Some((_idx, buf)) =
+                        self.take_largest_idle_non_empty(&mut state, min_bytes)
                 {
                     state.in_flight_flushes += 1;
                     Some(buf)
                 } else if over_hard_limit && state.in_flight_flushes > 0 {
                     // Stall only when active + flushing reaches the hard indexing buffer limit.
+                    drop(node_permit);
                     let _state = self
                         .pool_cv
                         .wait(state)
@@ -2103,6 +2563,18 @@ impl DwptPool {
             match sealed {
                 Some(buf) => {
                     let info = self.execute_sealed_flush(buf)?;
+                    drop(node_permit);
+                    if is_node_flush
+                        && quorix_common::memory_trim::pressure_active()
+                        && self
+                            .config
+                            .node_budget
+                            .as_ref()
+                            .is_some_and(|b| b.should_request_trim())
+                    {
+                        quorix_common::memory_trim::request_collect();
+                        quorix_common::memory_trim::run_requested_collect();
+                    }
                     self.auto_flushes.fetch_add(1, Ordering::Relaxed);
                     flushed_bytes = flushed_bytes.saturating_add(info.qseg_bytes_len);
                     last_flushed = Some(info);
@@ -2162,9 +2634,7 @@ impl DwptPool {
             if !should_take {
                 return Ok(None);
             }
-            let fresh = self.new_empty_dwpt();
-            let prev =
-                std::mem::replace(&mut state.slots[slot_idx], DwptSlot::Idle(Box::new(fresh)));
+            let prev = std::mem::replace(&mut state.slots[slot_idx], DwptSlot::Empty);
             let DwptSlot::Idle(buf) = prev else {
                 return Ok(None);
             };
@@ -2330,7 +2800,7 @@ impl DwptPool {
                 DwptSlot::CheckedOut => {
                     checked_out_count += 1;
                 }
-                DwptSlot::Idle(_) => {}
+                DwptSlot::Empty | DwptSlot::Idle(_) => {}
             }
         }
         let (target_idx, best_bytes) = best?;
@@ -2340,11 +2810,7 @@ impl DwptPool {
         {
             return None;
         }
-        let fresh = self.new_empty_dwpt();
-        let prev = std::mem::replace(
-            &mut state.slots[target_idx],
-            DwptSlot::Idle(Box::new(fresh)),
-        );
+        let prev = std::mem::replace(&mut state.slots[target_idx], DwptSlot::Empty);
         match prev {
             DwptSlot::Idle(buf) => {
                 self.move_active_to_flushing(buf.estimated_bytes());
@@ -2353,7 +2819,7 @@ impl DwptPool {
                 state.note_sealed(buf.segment_ulid(), buf.seq_no_floor());
                 Some((target_idx, *buf))
             }
-            DwptSlot::CheckedOut => None,
+            DwptSlot::Empty | DwptSlot::CheckedOut => None,
         }
     }
 
@@ -2544,40 +3010,78 @@ impl DwptPool {
                 continue;
             }
             let len = state.slots.len();
-            if matches!(state.slots[preferred], DwptSlot::Idle(_)) {
-                let DwptSlot::Idle(buf) =
-                    std::mem::replace(&mut state.slots[preferred], DwptSlot::CheckedOut)
-                else {
-                    unreachable!();
-                };
-                state.checked_out_floors[preferred] = self.checkout_floor(&buf);
-                return CheckoutGuard {
-                    pool: self,
-                    slot_idx: preferred,
-                    buffer: Some(*buf),
-                };
-            }
-
-            for offset in 1..len {
-                let idx = (preferred + offset) % len;
-                if matches!(state.slots[idx], DwptSlot::Idle(_)) {
+            match state.slots[preferred] {
+                DwptSlot::Idle(_) => {
                     let DwptSlot::Idle(buf) =
-                        std::mem::replace(&mut state.slots[idx], DwptSlot::CheckedOut)
+                        std::mem::replace(&mut state.slots[preferred], DwptSlot::CheckedOut)
                     else {
                         unreachable!();
                     };
-                    state.checked_out_floors[idx] = self.checkout_floor(&buf);
-                    // The thread keeps the slot it had to take: two writers that wanted the
-                    // same slot stop alternating documents in one buffer, which would
-                    // interleave unrelated documents inside a segment and lose the locality
-                    // of the ingest order.
-                    THREAD_SLOT_HINT.with(|cell| cell.set((self.pool_id, idx)));
+                    state.checked_out_floors[preferred] = self.checkout_floor(&buf);
                     return CheckoutGuard {
                         pool: self,
-                        slot_idx: idx,
+                        slot_idx: preferred,
                         buffer: Some(*buf),
                     };
                 }
+                DwptSlot::Empty => {
+                    state.slots[preferred] = DwptSlot::CheckedOut;
+                    state.checked_out_floors[preferred] =
+                        self.live_version_map.max_seq_no().as_i64();
+                    drop(state);
+                    // Allocate outside `pool_state` to keep lock ordering consistent with
+                    // `set_field_*` (which lock field settings before `pool_state`).
+                    let buf = self.new_empty_dwpt();
+                    return CheckoutGuard {
+                        pool: self,
+                        slot_idx: preferred,
+                        buffer: Some(buf),
+                    };
+                }
+                DwptSlot::CheckedOut => {}
+            }
+
+            // Prefer reusing an existing idle slot before allocating a fresh DWPT buffer.
+            let mut first_empty = None;
+            for offset in 1..len {
+                let idx = (preferred + offset) % len;
+                match state.slots[idx] {
+                    DwptSlot::Idle(_) => {
+                        let DwptSlot::Idle(buf) =
+                            std::mem::replace(&mut state.slots[idx], DwptSlot::CheckedOut)
+                        else {
+                            unreachable!();
+                        };
+                        state.checked_out_floors[idx] = self.checkout_floor(&buf);
+                        // The thread keeps the slot it had to take: two writers that wanted the
+                        // same slot stop alternating documents in one buffer, which would
+                        // interleave unrelated documents inside a segment and lose the locality
+                        // of the ingest order.
+                        THREAD_SLOT_HINT.with(|cell| cell.set((self.pool_id, idx)));
+                        return CheckoutGuard {
+                            pool: self,
+                            slot_idx: idx,
+                            buffer: Some(*buf),
+                        };
+                    }
+                    DwptSlot::Empty if first_empty.is_none() => {
+                        first_empty = Some(idx);
+                    }
+                    DwptSlot::Empty | DwptSlot::CheckedOut => {}
+                }
+            }
+
+            if let Some(idx) = first_empty {
+                state.slots[idx] = DwptSlot::CheckedOut;
+                state.checked_out_floors[idx] = self.live_version_map.max_seq_no().as_i64();
+                drop(state);
+                let buf = self.new_empty_dwpt();
+                THREAD_SLOT_HINT.with(|cell| cell.set((self.pool_id, idx)));
+                return CheckoutGuard {
+                    pool: self,
+                    slot_idx: idx,
+                    buffer: Some(buf),
+                };
             }
 
             state = self
@@ -2666,22 +3170,19 @@ impl DwptPool {
         }
     }
 
-    /// Whether the node budget asks writers to flush and this pool holds enough active bytes for
-    /// a flush to matter. Only non-flushing active bytes count against the cooperative threshold:
-    /// counting in-flight flushes causes large-document pools (e.g. long text articles) to emit
-    /// one-document segments while an earlier flush is still writing to disk.
-    fn node_wants_flush(&self) -> bool {
-        self.node_wants_flush_with(0)
+    fn node_flush_decision(&self, extra_active: usize) -> NodeFlushDecision {
+        let Some(budget) = self.config.node_budget.as_ref() else {
+            return NodeFlushDecision::None;
+        };
+        let active = self
+            .active_buffered_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(extra_active);
+        budget.flush_decision(self.pool_id, active, extra_active)
     }
 
     fn node_wants_flush_with(&self, extra_active: usize) -> bool {
-        self.config.node_budget.as_ref().is_some_and(|budget| {
-            let active = self
-                .active_buffered_bytes
-                .load(Ordering::Acquire)
-                .saturating_add(extra_active);
-            budget.should_flush_pool(self.pool_id, active, extra_active)
-        })
+        self.node_flush_decision(extra_active) != NodeFlushDecision::None
     }
 }
 
@@ -2742,7 +3243,7 @@ impl DwptBatch<'_> {
             if barrier || need_backpressure {
                 self.release_checkout();
                 if need_backpressure {
-                    let (pf, afb) = self.pool.apply_backpressure_if_needed()?;
+                    let (pf, afb) = self.pool.apply_backpressure_if_needed(true)?;
                     pre_flushed = pf;
                     auto_flushed_bytes = afb;
                 }
@@ -2754,14 +3255,22 @@ impl DwptBatch<'_> {
             None
         } else {
             let guard = if self.checkout.is_some() {
-                if let Some(guard) = self.pool.doc_locks.try_lock(&id_string) {
+                if let Some(guard) = self
+                    .pool
+                    .doc_locks
+                    .try_lock_salted(self.pool.pool_id, &id_string)
+                {
                     guard
                 } else {
                     self.release_checkout();
-                    self.pool.doc_locks.lock(&id_string)
+                    self.pool
+                        .doc_locks
+                        .lock_salted(self.pool.pool_id, &id_string)
                 }
             } else {
-                self.pool.doc_locks.lock(&id_string)
+                self.pool
+                    .doc_locks
+                    .lock_salted(self.pool.pool_id, &id_string)
             };
             self.pool
                 .doc_lock_acquisitions
@@ -2776,7 +3285,7 @@ impl DwptBatch<'_> {
         };
 
         if self.checkout.is_none() {
-            let (pf, afb) = self.pool.apply_backpressure_if_needed()?;
+            let (pf, afb) = self.pool.apply_backpressure_if_needed(true)?;
             if pf.is_some() {
                 pre_flushed = pf;
             }
@@ -2927,6 +3436,9 @@ impl Drop for DwptBatch<'_> {
 impl Drop for DwptPool {
     fn drop(&mut self) {
         self.report_to_node_budget(0, 0);
+        if let Some(budget) = &self.config.node_budget {
+            budget.unregister_pool(self.pool_id);
+        }
     }
 }
 
@@ -3287,7 +3799,7 @@ mod tests {
         let doc_id = DocumentId::auto_generated(auto_id);
         let auto_str = doc_id.to_id_string();
         // Hold the exact stripe lock belonging to `auto_id` to prove zero lock acquisition.
-        let held = pool.doc_locks.lock(&auto_str);
+        let held = pool.doc_locks.lock_salted(pool.pool_id, &auto_str);
         let fields = [(FieldId::new(0), "msg", DwptFieldValue::Text("hello world"))];
         let res = pool
             .index_document(&DwptDocument {
@@ -3308,12 +3820,20 @@ mod tests {
 
         // Manually populate slots 0, 1, 2 with distinct sizes and confirm slot 1 (largest) flushes first.
         let (largest_ulid, largest_bytes) = {
+            let mut created = [None, None, None];
+            for item in &mut created {
+                *item = Some(pool.new_empty_dwpt());
+            }
             let mut state = pool.pool_state.lock().expect("state");
             let sizes = [(0usize, 128usize), (1usize, 4096usize), (2usize, 512usize)];
             let mut added = 0usize;
             let mut target_ulid = SegmentUlid::from_bytes([0; 16]);
             let mut target_bytes = 0usize;
             for (slot_idx, payload_len) in sizes {
+                if matches!(state.slots[slot_idx], DwptSlot::Empty) {
+                    state.slots[slot_idx] =
+                        DwptSlot::Idle(Box::new(created[slot_idx].take().expect("buf")));
+                }
                 let DwptSlot::Idle(buf) = &mut state.slots[slot_idx] else {
                     panic!("expected idle slot {slot_idx}");
                 };
@@ -3363,7 +3883,11 @@ mod tests {
         let threshold = pool.flush_threshold_bytes();
         // Fill two slots: below threshold together, each above min_threshold_flush_bytes.
         let add_to_slot = |slot_idx: usize, id: &str, len: usize| {
+            let maybe_fresh = pool.new_empty_dwpt();
             let mut state = pool.pool_state.lock().expect("state");
+            if matches!(state.slots[slot_idx], DwptSlot::Empty) {
+                state.slots[slot_idx] = DwptSlot::Idle(Box::new(maybe_fresh));
+            }
             let DwptSlot::Idle(buf) = &mut state.slots[slot_idx] else {
                 panic!("expected idle slot {slot_idx}");
             };
@@ -4006,6 +4530,131 @@ mod tests {
         );
         pool.flushing_bytes.store(0, Ordering::Release);
         pool.report_to_node_budget(pool.active_buffered_bytes(), pool.active_buffered_bytes());
+    }
+
+    #[test]
+    fn node_budget_rejects_when_hard_limit_waits_time_out() {
+        let budget = NodeWriteBudget::with_limits_for_test(
+            1024 * 1024,
+            1,
+            std::time::Duration::from_millis(40),
+        );
+        let (big, _sink_big) = pool_with_budget("big-wait", &budget, 16 * 1024 * 1024);
+        let (small, _sink_small) = pool_with_budget("small-wait", &budget, 16 * 1024 * 1024);
+        index_filler(&big, "b-1", 1100 * 1024);
+        assert!(budget.buffered() >= budget.limit());
+        let _held = budget
+            .try_acquire_flush_permit()
+            .expect("hold sole flush permit");
+        let err = small
+            .index_document(&user_doc("s-1", b"hello"))
+            .expect_err("must reject when hard limit is held past timeout");
+        assert!(
+            matches!(err, QuorixError::RejectedExecution { .. }),
+            "expected RejectedExecution, got {err:?}"
+        );
+        assert_eq!(small.live_version_map().live_len(), 0);
+        // A forced (already WAL-durable) replica/replay write must proceed instead of rejecting.
+        let stamp = ReplicatedStamp {
+            seq_no: SeqNo::new(0).expect("seq_no"),
+            version: Some(1),
+        };
+        let doc = user_doc("s-wal", b"hello");
+        let applied = small
+            .apply_replicated_document(&doc, stamp)
+            .expect("forced replicated write must never return RejectedExecution");
+        assert!(!applied.stale);
+        assert_eq!(small.live_version_map().live_len(), 1);
+    }
+
+    #[test]
+    fn node_budget_small_pools_flush_idle_large_pool() {
+        let budget = NodeWriteBudget::with_limits_for_test(
+            2 * 1024 * 1024,
+            1,
+            std::time::Duration::from_secs(5),
+        );
+        let (big, big_sink) = pool_with_budget("big-idle", &budget, 16 * 1024 * 1024);
+        let big = Arc::new(big);
+        big.register_with_node_budget();
+        while big.active_buffered_bytes() < 1_500 * 1024 {
+            index_filler(&big, "big-doc", 128 * 1024);
+        }
+        assert_eq!(big.stats().auto_flushes, 0);
+
+        let mut smalls = Vec::new();
+        for i in 0..16 {
+            let (small, sink) = pool_with_budget(&format!("small-{i}"), &budget, 16 * 1024 * 1024);
+            let small = Arc::new(small);
+            small.register_with_node_budget();
+            smalls.push((small, sink));
+        }
+        for round in 0..4 {
+            for (small, _) in &smalls {
+                index_filler(small, &format!("s-{round}"), 32 * 1024);
+            }
+        }
+        assert!(
+            big.stats().auto_flushes > 0 && !big_sink.flushed_ulids().is_empty(),
+            "small pools must flush the idle large pool when over the hard limit"
+        );
+        assert!(
+            budget.active() < budget.limit() * 2,
+            "node active bytes ({}) must stay bounded near limit ({})",
+            budget.active(),
+            budget.limit()
+        );
+    }
+
+    #[test]
+    fn node_budget_many_small_pools_never_lose_docs_under_wait() {
+        let budget =
+            NodeWriteBudget::with_limits_for_test(512 * 1024, 2, std::time::Duration::from_secs(5));
+        let pools_and_sinks: Vec<_> = (0..16)
+            .map(|i| {
+                let (p, s) = pool_with_budget(&format!("p-{i}"), &budget, 16 * 1024 * 1024);
+                (Arc::new(p), s)
+            })
+            .collect();
+        let pools: Vec<Arc<DwptPool>> =
+            pools_and_sinks.iter().map(|(p, _)| Arc::clone(p)).collect();
+        let docs_per_pool = 40usize;
+        let payload = vec![b'x'; 2048];
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let pools = &pools;
+                let payload = &payload;
+                s.spawn(move || {
+                    for d in 0..docs_per_pool {
+                        for (i, pool) in pools.iter().enumerate() {
+                            if i % 4 != t {
+                                continue;
+                            }
+                            let id = format!("d-{d}");
+                            let res = pool
+                                .index_document(&user_doc(&id, payload))
+                                .expect("write must succeed without losing docs");
+                            assert_eq!(res.result, IndexResultKind::Created);
+                        }
+                    }
+                });
+            }
+        });
+        for (pool, sink) in &pools_and_sinks {
+            let _ = pool.refresh().expect("refresh");
+            let total_docs: u64 = sink
+                .flushed_ulids()
+                .into_iter()
+                .map(|ulid| {
+                    sink.open_reader(ulid)
+                        .expect("open")
+                        .expect("reader")
+                        .doc_count() as u64
+                })
+                .sum();
+            assert_eq!(total_docs, docs_per_pool as u64);
+        }
+        assert_eq!(budget.buffered(), 0);
     }
 
     #[test]

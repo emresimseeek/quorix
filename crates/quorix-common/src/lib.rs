@@ -46,9 +46,11 @@ pub use memory::{
     BreakerKind, BreakerLimits, BreakerStats, CircuitBreakerRegistry,
     DEFAULT_FALLBACK_MEMORY_LIMIT_BYTES, DEFAULT_SCRIPT_BREAKER_LIMIT_BYTES,
     DEFAULT_TL_BATCH_BYTES, IndexBufferSetting, MAX_WRITE_BUFFER_BYTES, MIN_WRITE_BUFFER_BYTES,
-    MemoryBudget, MemoryProfile, MemoryReservation, WRITE_BUFFER_MEMORY_DIVISOR,
-    detect_memory_limit_bytes, parse_cgroup_v2_memory_max, parse_memory_limit_override,
-    parse_proc_meminfo_total_bytes, resolve_memory_limit_bytes,
+    MemoryBudget, MemoryPressureLevel, MemoryProfile, MemoryReservation,
+    REAL_MEMORY_HARD_RATIO_PCT, REAL_MEMORY_SOFT_RATIO_PCT, WRITE_BUFFER_MEMORY_DIVISOR,
+    detect_memory_limit_bytes, parse_cgroup_v1_memory_limit_bytes, parse_cgroup_v2_memory_max,
+    parse_memory_limit_override, parse_proc_meminfo_total_bytes, parse_proc_status_rss_anon_bytes,
+    resolve_memory_limit_bytes,
 };
 pub use metadata::{
     AliasAction, AliasDefinition, ApplyOutcome, BoxFuture, COMPAT_108_ATTR, COMPAT_110_ATTR,

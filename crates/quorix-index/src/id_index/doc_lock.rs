@@ -73,10 +73,41 @@ impl DocIdLockTable {
         (hash_doc_id(id) as usize) & self.mask
     }
 
+    /// Computes a shard-salted stripe index so multiple shards can share one lock table without
+    /// piling identical `_id`s onto the same stripe.
+    #[inline]
+    #[must_use]
+    pub fn stripe_for_salted(&self, salt: u64, id: &str) -> usize {
+        let mixed = hash_doc_id(id) ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mixed as usize) & self.mask
+    }
+
     /// Acquires the stripe guarding `id`, recovering cleanly if a previous holder panicked.
     #[inline]
     pub fn lock(&self, id: &str) -> DocIdLockGuard<'_> {
-        let stripe = self.stripe_for(id);
+        self.lock_stripe(self.stripe_for(id))
+    }
+
+    /// Acquires the stripe guarding `(salt, id)`, recovering cleanly if a previous holder panicked.
+    #[inline]
+    pub fn lock_salted(&self, salt: u64, id: &str) -> DocIdLockGuard<'_> {
+        self.lock_stripe(self.stripe_for_salted(salt, id))
+    }
+
+    /// Attempts to acquire the stripe guarding `id` without blocking.
+    #[inline]
+    pub fn try_lock(&self, id: &str) -> Option<DocIdLockGuard<'_>> {
+        self.try_lock_stripe(self.stripe_for(id))
+    }
+
+    /// Attempts to acquire the stripe guarding `(salt, id)` without blocking.
+    #[inline]
+    pub fn try_lock_salted(&self, salt: u64, id: &str) -> Option<DocIdLockGuard<'_>> {
+        self.try_lock_stripe(self.stripe_for_salted(salt, id))
+    }
+
+    #[inline]
+    fn lock_stripe(&self, stripe: usize) -> DocIdLockGuard<'_> {
         let guard = match self.stripes[stripe].0.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -87,10 +118,8 @@ impl DocIdLockTable {
         }
     }
 
-    /// Attempts to acquire the stripe guarding `id` without blocking.
     #[inline]
-    pub fn try_lock(&self, id: &str) -> Option<DocIdLockGuard<'_>> {
-        let stripe = self.stripe_for(id);
+    fn try_lock_stripe(&self, stripe: usize) -> Option<DocIdLockGuard<'_>> {
         let guard = match self.stripes[stripe].0.try_lock() {
             Ok(g) => g,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),

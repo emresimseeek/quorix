@@ -45,6 +45,70 @@ pub const MAX_RING_ENTRIES: u32 = MAX_SLAB_CAPACITY as u32;
 /// Default SQ ring size (`1024` entries).
 pub const DEFAULT_RING_ENTRIES: u32 = MIN_RING_ENTRIES;
 
+/// Lower bound on concurrent leaf blocking filesystem syscalls so opening/syncing hundreds of
+/// shards at once does not spawn hundreds of Tokio blocking threads (and per-thread allocator
+/// arenas). The effective limit is `max(8, available_parallelism)`.
+#[cfg(unix)]
+const MIN_CONCURRENT_BLOCKING_IO: usize = 8;
+
+/// Bounds concurrent 1 MiB zero-fill preallocations so hundreds of shards receiving their first
+/// write together allocate at most 4 MiB instead of hundreds of MiB.
+#[cfg(unix)]
+const MAX_CONCURRENT_PREALLOC: usize = 4;
+
+#[cfg(unix)]
+fn blocking_io_sem() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let limit = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(MIN_CONCURRENT_BLOCKING_IO);
+        std::sync::Arc::new(tokio::sync::Semaphore::new(limit))
+    })
+}
+
+#[cfg(unix)]
+static PREALLOC_SEM: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_PREALLOC);
+
+#[cfg(unix)]
+pub(crate) async fn run_blocking_io<F, R>(label: &str, f: F) -> quorix_common::QuorixResult<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let permit = std::sync::Arc::clone(blocking_io_sem())
+        .acquire_owned()
+        .await
+        .map_err(|err| QuorixError::Internal {
+            reason: format!("{label} semaphore closed: {err}"),
+            caused_by: None,
+        })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|err| QuorixError::Internal {
+        reason: format!("{label} worker panicked: {err}"),
+        caused_by: None,
+    })
+}
+
+#[cfg(unix)]
+pub(crate) async fn acquire_prealloc_permit()
+-> quorix_common::QuorixResult<tokio::sync::SemaphorePermit<'static>> {
+    PREALLOC_SEM
+        .acquire()
+        .await
+        .map_err(|err| QuorixError::Internal {
+            reason: format!("preallocate_zeroed semaphore closed: {err}"),
+            caused_by: None,
+        })
+}
+
 /// Upper cap for the default worker formula `min(4, cores / 4).max(1)`.
 pub const MAX_DEFAULT_WORKERS: usize = 4;
 

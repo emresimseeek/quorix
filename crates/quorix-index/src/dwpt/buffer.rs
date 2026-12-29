@@ -1980,11 +1980,11 @@ impl DwptBuffer {
     /// Creates a new empty [`DwptBuffer`] using the built-in `"standard"` analyzer.
     #[must_use]
     pub fn new(segment_ulid: SegmentUlid) -> Self {
-        let registry = AnalyzerRegistry::with_builtins();
-        let analyzer = registry
-            .get("standard")
-            .expect("built-in standard analyzer must exist");
-        Self::with_analyzer(segment_ulid, "standard", analyzer)
+        Self::with_analyzer(
+            segment_ulid,
+            "standard",
+            AnalyzerRegistry::default_standard_analyzer(),
+        )
     }
 
     /// Creates a new empty [`DwptBuffer`] with a custom default [`Analyzer`].
@@ -1999,7 +1999,7 @@ impl DwptBuffer {
             schema_version: 1,
             doc_count: 0,
             store_positions_offsets: true,
-            scratch: AnalysisScratch::with_capacity(256, 32, 0, 2),
+            scratch: AnalysisScratch::with_capacity(0, 0, 0, 0),
             default_analyzer_name: analyzer_name.into(),
             default_analyzer: analyzer,
             field_analyzers: CoarseMap::new(),

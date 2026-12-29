@@ -65,6 +65,111 @@ pub fn parse_cgroup_v2_memory_max(content: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
+/// Parses a Linux cgroup v1 `memory.limit_in_bytes` payload.
+///
+/// Returns `None` for empty/unparseable values, zero, kernel "unlimited" sentinels (`>= 2^60`),
+/// or limits at or above `host_total`.
+#[must_use]
+pub fn parse_cgroup_v1_memory_limit_bytes(content: &str, host_total: Option<u64>) -> Option<u64> {
+    const UNLIMITED_SENTINEL: u64 = 1u64 << 60;
+    let val = content.trim().parse::<u64>().ok()?;
+    if val == 0 || val >= UNLIMITED_SENTINEL {
+        return None;
+    }
+    if let Some(total) = host_total
+        && val >= total
+    {
+        return None;
+    }
+    Some(val)
+}
+
+/// Real-memory usage classification against the node/container memory limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPressureLevel {
+    /// Below the soft mark; normal ingest proceeds without extra checks.
+    Normal,
+    /// At or above [`REAL_MEMORY_SOFT_RATIO_PCT`]; flush largest buffers, trim, and wait briefly.
+    Soft,
+    /// At or above [`REAL_MEMORY_HARD_RATIO_PCT`]; reject new bulk requests with HTTP `429`.
+    Hard,
+}
+
+/// Soft real-memory pressure mark as a percentage of the node/container limit (`65%`).
+pub const REAL_MEMORY_SOFT_RATIO_PCT: u64 = 65;
+
+/// Hard real-memory pressure mark as a percentage of the node/container limit (`80%`).
+pub const REAL_MEMORY_HARD_RATIO_PCT: u64 = 80;
+
+/// Minimum interval between real-memory `/proc/self/status` reads on the normal fast path.
+const REAL_MEMORY_SAMPLE_INTERVAL_MS: u64 = 25;
+
+/// Parses anonymous resident memory (`RssAnon`) from a Linux `/proc/self/status` payload in bytes.
+///
+/// The kernel reports `RssAnon:` in KiB regardless of page size, excluding file-backed page cache
+/// and other processes in the container or cgroup.
+#[must_use]
+pub fn parse_proc_status_rss_anon_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("RssAnon:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let val = parts.next()?.parse::<u64>().ok()?;
+        return match parts.next() {
+            Some(unit) if unit.eq_ignore_ascii_case("kB") || unit.eq_ignore_ascii_case("KiB") => {
+                val.checked_mul(KIB)
+            }
+            None => val.checked_mul(KIB),
+            Some(_) => None,
+        };
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_memory_used_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_rss_anon_bytes(&status)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_process_memory_used_bytes() -> Option<u64> {
+    None
+}
+
+fn sample_real_memory_bytes(force: bool) -> Option<u64> {
+    static ANCHOR: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    let now_ms = u64::try_from(
+        ANCHOR
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+    .max(1);
+    let prev_ms = LAST_SAMPLE_MS.load(Ordering::Relaxed);
+    if !force && prev_ms != 0 && now_ms.saturating_sub(prev_ms) < REAL_MEMORY_SAMPLE_INTERVAL_MS {
+        let cached = LAST_BYTES.load(Ordering::Relaxed);
+        return (cached > 0).then_some(cached);
+    }
+    if !force
+        && LAST_SAMPLE_MS
+            .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+    {
+        let cached = LAST_BYTES.load(Ordering::Relaxed);
+        return (cached > 0).then_some(cached);
+    }
+    let used = read_process_memory_used_bytes()?;
+    LAST_BYTES.store(used, Ordering::Relaxed);
+    LAST_SAMPLE_MS.store(now_ms, Ordering::Release);
+    Some(used)
+}
+
 /// Parses `MemTotal` from a Linux `/proc/meminfo` payload and converts it to bytes.
 ///
 /// Supports `kB`/`KiB`, `mB`/`MB`/`MiB`, `gB`/`GB`/`GiB`, and `B` (or unitless bytes), returning
@@ -175,7 +280,7 @@ pub fn resolve_memory_limit_bytes(
 /// Detects the node's usable memory ceiling in bytes using safe standard-library APIs.
 ///
 /// Checks `QUORIX_MEMORY_LIMIT` first, then queries platform memory limits:
-/// - Linux: `min(/sys/fs/cgroup/memory.max, 90% of /proc/meminfo MemTotal)`.
+/// - Linux: `min(cgroup v2 memory.max or cgroup v1 memory.limit_in_bytes, 90% of /proc/meminfo MemTotal)`.
 /// - macOS: `90%` of `sysctl -n hw.memsize`.
 /// - Other platforms or failed detection: [`DEFAULT_FALLBACK_MEMORY_LIMIT_BYTES`] (`4 GiB`).
 #[must_use]
@@ -193,14 +298,20 @@ pub fn detect_memory_limit_bytes() -> u64 {
 
 #[cfg(target_os = "linux")]
 fn detect_platform_memory_limit_bytes() -> u64 {
-    let cgroup_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-        .ok()
-        .as_deref()
-        .and_then(parse_cgroup_v2_memory_max);
     let host_total = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .as_deref()
         .and_then(parse_proc_meminfo_total_bytes);
+    let cgroup_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .as_deref()
+        .and_then(parse_cgroup_v2_memory_max)
+        .or_else(|| {
+            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .ok()
+                .as_deref()
+                .and_then(|s| parse_cgroup_v1_memory_limit_bytes(s, host_total))
+        });
     resolve_memory_limit_bytes(None, cgroup_max, host_total)
 }
 
@@ -425,11 +536,13 @@ impl MemoryBudget {
 
     /// Returns the total size of all write buffers (documents indexed but not yet flushed).
     ///
-    /// Without an explicit setting this is `total_bytes / 24`, kept within
-    /// [`MIN_WRITE_BUFFER_BYTES`]..=[`MAX_WRITE_BUFFER_BYTES`] and never above the profile's
-    /// indexing pool: `128 MiB` for a `3 GiB` ceiling, `85 MiB` for `2 GiB`, `42 MiB` for
-    /// `1 GiB`. An explicit `indices.memory.index_buffer_size` is honoured as configured, only
-    /// kept within `1 MiB..=total_bytes / 2`.
+    /// Without an explicit setting, small containers (e.g. `1 GiB`) may use up to their full
+    /// indexing pool (capped at `128 MiB`) so many indices do not thrash tiny segments; larger
+    /// ceilings keep `total_bytes / 24`, bounded by [`MIN_WRITE_BUFFER_BYTES`]..=
+    /// [`MAX_WRITE_BUFFER_BYTES`] and never above the profile's indexing pool (`102 MiB` for
+    /// `1 GiB`, `128 MiB` for `2–3 GiB`, `256 MiB` for `6 GiB`). An explicit
+    /// `indices.memory.index_buffer_size` is honoured as configured, only kept within
+    /// `1 MiB..=total_bytes / 2`.
     #[must_use]
     pub fn write_buffer_bytes(&self, explicit: Option<IndexBufferSetting>) -> u64 {
         match explicit {
@@ -437,6 +550,7 @@ impl MemoryBudget {
                 .resolve(self.total_bytes)
                 .clamp(MIB, (self.total_bytes / 2).max(MIB)),
             None => (self.total_bytes / WRITE_BUFFER_MEMORY_DIVISOR)
+                .max(self.indexing_buffer_bytes.min(128 * MIB))
                 .clamp(MIN_WRITE_BUFFER_BYTES, MAX_WRITE_BUFFER_BYTES)
                 .min(self.indexing_buffer_bytes.max(MIN_WRITE_BUFFER_BYTES)),
         }
@@ -762,6 +876,8 @@ struct RegistryInner {
     reclaimers: Mutex<Vec<ReclaimerEntry>>,
     /// `search.max_buckets` as the aggregations of the running searches see it.
     bucket_limit: AtomicU64,
+    /// Node/container memory ceiling used to evaluate real-memory pressure marks.
+    memory_limit_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1215,7 +1331,11 @@ impl CircuitBreakerRegistry {
     /// Creates a registry configured with default limits derived from `budget`.
     #[must_use]
     pub fn from_budget(budget: &MemoryBudget) -> Self {
-        Self::from_limits(BreakerLimits::from_budget(budget))
+        Self::with_batch_size_and_memory_limit(
+            BreakerLimits::from_budget(budget),
+            DEFAULT_TL_BATCH_BYTES,
+            budget.total_bytes,
+        )
     }
 
     /// Creates a registry with explicit [`BreakerLimits`] and [`DEFAULT_TL_BATCH_BYTES`].
@@ -1230,6 +1350,18 @@ impl CircuitBreakerRegistry {
     /// global atomic counters directly.
     #[must_use]
     pub fn with_batch_size(limits: BreakerLimits, batch_size_bytes: u64) -> Self {
+        Self::with_batch_size_and_memory_limit(
+            limits,
+            batch_size_bytes,
+            detect_memory_limit_bytes(),
+        )
+    }
+
+    fn with_batch_size_and_memory_limit(
+        limits: BreakerLimits,
+        batch_size_bytes: u64,
+        memory_limit_bytes: u64,
+    ) -> Self {
         let id = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
         let breakers = [
             BreakerCounter::new(limits.parent),
@@ -1247,8 +1379,50 @@ impl CircuitBreakerRegistry {
                 slots: Mutex::new(Vec::new()),
                 reclaimers: Mutex::new(Vec::new()),
                 bucket_limit: AtomicU64::new(DEFAULT_BUCKET_LIMIT),
+                memory_limit_bytes,
             }),
         }
+    }
+
+    /// Classifies `used_bytes` against `limit_bytes` using the soft/hard real-memory marks.
+    #[must_use]
+    pub const fn memory_pressure_from_sample(
+        used_bytes: u64,
+        limit_bytes: u64,
+    ) -> MemoryPressureLevel {
+        if limit_bytes == 0 {
+            return MemoryPressureLevel::Normal;
+        }
+        let hard = ((limit_bytes as u128) * (REAL_MEMORY_HARD_RATIO_PCT as u128) / 100) as u64;
+        if used_bytes >= hard {
+            return MemoryPressureLevel::Hard;
+        }
+        let soft = ((limit_bytes as u128) * (REAL_MEMORY_SOFT_RATIO_PCT as u128) / 100) as u64;
+        if used_bytes >= soft {
+            MemoryPressureLevel::Soft
+        } else {
+            MemoryPressureLevel::Normal
+        }
+    }
+
+    /// Returns `(pressure_level, used_bytes, limit_bytes)` using the cached real-memory sample.
+    #[must_use]
+    pub fn memory_pressure_level(&self) -> (MemoryPressureLevel, u64, u64) {
+        let limit = self.inner.memory_limit_bytes;
+        let used = sample_real_memory_bytes(false).unwrap_or(0);
+        let level = Self::memory_pressure_from_sample(used, limit);
+        crate::memory_trim::set_pressure_active(level != MemoryPressureLevel::Normal);
+        (level, used, limit)
+    }
+
+    /// Forces a fresh real-memory sample and returns `(pressure_level, used_bytes, limit_bytes)`.
+    #[must_use]
+    pub fn refresh_memory_pressure_level(&self) -> (MemoryPressureLevel, u64, u64) {
+        let limit = self.inner.memory_limit_bytes;
+        let used = sample_real_memory_bytes(true).unwrap_or(0);
+        let level = Self::memory_pressure_from_sample(used, limit);
+        crate::memory_trim::set_pressure_active(level != MemoryPressureLevel::Normal);
+        (level, used, limit)
     }
 
     /// Returns `true` when both handles reference the same underlying breaker registry.
@@ -2036,12 +2210,12 @@ MemAvailable:   23456789 kB
             MemoryBudget::from_total_bytes(total, MemoryProfile::Balanced).write_buffer_bytes(None)
         };
         assert_eq!(at(3 * gib), 128 * mib);
-        assert_eq!(at(2 * gib), 2 * gib / 24);
-        assert_eq!(at(gib), gib / 24);
-        assert!(at(gib) < at(2 * gib) && at(2 * gib) < at(3 * gib));
+        assert_eq!(at(2 * gib), 128 * mib);
+        assert_eq!(at(gib), (gib / 10));
+        assert!(at(gib) <= at(2 * gib) && at(2 * gib) <= at(3 * gib));
         // Large nodes stay under the upper clamp, tiny ones above the lower clamp.
         assert_eq!(at(64 * gib), MAX_WRITE_BUFFER_BYTES);
-        assert_eq!(at(64 * mib), MIN_WRITE_BUFFER_BYTES);
+        assert_eq!(at(32 * mib), MIN_WRITE_BUFFER_BYTES);
         // The profile's indexing pool is an upper bound.
         let vector = MemoryBudget::from_total_bytes(3 * gib, MemoryProfile::VectorHeavy);
         assert_eq!(
@@ -2073,5 +2247,53 @@ MemAvailable:   23456789 kB
         for bad in ["", "0%", "101%", "-5%", "abc", "%", "0"] {
             assert_eq!(IndexBufferSetting::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn real_memory_pressure_thresholds_and_proc_cgroup_parsers() {
+        let status =
+            "Name:\tquorix\nVmRSS:\t  900000 kB\nRssAnon:\t  600000 kB\nRssFile:\t  300000 kB\n";
+        assert_eq!(
+            parse_proc_status_rss_anon_bytes(status),
+            Some(600_000 * 1024)
+        );
+        assert_eq!(
+            parse_proc_status_rss_anon_bytes("RssAnon: 42\n"),
+            Some(42 * 1024)
+        );
+        assert_eq!(parse_proc_status_rss_anon_bytes("VmRSS: 100 kB\n"), None);
+        assert_eq!(parse_proc_status_rss_anon_bytes("RssAnon: 10 mB\n"), None);
+
+        assert_eq!(
+            parse_cgroup_v1_memory_limit_bytes("1073741824\n", Some(16 * 1024 * 1024 * 1024)),
+            Some(1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_cgroup_v1_memory_limit_bytes("9223372036854771712\n", None),
+            None
+        );
+        assert_eq!(
+            parse_cgroup_v1_memory_limit_bytes("16000000000\n", Some(16_000_000_000)),
+            None
+        );
+        assert_eq!(parse_cgroup_v1_memory_limit_bytes("0\n", None), None);
+
+        let limit = 1_000u64;
+        assert_eq!(
+            CircuitBreakerRegistry::memory_pressure_from_sample(649, limit),
+            MemoryPressureLevel::Normal
+        );
+        assert_eq!(
+            CircuitBreakerRegistry::memory_pressure_from_sample(650, limit),
+            MemoryPressureLevel::Soft
+        );
+        assert_eq!(
+            CircuitBreakerRegistry::memory_pressure_from_sample(799, limit),
+            MemoryPressureLevel::Soft
+        );
+        assert_eq!(
+            CircuitBreakerRegistry::memory_pressure_from_sample(800, limit),
+            MemoryPressureLevel::Hard
+        );
     }
 }
