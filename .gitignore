@@ -16,3 +16,8 @@
 
 # Certificates made for docker/compose.cluster.security.yml
 /docker/certs/
+
+# OpenSearch comparison benchmark data, results and bytecode cache
+/benches/opensearch/data/
+/benches/opensearch/results/
+/benches/opensearch/__pycache__/
