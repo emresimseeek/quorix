@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hashbrown::HashMap;
 use quorix_common::{CancellationToken, QuorixError, QuorixResult, SecurityContext};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::tasks::{NodeTasksInfo, TaskRegistry};
 
@@ -473,7 +474,7 @@ mod tests {
         assert_eq!(slow.wait_time_for(10_000), MAX_THROTTLE_WAIT_TIME);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn rethrottle_slowdown_keeps_current_wait_and_applies_next_batch() {
         let throttle = ThrottleHandle::new(25.0); // 10 items = 400ms
         let cancel = CancellationToken::new();
@@ -487,50 +488,35 @@ mod tests {
         let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
         let elapsed = started.elapsed();
         let until_after_rt = rt_task.await.expect("join");
-        assert!(
-            until_after_rt >= 150,
-            "slowdown must keep remaining wait, got {until_after_rt}ms"
-        );
-        assert!(
-            elapsed >= Duration::from_millis(350),
-            "slowdown woke early after {elapsed:?}"
-        );
-        assert!(slept >= 350, "expected full wait recorded, got {slept}ms");
+        assert_eq!(until_after_rt, 320);
+        assert_eq!(elapsed, Duration::from_millis(400));
+        assert_eq!(slept, 400);
         assert_eq!(throttle.throttled_until_millis(), 0);
         assert_eq!(throttle.wait_time_for(10), Duration::from_secs(10));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn rethrottle_speedup_scales_remaining_wait_and_resets_elapsed() {
         let throttle = ThrottleHandle::new(5.0); // 10 items = 2000ms
         let cancel = CancellationToken::new();
         let bg = throttle.clone();
         let rt_task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            bg.rethrottle(50.0); // 10x faster: ~1800ms * 0.1 = ~180ms
+            bg.rethrottle(50.0); // 10x faster: 1800ms * 0.1 = 180ms
             bg.throttled_until_millis()
         });
         let started = Instant::now();
         let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
         let elapsed = started.elapsed();
         let until_after_rt = rt_task.await.expect("join");
-        assert!(
-            (100..=280).contains(&until_after_rt),
-            "expected scaled remaining wait ~180ms, got {until_after_rt}ms"
-        );
-        assert!(
-            elapsed >= Duration::from_millis(320) && elapsed < Duration::from_millis(800),
-            "expected total elapsed ~380ms, got {elapsed:?}"
-        );
+        assert_eq!(until_after_rt, 180);
+        assert_eq!(elapsed, Duration::from_millis(380));
         // OpenSearch counts only the rescheduled wait duration, not the pre-rethrottle portion.
-        assert!(
-            slept < 300,
-            "expected rescheduled wait only (~180ms), got {slept}ms"
-        );
-        assert_eq!(throttle.throttled_millis(), slept);
+        assert_eq!(slept, 180);
+        assert_eq!(throttle.throttled_millis(), 180);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn rethrottle_unlimited_wakes_immediately_with_zero_throttled_millis() {
         let throttle = ThrottleHandle::new(5.0); // 10 items = 2000ms
         let cancel = CancellationToken::new();
@@ -541,34 +527,27 @@ mod tests {
         });
         let started = Instant::now();
         let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "unlimited must wake immediately"
-        );
+        assert_eq!(started.elapsed(), Duration::from_millis(120));
         assert_eq!(slept, 0);
         assert_eq!(throttle.throttled_millis(), 0);
         assert_eq!(throttle.throttled_until_millis(), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn rethrottle_equal_rate_keeps_remaining_wait_and_resets_elapsed() {
         let throttle = ThrottleHandle::new(5.0); // 10 items = 2000ms
         let cancel = CancellationToken::new();
         let bg = throttle.clone();
         let rt_task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            bg.rethrottle(5.0); // equal rate: ~1700ms * 1.0 = ~1700ms
+            bg.rethrottle(5.0); // equal rate: 1700ms * 1.0 = 1700ms
             bg.throttled_until_millis()
         });
+        let started = Instant::now();
         let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
         let until_after_rt = rt_task.await.expect("join");
-        assert!(
-            (1400..=1900).contains(&until_after_rt),
-            "expected remaining wait ~1700ms, got {until_after_rt}ms"
-        );
-        assert!(
-            (1400..=1900).contains(&slept),
-            "expected rescheduled wait ~1700ms (not ~2000ms), got {slept}ms"
-        );
+        assert_eq!(until_after_rt, 1700);
+        assert_eq!(started.elapsed(), Duration::from_millis(2000));
+        assert_eq!(slept, 1700);
     }
 }

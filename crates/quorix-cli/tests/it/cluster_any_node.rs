@@ -1583,6 +1583,26 @@ async fn unclear_retry_with_conditions_does_not_report_false_409() {
     cluster.shutdown().await;
 }
 
+async fn pin_extra_primaries(cluster: &Cluster, node: &str, prefix: &str) {
+    // Give `node` strictly more primaries than any other single survivor (even if `.tasks` sits
+    // on either survivor) so failover deterministically promotes the other survivor.
+    for i in 0..3 {
+        let name = format!("{prefix}_{i}");
+        let body = json!({
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "index.routing.allocation.include._name": node,
+            }
+        });
+        let r = cluster
+            .http(node, "PUT", &format!("/{name}"), &body.to_string())
+            .await;
+        assert_eq!(r.status, 200, "pin {name}: {}", r.body);
+        cluster.wait_in_sync(&name, 1).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn generated_id_retry_does_not_overwrite_concurrent_update() {
     let mut cluster = Cluster::start("any-node-gen-id-cond").await;
@@ -1595,6 +1615,7 @@ async fn generated_id_retry_does_not_overwrite_concurrent_update() {
         .collect();
     let via = others[0];
     let third = others[1];
+    pin_extra_primaries(&cluster, via, "pin_c5").await;
 
     cluster.net.set(
         &cluster.id(primary),
@@ -1797,6 +1818,7 @@ async fn generated_id_retry_checks_source_against_external_gte_version_1() {
         .filter(|n| *n != primary)
         .collect();
     let (via, third) = (others[0], others[1]);
+    pin_extra_primaries(&cluster, via, "pin_c6s").await;
 
     cluster.net.set(
         &cluster.id(primary),
@@ -1898,6 +1920,7 @@ async fn generated_id_retry_checks_source_against_external_gte_version_1() {
         .filter(|n| *n != primary)
         .collect();
     let (via, third) = (others[0], others[1]);
+    pin_extra_primaries(&cluster, via, "pin_c6b").await;
 
     cluster.net.set(
         &cluster.id(primary),
@@ -3835,4 +3858,263 @@ async fn reindex_completes_when_copy_moves_or_replica_drops() {
 
     cluster.shutdown().await;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_cluster_starts_at_placement_version_1_and_honors_include_immediately() {
+    let dir = TempDir::new("any-node-pv1");
+    let (a, b, c) = start_cluster(&dir).await;
+    let nodes = [&a, &b, &c];
+    wait_cluster_ready(&nodes).await;
+    let named = [("a", &a), ("b", &b), ("c", &c)];
+    let (holder_name, leader_idx, holder_idx, other_idx) = node_roles_by_name(&named);
+
+    for node in nodes {
+        let state = node.cluster_core().expect("core").state();
+        assert!(
+            state.placement_version >= quorix_common::PLACEMENT_VERSION,
+            "fresh cluster must start at placement_version >= 1, got {}",
+            state.placement_version
+        );
+        for member in state.nodes.values() {
+            assert!(
+                !member.process_id.is_empty(),
+                "member {} must keep non-empty process_id",
+                member.name
+            );
+        }
+    }
+
+    let create = format!(
+        r#"{{"settings":{{"number_of_shards":1,"number_of_replicas":0,"index.routing.allocation.include._name":"{holder_name}"}}}}"#
+    );
+    let r = http_request(addr(nodes[leader_idx]), "PUT", "/pv1_idx", &create).await;
+    assert_eq!(r.status, 200, "create: {}", r.body);
+    wait_green(nodes[leader_idx], "pv1_idx").await;
+    wait_index_seen_on_all(&nodes, "pv1_idx").await;
+    let put = http_request(
+        addr(nodes[other_idx]),
+        "PUT",
+        "/pv1_idx/_doc/1",
+        r#"{"ok":true}"#,
+    )
+    .await;
+    assert_eq!(put.status, 201, "put: {}", put.body);
+    let (_, alloc) = nodes[holder_idx]
+        .cluster_core()
+        .expect("core")
+        .state()
+        .index_by_name("pv1_idx")
+        .map(|m| (m.uuid, m.allocation.clone()))
+        .expect("alloc");
+    assert_eq!(
+        alloc.primary.as_ref(),
+        Some(&nodes[holder_idx].cluster_core().expect("core").node_id)
+    );
+    assert_eq!(
+        alloc.primary_term, 1,
+        "no spurious term bump on fresh cluster"
+    );
+
+    stop(a).await;
+    stop(b).await;
+    stop(c).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn index_creation_waits_for_placement_version_1_during_founding() {
+    use quorix_cli::cluster::discovery::{PLACEMENT_V1_HOLD, PlacementV1Hold};
+    use std::sync::atomic::AtomicBool;
+
+    struct ResetHold(Option<tokio::sync::watch::Sender<bool>>);
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(true);
+            }
+            *PLACEMENT_V1_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (waiters_tx, mut waiters_rx) = tokio::sync::watch::channel(0usize);
+    *PLACEMENT_V1_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some(PlacementV1Hold {
+        entered: entered_tx,
+        release: release_rx,
+        waiters: waiters_tx,
+        fail_once: Arc::new(AtomicBool::new(false)),
+    });
+    let mut hold_guard = ResetHold(Some(release_tx));
+
+    let dir = TempDir::new("any-node-pv1-hold");
+    let (a, b, c) = start_cluster(&dir).await;
+    let nodes = [&a, &b, &c];
+
+    tokio::time::timeout(Duration::from_secs(30), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("founder should reach SetPlacementVersion(1)")
+        .expect("entered watch open");
+
+    let core_a = a.cluster_core().expect("core a");
+    assert_eq!(
+        core_a.state().placement_version,
+        0,
+        "placement_version must still be 0 while held"
+    );
+    assert!(core_a.state().indices.is_empty());
+
+    let addr_a = addr(&a);
+    let addr_b = addr(&b);
+    let direct_a = tokio::spawn(async move {
+        http_request(
+            addr_a,
+            "PUT",
+            "/held_direct",
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":1}}"#,
+        )
+        .await
+    });
+    let auto_a = tokio::spawn(async move {
+        http_request(addr_a, "PUT", "/held_auto/_doc/1", r#"{"ok":true}"#).await
+    });
+    let from_b = tokio::spawn(async move {
+        http_request(
+            addr_b,
+            "PUT",
+            "/held_from_b",
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":1}}"#,
+        )
+        .await
+    });
+
+    // Wait deterministically until all three create requests have entered wait_for_placement_v1.
+    tokio::time::timeout(Duration::from_secs(30), waiters_rx.wait_for(|n| *n >= 3))
+        .await
+        .expect("all three create requests must reach wait_for_placement_v1")
+        .expect("waiters watch open");
+    assert!(
+        core_a.state().indices.is_empty(),
+        "no index may be committed at placement version 0"
+    );
+    assert!(!direct_a.is_finished(), "held_direct must stay waiting");
+    assert!(!auto_a.is_finished(), "held_auto must stay waiting");
+    assert!(!from_b.is_finished(), "held_from_b must stay waiting");
+
+    // Release SetPlacementVersion(1) and wait for every creation to finish.
+    if let Some(tx) = hold_guard.0.take() {
+        let _ = tx.send(true);
+    }
+    *PLACEMENT_V1_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+
+    let r_direct = direct_a.await.expect("join direct_a");
+    let r_auto = auto_a.await.expect("join auto_a");
+    let r_b = from_b.await.expect("join from_b");
+    assert_eq!(r_direct.status, 200, "direct_a: {}", r_direct.body);
+    assert_eq!(r_auto.status, 201, "auto_a: {}", r_auto.body);
+    assert_eq!(r_b.status, 200, "from_b: {}", r_b.body);
+
+    wait_cluster_ready(&nodes).await;
+    for node in nodes {
+        let state = node.cluster_core().expect("core").state();
+        assert!(state.placement_version >= quorix_common::PLACEMENT_VERSION);
+        for member in state.nodes.values() {
+            assert!(
+                !member.process_id.is_empty(),
+                "empty pid for {}",
+                member.name
+            );
+        }
+    }
+    for name in ["held_direct", "held_auto", "held_from_b"] {
+        wait_green(&a, name).await;
+        wait_index_seen_on_all(&nodes, name).await;
+        let put = http_request(
+            addr(&c),
+            "PUT",
+            &format!("/{name}/_doc/w1"),
+            r#"{"written":true}"#,
+        )
+        .await;
+        assert_eq!(put.status, 201, "{name} write: {}", put.body);
+    }
+
+    stop(a).await;
+    stop(b).await;
+    stop(c).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_node_takeover_retries_failed_placement_v1_before_adopting() {
+    use quorix_cli::cluster::discovery::{PLACEMENT_V1_HOLD, PlacementV1Hold};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ResetHold;
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            *PLACEMENT_V1_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    let dir = TempDir::new("any-node-takeover-v1-retry");
+    let mut solo_cfg =
+        crate::cluster_support::config_with("a", &dir, Vec::new(), Ports::default(), &[], false);
+    solo_cfg.initial_cluster_manager_nodes.clear();
+    let solo = QuorixNode::start(solo_cfg).await.expect("start solo");
+    let create = http_request(
+        addr(&solo),
+        "PUT",
+        "/solo_idx",
+        r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+    )
+    .await;
+    assert_eq!(create.status, 200, "solo create: {}", create.body);
+    let r = http_request(addr(&solo), "PUT", "/solo_idx/_doc/1", r#"{"kept":true}"#).await;
+    assert_eq!(r.status, 201, "solo write: {}", r.body);
+    stop(solo).await;
+
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let (entered_tx, _entered_rx) = tokio::sync::watch::channel(false);
+    let (_release_tx, release_rx) = tokio::sync::watch::channel(true);
+    let (waiters_tx, _waiters_rx) = tokio::sync::watch::channel(0usize);
+    *PLACEMENT_V1_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some(PlacementV1Hold {
+        entered: entered_tx,
+        release: release_rx,
+        waiters: waiters_tx,
+        fail_once: Arc::clone(&fail_once),
+    });
+    let _guard = ResetHold;
+
+    let mut cluster_cfg =
+        crate::cluster_support::config_with("a", &dir, Vec::new(), Ports::default(), &[], false);
+    cluster_cfg.initial_cluster_manager_nodes = vec!["a".to_owned()];
+    let node = QuorixNode::start(cluster_cfg)
+        .await
+        .expect("start cluster founder");
+    let core = node.cluster_core().expect("core");
+    wait_for("takeover completed after placement v1 retry", || async {
+        let state = core.state();
+        state.placement_version >= quorix_common::PLACEMENT_VERSION
+            && state.index_by_name("solo_idx").is_some()
+            && !quorix_cli::cluster::takeover::has_untaken_metadata(&core.state_dir)
+    })
+    .await;
+    assert!(
+        !fail_once.load(Ordering::Acquire),
+        "injected failure must have triggered and been retried"
+    );
+    let state = core.state();
+    for member in state.nodes.values() {
+        assert!(
+            !member.process_id.is_empty(),
+            "empty pid for {}",
+            member.name
+        );
+    }
+    wait_green(&node, "solo_idx").await;
+    let doc = http_request(addr(&node), "GET", "/solo_idx/_doc/1", "").await;
+    assert_eq!(doc.status, 200, "doc: {}", doc.body);
+    assert_eq!(doc.json().expect("json")["_source"]["kept"], true);
+
+    stop(node).await;
 }
