@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-30
+
+The first published version since 1.1.2: it brings everything of [1.2.0](#120---2026-12-29) as well. Forced merges need less than half
+of the CPU time, by-query requests are faster, `_bulk` refuses the versions that OpenSearch refuses, and a node that restarts or shuts
+down leaves its copies in sync. The data format stays as it is, and nodes with 1.1.2 and 1.2.1 work together during an upgrade.
+
+Before you update: the way back to 1.1.2 is open only until the first `_shrink`, `_split` or `_clone` with 1.2.1. `_bulk` requests
+with a `version` need an external `version_type` now.
+
 ### Changed
 
 - `_forcemerge` needs less than half of the CPU time and ends about a quarter sooner (5 GB, half of it long texts: 20 s of CPU instead
@@ -947,7 +956,8 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - `icu_tokenizer` and `thai` use the ICU4X dictionaries instead of OpenSearch's ICU4J and JDK dictionaries, so word splits can still differ inside Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text (for example halfwidth voiced katakana `ｶﾞｷﾞ`, Thai words with `ๆ` or `ฯ`, and unknown Thai consonant runs such as `ฟฟฟฟฟ`). Token types, offsets, positions, and non-dictionary boundaries match OpenSearch 3.10.1.
 - `index.codec` (including `best_compression`) is accepted and returned, but stored fields use the same compression for every codec.
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/emresimseeek/quorix/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/emresimseeek/quorix/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/emresimseeek/quorix/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/emresimseeek/quorix/compare/v1.1.0...v1.1.1
