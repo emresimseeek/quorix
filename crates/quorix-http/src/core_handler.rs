@@ -4946,6 +4946,10 @@ fn execute_bulk_items<'a>(
                         let Some(meta) = state.index_by_name(&target_idx) else {
                             continue;
                         };
+                        let lookup = |keys: &[(String, Option<String>)]| {
+                            engine.load_semantic_existing_docs(&target_idx, keys, sec)
+                        };
+                        let caller_scoped = engine.index_security(sec, &target_idx);
                         crate::semantic::apply_semantic_fields_subset(
                             &meta.mapping,
                             engine.ml_state(),
@@ -4953,6 +4957,9 @@ fn execute_bulk_items<'a>(
                             &mut errs,
                             &positions,
                             neural.as_deref(),
+                            Some(&lookup),
+                            Some(&caller_scoped),
+                            Some(&engine.breakers()),
                         );
                     }
                 });

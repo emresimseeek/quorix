@@ -388,7 +388,7 @@ fn semantic_mapping_validation_and_readback() {
         "top_k"
     );
 
-    // Reject missing/invalid semantic params and separable unsupported options.
+    // Reject missing/invalid semantic params.
     for bad in [
         r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":""}}}}"#,
         r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":123}}}}"#,
@@ -396,9 +396,14 @@ fn semantic_mapping_validation_and_readback() {
         r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","semantic_info_field_name":"bad.name"}}}}"#,
         r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","semantic_info_field_name":""}}}}"#,
         r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","search_model_id":"s1","semantic_field_search_analyzer":"standard"}}}}"#,
-        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_selection":{"language_option":"ENGLISH","model_type":"DENSE"}}}}}"#,
-        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","skip_existing_embedding":true}}}}"#,
-        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","chunking":[{"algorithm":"fixed_char_length"}]}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_selection":{"language_option":"FRENCH","model_type":"DENSE"}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_selection":{"language_option":"ENGLISH","model_type":"HYBRID"}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_selection":{"language_option":"ENGLISH","extra":1}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_selection":"dense"}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","skip_existing_embedding":"yes"}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","chunking":[{"algorithm":"fixed_char_length","parameters":{"char_limit":0}}]}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","chunking":[{"algorithm":"fixed_char_length","parameters":{"char_limit":5,"overlap_rate":0.6}}]}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","chunking":[{"algorithm":"fixed_char_length","parameters":{"char_limit":5,"max_chunk_limit":0}}]}}}}"#,
         r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","dense_embedding_config":{"dimension":4}}}}}"#,
         r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","dense_embedding_config":{"data_type":"byte"}}}}}"#,
         r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","dense_embedding_config":{"space_type":"l2"}}}}}"#,
@@ -416,6 +421,72 @@ fn semantic_mapping_validation_and_readback() {
             "expected error for {bad}"
         );
     }
+
+    // Invalid skip_existing_embedding returns mapper_parsing_exception like OpenSearch 3.10.1.
+    match parse_create_index_mapping(
+        "idx",
+        br#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","skip_existing_embedding":"yes"}}}}"#,
+    )
+    .unwrap_err()
+    {
+        QuorixError::MapperParsing { reason, .. } => {
+            assert!(
+                reason.contains("Failed to parse value [yes] as only [true] or [false] are allowed."),
+                "{reason}"
+            );
+        }
+        other => panic!("expected mapper_parsing_exception, got {other:?}"),
+    }
+
+    // model_selection, skip_existing_embedding: true, and fixed_char_length parse and render back.
+    let m_new = parse_create_index_mapping(
+        "idx",
+        br#"{"mappings":{"properties":{
+            "ms":{"type":"semantic","model_id":"m1","model_selection":{"language_option":"english","model_type":"dense"},"skip_existing_embedding":true,"chunking":[{"algorithm":"fixed_char_length","parameters":{"char_limit":10,"overlap_rate":0.2,"max_chunk_limit":-1}}]},
+            "ms_def":{"type":"semantic","model_selection":{}}
+        }}}"#,
+    )
+    .unwrap();
+    let v_new: serde_json::Value =
+        serde_json::from_str(&render_mapping_json(&m_new).unwrap()).unwrap();
+    assert_eq!(
+        v_new["properties"]["ms"]["model_selection"],
+        serde_json::json!({"language_option": "ENGLISH", "model_type": "DENSE"})
+    );
+    assert_eq!(v_new["properties"]["ms"]["skip_existing_embedding"], true);
+    assert_eq!(
+        v_new["properties"]["ms"]["chunking"][0]["algorithm"],
+        "fixed_char_length"
+    );
+    assert_eq!(
+        v_new["properties"]["ms_def"]["model_selection"],
+        serde_json::json!({"language_option": "ENGLISH", "model_type": "SPARSE"})
+    );
+
+    // Updating model_id explicitly without model_selection clears stale model_selection.
+    let delta = parse_put_mapping_delta_with_knn(
+        "idx",
+        IndexUuid::from_bytes([12; 16]),
+        &m_new,
+        br#"{"properties":{"ms_def":{"type":"semantic","model_id":"m2"}}}"#,
+        true,
+    )
+    .unwrap();
+    let mut updated = m_new.clone();
+    for g in delta.groups {
+        for f in g.fields {
+            updated.fields.insert(f.name.clone(), f);
+        }
+    }
+    let v_upd: serde_json::Value =
+        serde_json::from_str(&render_mapping_json(&updated).unwrap()).unwrap();
+    assert_eq!(v_upd["properties"]["ms_def"]["model_id"], "m2");
+    assert!(
+        v_upd["properties"]["ms_def"]
+            .get("model_selection")
+            .is_none(),
+        "stale model_selection must be cleared on explicit model_id change: {v_upd}"
+    );
 
     // Immutable parameters reject updates; model_id and search_model_id allow updates.
     let uuid = IndexUuid::from_bytes([11; 16]);

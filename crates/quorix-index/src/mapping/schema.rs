@@ -1464,6 +1464,8 @@ struct RenderedFieldDef<'a> {
     sparse_encoding_config: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skip_existing_embedding: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_selection: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     properties: BTreeMap<std::borrow::Cow<'a, str>, RenderedFieldDef<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -2385,6 +2387,7 @@ fn render_field_def(
             dense_embedding_config: None,
             sparse_encoding_config: None,
             skip_existing_embedding: None,
+            model_selection: None,
             properties,
             fields,
         };
@@ -2657,6 +2660,12 @@ fn render_field_def(
             .flatten(),
         skip_existing_embedding: (field.field_type == FieldType::Semantic)
             .then(|| super::semantic::semantic_skip_existing(field))
+            .flatten(),
+        model_selection: (field.field_type == FieldType::Semantic)
+            .then(|| {
+                super::semantic::semantic_model_selection_json(field)
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            })
             .flatten(),
         properties,
         fields,
@@ -3778,6 +3787,9 @@ fn find_semantic_missing_model(json: &[u8]) -> Option<String> {
         if !path.is_empty()
             && obj.get("type").and_then(serde_json::Value::as_str) == Some("semantic")
             && obj.get("model_id").is_none()
+            && obj
+                .get("model_selection")
+                .is_none_or(serde_json::Value::is_null)
         {
             return Some(path.to_owned());
         }

@@ -1326,6 +1326,10 @@ fn register_alone(
     );
     attributes.insert(quorix_common::COMPAT_108_ATTR.to_owned(), "true".to_owned());
     attributes.insert(quorix_common::COMPAT_110_ATTR.to_owned(), "true".to_owned());
+    attributes.insert(
+        quorix_common::COMPAT_SEMANTIC_OPTIONS_ATTR.to_owned(),
+        "true".to_owned(),
+    );
     let node = ClusterNode {
         id: node_id.clone(),
         raft_id: ClusterNode::raft_id_for(node_id),

@@ -1599,7 +1599,7 @@ async fn no_provider_rejects_neural_queries_and_keeps_existing_vectors_readable(
             "mappings": {
                 "properties": {
                     "title": { "type": "text" },
-                    "passage": { "type": "semantic", "model_id": model_id }
+                    "passage": { "type": "semantic", "model_id": model_id, "skip_existing_embedding": true }
                 }
             }
         });

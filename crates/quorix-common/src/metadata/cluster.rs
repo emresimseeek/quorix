@@ -127,6 +127,18 @@ pub fn node_supports_110_features(node: &ClusterNode) -> bool {
         .is_some_and(|v| v == "true")
 }
 
+/// Node attribute key advertised by nodes supporting semantic field `model_selection`,
+/// `skip_existing_embedding: true`, and `fixed_char_length` chunking (1.2.2+).
+pub const COMPAT_SEMANTIC_OPTIONS_ATTR: &str = "compat_semantic_options";
+
+/// Returns whether `node` reports support for the newer semantic field options.
+#[must_use]
+pub fn node_supports_semantic_options(node: &ClusterNode) -> bool {
+    node.attributes
+        .get(COMPAT_SEMANTIC_OPTIONS_ATTR)
+        .is_some_and(|v| v == "true")
+}
+
 /// `ClusterState::custom` kind holding active [`ResizeOwner`] records keyed by target UUID.
 pub const RESIZE_OWNER_CUSTOM_KIND: &str = "resize_owner";
 
