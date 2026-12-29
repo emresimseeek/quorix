@@ -1189,6 +1189,7 @@ async fn scroll_across_two_clusters_pages_without_gaps_and_clears_contexts() {
     assert_eq!(local.engine.remote_scroll_context_count(), 0);
     assert_eq!(local.engine.search_contexts().active_scroll_count(), 0);
     assert_eq!(remote.engine.search_contexts().active_scroll_count(), 0);
+    assert_eq!(remote.engine.search_contexts().active_pit_count(), 0);
 
     // Deleting again returns 404.
     let del_again = local
@@ -1216,6 +1217,7 @@ async fn scroll_across_two_clusters_pages_without_gaps_and_clears_contexts() {
     assert_eq!(local.engine.remote_scroll_context_count(), 0);
     assert_eq!(local.engine.search_contexts().active_scroll_count(), 0);
     assert_eq!(remote.engine.search_contexts().active_scroll_count(), 0);
+    assert_eq!(remote.engine.search_contexts().active_pit_count(), 0);
 
     // Single remote passthrough scroll works and clears remote context.
     let single = local
@@ -1586,7 +1588,7 @@ async fn pit_and_collapse_with_inner_hits_across_two_clusters() {
             )
             .await
             .status,
-        StatusCode::BAD_REQUEST
+        StatusCode::OK
     );
     assert_eq!(
         local
@@ -2164,18 +2166,22 @@ async fn remote_only_scroll_and_pit_enforce_owner_and_reject_tampered_cursors() 
             .status,
         StatusCode::FORBIDDEN
     );
+    let bob_del_all = local
+        .send(
+            Method::DELETE,
+            "/_search/point_in_time/_all",
+            "",
+            Some(&bob),
+        )
+        .await;
     assert_eq!(
-        local
-            .send(
-                Method::DELETE,
-                "/_search/point_in_time/_all",
-                "",
-                Some(&bob)
-            )
-            .await
-            .status,
-        StatusCode::FORBIDDEN
+        bob_del_all.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        bob_del_all.text()
     );
+    assert_eq!(remote.engine.search_contexts().active_pit_count(), 1);
+    assert_eq!(local.engine.remote_pit_context_count(), 1);
     assert_eq!(
         local
             .send(
@@ -2304,4 +2310,771 @@ async fn remote_only_scroll_and_pit_enforce_owner_and_reject_tampered_cursors() 
 
     local.shutdown().await;
     remote.shutdown().await;
+}
+
+#[tokio::test]
+async fn mixed_and_remote_only_pit_all_match_opensearch() {
+    let remote = Node::start(HttpSecurityMode::Disabled).await;
+    let local = Node::start(HttpSecurityMode::Disabled).await;
+    setup_pair_index(&local, &remote).await;
+    local
+        .engine
+        .register_static_remote_cluster(RemoteClusterConfig::new(
+            "rem",
+            vec![remote.addr.to_string()],
+        ))
+        .expect("reg rem");
+
+    // 1) Mixed PIT: GET _all returns created mixed pit_id; DELETE _all closes both clusters.
+    let mixed = local
+        .post("/items,rem:ritems/_search/point_in_time?keep_alive=2m", "")
+        .await;
+    assert_eq!(mixed.status, StatusCode::OK, "{}", mixed.text());
+    let mixed_id = mixed.json()["pit_id"]
+        .as_str()
+        .expect("mixed pit_id")
+        .to_owned();
+    assert_eq!(local.engine.search_contexts().active_pit_count(), 1);
+    assert_eq!(remote.engine.search_contexts().active_pit_count(), 1);
+
+    let get_mixed = local.get("/_search/point_in_time/_all").await;
+    assert_eq!(get_mixed.status, StatusCode::OK, "{}", get_mixed.text());
+    assert_eq!(
+        get_mixed.json()["pits"][0]["pit_id"].as_str(),
+        Some(mixed_id.as_str()),
+        "GET _all must return the full mixed pit_id: {}",
+        get_mixed.text()
+    );
+
+    let del_mixed = local.delete("/_search/point_in_time/_all", "").await;
+    assert_eq!(del_mixed.status, StatusCode::OK, "{}", del_mixed.text());
+    assert_eq!(
+        del_mixed.json()["pits"],
+        json!([{"pit_id": mixed_id, "successful": true}])
+    );
+    assert_eq!(local.engine.search_contexts().active_pit_count(), 0);
+    assert_eq!(
+        remote.engine.search_contexts().active_pit_count(),
+        0,
+        "DELETE _all must close the remote half of a mixed PIT"
+    );
+
+    // 2) Purely remote PIT: GET/DELETE _all ignore it; DELETE by id closes it.
+    let rem_only = local
+        .post("/rem:ritems/_search/point_in_time?keep_alive=2m", "")
+        .await;
+    assert_eq!(rem_only.status, StatusCode::OK, "{}", rem_only.text());
+    let rem_id = rem_only.json()["pit_id"]
+        .as_str()
+        .expect("remote pit_id")
+        .to_owned();
+    assert_eq!(local.engine.search_contexts().active_pit_count(), 0);
+    assert_eq!(remote.engine.search_contexts().active_pit_count(), 1);
+
+    let get_rem = local.get("/_search/point_in_time/_all").await;
+    assert_eq!(get_rem.status, StatusCode::OK, "{}", get_rem.text());
+    assert_eq!(get_rem.json()["pits"], json!([]));
+
+    let del_rem_all = local.delete("/_search/point_in_time/_all", "").await;
+    assert_eq!(del_rem_all.status, StatusCode::OK, "{}", del_rem_all.text());
+    assert_eq!(del_rem_all.json()["pits"], json!([]));
+    assert_eq!(remote.engine.search_contexts().active_pit_count(), 1);
+
+    let del_rem = local
+        .delete(
+            "/_search/point_in_time",
+            &json!({"pit_id": [rem_id]}).to_string(),
+        )
+        .await;
+    assert_eq!(del_rem.status, StatusCode::OK, "{}", del_rem.text());
+    assert_eq!(remote.engine.search_contexts().active_pit_count(), 0);
+
+    local.shutdown().await;
+    remote.shutdown().await;
+}
+
+#[tokio::test]
+async fn pit_shard_doc_paginates_every_doc_once_across_clusters() {
+    let remote = Node::start(HttpSecurityMode::Disabled).await;
+    let local = Node::start(HttpSecurityMode::Disabled).await;
+    for (node, index) in [(&local, "loc"), (&remote, "remidx")] {
+        assert_eq!(
+            node.put(
+                &format!("/{index}"),
+                r#"{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"grp":{"type":"keyword"},"k":{"type":"integer"}}}}"#,
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+        for i in 0..6 {
+            let prefix = if index == "loc" { "l" } else { "r" };
+            assert_eq!(
+                node.put(
+                    &format!("/{index}/_doc/{prefix}{i}"),
+                    &json!({"grp": "same", "k": i}).to_string(),
+                )
+                .await
+                .status,
+                StatusCode::CREATED
+            );
+        }
+        assert_eq!(
+            node.post(&format!("/{index}/_refresh"), "").await.status,
+            StatusCode::OK
+        );
+    }
+    local
+        .engine
+        .register_static_remote_cluster(RemoteClusterConfig::new(
+            "rem",
+            vec![remote.addr.to_string()],
+        ))
+        .expect("reg rem");
+
+    let created = local
+        .post("/loc,rem:remidx/_search/point_in_time?keep_alive=2m", "")
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+    let pit_id = created.json()["pit_id"]
+        .as_str()
+        .expect("pit_id")
+        .to_owned();
+
+    let expected: std::collections::BTreeSet<String> = (0..6)
+        .flat_map(|i| [format!("loc:l{i}"), format!("rem:remidx:r{i}")])
+        .collect();
+
+    for (size, sort) in [
+        (1usize, json!(["_shard_doc"])),
+        (2, json!(["_shard_doc"])),
+        (1, json!([{"_shard_doc": "desc"}])),
+        (2, json!([{"_shard_doc": "desc"}])),
+        (1, json!([{"grp": "asc"}, {"_shard_doc": "asc"}])),
+        (2, json!([{"grp": "asc"}, {"_shard_doc": "asc"}])),
+        (2, json!([{"grp": "desc"}, {"_shard_doc": "desc"}])),
+        (2, json!([{"grp": "asc"}, {"_shard_doc": "desc"}])),
+    ] {
+        let mut seen = Vec::new();
+        let mut after: Option<Value> = None;
+        for _ in 0..20 {
+            let mut body = json!({
+                "size": size,
+                "pit": {"id": pit_id, "keep_alive": "2m"},
+                "sort": sort,
+            });
+            if let Some(sa) = &after {
+                body["search_after"] = sa.clone();
+            }
+            let resp = local.post("/_search", &body.to_string()).await;
+            assert_eq!(
+                resp.status,
+                StatusCode::OK,
+                "size={size} sort={sort}: {}",
+                resp.text()
+            );
+            let j = resp.json();
+            assert_eq!(
+                j["hits"]["total"]["value"],
+                expected.len(),
+                "hits.total must stay constant across pages: size={size} sort={sort} resp={j}"
+            );
+            let hits = j["hits"]["hits"].as_array().expect("hits");
+            if hits.is_empty() {
+                break;
+            }
+            for h in hits {
+                if let Some(sort_arr) = h.get("sort").and_then(Value::as_array) {
+                    let sd_pos = if sort_arr.len() == 2 { 1 } else { 0 };
+                    let sd_val = sort_arr[sd_pos].as_i64().expect("_shard_doc i64");
+                    assert!(
+                        sd_val <= (1i64 << 53),
+                        "_shard_doc exceeds JS safe integer limit: {sd_val}"
+                    );
+                }
+                seen.push(format!(
+                    "{}:{}",
+                    h["_index"].as_str().unwrap_or(""),
+                    h["_id"].as_str().unwrap_or("")
+                ));
+            }
+            after = hits.last().and_then(|h| h.get("sort").cloned());
+        }
+        assert_eq!(
+            seen.len(),
+            expected.len(),
+            "size={size} sort={sort} seen={seen:?}"
+        );
+        let unique: std::collections::BTreeSet<String> = seen.into_iter().collect();
+        assert_eq!(unique, expected, "size={size} sort={sort}");
+    }
+
+    let del = local
+        .delete(
+            "/_search/point_in_time",
+            &json!({"pit_id": [pit_id]}).to_string(),
+        )
+        .await;
+    assert_eq!(del.status, StatusCode::OK, "{}", del.text());
+    assert_eq!(local.engine.search_contexts().active_pit_count(), 0);
+    assert_eq!(remote.engine.search_contexts().active_pit_count(), 0);
+
+    local.shutdown().await;
+    remote.shutdown().await;
+}
+
+#[tokio::test]
+async fn scroll_cleanup_uses_opener_identity_on_remote_failure() {
+    let remote_mock = MockRemote::start(|_req| {
+        MockReply::Json(
+            500,
+            json!({"error": {"type": "internal_server_error", "reason": "boom"}, "status": 500}),
+        )
+    })
+    .await;
+    let local = Node::start(HttpSecurityMode::Enforced).await;
+    seed_user(
+        &local,
+        "admin",
+        "pass",
+        json!({
+            "cluster_permissions": ["*"],
+            "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["*"]}]
+        }),
+    );
+    seed_user(
+        &local,
+        "alice",
+        "pass",
+        json!({
+            "cluster_permissions": ["indices:data/read/scroll", "indices:data/read/scroll/clear"],
+            "index_permissions": [{
+                "index_patterns": ["*"],
+                "allowed_actions": ["indices:data/read/search"]
+            }]
+        }),
+    );
+    let admin = basic_auth("admin", "pass");
+    let alice = basic_auth("alice", "pass");
+    assert_eq!(
+        local
+            .send(
+                Method::PUT,
+                "/sloc",
+                r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+                Some(&admin)
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        local
+            .send(
+                Method::PUT,
+                "/sloc/_doc/1?refresh=true",
+                r#"{"k":1}"#,
+                Some(&admin)
+            )
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    local
+        .engine
+        .register_static_remote_cluster(RemoteClusterConfig::new(
+            "bad",
+            vec![remote_mock.addr.to_string()],
+        ))
+        .expect("reg bad");
+
+    let resp = local
+        .send(
+            Method::POST,
+            "/sloc,bad:idx/_search?scroll=2m",
+            r#"{"size":1}"#,
+            Some(&alice),
+        )
+        .await;
+    assert_ne!(resp.status, StatusCode::OK);
+    // Local scroll opened for alice must be cleared using alice's identity (not 403/leaked).
+    assert_eq!(local.engine.search_contexts().active_scroll_count(), 0);
+
+    local.shutdown().await;
+    remote_mock.task.abort();
+}
+
+#[tokio::test]
+async fn scroll_and_pit_delete_by_id_close_reachable_when_alias_removed() {
+    let rem1 = Node::start(HttpSecurityMode::Disabled).await;
+    let rem2 = Node::start(HttpSecurityMode::Disabled).await;
+    let local = Node::start(HttpSecurityMode::Disabled).await;
+    setup_pair_index(&local, &rem1).await;
+    assert_eq!(
+        rem2.put(
+            "/ritems2",
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        rem2.put("/ritems2/_doc/d1?refresh=true", r#"{"v":1}"#)
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    local
+        .engine
+        .register_static_remote_cluster(RemoteClusterConfig::new(
+            "rem1",
+            vec![rem1.addr.to_string()],
+        ))
+        .expect("reg rem1");
+    local
+        .engine
+        .register_static_remote_cluster(RemoteClusterConfig::new(
+            "rem2",
+            vec![rem2.addr.to_string()],
+        ))
+        .expect("reg rem2");
+
+    // PIT by id with one alias removed: rem2 + local are closed, response reports successful: false.
+    let pit = local
+        .post(
+            "/items,rem1:ritems,rem2:ritems2/_search/point_in_time?keep_alive=2m",
+            "",
+        )
+        .await;
+    assert_eq!(pit.status, StatusCode::OK, "{}", pit.text());
+    let pit_id = pit.json()["pit_id"].as_str().expect("pit_id").to_owned();
+
+    // Scroll by id with one alias removed: rem2 + local are closed, response reports succeeded: false.
+    let scroll = local
+        .post(
+            "/items,rem1:ritems,rem2:ritems2/_search?scroll=2m",
+            r#"{"size":1}"#,
+        )
+        .await;
+    assert_eq!(scroll.status, StatusCode::OK, "{}", scroll.text());
+    let scroll_id = scroll.json()["_scroll_id"]
+        .as_str()
+        .expect("scroll_id")
+        .to_owned();
+
+    local.engine.remote_clusters().remove("rem1");
+
+    let del_pit = local
+        .delete(
+            "/_search/point_in_time",
+            &json!({"pit_id": [pit_id]}).to_string(),
+        )
+        .await;
+    assert_eq!(del_pit.status, StatusCode::OK, "{}", del_pit.text());
+    assert_eq!(
+        del_pit.json()["pits"],
+        json!([{"pit_id": pit_id, "successful": false}])
+    );
+    assert_eq!(local.engine.search_contexts().active_pit_count(), 0);
+    assert_eq!(rem2.engine.search_contexts().active_pit_count(), 0);
+
+    let del_scroll = local
+        .delete(
+            "/_search/scroll",
+            &json!({"scroll_id": [scroll_id]}).to_string(),
+        )
+        .await;
+    assert_eq!(del_scroll.status, StatusCode::OK, "{}", del_scroll.text());
+    assert_eq!(del_scroll.json()["succeeded"], false);
+    assert_eq!(local.engine.search_contexts().active_scroll_count(), 0);
+    assert_eq!(rem2.engine.search_contexts().active_scroll_count(), 0);
+
+    local.shutdown().await;
+    rem1.shutdown().await;
+    rem2.shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_all_pit_reports_false_when_remote_alias_removed() {
+    let remote = Node::start(HttpSecurityMode::Disabled).await;
+    let local = Node::start(HttpSecurityMode::Disabled).await;
+    setup_pair_index(&local, &remote).await;
+    local
+        .engine
+        .register_static_remote_cluster(RemoteClusterConfig::new(
+            "rem",
+            vec![remote.addr.to_string()],
+        ))
+        .expect("reg rem");
+
+    let mixed = local
+        .post("/items,rem:ritems/_search/point_in_time?keep_alive=2m", "")
+        .await;
+    assert_eq!(mixed.status, StatusCode::OK, "{}", mixed.text());
+    let mixed_id = mixed.json()["pit_id"].as_str().expect("id").to_owned();
+
+    // Remove the remote cluster alias before DELETE _all.
+    local.engine.remote_clusters().remove("rem");
+    let del = local.delete("/_search/point_in_time/_all", "").await;
+    assert_eq!(del.status, StatusCode::OK, "{}", del.text());
+    assert_eq!(
+        del.json()["pits"],
+        json!([{"pit_id": mixed_id, "successful": false}])
+    );
+
+    local.shutdown().await;
+    remote.shutdown().await;
+}
+
+#[tokio::test]
+async fn pit_shard_doc_skip_unavailable_recovers_on_next_page() {
+    let remote_up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let up_ref = Arc::clone(&remote_up);
+    let mock = MockRemote::start(move |req| {
+        if req.target.starts_with("/ridx/_search/point_in_time") {
+            return MockReply::Json(
+                200,
+                json!({
+                    "pit_id": "rp1",
+                    "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+                    "creation_time": 1
+                }),
+            );
+        }
+        if !up_ref.load(std::sync::atomic::Ordering::SeqCst) {
+            return MockReply::Raw {
+                status: 503,
+                headers: vec![],
+                body: Vec::new(),
+            };
+        }
+        if req.target == "/_search" {
+            let body: Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let after = body
+                .get("search_after")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            let all = [(0i64, "r0"), (1, "r1"), (2, "r2")];
+            let hits: Vec<Value> = all
+                .iter()
+                .filter(|(raw, _)| *raw > after)
+                .take(1)
+                .map(|(raw, id)| json!({"_index": "ridx", "_id": id, "_score": null, "_source": {"k": raw}, "sort": [raw]}))
+                .collect();
+            return MockReply::Json(
+                200,
+                json!({
+                    "pit_id": "rp1",
+                    "took": 1,
+                    "timed_out": false,
+                    "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+                    "hits": {"total": {"value": 3, "relation": "eq"}, "max_score": null, "hits": hits}
+                }),
+            );
+        }
+        MockReply::Json(200, json!({"pits": [{"pit_id": "rp1", "successful": true}]}))
+    })
+    .await;
+
+    let local = Node::start(HttpSecurityMode::Disabled).await;
+    assert_eq!(
+        local
+            .put(
+                "/lidx",
+                r#"{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"integer"}}}}"#,
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    for i in 0..2 {
+        assert_eq!(
+            local
+                .put(&format!("/lidx/_doc/l{i}"), &json!({"k": i}).to_string())
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+    }
+    assert_eq!(
+        local.post("/lidx/_refresh", "").await.status,
+        StatusCode::OK
+    );
+    local
+        .engine
+        .register_static_remote_cluster(
+            RemoteClusterConfig::new("rem", vec![mock.addr.to_string()])
+                .with_skip_unavailable(true),
+        )
+        .expect("reg rem");
+
+    let created = local
+        .post("/lidx,rem:ridx/_search/point_in_time?keep_alive=2m", "")
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+    let pit_id = created.json()["pit_id"].as_str().expect("id").to_owned();
+
+    // Page 1 (both up): gets l0 (0*2+0 = 0), total = 5.
+    let p1 = local
+        .post(
+            "/_search",
+            &json!({"size": 1, "pit": {"id": pit_id, "keep_alive": "2m"}, "sort": ["_shard_doc"]})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(p1.status, StatusCode::OK, "{}", p1.text());
+    assert_eq!(p1.json()["hits"]["hits"][0]["_id"], "l0");
+    assert_eq!(p1.json()["hits"]["total"]["value"], 5);
+    let mut after = p1.json()["hits"]["hits"][0]["sort"].clone();
+
+    // Page 2 (remote down -> skipped): gets l1 (1*2+0 = 2), _clusters.skipped = 1.
+    remote_up.store(false, std::sync::atomic::Ordering::SeqCst);
+    let p2 = local
+        .post(
+            "/_search",
+            &json!({"size": 1, "pit": {"id": pit_id, "keep_alive": "2m"}, "sort": ["_shard_doc"], "search_after": after}).to_string(),
+        )
+        .await;
+    assert_eq!(p2.status, StatusCode::OK, "{}", p2.text());
+    assert_eq!(p2.json()["_clusters"]["skipped"], 1);
+    assert_eq!(p2.json()["hits"]["hits"][0]["_id"], "l1");
+    after = p2.json()["hits"]["hits"][0]["sort"].clone();
+
+    // Page 3 (remote is back!): resumes cleanly at r1 (1*2+1 = 3), total = 5!
+    remote_up.store(true, std::sync::atomic::Ordering::SeqCst);
+    let p3 = local
+        .post(
+            "/_search",
+            &json!({"size": 1, "pit": {"id": pit_id, "keep_alive": "2m"}, "sort": ["_shard_doc"], "search_after": after}).to_string(),
+        )
+        .await;
+    assert_eq!(p3.status, StatusCode::OK, "{}", p3.text());
+    assert_eq!(p3.json()["_clusters"]["skipped"], 0);
+    assert_eq!(p3.json()["hits"]["total"]["value"], 5);
+    assert_eq!(p3.json()["hits"]["hits"][0]["_id"], "r1");
+
+    mock.task.abort();
+    local.shutdown().await;
+}
+
+#[tokio::test]
+async fn pit_all_checks_wildcard_index_permission() {
+    let node = Node::start(HttpSecurityMode::Enforced).await;
+    seed_user(
+        &node,
+        "admin",
+        "pass",
+        json!({
+            "cluster_permissions": ["*"],
+            "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["*"]}]
+        }),
+    );
+    seed_user(
+        &node,
+        "user_a",
+        "pass",
+        json!({
+            "cluster_permissions": [],
+            "index_permissions": [{
+                "index_patterns": ["idx_a"],
+                "allowed_actions": [
+                    "indices:data/read/point_in_time/create",
+                    "indices:data/read/point_in_time/delete",
+                    "indices:data/read/point_in_time/readall",
+                    "indices:data/read/search"
+                ]
+            }]
+        }),
+    );
+    seed_user(
+        &node,
+        "user_read_all_del_a",
+        "pass",
+        json!({
+            "cluster_permissions": [],
+            "index_permissions": [
+                {
+                    "index_patterns": ["*"],
+                    "allowed_actions": ["indices:data/read/point_in_time/readall"]
+                },
+                {
+                    "index_patterns": ["idx_a"],
+                    "allowed_actions": [
+                        "indices:data/read/point_in_time/create",
+                        "indices:data/read/point_in_time/delete",
+                        "indices:data/read/search"
+                    ]
+                }
+            ]
+        }),
+    );
+    seed_user(
+        &node,
+        "user_star",
+        "pass",
+        json!({
+            "cluster_permissions": [],
+            "index_permissions": [{
+                "index_patterns": ["*"],
+                "allowed_actions": [
+                    "indices:data/read/point_in_time/create",
+                    "indices:data/read/point_in_time/delete",
+                    "indices:data/read/point_in_time/readall",
+                    "indices:data/read/search"
+                ]
+            }]
+        }),
+    );
+
+    let admin = basic_auth("admin", "pass");
+    let user_a = basic_auth("user_a", "pass");
+    let user_read_all_del_a = basic_auth("user_read_all_del_a", "pass");
+    let user_star = basic_auth("user_star", "pass");
+
+    for idx in ["idx_a", "idx_b"] {
+        assert_eq!(
+            node.send(
+                Method::PUT,
+                &format!("/{idx}"),
+                r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+                Some(&admin),
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
+    }
+
+    let pit_a = node
+        .send(
+            Method::POST,
+            "/idx_a/_search/point_in_time?keep_alive=2m",
+            "",
+            Some(&admin),
+        )
+        .await;
+    assert_eq!(pit_a.status, StatusCode::OK, "{}", pit_a.text());
+    let pit_a_id = pit_a.json()["pit_id"].as_str().expect("pit_a").to_owned();
+
+    let pit_b = node
+        .send(
+            Method::POST,
+            "/idx_b/_search/point_in_time?keep_alive=2m",
+            "",
+            Some(&admin),
+        )
+        .await;
+    assert_eq!(pit_b.status, StatusCode::OK, "{}", pit_b.text());
+    let pit_b_id = pit_b.json()["pit_id"].as_str().expect("pit_b").to_owned();
+
+    assert_eq!(
+        node.send(
+            Method::GET,
+            "/_search/point_in_time/_all",
+            "",
+            Some(&user_a)
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        node.send(
+            Method::DELETE,
+            "/_search/point_in_time/_all",
+            "",
+            Some(&user_a)
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(node.engine.search_contexts().active_pit_count(), 2);
+
+    let get_read = node
+        .send(
+            Method::GET,
+            "/_search/point_in_time/_all",
+            "",
+            Some(&user_read_all_del_a),
+        )
+        .await;
+    assert_eq!(get_read.status, StatusCode::OK, "{}", get_read.text());
+    assert_eq!(get_read.json()["pits"].as_array().expect("pits").len(), 2);
+    assert_eq!(
+        node.send(
+            Method::DELETE,
+            "/_search/point_in_time/_all",
+            "",
+            Some(&user_read_all_del_a),
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(node.engine.search_contexts().active_pit_count(), 2);
+
+    let own_pit_a = node
+        .send(
+            Method::POST,
+            "/idx_a/_search/point_in_time?keep_alive=2m",
+            "",
+            Some(&user_a),
+        )
+        .await;
+    assert_eq!(own_pit_a.status, StatusCode::OK, "{}", own_pit_a.text());
+    let own_pit_a_id = own_pit_a.json()["pit_id"]
+        .as_str()
+        .expect("own_pit_a")
+        .to_owned();
+
+    assert_eq!(
+        node.send(
+            Method::DELETE,
+            "/_search/point_in_time",
+            &json!({"pit_id": [pit_b_id]}).to_string(),
+            Some(&user_a),
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        node.send(
+            Method::DELETE,
+            "/_search/point_in_time",
+            &json!({"pit_id": [pit_a_id]}).to_string(),
+            Some(&user_a),
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        node.send(
+            Method::DELETE,
+            "/_search/point_in_time",
+            &json!({"pit_id": [own_pit_a_id]}).to_string(),
+            Some(&user_a),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+
+    let del_star = node
+        .send(
+            Method::DELETE,
+            "/_search/point_in_time/_all",
+            "",
+            Some(&user_star),
+        )
+        .await;
+    assert_eq!(del_star.status, StatusCode::OK, "{}", del_star.text());
+    assert_eq!(node.engine.search_contexts().active_pit_count(), 0);
+
+    node.shutdown().await;
 }

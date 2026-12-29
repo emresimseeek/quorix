@@ -64,6 +64,143 @@ pub type LocalFuture = Pin<Box<dyn Future<Output = QuorixResult<Vec<u8>>> + Send
 pub type LocalClearFn =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Largest integer represented exactly by IEEE 754 `f64` (`2^53`), so JSON clients in JavaScript
+/// never round interleaved `_shard_doc` values.
+const MAX_SAFE_JSON_INT: i64 = 1i64 << 53;
+
+#[derive(Debug, Clone, Copy)]
+struct ShardDocSortInfo {
+    pos: usize,
+    desc: bool,
+}
+
+fn shard_doc_sort_info(body: &Value) -> Option<ShardDocSortInfo> {
+    let entries: Vec<&Value> = match body.get("sort") {
+        Some(Value::Array(list)) => list.iter().collect(),
+        Some(other) => vec![other],
+        None => Vec::new(),
+    };
+    for (pos, entry) in entries.iter().enumerate() {
+        let (name, options) = match entry {
+            Value::String(name) => (name.as_str(), None),
+            Value::Object(map) => match map.iter().next() {
+                Some((name, options)) => (name.as_str(), Some(options)),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if name == "_shard_doc" {
+            let order = match options {
+                Some(Value::String(order)) => Some(order.as_str()),
+                Some(Value::Object(inner)) => inner.get("order").and_then(Value::as_str),
+                _ => None,
+            };
+            let desc = order.is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+            return Some(ShardDocSortInfo { pos, desc });
+        }
+    }
+    None
+}
+
+/// Interleaves per-cluster `_shard_doc` values as `raw * total_clusters + slot`, keeping every
+/// returned value unique and exact in IEEE 754 `f64` (`<= 2^53`).
+fn pack_shard_doc(slot: usize, total_clusters: usize, raw: i64) -> QuorixResult<i64> {
+    if total_clusters == 0 || slot >= total_clusters {
+        return Err(illegal(format!(
+            "invalid cluster slot [{slot}] for [{total_clusters}] clusters"
+        )));
+    }
+    if raw < 0 {
+        return Err(illegal(format!(
+            "_shard_doc value [{raw}] cannot be negative"
+        )));
+    }
+    let packed = i128::from(raw)
+        .checked_mul(total_clusters as i128)
+        .and_then(|v| v.checked_add(slot as i128))
+        .ok_or_else(|| illegal("_shard_doc value overflows integer range"))?;
+    if packed > i128::from(MAX_SAFE_JSON_INT) {
+        return Err(illegal(format!(
+            "_shard_doc value [{raw}] across [{total_clusters}] clusters exceeds the safe JSON integer limit (2^53)"
+        )));
+    }
+    i64::try_from(packed).map_err(|_| illegal("_shard_doc value overflows i64"))
+}
+
+/// Computes the per-cluster `search_after` value for an interleaved cursor `c`:
+/// - ASC (`raw_j * N + j > c`): `floor((c - j) / N)`
+/// - DESC (`raw_j * N + j < c`): `ceil((c - j) / N)`
+fn unpack_shard_doc_cursor(
+    packed: i64,
+    total_clusters: usize,
+    slot: usize,
+    desc: bool,
+) -> QuorixResult<i64> {
+    if !(0..=MAX_SAFE_JSON_INT).contains(&packed) {
+        return Err(illegal(format!(
+            "invalid _shard_doc search_after value [{packed}]"
+        )));
+    }
+    let diff = i128::from(packed) - slot as i128;
+    let n = total_clusters as i128;
+    let raw = if desc {
+        if diff >= 0 {
+            (diff + n - 1) / n
+        } else {
+            diff / n
+        }
+    } else {
+        diff.div_euclid(n)
+    };
+    i64::try_from(raw).map_err(|_| illegal("unpacked _shard_doc value overflows i64"))
+}
+
+/// Rewrites `search_after[sd.pos]` for cluster `slot` using interleaving. Every cluster is always
+/// queried so `hits.total`, `_shards`, `_clusters`, and `skip_unavailable` recovery stay accurate.
+fn rewrite_search_after_for_cluster(
+    body: &mut Value,
+    sd: ShardDocSortInfo,
+    slot: usize,
+    total_clusters: usize,
+) -> QuorixResult<()> {
+    let Some(packed) = body
+        .get("search_after")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.get(sd.pos))
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let packed_i64 = packed
+        .as_i64()
+        .ok_or_else(|| illegal("search_after _shard_doc value must be an i64"))?;
+    let raw = unpack_shard_doc_cursor(packed_i64, total_clusters, slot, sd.desc)?;
+    if let Some(arr) = body.get_mut("search_after").and_then(Value::as_array_mut) {
+        arr[sd.pos] = json!(raw);
+    }
+    Ok(())
+}
+
+fn rewrite_response_shard_doc(
+    slot: usize,
+    total_clusters: usize,
+    sd: ShardDocSortInfo,
+    val: &mut Value,
+) -> QuorixResult<()> {
+    let Some(hits) = val.pointer_mut("/hits/hits").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for hit in hits {
+        let Some(sort_arr) = hit.get_mut("sort").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if let Some(raw) = sort_arr.get(sd.pos).and_then(Value::as_i64) {
+            sort_arr[sd.pos] = json!(pack_shard_doc(slot, total_clusters, raw)?);
+        }
+    }
+    Ok(())
+}
+
 /// One stream participating in a multi-cluster HTTP scroll lookahead buffer or secured
 /// single-remote passthrough scroll.
 #[derive(Debug)]
@@ -81,9 +218,6 @@ pub struct ScrollStream {
 
 /// Coordinator-held lookahead buffer for a multi-cluster scroll over HTTP(S), or owner-bound
 /// state for a single-remote passthrough scroll when security is enforced.
-///
-/// Each participating cluster keeps at most `size` unconsumed hits in `buffer`, so k-way merging
-/// yields every document once in global order without gaps or duplicates.
 #[derive(Debug)]
 pub struct RemoteScrollState {
     passthrough: bool,
@@ -100,9 +234,11 @@ pub struct RemoteScrollState {
     timeout: Duration,
 }
 
-/// Coordinator-held owner record for a cross-cluster or remote-only PIT when security is enforced.
+/// Coordinator-held owner record for a cross-cluster or remote-only PIT when security is enforced,
+/// or mixed-PIT tracking record when security is disabled.
 #[derive(Debug, Clone)]
 pub struct RemotePitState {
+    client_id: String,
     remotes: Vec<RemoteContext>,
     local_id: Option<String>,
     local_expr: Option<String>,
@@ -113,6 +249,18 @@ pub struct RemotePitState {
 }
 
 impl RemotePitState {
+    /// Returns the client-facing mixed/cross-cluster `pit_id`.
+    #[must_use]
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    /// Returns the local PIT ID backing this record, if this PIT includes local indices.
+    #[must_use]
+    pub fn local_id(&self) -> Option<&str> {
+        self.local_id.as_deref()
+    }
+
     /// Returns all remote `(alias, pit_id)` pairs stored in this record.
     #[must_use]
     pub fn open_remote_ids(&self) -> Vec<(String, String)> {
@@ -155,7 +303,8 @@ enum CursorKind {
 struct CleanupGuard {
     engine: Arc<SingleNodeEngine>,
     kind: CursorKind,
-    remotes: Vec<(String, String)>,
+    sec: SecurityContext,
+    remotes: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     local: Option<String>,
     local_clear: Option<LocalClearFn>,
     disarmed: bool,
@@ -165,20 +314,22 @@ impl CleanupGuard {
     fn new(
         engine: Arc<SingleNodeEngine>,
         kind: CursorKind,
+        sec: SecurityContext,
         local_clear: Option<LocalClearFn>,
     ) -> Self {
         Self {
             engine,
             kind,
-            remotes: Vec::new(),
+            sec,
+            remotes: Arc::new(std::sync::Mutex::new(Vec::new())),
             local: None,
             local_clear,
             disarmed: false,
         }
     }
 
-    fn record_remote(&mut self, alias: String, id: String) {
-        self.remotes.push((alias, id));
+    fn remotes_handle(&self) -> Arc<std::sync::Mutex<Vec<(String, String)>>> {
+        Arc::clone(&self.remotes)
     }
 
     fn record_local(&mut self, id: String) {
@@ -189,28 +340,39 @@ impl CleanupGuard {
         self.disarmed = true;
     }
 
+    fn take_remotes(&self) -> Vec<(String, String)> {
+        self.remotes
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    }
+
     async fn cleanup_now(&mut self) {
         self.disarmed = true;
-        let remotes = std::mem::take(&mut self.remotes);
+        let remotes = self.take_remotes();
         let local = self.local.take();
         let clear = self.local_clear.clone();
-        cleanup_contexts(&self.engine, self.kind, remotes, local, clear).await;
+        cleanup_contexts(&self.engine, self.kind, &self.sec, remotes, local, clear).await;
     }
 }
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        if self.disarmed || (self.remotes.is_empty() && self.local.is_none()) {
+        if self.disarmed {
+            return;
+        }
+        let remotes = self.take_remotes();
+        let local = self.local.take();
+        if remotes.is_empty() && local.is_none() {
             return;
         }
         let engine = Arc::clone(&self.engine);
         let kind = self.kind;
-        let remotes = std::mem::take(&mut self.remotes);
-        let local = self.local.take();
+        let sec = self.sec.clone();
         let clear = self.local_clear.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                cleanup_contexts(&engine, kind, remotes, local, clear).await;
+                cleanup_contexts(&engine, kind, &sec, remotes, local, clear).await;
             });
         }
     }
@@ -219,6 +381,7 @@ impl Drop for CleanupGuard {
 async fn cleanup_contexts(
     engine: &Arc<SingleNodeEngine>,
     kind: CursorKind,
+    sec: &SecurityContext,
     remotes: Vec<(String, String)>,
     local: Option<String>,
     local_clear: Option<LocalClearFn>,
@@ -237,13 +400,12 @@ async fn cleanup_contexts(
         if let Some(clear) = local_clear {
             clear(local_id).await;
         } else {
-            let sec = SecurityContext::unrestricted();
             match kind {
                 CursorKind::Scroll => {
-                    let _ = engine.clear_scroll_ids(&[local_id], &sec);
+                    let _ = engine.clear_scroll_ids(&[local_id], sec);
                 }
                 CursorKind::Pit => {
-                    let _ = engine.delete_pit_ids(&[local_id], &sec);
+                    let _ = engine.delete_pit_ids(&[local_id], sec);
                 }
             }
         }
@@ -328,6 +490,8 @@ pub async fn close_drained_scroll_states(
                     }
                     Err(_) => succeeded = false,
                 }
+            } else {
+                succeeded = false;
             }
         }
     }
@@ -349,6 +513,8 @@ pub async fn close_drained_pit_states(
                     Ok((part_ok, _, _)) => ok &= part_ok,
                     Err(_) => ok = false,
                 }
+            } else {
+                ok = false;
             }
         }
         if let Some(local_id) = state.local_id
@@ -360,7 +526,7 @@ pub async fn close_drained_pit_states(
                 .delete_pit_ids(&[local_id], &sec)
                 .is_ok_and(|res| res.pits.iter().all(|p| p.successful));
         }
-        out.push(json!({ "pit_id": "_remote", "successful": ok }));
+        out.push(json!({ "pit_id": state.client_id, "successful": ok }));
     }
     out
 }
@@ -401,7 +567,7 @@ pub(super) fn validate_remote_search_body(
     body: &[u8],
     parsed_body: &Value,
     params: &BTreeMap<String, String>,
-    total_clusters: usize,
+    _total_clusters: usize,
 ) -> QuorixResult<Option<ValidatedCollapse>> {
     let parsed = quorix_query::sltr::scoped(Some(Arc::new(SyntaxOnlySltrResolver)), || {
         parse_search_request_with_limit(body, params, engine.bool_max_clause_count())
@@ -417,17 +583,6 @@ pub(super) fn validate_remote_search_body(
         .and_then(|p| p.keep_alive.as_deref())
     {
         check_pit_keep_alive(engine, ka)?;
-    }
-    if total_clusters > 1
-        && parsed
-            .request
-            .sort
-            .iter()
-            .any(|s| s.field == quorix_search::SortField::ShardDoc)
-    {
-        return Err(illegal(
-            "[_shard_doc] sort is not supported across multiple clusters; use a field sort or tie-breaker with PIT + search_after",
-        ));
     }
     let collapse = if let Some(spec) = parsed.collapse {
         let raw_map = parsed_body
@@ -560,6 +715,51 @@ fn remote_targets_from_streams(
     Ok(targets)
 }
 
+/// Resolves remote targets for close/delete operations, separating still-configured aliases from
+/// aliases removed after the cursor was opened so reachable contexts are still closed.
+fn resolve_targets_for_close(
+    engine: &SingleNodeEngine,
+    entries: impl IntoIterator<Item = (String, Vec<String>)>,
+) -> (Vec<RemoteTarget>, Vec<(String, Vec<String>)>) {
+    let mut configured = Vec::new();
+    let mut missing = Vec::new();
+    for (alias, patterns) in entries {
+        let patterns = if patterns.is_empty() {
+            vec!["*".to_owned()]
+        } else {
+            patterns
+        };
+        match engine.remote_clusters().get(&alias) {
+            Some(cfg) => configured.push(RemoteTarget {
+                config: cfg,
+                patterns,
+            }),
+            None => missing.push((alias, patterns)),
+        }
+    }
+    (configured, missing)
+}
+
+fn authorize_missing_remote_targets(
+    sec: &SecurityContext,
+    action: &str,
+    missing: &[(String, Vec<String>)],
+) -> QuorixResult<()> {
+    if sec.access.is_none() {
+        return Ok(());
+    }
+    for (alias, patterns) in missing {
+        for pattern in patterns {
+            if pattern.starts_with('-') {
+                continue;
+            }
+            let full = format!("{alias}:{pattern}");
+            sec.check_index(action, &[full.as_str()])?;
+        }
+    }
+    Ok(())
+}
+
 fn remote_targets_from_contexts(
     engine: &SingleNodeEngine,
     contexts: &[RemoteContext],
@@ -666,6 +866,13 @@ where
     })?;
     let forward_query = encode_query_params(&forward_params, &[]);
 
+    let mut guard = CleanupGuard::new(
+        Arc::clone(engine),
+        CursorKind::Scroll,
+        sec.clone(),
+        local_clear,
+    );
+
     let byte_budget = Arc::new(AtomicUsize::new(
         engine.remote_cluster_runtime().max_response_bytes(),
     ));
@@ -677,6 +884,7 @@ where
         let req_params = forward_params.clone();
         let req_body = parsed_body.clone();
         let budget = Arc::clone(&byte_budget);
+        let remotes_rec = guard.remotes_handle();
         remote_set.spawn(async move {
             let (connect_timeout, socket_timeout) =
                 resolve_timeouts(&eng, &req_params, Some(&req_body), &target.config);
@@ -697,11 +905,15 @@ where
                 &budget,
             )
             .await;
+            if let Ok(ref val) = res
+                && let Some(id) = val.get("_scroll_id").and_then(Value::as_str)
+                && let Ok(mut list) = remotes_rec.lock()
+            {
+                list.push((target.config.alias.clone(), id.to_owned()));
+            }
             (pos, target, res)
         });
     }
-
-    let mut guard = CleanupGuard::new(Arc::clone(engine), CursorKind::Scroll, local_clear);
 
     let local_res = if split.has_local {
         let res = local_fn(
@@ -735,11 +947,6 @@ where
             reason: format!("remote scroll task failed: {err}"),
             caused_by: None,
         })?;
-        if let Ok(ref val) = res
-            && let Some(id) = val.get("_scroll_id").and_then(Value::as_str)
-        {
-            guard.record_remote(target.config.alias.clone(), id.to_owned());
-        }
         remote_results[pos] = Some((target, res));
     }
 
@@ -1543,7 +1750,8 @@ where
                     part.scroll_id = None;
                 }
                 drop(state);
-                cleanup_contexts(engine, CursorKind::Scroll, remotes, local, local_clear).await;
+                cleanup_contexts(engine, CursorKind::Scroll, sec, remotes, local, local_clear)
+                    .await;
                 return Err(err);
             }
         }
@@ -1589,6 +1797,7 @@ where
         cleanup_contexts(
             engine,
             CursorKind::Scroll,
+            sec,
             remotes_to_close,
             local_to_close,
             local_clear,
@@ -1629,78 +1838,91 @@ where
     Fut: Future<Output = (bool, u64, bool)>,
 {
     check_secure_cursor_shape(engine, cursor)?;
-    let (remotes, local_id) = if engine.is_security_enforced() {
-        let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
-        let owner = owner_for(sec);
-        let now = Instant::now();
-        let peek_arc = match engine
-            .remote_scroll_contexts()
-            .get_checked_auth(cb, owner, None, now, "scroll")
-        {
-            Ok(arc) => arc,
-            Err(QuorixError::ResourceNotFound { .. }) => return Ok((true, 0, true)),
-            Err(err) => return Err(err),
-        };
-        {
-            let state = peek_arc.lock().await;
-            let targets = remote_targets_from_streams(engine, &state.parts)?;
-            authorize_remote_targets(sec, crate::access::SEARCH, &targets)?;
-        }
-        let state_arc = match engine
-            .remote_scroll_contexts()
-            .take_checked_auth(cb, owner, now, "scroll")
-        {
-            Ok(arc) => arc,
-            Err(QuorixError::ResourceNotFound { .. }) => return Ok((true, 0, true)),
-            Err(err) => return Err(err),
-        };
-        let mut state = state_arc.lock().await;
-        let remotes = state.open_remote_ids();
-        let local = state.open_local_id();
-        for part in &mut state.parts {
-            part.scroll_id = None;
-        }
-        (remotes, local)
-    } else {
-        let targets = remote_targets_from_contexts(engine, &cursor.r)?;
-        authorize_remote_targets(sec, crate::access::SEARCH, &targets)?;
-
-        if let Some(cb) = cursor.cb.as_deref() {
-            match engine
+    let (remotes, local_id): (Vec<(String, String)>, Option<String>) =
+        if engine.is_security_enforced() {
+            let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
+            let owner = owner_for(sec);
+            let now = Instant::now();
+            let peek_arc = match engine
                 .remote_scroll_contexts()
-                .take(cb, owner_for(sec), Instant::now())
+                .get_checked_auth(cb, owner, None, now, "scroll")
             {
-                Ok(state_arc) => {
-                    let mut state = state_arc.lock().await;
-                    let remotes = state.open_remote_ids();
-                    let local = state.open_local_id();
-                    for part in &mut state.parts {
-                        part.scroll_id = None;
-                    }
-                    (remotes, local)
-                }
-                Err(_) => {
-                    return Ok((true, 0, true));
-                }
+                Ok(arc) => arc,
+                Err(QuorixError::ResourceNotFound { .. }) => return Ok((true, 0, true)),
+                Err(err) => return Err(err),
+            };
+            {
+                let state = peek_arc.lock().await;
+                let (configured, missing) = resolve_targets_for_close(
+                    engine,
+                    state
+                        .parts
+                        .iter()
+                        .filter(|p| !p.is_local)
+                        .map(|p| (p.alias.clone(), p.patterns.clone())),
+                );
+                authorize_remote_targets(sec, crate::access::SEARCH, &configured)?;
+                authorize_missing_remote_targets(sec, crate::access::SEARCH, &missing)?;
             }
+            let state_arc = match engine
+                .remote_scroll_contexts()
+                .take_checked_auth(cb, owner, now, "scroll")
+            {
+                Ok(arc) => arc,
+                Err(QuorixError::ResourceNotFound { .. }) => return Ok((true, 0, true)),
+                Err(err) => return Err(err),
+            };
+            let mut state = state_arc.lock().await;
+            let remotes = state.open_remote_ids();
+            let local = state.open_local_id();
+            for part in &mut state.parts {
+                part.scroll_id = None;
+            }
+            (remotes, local)
         } else {
-            (
-                cursor
-                    .r
-                    .iter()
-                    .map(|r| (r.a.clone(), r.c.clone()))
-                    .collect(),
-                cursor.lc.clone(),
-            )
-        }
-    };
+            let (configured, missing) = resolve_targets_for_close(
+                engine,
+                cursor.r.iter().map(|rc| (rc.a.clone(), rc.i.clone())),
+            );
+            authorize_remote_targets(sec, crate::access::SEARCH, &configured)?;
+            authorize_missing_remote_targets(sec, crate::access::SEARCH, &missing)?;
+
+            if let Some(cb) = cursor.cb.as_deref() {
+                match engine
+                    .remote_scroll_contexts()
+                    .take(cb, owner_for(sec), Instant::now())
+                {
+                    Ok(state_arc) => {
+                        let mut state = state_arc.lock().await;
+                        let remotes = state.open_remote_ids();
+                        let local = state.open_local_id();
+                        for part in &mut state.parts {
+                            part.scroll_id = None;
+                        }
+                        (remotes, local)
+                    }
+                    Err(_) => {
+                        return Ok((true, 0, true));
+                    }
+                }
+            } else {
+                (
+                    cursor
+                        .r
+                        .iter()
+                        .map(|r| (r.a.clone(), r.c.clone()))
+                        .collect(),
+                    cursor.lc.clone(),
+                )
+            }
+        };
 
     let mut set = JoinSet::new();
     for (alias, sid) in remotes {
         let eng = Arc::clone(engine);
         set.spawn(async move {
             let Some(cfg) = eng.remote_clusters().get(&alias) else {
-                return (true, 0, true);
+                return (false, 0, false);
             };
             delete_one_remote(&eng, &cfg, CursorKind::Scroll, &sid)
                 .await
@@ -1822,6 +2044,13 @@ where
         .or_insert(keep_alive);
     let forward_query = encode_query_params(&forward_params, &[]);
 
+    let mut guard = CleanupGuard::new(
+        Arc::clone(engine),
+        CursorKind::Pit,
+        sec.clone(),
+        local_clear,
+    );
+
     let byte_budget = Arc::new(AtomicUsize::new(
         engine.remote_cluster_runtime().max_response_bytes(),
     ));
@@ -1831,6 +2060,7 @@ where
         let req_query = forward_query.clone();
         let req_params = forward_params.clone();
         let budget = Arc::clone(&byte_budget);
+        let remotes_rec = guard.remotes_handle();
         remote_set.spawn(async move {
             let (connect_timeout, socket_timeout) =
                 resolve_timeouts(&eng, &req_params, None, &target.config);
@@ -1850,11 +2080,15 @@ where
                 &budget,
             )
             .await;
+            if let Ok(ref val) = res
+                && let Some(pid) = val.get("pit_id").and_then(Value::as_str)
+                && let Ok(mut list) = remotes_rec.lock()
+            {
+                list.push((target.config.alias.clone(), pid.to_owned()));
+            }
             (pos, target, res)
         });
     }
-
-    let mut guard = CleanupGuard::new(Arc::clone(engine), CursorKind::Pit, local_clear);
 
     let local_res = if split.has_local {
         match local_fn(split.local_expr.clone(), Vec::new(), forward_params.clone()).await {
@@ -1882,11 +2116,6 @@ where
             reason: format!("remote create_pit task failed: {err}"),
             caused_by: None,
         })?;
-        if let Ok(ref val) = res
-            && let Some(pid) = val.get("pit_id").and_then(Value::as_str)
-        {
-            guard.record_remote(target.config.alias.clone(), pid.to_owned());
-        }
         remote_results[pos] = Some((target, res));
     }
 
@@ -2012,9 +2241,10 @@ where
         let own_local_pit = local_pit_id.as_deref().is_some_and(|id| {
             !crate::cross_cursor::is_cross(id) && !crate::cross_cursor::has_node_prefix(id)
         });
-        let state = RemotePitState {
+        let mut state = RemotePitState {
+            client_id: String::new(),
             remotes: remote_contexts,
-            local_id: local_pit_id,
+            local_id: local_pit_id.clone(),
             local_expr: split.local_expr.clone(),
             local_shards,
             total_clusters: total_clusters as u64,
@@ -2037,7 +2267,7 @@ where
                     "Trying to create too many point in time contexts. Must be less than or equal to: [{limit}]."
                 )
             },
-            state,
+            state.clone(),
         ) {
             Ok(id) => id,
             Err(err) => {
@@ -2045,23 +2275,60 @@ where
                 return Err(err);
             }
         };
-        CrossId {
+        let encoded = CrossId {
             cn: coordinator_node.map(str::to_owned),
-            cb: Some(cb),
+            cb: Some(cb.clone()),
             ..CrossId::default()
         }
-        .encode()
+        .encode();
+        state.client_id.clone_from(&encoded);
+        let _ = engine.remote_pit_contexts().update_checked_auth(
+            &cb,
+            owner_for(sec),
+            Instant::now(),
+            "pit",
+            |stored| {
+                stored.client_id.clone_from(&encoded);
+                None
+            },
+        );
+        if let Some(ref lid) = local_pit_id
+            && !state.remotes.is_empty()
+        {
+            engine
+                .search_contexts()
+                .set_pit_mixed_state(lid, Arc::new(state));
+        }
+        encoded
     } else {
-        CrossId {
-            r: remote_contexts,
-            lc: local_pit_id,
+        let encoded = CrossId {
+            r: remote_contexts.clone(),
+            lc: local_pit_id.clone(),
             le: split.local_expr.clone(),
             ls: local_shards,
             tc: total_clusters as u64,
             sc: skipped_clusters as u64,
             ..CrossId::default()
         }
-        .encode()
+        .encode();
+        if let Some(ref lid) = local_pit_id
+            && !remote_contexts.is_empty()
+        {
+            engine.search_contexts().set_pit_mixed_state(
+                lid,
+                Arc::new(RemotePitState {
+                    client_id: encoded.clone(),
+                    remotes: remote_contexts,
+                    local_id: Some(lid.clone()),
+                    local_expr: split.local_expr.clone(),
+                    local_shards,
+                    total_clusters: total_clusters as u64,
+                    skipped_clusters: skipped_clusters as u64,
+                    keep_alive: keep_dur,
+                }),
+            );
+        }
+        encoded
     };
 
     if creation_time == u64::MAX {
@@ -2294,19 +2561,30 @@ where
     F: Fn(Vec<u8>, BTreeMap<String, String>) -> Fut,
     Fut: Future<Output = QuorixResult<Vec<u8>>>,
 {
-    let total_clusters = cursor.r.len() + usize::from(cursor.lc.is_some());
+    let has_local = cursor.lc.is_some();
+    let total_clusters = cursor.r.len() + usize::from(has_local);
+    let sd_info = if total_clusters > 1 {
+        shard_doc_sort_info(merge_spec)
+    } else {
+        None
+    };
+    let remote_slot_offset = usize::from(has_local);
     let forward_query = encode_query_params(forward_params, &[]);
     let byte_budget = Arc::new(AtomicUsize::new(
         engine.remote_cluster_runtime().max_response_bytes(),
     ));
     let mut remote_set = JoinSet::new();
-    for (rc, target) in cursor.r.iter().zip(targets.iter()) {
-        let eng = Arc::clone(engine);
-        let cfg = target.config.clone();
+    for (r_idx, (rc, target)) in cursor.r.iter().zip(targets.iter()).enumerate() {
+        let slot = remote_slot_offset + r_idx;
         let mut own = forward_body.clone();
         let mut own_pit = pit_obj.clone();
         own_pit["id"] = json!(rc.c);
         own["pit"] = own_pit;
+        if let Some(sd) = sd_info {
+            rewrite_search_after_for_cluster(&mut own, sd, slot, total_clusters)?;
+        }
+        let eng = Arc::clone(engine);
+        let cfg = target.config.clone();
         let req_bytes = serde_json::to_vec(&own).unwrap_or_default();
         let req_query = forward_query.clone();
         let req_params = forward_params.clone();
@@ -2331,7 +2609,7 @@ where
                 &budget,
             )
             .await;
-            (cfg.alias, cfg.skip_unavailable, res)
+            (r_idx, slot, cfg.alias, cfg.skip_unavailable, res)
         });
     }
 
@@ -2340,6 +2618,9 @@ where
         let mut own_pit = pit_obj.clone();
         own_pit["id"] = json!(local_pit_id);
         own["pit"] = own_pit;
+        if let Some(sd) = sd_info {
+            rewrite_search_after_for_cluster(&mut own, sd, 0, total_clusters)?;
+        }
         let req_bytes = serde_json::to_vec(&own).unwrap_or_default();
         Some(local_fn(req_bytes, forward_params.clone()).await)
     } else {
@@ -2350,21 +2631,51 @@ where
     let mut skipped_clusters = 0usize;
     if let Some(res) = local_res {
         let bytes = res?;
-        let val: Value = serde_json::from_slice(&bytes).map_err(|err| QuorixError::Internal {
-            reason: format!("failed to parse local pit search response: {err}"),
-            caused_by: None,
-        })?;
+        let mut val: Value =
+            serde_json::from_slice(&bytes).map_err(|err| QuorixError::Internal {
+                reason: format!("failed to parse local pit search response: {err}"),
+                caused_by: None,
+            })?;
+        if let Some(sd) = sd_info {
+            rewrite_response_shard_doc(0, total_clusters, sd, &mut val)?;
+        }
         answers.push(val);
     }
 
+    struct RemotePitOutcome {
+        slot: usize,
+        alias: String,
+        skip_unavailable: bool,
+        res: Result<Value, super::RemoteHttpError>,
+    }
+    let mut ordered_remotes: Vec<Option<RemotePitOutcome>> =
+        (0..cursor.r.len()).map(|_| None).collect();
     while let Some(joined) = remote_set.join_next().await {
-        let (alias, skip_unavailable, res) = joined.map_err(|err| QuorixError::Internal {
-            reason: format!("remote pit search task failed: {err}"),
-            caused_by: None,
-        })?;
+        let (r_idx, slot, alias, skip_unavailable, res) =
+            joined.map_err(|err| QuorixError::Internal {
+                reason: format!("remote pit search task failed: {err}"),
+                caused_by: None,
+            })?;
+        ordered_remotes[r_idx] = Some(RemotePitOutcome {
+            slot,
+            alias,
+            skip_unavailable,
+            res,
+        });
+    }
+    for entry in ordered_remotes.into_iter().flatten() {
+        let RemotePitOutcome {
+            slot,
+            alias,
+            skip_unavailable,
+            res,
+        } = entry;
         match res {
             Ok(mut val) => {
                 prefix_search_response(&alias, &mut val);
+                if let Some(sd) = sd_info {
+                    rewrite_response_shard_doc(slot, total_clusters, sd, &mut val)?;
+                }
                 answers.push(val);
             }
             Err(err) if skip_unavailable && err.is_unavailable() => {
@@ -2415,8 +2726,12 @@ where
             Err(QuorixError::ResourceNotFound { .. }) => return Ok(false),
             Err(err) => return Err(err),
         };
-        let targets = remote_targets_from_contexts(engine, &state.remotes)?;
-        authorize_remote_targets(sec, "indices:data/read/point_in_time/delete", &targets)?;
+        let (configured, missing) = resolve_targets_for_close(
+            engine,
+            state.remotes.iter().map(|rc| (rc.a.clone(), rc.i.clone())),
+        );
+        authorize_remote_targets(sec, "indices:data/read/point_in_time/delete", &configured)?;
+        authorize_missing_remote_targets(sec, "indices:data/read/point_in_time/delete", &missing)?;
         let taken = match engine
             .remote_pit_contexts()
             .take_checked_auth(cb, owner, now, "pit")
@@ -2427,8 +2742,12 @@ where
         };
         (taken.remotes, taken.local_id)
     } else {
-        let targets = remote_targets_from_contexts(engine, &cursor.r)?;
-        authorize_remote_targets(sec, "indices:data/read/point_in_time/delete", &targets)?;
+        let (configured, missing) = resolve_targets_for_close(
+            engine,
+            cursor.r.iter().map(|rc| (rc.a.clone(), rc.i.clone())),
+        );
+        authorize_remote_targets(sec, "indices:data/read/point_in_time/delete", &configured)?;
+        authorize_missing_remote_targets(sec, "indices:data/read/point_in_time/delete", &missing)?;
         (cursor.r.clone(), cursor.lc.clone())
     };
 
@@ -2437,7 +2756,7 @@ where
         let eng = Arc::clone(engine);
         set.spawn(async move {
             let Some(cfg) = eng.remote_clusters().get(&rc.a) else {
-                return true;
+                return false;
             };
             match delete_one_remote(&eng, &cfg, CursorKind::Pit, &rc.c).await {
                 Ok((ok, _, _)) => ok,
@@ -3037,4 +3356,135 @@ where
 #[must_use]
 pub fn decode_cross_pit_for_access(engine: &SingleNodeEngine, pit_id: &str) -> Option<CrossId> {
     decode_remote_cursor(engine, pit_id).filter(CrossId::has_remote)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_shard_doc_matches_sorted_reference_and_rejects_above_js_safe_int() {
+        // Reject values that JavaScript JSON clients would round (`> 2^53`).
+        let over = (MAX_SAFE_JSON_INT / 3) + 1;
+        assert!(pack_shard_doc(0, 3, over).is_err());
+        assert_eq!(
+            pack_shard_doc(2, 3, MAX_SAFE_JSON_INT / 3).expect("exact 2^53"),
+            MAX_SAFE_JSON_INT
+        );
+        assert!(pack_shard_doc(0, 3, -1).is_err());
+        assert!(pack_shard_doc(3, 3, 0).is_err());
+        assert!(unpack_shard_doc_cursor(MAX_SAFE_JSON_INT + 1, 3, 0, false).is_err());
+        assert!(unpack_shard_doc_cursor(-1, 3, 0, true).is_err());
+
+        // Exact boundary at 2^53 is accepted and round-trips cleanly.
+        assert_eq!(pack_shard_doc(0, 2, 1i64 << 52).expect("exact"), 1i64 << 53);
+
+        // Deterministic PRNG checking raw 0, gaps, last doc, tie-breaker with equal & missing keys.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+
+        for n in [2usize, 3, 5] {
+            for desc in [false, true] {
+                for &tie_breaker in &[false, true] {
+                    let mut docs: Vec<(Option<i64>, usize, i64)> = Vec::new();
+                    for slot in 0..n {
+                        // Always include raw 0 so lower boundary is exercised.
+                        let mut raw = 0i64;
+                        let count = 4 + (next() as usize % 5);
+                        for _ in 0..count {
+                            let group = if tie_breaker {
+                                match next() % 4 {
+                                    0 => None,
+                                    1 => Some(1),
+                                    2 => Some(2),
+                                    _ => Some(1),
+                                }
+                            } else {
+                                Some(0)
+                            };
+                            docs.push((group, slot, raw));
+                            raw += 1 + (next() as i64 % 3);
+                        }
+                    }
+
+                    // Reference global order: (group ASC missing last, packed_shard_doc ASC/DESC).
+                    let cmp_group = |a: &Option<i64>, b: &Option<i64>| match (a, b) {
+                        (None, None) => std::cmp::Ordering::Equal,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (Some(x), Some(y)) => x.cmp(y),
+                    };
+                    let mut reference = docs.clone();
+                    reference.sort_by(|a, b| {
+                        let pa = pack_shard_doc(a.1, n, a.2).expect("pack a");
+                        let pb = pack_shard_doc(b.1, n, b.2).expect("pack b");
+                        cmp_group(&a.0, &b.0)
+                            .then_with(|| if desc { pb.cmp(&pa) } else { pa.cmp(&pb) })
+                    });
+
+                    for page_size in [1usize, 2, 3] {
+                        let mut seen = Vec::new();
+                        let mut cursor: Option<(Option<i64>, i64)> = None;
+                        for _ in 0..reference.len() + 2 {
+                            let mut page_candidates = Vec::new();
+                            for slot in 0..n {
+                                let sa_raw = cursor.map(|(_, c)| {
+                                    unpack_shard_doc_cursor(c, n, slot, desc).expect("unpack")
+                                });
+                                let mut hits: Vec<(Option<i64>, usize, i64)> = docs
+                                    .iter()
+                                    .copied()
+                                    .filter(|d| d.1 == slot)
+                                    .filter(|d| match (cursor, sa_raw) {
+                                        (None, _) => true,
+                                        (Some((cg, _)), Some(sr)) => match cmp_group(&d.0, &cg) {
+                                            std::cmp::Ordering::Greater => true,
+                                            std::cmp::Ordering::Less => false,
+                                            std::cmp::Ordering::Equal => {
+                                                if desc {
+                                                    d.2 < sr
+                                                } else {
+                                                    d.2 > sr
+                                                }
+                                            }
+                                        },
+                                        _ => unreachable!(),
+                                    })
+                                    .collect();
+                                hits.sort_by(|a, b| {
+                                    cmp_group(&a.0, &b.0).then_with(|| {
+                                        if desc { b.2.cmp(&a.2) } else { a.2.cmp(&b.2) }
+                                    })
+                                });
+                                hits.truncate(page_size);
+                                page_candidates.extend(hits);
+                            }
+                            page_candidates.sort_by(|a, b| {
+                                let pa = pack_shard_doc(a.1, n, a.2).expect("pa");
+                                let pb = pack_shard_doc(b.1, n, b.2).expect("pb");
+                                cmp_group(&a.0, &b.0)
+                                    .then_with(|| if desc { pb.cmp(&pa) } else { pa.cmp(&pb) })
+                            });
+                            page_candidates.truncate(page_size);
+                            if page_candidates.is_empty() {
+                                break;
+                            }
+                            let last = *page_candidates.last().expect("last");
+                            cursor = Some((last.0, pack_shard_doc(last.1, n, last.2).expect("c")));
+                            seen.extend(page_candidates);
+                        }
+                        assert_eq!(
+                            seen, reference,
+                            "n={n} desc={desc} tie={tie_breaker} page_size={page_size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -62,9 +62,7 @@ fn need(group: &str) -> Need {
         "clear_scroll" => cluster("indices:data/read/scroll/clear"),
         "create_pit" => Indices(&["indices:data/read/point_in_time/create"]),
         // The permission for every point in time is checked with the body.
-        "delete_pit" => Authenticated,
-        "delete_all_pits" => Indices(&["indices:data/read/point_in_time/delete"]),
-        "get_all_pits" => Indices(&["indices:data/read/point_in_time/readall"]),
+        "delete_pit" | "delete_all_pits" | "get_all_pits" => Authenticated,
         "cat.pit_segments" | "cat.all_pit_segments" => {
             Indices(&["indices:monitor/point_in_time/segments"])
         }
@@ -668,6 +666,8 @@ fn authorize_body(
             }
             Ok(())
         }
+        "delete_all_pits" => sec.check_index("indices:data/read/point_in_time/delete", &["*"]),
+        "get_all_pits" => sec.check_index("indices:data/read/point_in_time/readall", &["*"]),
         // The names of the restored indices are only known later: the role must cover all.
         "snapshot.restore" => {
             sec.check_index(CREATE_INDEX, &["*"])?;
