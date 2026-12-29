@@ -62,7 +62,7 @@ use crate::norms_positions::{
     PositionsSectionReader, PositionsSectionWriter,
 };
 use crate::postings::{
-    BLOCK_LEN, Bp128Codec, DenseBitsetConfig, NO_MORE_DOCS, PostingInput, PostingsSectionReader,
+    BLOCK_LEN, Bp128Codec, DenseBitsetConfig, PostingInput, PostingsSectionReader,
     PostingsSectionWriter, decode_varint_u32,
 };
 use crate::qseg::{
@@ -142,9 +142,10 @@ impl Default for CompactionOptions {
 
 impl CompactionOptions {
     /// Returns compaction options tuned for explicit `_forcemerge` operations:
-    /// shared-dictionary Zstd level 3 with 80 KiB target blocks, adopting a dominant source
-    /// dictionary and copying its blocks verbatim when a sample check shows they are already
-    /// close in size to level 3.
+    /// shared-dictionary Zstd level 1 with 80 KiB target blocks, adopting a dominant source
+    /// dictionary (when byte-identical copies hold at least half of live raw bytes) and copying
+    /// its full live blocks verbatim while recompressing only deleted, undersized, or
+    /// incompatible-codec blocks.
     ///
     /// Background merges use [`Self::default`] (shared-dictionary Zstd level 1, 80 KiB blocks,
     /// one thread, dictionary of a dominant source reused) so routine merge CPU stays low.
@@ -2168,6 +2169,9 @@ fn merge_inverted_sections(
         MergedNorms::Mapped(_) => None,
     };
 
+    let mut doc_buf = [0u32; BLOCK_LEN];
+    let mut tf_buf = [0u32; BLOCK_LEN];
+    let mut raw_tf_scratch: Vec<u32> = Vec::new();
     let mut merged_postings: Vec<PostingInput> = Vec::new();
     let mut occ_scratch: Vec<PositionOccurrence> = Vec::new();
     let mut merge_occ_scratch: Vec<PositionOccurrence> = Vec::new();
@@ -2313,8 +2317,96 @@ fn merge_inverted_sections(
                 let postings_reader = postings_readers[seg_idx]
                     .as_ref()
                     .expect("term dict segment has postings section");
-                let mut cursor =
-                    postings_reader.open_term_cursor(term_meta.to_term_posting_meta())?;
+                let remap = &per_seg_remaps[seg_idx];
+                let seg_rebase = rebase[seg_idx];
+
+                // When this input has no deletes and output streams positions in concat order,
+                // copy aligned BP128 blocks verbatim and repack only partial/unaligned tails as
+                // raw deltas — skipping `PositionsReader` and absolute `PositionOccurrence`s.
+                let use_raw_positions = stream_positions
+                    && seg_rebase.is_some()
+                    && term_meta.has_positions()
+                    && pos_stream.is_some();
+                if use_raw_positions {
+                    let base = seg_rebase.expect("checked above");
+                    let pos_section = pos_readers[seg_idx].as_ref().ok_or_else(|| {
+                        QuorixError::StorageCorruption {
+                            reason: format!(
+                                "segment {} term references positions without POSITIONS_OFFSETS section",
+                                inputs[seg_idx].qseg.segment_ulid()
+                            ),
+                            caused_by: None,
+                        }
+                    })?;
+                    let mut seg_first_doc: Option<u32> = None;
+                    let mut seg_last_doc: Option<u32> = None;
+                    let mut seg_tf_sum = 0u64;
+                    raw_tf_scratch.clear();
+                    postings_reader.visit_term_postings(
+                        term_meta.to_term_posting_meta(),
+                        &mut doc_buf,
+                        &mut tf_buf,
+                        |docs, tfs| {
+                            merged_postings.reserve(docs.len());
+                            raw_tf_scratch.extend_from_slice(tfs);
+                            for (&old_doc, &freq) in docs.iter().zip(tfs) {
+                                if (old_doc as usize) >= remap.len() {
+                                    return Err(QuorixError::StorageCorruption {
+                                        reason: format!(
+                                            "segment {} posting doc_id {old_doc} out of bounds (doc_count={})",
+                                            inputs[seg_idx].qseg.segment_ulid(),
+                                            remap.len()
+                                        ),
+                                        caused_by: None,
+                                    });
+                                }
+                                let new_doc =
+                                    base.checked_add(old_doc).filter(|&d| d < live_doc_count).ok_or_else(
+                                        || QuorixError::StorageCorruption {
+                                            reason: format!(
+                                                "segment {} posting doc_id {old_doc} remaps outside live_doc_count {live_doc_count}",
+                                                inputs[seg_idx].qseg.segment_ulid()
+                                            ),
+                                            caused_by: None,
+                                        },
+                                    )?;
+                                let norm = field_norms.get(new_doc as usize).copied().unwrap_or(0);
+                                merged_postings.push(PostingInput::new(new_doc, freq, norm));
+                                field_docs_seen.set(new_doc);
+                                if seg_first_doc.is_none() {
+                                    seg_first_doc = Some(new_doc);
+                                }
+                                seg_last_doc = Some(new_doc);
+                                seg_tf_sum = seg_tf_sum.saturating_add(u64::from(freq));
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    if let (Some(first_doc), Some(last_doc)) = (seg_first_doc, seg_last_doc) {
+                        let pos_meta = term_meta.to_term_positions_meta();
+                        if pos_meta.total_term_freq != seg_tf_sum {
+                            return Err(QuorixError::StorageCorruption {
+                                reason: format!(
+                                    "segment {} term total_term_freq ({}) disagrees with postings sum ({seg_tf_sum})",
+                                    inputs[seg_idx].qseg.segment_ulid(),
+                                    pos_meta.total_term_freq
+                                ),
+                                caused_by: None,
+                            });
+                        }
+                        if let Some(ps) = pos_stream.as_mut() {
+                            ps.append_term_raw(
+                                pos_section,
+                                &pos_meta,
+                                first_doc,
+                                last_doc,
+                                &raw_tf_scratch,
+                            )?;
+                        }
+                    }
+                    continue;
+                }
+
                 let mut pos_reader = if term_meta.has_positions() {
                     let section = pos_readers[seg_idx].as_ref().ok_or_else(|| {
                         QuorixError::StorageCorruption {
@@ -2330,49 +2422,66 @@ fn merge_inverted_sections(
                     None
                 };
 
-                let remap = &per_seg_remaps[seg_idx];
-                let seg_rebase = rebase[seg_idx];
-                loop {
-                    let old_doc = cursor.next_doc();
-                    if old_doc == NO_MORE_DOCS {
-                        break;
-                    }
-                    let freq = cursor.freq();
-                    let new_doc = match seg_rebase {
-                        Some(base) if (old_doc as usize) < remap.len() => base + old_doc,
-                        _ => remap[old_doc as usize],
-                    };
-                    if new_doc == DELETED_DOC_ID {
-                        if let Some(pr) = pos_reader.as_mut() {
-                            pr.skip_occurrences(u64::from(freq))?;
-                        }
-                        continue;
-                    }
-
-                    let norm = field_norms.get(new_doc as usize).copied().unwrap_or(0);
-                    merged_postings.push(PostingInput::new(new_doc, freq, norm));
-                    field_docs_seen.set(new_doc);
-
-                    if let Some(pr) = pos_reader.as_mut() {
-                        if index_options.has_positions() {
-                            pr.collect_doc_occurrences(freq, &mut occ_scratch)?;
-                            if let Some(ps) = pos_stream.as_mut() {
-                                ps.push_doc(new_doc, &occ_scratch)?;
-                            } else {
-                                sorted_runs.push_doc(
-                                    new_doc,
-                                    &occ_scratch,
-                                    &mut merge_occ_scratch,
-                                )?;
+                postings_reader.visit_term_postings(
+                    term_meta.to_term_posting_meta(),
+                    &mut doc_buf,
+                    &mut tf_buf,
+                    |docs, tfs| {
+                        for (&old_doc, &freq) in docs.iter().zip(tfs) {
+                            let new_doc = match seg_rebase {
+                                Some(base) if (old_doc as usize) < remap.len() => {
+                                    base.checked_add(old_doc)
+                                }
+                                _ => remap.get(old_doc as usize).copied(),
                             }
-                        } else {
-                            pr.skip_occurrences(u64::from(freq))?;
+                            .ok_or_else(|| QuorixError::StorageCorruption {
+                                reason: format!(
+                                    "segment {} posting doc_id {old_doc} out of bounds (doc_count={})",
+                                    inputs[seg_idx].qseg.segment_ulid(),
+                                    remap.len()
+                                ),
+                                caused_by: None,
+                            })?;
+                            if new_doc == DELETED_DOC_ID {
+                                if let Some(pr) = pos_reader.as_mut() {
+                                    pr.skip_occurrences(u64::from(freq))?;
+                                }
+                                continue;
+                            }
+                            if new_doc >= live_doc_count {
+                                return Err(QuorixError::StorageCorruption {
+                                    reason: format!(
+                                        "segment {} remapped posting doc_id {new_doc} exceeds live_doc_count {live_doc_count}",
+                                        inputs[seg_idx].qseg.segment_ulid()
+                                    ),
+                                    caused_by: None,
+                                });
+                            }
+
+                            let norm = field_norms.get(new_doc as usize).copied().unwrap_or(0);
+                            merged_postings.push(PostingInput::new(new_doc, freq, norm));
+                            field_docs_seen.set(new_doc);
+
+                            if let Some(pr) = pos_reader.as_mut() {
+                                if index_options.has_positions() {
+                                    pr.collect_doc_occurrences(freq, &mut occ_scratch)?;
+                                    if let Some(ps) = pos_stream.as_mut() {
+                                        ps.push_doc(new_doc, &occ_scratch)?;
+                                    } else {
+                                        sorted_runs.push_doc(
+                                            new_doc,
+                                            &occ_scratch,
+                                            &mut merge_occ_scratch,
+                                        )?;
+                                    }
+                                } else {
+                                    pr.skip_occurrences(u64::from(freq))?;
+                                }
+                            }
                         }
-                    }
-                }
-                if let Some(err) = cursor.error() {
-                    return Err(err.clone().into());
-                }
+                        Ok(())
+                    },
+                )?;
             }
 
             if merged_postings.is_empty() {

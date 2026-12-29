@@ -2342,3 +2342,382 @@ fn stored_fields_merge_adopts_the_dictionary_shared_by_many_small_sources() {
         }
     });
 }
+
+#[test]
+fn force_merge_copies_shared_dict_blocks_verbatim_and_coalesces_undersized_blocks() {
+    use quorix_index::stored_fields::{
+        BLOCK_INDEX_ENTRY_LEN, BlockIndexEntry, section_zstd_dictionary,
+    };
+    use quorix_index::{
+        CompactionOptions, CompactionResult, LiveDocs, MergeSegmentInput, QsegSegmentReader,
+        SegmentReader, compact_segments,
+    };
+
+    let sec = SecurityContext::unrestricted();
+    let cfg = StoredFieldsConfig::zstd_dict_flush();
+    let training_docs = varied_docs(4_000, 0x9191);
+    let mut trainer = StoredFieldsWriter::new(cfg).expect("w");
+    for doc in &training_docs {
+        trainer.append_raw_utf8(doc).expect("append");
+    }
+    let trained = trainer.finish().expect("finish trainer");
+    let dict = section_zstd_dictionary(&trained)
+        .expect("trained dictionary")
+        .to_vec();
+
+    // Build 4 segments sharing `dict`: segment 0 and 2 have full blocks (all live), segment 1
+    // has deletes inside one block, and segment 3 is an undersized tail (< target_block_bytes/2).
+    let mut inputs = Vec::new();
+    let mut expected_docs: Vec<Vec<u8>> = Vec::new();
+    let mut full_live_hashes: Vec<(u64, Vec<u8>)> = Vec::new();
+    let undersized_limit = cfg.target_block_bytes / 2;
+    let doc_counts = [1_600u32, 1_600u32, 1_600u32, 40u32];
+
+    for (idx, &n_docs) in doc_counts.iter().enumerate() {
+        let ulid = sample_ulid(110 + idx as u8);
+        let docs = varied_docs(n_docs, 0xd000 + idx as u64);
+        let mut sf = StoredFieldsWriter::new(cfg).expect("w");
+        sf.adopt_zstd_dictionary(&dict).expect("adopt");
+        for doc in &docs {
+            sf.append_raw_utf8(doc).expect("append");
+        }
+        let mut qseg = QsegWriter::new(ulid, docs.len() as u32)
+            .expect("qseg")
+            .with_codec_flags(StoredCompressionCodec::ZstdDict.qseg_codec_flag());
+        sf.finish_into_qseg(&mut qseg).expect("finish sf");
+        let (bytes, _) = qseg.into_bytes().expect("encode");
+        let reader = Arc::new(QsegReader::open_bytes(bytes).expect("reader"));
+
+        let mut live = LiveDocs::new_all_live(ulid, docs.len() as u32).expect("live");
+        let deleted: Vec<u32> = if idx == 1 {
+            (0..docs.len() as u32).filter(|d| d % 17 == 0).collect()
+        } else {
+            Vec::new()
+        };
+        live.delete_many(deleted.iter().copied()).expect("delete");
+
+        if idx == 0 || idx == 2 {
+            let sec_bytes = reader
+                .section_bytes(SectionKind::StoredFields)
+                .expect("src section");
+            let hdr = StoredFieldsHeader::decode_slice(
+                &sec_bytes[..STORED_FIELDS_HEADER_LEN],
+                sec_bytes.len() as u64,
+            )
+            .expect("src hdr");
+            for bi in 0..hdr.block_count as usize {
+                let off = hdr.block_index_offset as usize + bi * BLOCK_INDEX_ENTRY_LEN;
+                let entry = BlockIndexEntry::decode(
+                    sec_bytes[off..off + BLOCK_INDEX_ENTRY_LEN]
+                        .try_into()
+                        .expect("entry"),
+                );
+                if entry.uncompressed_len as usize >= undersized_limit {
+                    let s = entry.block_offset as usize;
+                    let e = s + entry.compressed_len as usize;
+                    full_live_hashes.push((entry.block_xxh3_64, sec_bytes[s..e].to_vec()));
+                }
+            }
+        }
+
+        for (d_idx, doc) in docs.iter().enumerate() {
+            if !deleted.contains(&(d_idx as u32)) {
+                expected_docs.push(doc.clone());
+            }
+        }
+        inputs.push(MergeSegmentInput::new(reader, live).expect("input"));
+    }
+    assert!(
+        !full_live_hashes.is_empty(),
+        "expected full all-live blocks to copy"
+    );
+
+    let merged_bytes = match compact_segments(
+        &inputs,
+        sample_ulid(120),
+        &CompactionOptions::for_force_merge(),
+    )
+    .expect("compact")
+    {
+        CompactionResult::Merged { writer, .. } => writer.into_bytes().expect("encode").0,
+        CompactionResult::AllDeleted { .. } => panic!("unexpected AllDeleted"),
+    };
+    let merged = Arc::new(QsegReader::open_bytes(merged_bytes).expect("open"));
+    let merged_section = merged
+        .section_bytes(SectionKind::StoredFields)
+        .expect("section");
+    assert_eq!(
+        section_zstd_dictionary(merged_section),
+        Some(dict.as_slice()),
+        "force merge must reuse the shared level-1 dictionary"
+    );
+
+    let hdr = StoredFieldsHeader::decode_slice(
+        &merged_section[..STORED_FIELDS_HEADER_LEN],
+        merged_section.len() as u64,
+    )
+    .expect("hdr");
+    let mut merged_blocks: std::collections::HashMap<u64, &[u8]> = std::collections::HashMap::new();
+    let mut copied_hashes = std::collections::HashSet::new();
+    for (hash, _) in &full_live_hashes {
+        copied_hashes.insert(*hash);
+    }
+    let mut entry_hashes = Vec::new();
+    for bi in 0..hdr.block_count as usize {
+        let off = hdr.block_index_offset as usize + bi * BLOCK_INDEX_ENTRY_LEN;
+        let entry = BlockIndexEntry::decode(
+            merged_section[off..off + BLOCK_INDEX_ENTRY_LEN]
+                .try_into()
+                .expect("entry"),
+        );
+        let s = entry.block_offset as usize;
+        let e = s + entry.compressed_len as usize;
+        merged_blocks.insert(entry.block_xxh3_64, &merged_section[s..e]);
+        entry_hashes.push((entry.block_xxh3_64, entry.uncompressed_len));
+    }
+    // An undersized block is only expected right before a verbatim-copied block (which flushes
+    // pending decoded docs to keep document order) or as the very last block.
+    for (bi, &(_, uncomp_len)) in entry_hashes.iter().enumerate() {
+        let next_is_copied = entry_hashes
+            .get(bi + 1)
+            .is_some_and(|(h, _)| copied_hashes.contains(h));
+        if bi + 1 < entry_hashes.len() && !next_is_copied {
+            assert!(
+                uncomp_len as usize >= undersized_limit,
+                "interior block {bi} is undersized: {uncomp_len} bytes"
+            );
+        }
+    }
+    for (hash, orig_bytes) in &full_live_hashes {
+        assert_eq!(
+            merged_blocks.get(hash).copied(),
+            Some(orig_bytes.as_slice()),
+            "full all-live block {hash:#018x} was not copied verbatim"
+        );
+    }
+
+    let seg = QsegSegmentReader::from_qseg(merged, None, None).expect("seg");
+    block_on(async {
+        let probe: Vec<u32> = (0..expected_docs.len() as u32).collect();
+        let got = seg.fetch_stored_sources(&probe, &sec).await.expect("fetch");
+        for (doc_id, expected) in expected_docs.iter().enumerate() {
+            assert_eq!(got[doc_id].as_deref(), Some(expected.as_slice()));
+        }
+    });
+}
+
+#[test]
+fn force_merge_handles_mixed_dicts_and_levels_and_second_force_merge_copies_live_blocks() {
+    use quorix_index::stored_fields::{
+        BLOCK_INDEX_ENTRY_LEN, BlockIndexEntry, section_zstd_dictionary,
+    };
+    use quorix_index::{
+        CompactionOptions, CompactionResult, LiveDocs, MergeSegmentInput, QsegSegmentReader,
+        SegmentReader, compact_segments,
+    };
+
+    let sec = SecurityContext::unrestricted();
+    let cfg_l1 = StoredFieldsConfig::zstd_dict_flush(); // level 1
+    let cfg_l3 = StoredFieldsConfig::zstd_dict_flush().with_zstd_level(3); // 1.1.x force-merge level 3
+
+    // Train two distinct dictionaries (simulating a 1.1.x level-3 segment alongside a level-1 segment).
+    let train_a = varied_docs(4_000, 0x3131);
+    let mut tr_a = StoredFieldsWriter::new(cfg_l1).expect("tr a");
+    for doc in &train_a {
+        tr_a.append_raw_utf8(doc).expect("append");
+    }
+    let dict_a = section_zstd_dictionary(&tr_a.finish().expect("finish a"))
+        .expect("dict a")
+        .to_vec();
+
+    let train_b = varied_docs(4_000, 0x7272);
+    let mut tr_b = StoredFieldsWriter::new(cfg_l3).expect("tr b");
+    for doc in &train_b {
+        tr_b.append_raw_utf8(doc).expect("append");
+    }
+    let dict_b = section_zstd_dictionary(&tr_b.finish().expect("finish b"))
+        .expect("dict b")
+        .to_vec();
+    assert_ne!(dict_a, dict_b);
+
+    let docs_0 = varied_docs(1_800, 0xaa01);
+    let docs_1 = varied_docs(1_800, 0xbb02);
+    let docs_2 = varied_docs(1_400, 0xcc03);
+
+    let build_seg = |ulid_seed: u8, cfg: StoredFieldsConfig, dict: &[u8], docs: &[Vec<u8>]| {
+        let ulid = sample_ulid(ulid_seed);
+        let mut sf = StoredFieldsWriter::new(cfg).expect("sf");
+        sf.adopt_zstd_dictionary(dict).expect("adopt");
+        for doc in docs {
+            sf.append_raw_utf8(doc).expect("append");
+        }
+        let mut qseg = QsegWriter::new(ulid, docs.len() as u32)
+            .expect("qseg")
+            .with_codec_flags(StoredCompressionCodec::ZstdDict.qseg_codec_flag());
+        sf.finish_into_qseg(&mut qseg).expect("finish sf");
+        let (bytes, _) = qseg.into_bytes().expect("encode");
+        Arc::new(QsegReader::open_bytes(bytes).expect("open"))
+    };
+
+    // Mix level-1 (dict A) and level-3 (dict B) segments (simulating 1.1.x + 1.2.x).
+    let seg_0 = build_seg(130, cfg_l1, &dict_a, &docs_0);
+    let seg_1 = build_seg(131, cfg_l1, &dict_a, &docs_1);
+    let seg_2 = build_seg(132, cfg_l3, &dict_b, &docs_2);
+
+    let inputs = vec![
+        MergeSegmentInput::new(
+            Arc::clone(&seg_0),
+            LiveDocs::new_all_live(sample_ulid(130), docs_0.len() as u32).expect("l0"),
+        )
+        .expect("i0"),
+        MergeSegmentInput::new(
+            Arc::clone(&seg_1),
+            LiveDocs::new_all_live(sample_ulid(131), docs_1.len() as u32).expect("l1"),
+        )
+        .expect("i1"),
+        MergeSegmentInput::new(
+            Arc::clone(&seg_2),
+            LiveDocs::new_all_live(sample_ulid(132), docs_2.len() as u32).expect("l2"),
+        )
+        .expect("i2"),
+    ];
+
+    let mut expected_1: Vec<Vec<u8>> = Vec::new();
+    expected_1.extend_from_slice(&docs_0);
+    expected_1.extend_from_slice(&docs_1);
+    expected_1.extend_from_slice(&docs_2);
+
+    let merged_1_bytes = match compact_segments(
+        &inputs,
+        sample_ulid(135),
+        &CompactionOptions::for_force_merge(),
+    )
+    .expect("first force merge")
+    {
+        CompactionResult::Merged { writer, .. } => writer.into_bytes().expect("encode").0,
+        CompactionResult::AllDeleted { .. } => panic!("unexpected AllDeleted"),
+    };
+    let merged_1 = Arc::new(QsegReader::open_bytes(merged_1_bytes).expect("open m1"));
+    let sec_1 = merged_1
+        .section_bytes(SectionKind::StoredFields)
+        .expect("sec 1");
+    let m1_dict = section_zstd_dictionary(sec_1).expect("m1 dict").to_vec();
+    assert_eq!(m1_dict, dict_a, "dominant level-1 dict must be reused");
+
+    let seg_r1 = QsegSegmentReader::from_qseg(Arc::clone(&merged_1), None, None).expect("r1");
+    block_on(async {
+        let probe: Vec<u32> = (0..expected_1.len() as u32).collect();
+        let got = seg_r1
+            .fetch_stored_sources(&probe, &sec)
+            .await
+            .expect("fetch m1");
+        for (doc_id, exp) in expected_1.iter().enumerate() {
+            assert_eq!(got[doc_id].as_deref(), Some(exp.as_slice()));
+        }
+    });
+
+    // Second forced merge of the already-merged segment with deletes only in its first block.
+    let hdr_1 =
+        StoredFieldsHeader::decode_slice(&sec_1[..STORED_FIELDS_HEADER_LEN], sec_1.len() as u64)
+            .expect("hdr 1");
+    assert!(
+        hdr_1.block_count >= 4,
+        "need multiple blocks for partial delete test"
+    );
+    let undersized_limit = cfg_l1.target_block_bytes / 2;
+
+    let mut untouched_blocks: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut m1_undersized = 0usize;
+    let mut first_block_docs = 0u32;
+    for bi in 0..hdr_1.block_count as usize {
+        let off = hdr_1.block_index_offset as usize + bi * BLOCK_INDEX_ENTRY_LEN;
+        let entry = BlockIndexEntry::decode(
+            sec_1[off..off + BLOCK_INDEX_ENTRY_LEN]
+                .try_into()
+                .expect("entry"),
+        );
+        if (entry.uncompressed_len as usize) < undersized_limit {
+            m1_undersized += 1;
+        }
+        if bi == 0 {
+            first_block_docs = entry.doc_count;
+        } else if entry.uncompressed_len as usize >= undersized_limit {
+            let s = entry.block_offset as usize;
+            let e = s + entry.compressed_len as usize;
+            untouched_blocks.push((entry.block_xxh3_64, sec_1[s..e].to_vec()));
+        }
+    }
+    assert!(!untouched_blocks.is_empty());
+
+    // Delete 3 docs inside block 0 only; all other full blocks remain all-live and untouched.
+    let deleted: Vec<u32> = vec![0, first_block_docs / 2, first_block_docs - 1];
+    let mut live_2 = LiveDocs::new_all_live(sample_ulid(135), expected_1.len() as u32).expect("l2");
+    live_2.delete_many(deleted.iter().copied()).expect("delete");
+    let expected_2: Vec<Vec<u8>> = expected_1
+        .into_iter()
+        .enumerate()
+        .filter_map(|(d, v)| (!deleted.contains(&(d as u32))).then_some(v))
+        .collect();
+
+    let merged_2_bytes = match compact_segments(
+        &[MergeSegmentInput::new(merged_1, live_2).expect("i m1")],
+        sample_ulid(136),
+        &CompactionOptions::for_force_merge(),
+    )
+    .expect("second force merge")
+    {
+        CompactionResult::Merged { writer, .. } => writer.into_bytes().expect("encode").0,
+        CompactionResult::AllDeleted { .. } => panic!("unexpected AllDeleted"),
+    };
+    let merged_2 = Arc::new(QsegReader::open_bytes(merged_2_bytes).expect("open m2"));
+    let sec_2 = merged_2
+        .section_bytes(SectionKind::StoredFields)
+        .expect("sec 2");
+    assert_eq!(section_zstd_dictionary(sec_2), Some(m1_dict.as_slice()));
+
+    let hdr_2 =
+        StoredFieldsHeader::decode_slice(&sec_2[..STORED_FIELDS_HEADER_LEN], sec_2.len() as u64)
+            .expect("hdr 2");
+    let mut m2_blocks = std::collections::HashMap::new();
+    let mut undersized_count = 0usize;
+    for bi in 0..hdr_2.block_count as usize {
+        let off = hdr_2.block_index_offset as usize + bi * BLOCK_INDEX_ENTRY_LEN;
+        let entry = BlockIndexEntry::decode(
+            sec_2[off..off + BLOCK_INDEX_ENTRY_LEN]
+                .try_into()
+                .expect("entry"),
+        );
+        if (entry.uncompressed_len as usize) < undersized_limit {
+            undersized_count += 1;
+        }
+        let s = entry.block_offset as usize;
+        let e = s + entry.compressed_len as usize;
+        m2_blocks.insert(entry.block_xxh3_64, &sec_2[s..e]);
+    }
+    // Every untouched full live block must be copied verbatim without recompression.
+    for (hash, orig) in &untouched_blocks {
+        assert_eq!(
+            m2_blocks.get(hash).copied(),
+            Some(orig.as_slice()),
+            "second force merge recompressed untouched block {hash:#018x}"
+        );
+    }
+    // Verify the second forced merge does not create new undersized blocks beyond what
+    // `merged_1` already carried.
+    assert!(
+        undersized_count <= m1_undersized,
+        "second force merge increased undersized blocks: {m1_undersized} -> {undersized_count}"
+    );
+
+    let seg_r2 = QsegSegmentReader::from_qseg(merged_2, None, None).expect("r2");
+    block_on(async {
+        let probe: Vec<u32> = (0..expected_2.len() as u32).collect();
+        let got = seg_r2
+            .fetch_stored_sources(&probe, &sec)
+            .await
+            .expect("fetch m2");
+        for (doc_id, exp) in expected_2.iter().enumerate() {
+            assert_eq!(got[doc_id].as_deref(), Some(exp.as_slice()));
+        }
+    });
+}
