@@ -805,3 +805,119 @@ async fn promotion_commits_copy_failures_before_filling_local_gaps() {
 
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutting_down_primary_never_fails_healthy_replicas_or_acknowledges_write() {
+    let mut cluster = Cluster::start("repl-shutting-down-primary").await;
+    cluster.create("a", "orders", 2).await;
+    let primary = cluster.wait_in_sync("orders", 3).await;
+    let seeded = cluster
+        .http(
+            primary,
+            "PUT",
+            "/orders/_doc/seed?refresh=true",
+            r#"{"n":0}"#,
+        )
+        .await;
+    assert_eq!(seeded.status, 201, "seed: {}", seeded.body);
+    let seed_seq = seeded.json().expect("seed json")["_seq_no"]
+        .as_i64()
+        .expect("seq");
+    let (uuid, _) = cluster.allocation(primary, "orders").expect("alloc");
+
+    let rest = others(&cluster, primary);
+    let (r1, r2) = (rest[0], rest[1]);
+    let primary_id = cluster.id(primary);
+    let r1_id = cluster.id(r1);
+    let r2_id = cluster.id(r2);
+
+    // Wait until checkpoint sync of the seed write reached both replicas before holding
+    // `replica.`, so the held calls below can only be the ones carrying `inflight`.
+    wait_for("seed global checkpoint reached both replicas", || async {
+        cluster
+            .node(r1)
+            .engine()
+            .expect("r1 engine")
+            .checkpoints(&uuid)
+            .is_ok_and(|cp| cp.global >= seed_seq)
+            && cluster
+                .node(r2)
+                .engine()
+                .expect("r2 engine")
+                .checkpoints(&uuid)
+                .is_ok_and(|cp| cp.global >= seed_seq)
+    })
+    .await;
+
+    cluster
+        .net
+        .set(&primary_id, &r1_id, PREFIX_REPLICA, Kind::Hold);
+    cluster
+        .net
+        .set(&primary_id, &r2_id, PREFIX_REPLICA, Kind::Hold);
+    let primary_addr = cluster.node(primary).local_addr();
+    let write = tokio::spawn(async move {
+        http_request(primary_addr, "PUT", "/orders/_doc/inflight", r#"{"n":1}"#).await
+    });
+    wait_for("inflight write ran locally on primary", || async {
+        cluster
+            .node(primary)
+            .engine()
+            .expect("primary engine")
+            .checkpoints(&uuid)
+            .is_ok_and(|cp| cp.local > seed_seq)
+    })
+    .await;
+    cluster.net.wait_held(&r1_id, PREFIX_REPLICA).await;
+    cluster.net.wait_held(&r2_id, PREFIX_REPLICA).await;
+
+    // Mirror the real SIGTERM sequence: `leave()` sets `shutting_down` before `transport.shutdown()`.
+    let core = cluster.node(primary).cluster_core().expect("core");
+    core.shutting_down.store(true, Ordering::Release);
+    core.transport.shutdown().await;
+    cluster.net.lift_all();
+
+    let reply = write.await.expect("join write").expect("http reply");
+    assert_eq!(
+        reply.status, 503,
+        "shutting-down primary must answer unconfirmed (503), not ack: {} {}",
+        reply.status, reply.body
+    );
+    assert!(
+        reply.body.contains("outcome is unknown"),
+        "expected unknown outcome message: {}",
+        reply.body
+    );
+
+    cluster.stop(primary).await;
+    wait_for("a healthy replica is promoted", || async {
+        cluster
+            .agreed_primary("orders")
+            .is_some_and(|p| p == r1 || p == r2)
+    })
+    .await;
+    let survivor = cluster.agreed_primary("orders").expect("promoted survivor");
+    let (_, alloc) = cluster.allocation(survivor, "orders").expect("alloc");
+    assert!(
+        alloc.in_sync.contains(&r1_id) && alloc.in_sync.contains(&r2_id),
+        "healthy replicas must stay in_sync, got {:?}",
+        alloc.in_sync
+    );
+    wait_for("index stays yellow (not red)", || async {
+        let health = cluster
+            .http(survivor, "GET", "/_cluster/health/orders", "")
+            .await;
+        health.status == 200
+            && health
+                .json()
+                .is_ok_and(|j| j["status"] == "yellow" || j["status"] == "green")
+    })
+    .await;
+    assert!(
+        cluster.doc_on(r1, "orders", "seed").is_some()
+            && cluster.doc_on(r2, "orders", "seed").is_some(),
+        "seeded acknowledged doc must remain on both replicas"
+    );
+
+    cluster.shutdown().await;
+}

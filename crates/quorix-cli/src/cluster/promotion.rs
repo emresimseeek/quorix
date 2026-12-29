@@ -451,6 +451,9 @@ impl Promoter {
         // a real operation at that seq (term < N) in `in_sync`, and the next promotion skips
         // pulling the older op while `resend` sends nothing above the peer's hole-free local
         // checkpoint.
+        if self.core.is_shutting_down() {
+            return Err(shutting_down(tracker.name()));
+        }
         let mut failed_nodes = self.commit_failures(key, term, &failed).await?;
 
         // Close the holes, then give every surviving copy what it lacks.
@@ -466,9 +469,15 @@ impl Promoter {
         // 4. Commit any resend failures before the copy list is read for the activation.
         // Recoveries that began before are refused from now on: this node may have forgotten that
         // it proposed their `CopyStarted` (a restart in the same term).
+        if self.core.is_shutting_down() {
+            return Err(shutting_down(tracker.name()));
+        }
         self.renew_recoveries(tracker, term).await?;
         if !lagging.is_empty() {
             failed_nodes.extend(self.commit_failures(key, term, &lagging).await?);
+        }
+        if self.core.is_shutting_down() {
+            return Err(shutting_down(tracker.name()));
         }
         let copy_locals: Vec<i64> = reached.iter().map(|copy| copy.local).collect();
         let global = promoted_checkpoint(started_from, mine.local, &copy_locals);
@@ -766,6 +775,11 @@ impl Promoter {
         let mut nodes = Vec::new();
         let mut newest = 0;
         for (node, error) in failed {
+            if self.core.is_shutting_down() {
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: "this node is shutting down".to_owned(),
+                });
+            }
             self.core.logger.warn(
                 "promotion",
                 "copy_failed",
@@ -863,6 +877,13 @@ fn join_error(err: JoinError) -> QuorixError {
     QuorixError::Internal {
         reason: format!("a promotion task failed: {err}"),
         caused_by: None,
+    }
+}
+
+/// The error of a promotion stopped by shutdown.
+fn shutting_down(index: &str) -> QuorixError {
+    QuorixError::ServiceUnavailable {
+        reason: format!("this node is shutting down; stopping promotion of [{index}]"),
     }
 }
 

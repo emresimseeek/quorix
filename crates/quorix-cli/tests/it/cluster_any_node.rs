@@ -2099,6 +2099,7 @@ async fn scripted_update_counter_is_not_retried_single_or_bulk() {
         .filter(|n| *n != primary)
         .collect();
     let (via, third) = (others[0], others[1]);
+    pin_extra_primaries(&cluster, via, "pin_cnt").await;
 
     cluster.net.set(
         &cluster.id(primary),
@@ -2182,6 +2183,7 @@ async fn scripted_update_counter_is_not_retried_single_or_bulk() {
         .filter(|n| *n != primary)
         .collect();
     let (via, third) = (others[0], others[1]);
+    pin_extra_primaries(&cluster, via, "pin_cntb").await;
 
     cluster.net.set(
         &cluster.id(primary),

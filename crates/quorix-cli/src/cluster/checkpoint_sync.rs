@@ -161,6 +161,9 @@ impl Replicator {
                 Err(_) => return false,
             }
         }
+        if self.core.is_shutting_down() {
+            return false;
+        }
         let lagging = lagging_below_global(&reports, targets.global_checkpoint);
         let verdict = settle(tracker, reports);
         if verdict.higher_term.is_some() {

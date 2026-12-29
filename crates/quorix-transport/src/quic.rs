@@ -351,6 +351,11 @@ impl ConnectionPool {
     }
 
     async fn acquire_with(&self, peer: &NodeId, gated: bool) -> QuorixResult<ConnectionLease> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "transport is shutting down".to_owned(),
+            });
+        }
         let addr = self.peer_addr(peer)?;
         let entry = self.entry(peer).await;
 
@@ -377,6 +382,11 @@ impl ConnectionPool {
         gated: bool,
     ) -> QuorixResult<Connection> {
         let mut slot = entry.slot.lock().await;
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "transport is shutting down".to_owned(),
+            });
+        }
         let connected_to = *entry
             .connected_to
             .lock()
@@ -402,6 +412,12 @@ impl ConnectionPool {
 
         let connection = match self.connect(addr).await {
             Ok(connection) => {
+                if self.stopped.load(Ordering::Acquire) {
+                    connection.close(VarInt::from_u32(0), b"shutdown");
+                    return Err(QuorixError::ServiceUnavailable {
+                        reason: "transport is shutting down".to_owned(),
+                    });
+                }
                 entry.backoff.record_success();
                 connection
             }
@@ -1632,6 +1648,11 @@ impl QuicTransport {
 
     /// Closes all pooled connections and both endpoints.
     pub async fn shutdown(&self) {
+        // Mark every pool stopped before closing any connection so a closing bulk stream cannot
+        // trigger a new outbound control dial (for example, failing healthy replicas).
+        self.control_pool.stopped.store(true, Ordering::Release);
+        self.search_pool.stopped.store(true, Ordering::Release);
+        self.bulk_pool.stopped.store(true, Ordering::Release);
         self.control_pool.stop_all().await;
         self.search_pool.stop_all().await;
         self.bulk_pool.stop_all().await;

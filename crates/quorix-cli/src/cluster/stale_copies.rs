@@ -17,6 +17,9 @@ impl Replicator {
     /// Commits `CopyFailed` for every copy the tracker found in sync after losing an operation.
     /// A commit that fails suspends the tracker, like any other failure that cannot be recorded.
     pub fn spawn_stale_failures(self: &Arc<Self>, tracker: &Arc<ShardTracker>) {
+        if self.core.is_shutting_down() {
+            return;
+        }
         for node in tracker.take_pending_failures() {
             let this = Arc::clone(self);
             let tracker = Arc::clone(tracker);

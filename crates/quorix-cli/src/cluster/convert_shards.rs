@@ -719,6 +719,13 @@ impl ConversionCoordinator {
                     });
                 }
                 for (stuck, unit, primary_term) in fail_targets {
+                    if self.core.is_shutting_down() {
+                        return Err(QuorixError::ServiceUnavailable {
+                            reason: format!(
+                                "this node is shutting down; stopping conversion of [{name}]"
+                            ),
+                        });
+                    }
                     let delta = ClusterStateDelta::CopyFailed {
                         index_uuid: uuid,
                         shard: unit,

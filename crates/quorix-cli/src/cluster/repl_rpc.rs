@@ -122,7 +122,18 @@ impl NodeCallHandler for ReplicationRpc {
                     .await
                 }
                 METHOD_WRITE_OPS => {
-                    serve(call, limit, |q, dl, _| self.writes.write_ops(q, dl)).await
+                    serve(
+                        call,
+                        limit,
+                        |q: super::repl_wire::WriteOpsRequest, dl, _| async move {
+                            if self.replica.core.is_shutting_down() {
+                                let name = q.index.as_ref().map_or("", |index| index.name.as_str());
+                                return Err(super::replicator::not_primary(name));
+                            }
+                            self.writes.write_ops(q, dl).await
+                        },
+                    )
+                    .await
                 }
                 other => Err(NodeCallError::unsupported_method(other)),
             }
