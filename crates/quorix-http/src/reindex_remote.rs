@@ -664,6 +664,18 @@ impl RemoteReader {
         );
     }
 
+    /// Closes an unclosed scroll asynchronously on `handle` (safe to invoke from `Drop`).
+    pub(crate) fn finish_detached(&mut self, handle: &Handle) {
+        let Some(id) = self.scroll_id.take() else {
+            return;
+        };
+        let body = json!({ "scroll_id": [id] }).to_string().into_bytes();
+        let spec = self.spec.clone();
+        handle.spawn(async move {
+            let _ = spec.call("DELETE", "/_search/scroll", Some(&body)).await;
+        });
+    }
+
     async fn open(&mut self) -> QuorixResult<RemotePage> {
         let main = self.spec.json("GET", "/", None).await?;
         if main

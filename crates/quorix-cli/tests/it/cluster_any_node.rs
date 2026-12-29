@@ -4307,3 +4307,107 @@ async fn health_waits_while_restarted_primary_files_are_opening() {
     stop(b).await;
     stop(c).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bulk_with_invalid_item_on_another_node_writes_nothing() {
+    let dir = TempDir::new("any-node-bulk-validate-before-split");
+    let (a, b, c) = start_cluster(&dir).await;
+    let nodes = [&a, &b, &c];
+    wait_cluster_ready(&nodes).await;
+
+    // Create enough 1-shard 0-replica indices that at least two have primaries on different nodes.
+    let mut chosen: Option<(String, String)> = None;
+    let mut created_indices = Vec::new();
+    for i in 0..9 {
+        let name = format!("bv_split_{i}");
+        let res = http_request(
+            addr(&a),
+            "PUT",
+            &format!("/{name}"),
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+        )
+        .await;
+        assert_eq!(res.status, 200, "create {name}: {}", res.body);
+        wait_green(&a, &name).await;
+        wait_index_seen_on_all(&nodes, &name).await;
+        created_indices.push(name);
+    }
+    let cat = http_request(addr(&a), "GET", "/_cat/shards?format=json", "").await;
+    assert_eq!(cat.status, 200, "cat shards: {}", cat.body);
+    let rows = cat.json().expect("cat json");
+    let primaries: Vec<(String, String)> = rows
+        .as_array()
+        .expect("cat array")
+        .iter()
+        .filter(|r| {
+            r["prirep"] == "p"
+                && r["index"]
+                    .as_str()
+                    .is_some_and(|n| created_indices.iter().any(|c| c == n))
+        })
+        .filter_map(|r| {
+            Some((
+                r["index"].as_str()?.to_owned(),
+                r["node"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    for (n1, p1) in &primaries {
+        if let Some((n2, _)) = primaries.iter().find(|(_, p2)| p2 != p1) {
+            chosen = Some((n1.clone(), n2.clone()));
+            break;
+        }
+    }
+    let (idx_a, idx_b) = chosen.expect("two indices on different nodes");
+
+    // 1) Valid index to node A + delete with internal version 7 to node B -> 400, 0 docs anywhere.
+    let body_del = format!(
+        "{{\"index\":{{\"_index\":\"{idx_a}\",\"_id\":\"ok1\"}}}}\n{{\"n\":1}}\n\
+         {{\"delete\":{{\"_index\":\"{idx_b}\",\"_id\":\"bad1\",\"version\":7}}}}\n"
+    );
+    let r1 = http_request(addr(&c), "POST", "/_bulk?refresh=true", &body_del).await;
+    assert_eq!(
+        r1.status, 400,
+        "expected 400 for internal version delete: {}",
+        r1.body
+    );
+
+    // 2) Valid index to node A + update with version to node B -> 400, 0 docs anywhere.
+    let body_upd = format!(
+        "{{\"index\":{{\"_index\":\"{idx_a}\",\"_id\":\"ok2\"}}}}\n{{\"n\":2}}\n\
+         {{\"update\":{{\"_index\":\"{idx_b}\",\"_id\":\"bad2\",\"version\":1}}}}\n{{\"doc\":{{\"n\":9}}}}\n"
+    );
+    let r2 = http_request(addr(&c), "POST", "/_bulk?refresh=true", &body_upd).await;
+    assert_eq!(
+        r2.status, 400,
+        "expected 400 for update version: {}",
+        r2.body
+    );
+
+    // 3) Valid index to node A + if_seq_no without if_primary_term to node B -> 400, 0 docs anywhere.
+    let body_seq = format!(
+        "{{\"index\":{{\"_index\":\"{idx_a}\",\"_id\":\"ok3\"}}}}\n{{\"n\":3}}\n\
+         {{\"index\":{{\"_index\":\"{idx_b}\",\"_id\":\"bad3\",\"if_seq_no\":0}}}}\n{{\"n\":4}}\n"
+    );
+    let r3 = http_request(addr(&c), "POST", "/_bulk?refresh=true", &body_seq).await;
+    assert_eq!(
+        r3.status, 400,
+        "expected 400 for partial if_seq_no: {}",
+        r3.body
+    );
+
+    for name in [&idx_a, &idx_b] {
+        let _ = http_request(addr(&c), "POST", &format!("/{name}/_refresh"), "").await;
+        let cnt = http_request(addr(&c), "GET", &format!("/{name}/_count"), "").await;
+        assert_eq!(cnt.status, 200, "count {name}: {}", cnt.body);
+        assert_eq!(
+            cnt.json().expect("json")["count"],
+            0,
+            "index {name} must stay empty"
+        );
+    }
+
+    stop(a).await;
+    stop(b).await;
+    stop(c).await;
+}

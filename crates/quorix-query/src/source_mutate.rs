@@ -309,13 +309,12 @@ impl CompiledSourceMutator {
             .as_chunk_ref()
             .ok_or_else(|| internal("allocated ctx map missing chunk handle"))?;
         let source_dv = hydrate_json_bytes_unrestricted(doc.source_json, &mut self.arena)?;
-        let mut keys = Vec::with_capacity(6);
-        for name in ["_source", "_index", "_id", "_version", "_routing", "op"] {
-            keys.push(self.arena.alloc_str(name).map_err(map_script_err)?);
-        }
-        let [k_source, k_index, k_id, k_version, k_routing, k_op] = keys[..] else {
-            return Err(internal("ctx keys were not allocated"));
-        };
+        let k_source = self.arena.alloc_str("_source").map_err(map_script_err)?;
+        let k_index = self.arena.alloc_str("_index").map_err(map_script_err)?;
+        let k_id = self.arena.alloc_str("_id").map_err(map_script_err)?;
+        let k_version = self.arena.alloc_str("_version").map_err(map_script_err)?;
+        let k_routing = self.arena.alloc_str("_routing").map_err(map_script_err)?;
+        let k_op = self.arena.alloc_str("op").map_err(map_script_err)?;
         let index_dv = self.arena.alloc_str(doc.index).map_err(map_script_err)?;
         let id_dv = self.arena.alloc_str(doc.id).map_err(map_script_err)?;
         let routing_dv = match doc.routing {
@@ -347,24 +346,26 @@ impl CompiledSourceMutator {
                 )
             })?;
 
-        let op = match self.arena.map_get(ctx, &k_op) {
+        let op_entry = self.arena.map_get(ctx, &k_op);
+        let op = match op_entry {
             Some(dv) if dv.tag() == ValueTag::Str => {
                 let raw = dv
                     .as_chunk_ref()
                     .and_then(|h| self.arena.get_str(h))
-                    .unwrap_or_default()
-                    .to_lowercase();
-                match raw.as_str() {
-                    "noop" => CtxOp::Noop,
-                    "index" => CtxOp::Index,
-                    "delete" => CtxOp::Delete,
-                    other => {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "Operation type [{other}] not allowed, only [noop, index, delete] are allowed"
-                            ),
-                        });
-                    }
+                    .unwrap_or_default();
+                if raw == "index" || raw.eq_ignore_ascii_case("index") {
+                    CtxOp::Index
+                } else if raw == "noop" || raw.eq_ignore_ascii_case("noop") {
+                    CtxOp::Noop
+                } else if raw == "delete" || raw.eq_ignore_ascii_case("delete") {
+                    CtxOp::Delete
+                } else {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Operation type [{}] not allowed, only [noop, index, delete] are allowed",
+                            raw.to_lowercase()
+                        ),
+                    });
                 }
             }
             _ => {
@@ -374,18 +375,21 @@ impl CompiledSourceMutator {
             }
         };
 
-        let after = self
-            .arena
-            .map_get(ctx, &k_source)
-            .unwrap_or_else(DefValue::null);
+        let source_entry = self.arena.map_get(ctx, &k_source);
+        let after = source_entry.unwrap_or_else(DefValue::null);
         ensure_walkable(after, &self.arena)?;
         let mut source = Vec::with_capacity(doc.source_json.len() + 32);
         write_def_value_json(after, &self.arena, &mut source);
 
-        let new_index = self.ctx_string(ctx, &k_index)?;
-        let new_id = self.ctx_string(ctx, &k_id)?;
-        let new_routing = self.ctx_string(ctx, &k_routing)?;
-        let new_version = match self.arena.map_get(ctx, &k_version) {
+        let index_entry = self.arena.map_get(ctx, &k_index);
+        let id_entry = self.arena.map_get(ctx, &k_id);
+        let routing_entry = self.arena.map_get(ctx, &k_routing);
+        let version_entry = self.arena.map_get(ctx, &k_version);
+
+        let new_index = self.ctx_string_if_changed(index_entry, Some(doc.index))?;
+        let new_id = self.ctx_string_if_changed(id_entry, Some(doc.id))?;
+        let new_routing = self.ctx_string_if_changed(routing_entry, doc.routing)?;
+        let new_version = match version_entry {
             None => None,
             Some(dv) if dv.is_null() => None,
             Some(dv) => Some(match (dv.as_i64(), dv.as_i32(), dv.as_f64()) {
@@ -400,60 +404,71 @@ impl CompiledSourceMutator {
             }),
         };
         if op == CtxOp::Index {
-            let known = [k_source, k_index, k_id, k_version, k_routing, k_op];
-            let mut extra = Vec::new();
-            for (key, _) in self.arena.map_entries(ctx).unwrap_or_default() {
-                if !known.iter().any(|k| k.structural_eq(&key, &self.arena))
-                    && let Some(name) = key.as_chunk_ref().and_then(|h| self.arena.get_str(h))
-                {
-                    extra.push(name.to_owned());
+            let all_six_present = source_entry.is_some()
+                && index_entry.is_some()
+                && id_entry.is_some()
+                && version_entry.is_some()
+                && routing_entry.is_some()
+                && op_entry.is_some();
+            if !(all_six_present && self.arena.map_len(ctx) == Some(6)) {
+                let known = [k_source, k_index, k_id, k_version, k_routing, k_op];
+                let mut extra = Vec::new();
+                for (key, _) in self.arena.map_entries(ctx).unwrap_or_default() {
+                    if !known.iter().any(|k| k.structural_eq(&key, &self.arena))
+                        && let Some(name) = key.as_chunk_ref().and_then(|h| self.arena.get_str(h))
+                    {
+                        extra.push(name.to_owned());
+                    }
                 }
-            }
-            if !extra.is_empty() {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!("Invalid fields added to context [{}]", extra.join(",")),
-                });
+                if !extra.is_empty() {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("Invalid fields added to context [{}]", extra.join(",")),
+                    });
+                }
             }
         }
         Ok(ByQueryMutation {
             op,
             source,
-            index: new_index.filter(|v| v != doc.index),
-            id: match new_id {
-                Some(v) if v == doc.id => None,
-                other => Some(other),
-            },
+            index: new_index.flatten(),
+            id: new_id,
             version: match new_version {
                 Some(v) if v == doc.version => None,
                 other => Some(other),
             },
-            routing: match new_routing {
-                Some(v) if doc.routing == Some(v.as_str()) => None,
-                None if doc.routing.is_none() => None,
-                other => Some(other),
-            },
+            routing: new_routing,
         })
     }
 
-    /// String value of `key` in `ctx`; `None` for a missing or `null` entry.
-    fn ctx_string(
+    /// Returns `Ok(None)` when `entry` equals `expected` without allocating a `String`, or
+    /// `Ok(Some(new_value))` when the script changed or cleared the field.
+    fn ctx_string_if_changed(
         &self,
-        ctx: quorix_painless::ChunkHandle,
-        key: &DefValue,
-    ) -> QuorixResult<Option<String>> {
-        match self.arena.map_get(ctx, key) {
-            None => Ok(None),
-            Some(dv) if dv.is_null() => Ok(None),
+        entry: Option<DefValue>,
+        expected: Option<&str>,
+    ) -> QuorixResult<Option<Option<String>>> {
+        match entry {
+            None => Ok(expected.is_some().then_some(None)),
+            Some(dv) if dv.is_null() => Ok(expected.is_some().then_some(None)),
             Some(dv) => match dv.tag() {
-                ValueTag::Str => Ok(dv
-                    .as_chunk_ref()
-                    .and_then(|h| self.arena.get_str(h))
-                    .map(str::to_owned)),
+                ValueTag::Str => {
+                    let s = dv.as_chunk_ref().and_then(|h| self.arena.get_str(h));
+                    if s == expected {
+                        Ok(None)
+                    } else {
+                        Ok(Some(s.map(str::to_owned)))
+                    }
+                }
                 _ => {
                     ensure_walkable(dv, &self.arena)?;
                     let mut out = Vec::new();
                     write_def_value_json(dv, &self.arena, &mut out);
-                    Ok(Some(String::from_utf8_lossy(&out).into_owned()))
+                    let owned = String::from_utf8_lossy(&out).into_owned();
+                    if expected == Some(owned.as_str()) {
+                        Ok(None)
+                    } else {
+                        Ok(Some(Some(owned)))
+                    }
                 }
             },
         }

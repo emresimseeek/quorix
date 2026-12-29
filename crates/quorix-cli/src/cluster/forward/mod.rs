@@ -2007,6 +2007,9 @@ impl ForwardingHandler {
         if actions.is_empty() {
             return self.run_local(ctx, None).await;
         }
+        if let Err(err) = bulk::validate_split_bulk_request(text, &actions) {
+            return error_response(&err);
+        }
         let denied: Vec<Option<QuorixError>> = if ctx.security_context.access.is_some() {
             let state = self.core.state();
             actions
@@ -2200,6 +2203,17 @@ impl ForwardingHandler {
         actions: &[bulk::Action],
         deadline: Instant,
     ) -> NodeHttpResponse {
+        if let Err(err) = bulk::validate_split_bulk_request(text, actions) {
+            let (parts, body) = error_response(&err).into_parts();
+            return NodeHttpResponse {
+                status: parts.status.as_u16(),
+                headers: vec![(
+                    "content-type".to_owned(),
+                    "application/json; charset=UTF-8".to_owned(),
+                )],
+                body: body.into_bytes(),
+            };
+        }
         let mut lines = self.lines_with_ids(query, text, actions);
         let mut pending: Vec<usize> = (0..actions.len()).collect();
         let mut items: Vec<Option<String>> = vec![None; actions.len()];
@@ -2521,9 +2535,8 @@ impl ForwardingHandler {
         create_failures: &BTreeMap<String, (u16, String)>,
         deadline: Instant,
     ) -> NodeHttpResponse {
-        if let Err(reason) = bulk::validate_split_bulk_items(text, actions) {
-            let (parts, body) =
-                error_response(&QuorixError::ActionRequestValidation { reason }).into_parts();
+        if let Err(err) = bulk::validate_split_bulk_request(text, actions) {
+            let (parts, body) = error_response(&err).into_parts();
             return NodeHttpResponse {
                 status: parts.status.as_u16(),
                 headers: vec![(
