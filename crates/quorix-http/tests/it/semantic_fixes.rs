@@ -281,8 +281,14 @@ async fn register_dense_model(node: &Node, name: &str) -> String {
     id
 }
 
-async fn create_semantic_index(node: &Node, index: &str, model_id: &str, chunked: bool) {
-    let passage = if chunked {
+async fn create_semantic_index_with_skip(
+    node: &Node,
+    index: &str,
+    model_id: &str,
+    chunked: bool,
+    skip_existing: bool,
+) {
+    let mut passage = if chunked {
         json!({
             "type": "semantic",
             "model_id": model_id,
@@ -297,6 +303,12 @@ async fn create_semantic_index(node: &Node, index: &str, model_id: &str, chunked
             "model_id": model_id
         })
     };
+    if skip_existing {
+        passage
+            .as_object_mut()
+            .unwrap()
+            .insert("skip_existing_embedding".to_owned(), json!(true));
+    }
     let body = json!({
         "settings": { "index": { "knn": true, "number_of_shards": 1, "number_of_replicas": 0 } },
         "mappings": { "properties": { "passage": passage } }
@@ -307,6 +319,10 @@ async fn create_semantic_index(node: &Node, index: &str, model_id: &str, chunked
     assert_eq!(st, StatusCode::OK, "{resp}");
 }
 
+async fn create_semantic_index(node: &Node, index: &str, model_id: &str, chunked: bool) {
+    create_semantic_index_with_skip(node, index, model_id, chunked, false).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn semantic_update_releases_shard_lock_skips_unchanged_and_retries_conflicts() {
     let node = Node::start().await;
@@ -314,7 +330,7 @@ async fn semantic_update_releases_shard_lock_skips_unchanged_and_retries_conflic
     node.engine
         .set_neural_provider(Arc::clone(&provider) as Arc<dyn NeuralInferenceProvider>);
     let model_id = register_dense_model(&node, "m-lock").await;
-    create_semantic_index(&node, "sem_lock", &model_id, false).await;
+    create_semantic_index_with_skip(&node, "sem_lock", &model_id, false, true).await;
 
     let (st, _) = node
         .send(
@@ -488,7 +504,7 @@ async fn semantic_bulk_update_embeds_existing_isolates_failures_and_releases_loc
     node.engine
         .set_neural_provider(Arc::clone(&provider) as Arc<dyn NeuralInferenceProvider>);
     let model_id = register_dense_model(&node, "m-bulk-upd").await;
-    create_semantic_index(&node, "sem_bulk_upd", &model_id, false).await;
+    create_semantic_index_with_skip(&node, "sem_bulk_upd", &model_id, false, true).await;
 
     let seed = [
         r#"{"index":{"_id":"1"}}"#,
@@ -616,7 +632,7 @@ async fn semantic_null_and_removed_field_clears_semantic_info() {
 
     let calls_before = provider.calls();
 
-    // Null removes sibling *_semantic_info.
+    // Null keeps sibling *_semantic_info (OpenSearch 3.10.1 behavior).
     let (st, _) = node
         .send(
             Method::POST,
@@ -626,9 +642,13 @@ async fn semantic_null_and_removed_field_clears_semantic_info() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let (_, d1) = node.send(Method::GET, "/sem_null/_doc/1", None).await;
-    assert!(d1["_source"].get("passage_semantic_info").is_none(), "{d1}");
+    assert_eq!(
+        d1["_source"]["passage_semantic_info"]["embedding"],
+        json!([1.0, 0.0, 0.0, 0.0]),
+        "{d1}"
+    );
 
-    // Script removal removes sibling *_semantic_info.
+    // Script removal keeps sibling *_semantic_info.
     let (st, _) = node
         .send(
             Method::POST,
@@ -638,9 +658,16 @@ async fn semantic_null_and_removed_field_clears_semantic_info() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let (_, d2) = node.send(Method::GET, "/sem_null/_doc/2", None).await;
-    assert!(d2["_source"].get("passage_semantic_info").is_none(), "{d2}");
+    assert!(d2["_source"].get("passage").is_none(), "{d2}");
+    let d2_emb: Vec<f64> = d2["_source"]["passage_semantic_info"]["embedding"]
+        .as_array()
+        .expect("embedding array")
+        .iter()
+        .map(|v| v.as_f64().expect("float"))
+        .collect();
+    assert_eq!(d2_emb, vec![0.0, 1.0, 0.0, 0.0], "{d2}");
 
-    // Nested null removes nested *_semantic_info.
+    // Nested null keeps nested *_semantic_info.
     let (st, _) = node
         .send(
             Method::POST,
@@ -650,12 +677,34 @@ async fn semantic_null_and_removed_field_clears_semantic_info() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let (_, d3) = node.send(Method::GET, "/sem_null/_doc/3", None).await;
-    assert!(
-        d3["_source"]["nested"].get("note_semantic_info").is_none(),
+    assert_eq!(
+        d3["_source"]["nested"]["note_semantic_info"]["embedding"],
+        json!([0.0, 0.0, 1.0, 0.0]),
         "{d3}"
     );
 
-    // Shrinking array truncates *_semantic_info; empty array removes it.
+    // OpenSearch 3.10.1 rejects top-level string arrays on `semantic` fields
+    // (`SemanticFieldProcessor.java:526`: "Expect the semantic field ... to be a string").
+    // In Quorix, null elements inside an array clear their slot, shrinking truncates trailing
+    // vectors, and an empty array removes `*_semantic_info`.
+    let (st, _) = node
+        .send(
+            Method::POST,
+            "/sem_null/_update/4",
+            Some(r#"{"doc":{"passage":["rust",null]}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, d4) = node.send(Method::GET, "/sem_null/_doc/4", None).await;
+    let arr4 = d4["_source"]["passage_semantic_info"]
+        .as_array()
+        .expect("array info");
+    assert_eq!(arr4.len(), 2, "{d4}");
+    assert!(
+        arr4[1].is_null(),
+        "null element must clear its info slot: {d4}"
+    );
+
     let (st, _) = node
         .send(
             Method::POST,
@@ -673,6 +722,7 @@ async fn semantic_null_and_removed_field_clears_semantic_info() {
         1,
         "{d4}"
     );
+    let calls_after_shrink = provider.calls();
     let (st, _) = node
         .send(
             Method::POST,
@@ -682,13 +732,38 @@ async fn semantic_null_and_removed_field_clears_semantic_info() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let (_, d4) = node.send(Method::GET, "/sem_null/_doc/4", None).await;
-    assert!(d4["_source"].get("passage_semantic_info").is_none(), "{d4}");
-
+    assert!(
+        d4["_source"].get("passage_semantic_info").is_none(),
+        "empty array must remove *_semantic_info: {d4}"
+    );
     assert_eq!(
         provider.calls(),
-        calls_before,
-        "clearing/removing/shrinking semantic fields must not call the model"
+        calls_after_shrink,
+        "empty array must not call the model"
     );
+    assert_eq!(
+        calls_after_shrink,
+        calls_before + 2,
+        "skip_existing_embedding defaults to false so updating non-empty arrays re-embeds"
+    );
+
+    // A fresh array with leading/trailing nulls keeps aligned `null` slots (no `{}`).
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_null/_doc/5",
+            Some(r#"{"passage":[null,"rust",null]}"#),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    let (_, d5) = node.send(Method::GET, "/sem_null/_doc/5", None).await;
+    let arr5 = d5["_source"]["passage_semantic_info"]
+        .as_array()
+        .expect("array info");
+    assert_eq!(arr5.len(), 3, "{d5}");
+    assert!(arr5[0].is_null(), "{d5}");
+    assert_eq!(arr5[1]["embedding"], json!([1.0, 0.0, 0.0, 0.0]), "{d5}");
+    assert!(arr5[2].is_null(), "{d5}");
 
     node.shutdown().await;
 }
@@ -940,7 +1015,7 @@ async fn semantic_bulk_update_flushes_and_releases_write_permit_before_model_cal
         .set_replication_hook(Arc::clone(&hook) as Arc<dyn ReplicationHook>)
         .expect("set replication hook");
     let model_id = register_dense_model(&node, "m-permit").await;
-    create_semantic_index(&node, "sem_permit", &model_id, false).await;
+    create_semantic_index_with_skip(&node, "sem_permit", &model_id, false, true).await;
 
     // 1. No extra flush when the semantic update does not need a model call.
     provider.reset_stats();
@@ -1566,6 +1641,500 @@ async fn semantic_live_comparison_parity_fixes() {
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{s_bad_k}");
     assert_eq!(s_bad_k["error"]["type"], "illegal_argument_exception");
+
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn semantic_model_selection_fixed_char_length_and_skip_existing() {
+    let node = Node::start().await;
+    let provider = ControllableProvider::new();
+    node.engine
+        .set_neural_provider(Arc::clone(&provider) as Arc<dyn NeuralInferenceProvider>);
+    let dense1 = register_dense_model(&node, "m-ms-d1").await;
+    let dense2 = register_dense_model(&node, "m-ms-d2").await;
+
+    // Register a sparse model too.
+    let (st, sp_reg) = node
+        .send(
+            Method::POST,
+            "/_plugins/_ml/models/_register",
+            Some(r#"{"name":"m-ms-s1","function_name":"SPARSE_ENCODING"}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sp_reg}");
+    let sparse1 = sp_reg["model_id"].as_str().unwrap().to_owned();
+    let (st, _) = node
+        .send(
+            Method::POST,
+            &format!("/_plugins/_ml/models/{sparse1}/_deploy"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. model_selection resolves cluster settings, rejects unset/mismatch/wrong-type.
+    let (st, err) = node
+        .send(
+            Method::PUT,
+            "/sem_ms_unset",
+            Some(r#"{"settings":{"index.knn":true},"mappings":{"properties":{"p":{"type":"semantic","model_selection":{"language_option":"ENGLISH","model_type":"DENSE"}}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["type"], "illegal_argument_exception");
+    assert!(
+        err["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("plugins.neural_search.model_selection.model_id.dense.english"),
+        "{err}"
+    );
+
+    let (st, cs_resp) = node
+        .send(
+            Method::PUT,
+            "/_cluster/settings",
+            Some(
+                &json!({
+                    "persistent": {
+                        "plugins.neural_search.model_selection.model_id.dense.english": dense1,
+                        "plugins.neural_search.model_selection.model_id.sparse.english": sparse1,
+                        "plugins.neural_search.model_selection.model_id.dense.multilingual": sparse1
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cs_resp}");
+
+    // Wrong model type behind profile.
+    let (st, err) = node
+        .send(
+            Method::PUT,
+            "/sem_ms_wrong_type",
+            Some(r#"{"settings":{"index.knn":true},"mappings":{"properties":{"p":{"type":"semantic","model_selection":{"language_option":"MULTILINGUAL","model_type":"DENSE"}}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert!(
+        err["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("is a SPARSE model, which does not match"),
+        "{err}"
+    );
+
+    // Mismatched explicit model_id.
+    let (st, err) = node
+        .send(
+            Method::PUT,
+            "/sem_ms_mismatch",
+            Some(
+                &json!({
+                    "settings": {"index.knn": true},
+                    "mappings": {"properties": {"p": {"type": "semantic", "model_id": dense2, "model_selection": {"language_option": "english", "model_type": "dense"}}}}
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert!(
+        err["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not match the model_id"),
+        "{err}"
+    );
+
+    // Valid lowercase model_selection + default empty object + GET mapping reapply.
+    let (st, ok) = node
+        .send(
+            Method::PUT,
+            "/sem_ms_ok",
+            Some(r#"{"settings":{"index.knn":true,"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"p":{"type":"semantic","model_selection":{"language_option":"english","model_type":"dense"}},"sp":{"type":"semantic","model_selection":{}}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ok}");
+    let (_, mapped) = node.send(Method::GET, "/sem_ms_ok/_mapping", None).await;
+    let p_map = &mapped["sem_ms_ok"]["mappings"]["properties"]["p"];
+    assert_eq!(p_map["model_id"], dense1);
+    assert_eq!(
+        p_map["model_selection"],
+        json!({"language_option": "ENGLISH", "model_type": "DENSE"})
+    );
+    assert_eq!(
+        mapped["sem_ms_ok"]["mappings"]["properties"]["sp"]["model_id"],
+        sparse1
+    );
+    let (st, reapply) = node
+        .send(
+            Method::PUT,
+            "/sem_ms_ok/_mapping",
+            Some(&json!({"properties": {"p": p_map}}).to_string()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reapply}");
+
+    // 2. fixed_char_length chunking with overlap, max_chunk_limit, cascaded delimiter, and empty docs.
+    let (st, resp) = node
+        .send(
+            Method::PUT,
+            "/sem_fcl",
+            Some(
+                &json!({
+                    "settings": {"index.knn": true, "number_of_shards": 1, "number_of_replicas": 0},
+                    "mappings": {
+                        "properties": {
+                            "p": {"type": "semantic", "model_id": dense1, "skip_existing_embedding": true, "chunking": [{"algorithm": "fixed_char_length", "parameters": {"char_limit": 5, "overlap_rate": 0.2}}]},
+                            "c": {"type": "semantic", "model_id": dense1, "chunking": [{"algorithm": "delimiter", "parameters": {"delimiter": "|"}}, {"algorithm": "fixed_char_length", "parameters": {"char_limit": 4}}]},
+                            "m": {"type": "semantic", "model_id": dense1, "chunking": [{"algorithm": "fixed_char_length", "parameters": {"char_limit": 3, "max_chunk_limit": 2}}]}
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_fcl/_doc/1?refresh=true",
+            Some(r#"{"p":"abcdefghijklm","c":"abcdef|123456|xy","m":"abcdefghijklm"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    let (_, d1) = node.send(Method::GET, "/sem_fcl/_doc/1", None).await;
+    let p_chunks: Vec<&str> = d1["_source"]["p_semantic_info"]["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(p_chunks, vec!["abcde", "efghi", "ijklm"]);
+    let c_chunks: Vec<&str> = d1["_source"]["c_semantic_info"]["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(c_chunks, vec!["abcd", "ef|", "1234", "56|", "xy"]);
+    let m_chunks: Vec<&str> = d1["_source"]["m_semantic_info"]["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(m_chunks, vec!["abc", "defghijklm"]);
+
+    // skip_existing_embedding: true reuses stored chunked info and overwrites bogus incoming info.
+    provider.reset_stats();
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_fcl/_doc/1?refresh=true",
+            Some(
+                &json!({
+                    "p": "abcdefghijklm",
+                    "p_semantic_info": {
+                        "chunks": [{"text": "wrong", "embedding": [9.0, 9.0, 9.0, 9.0]}],
+                        "model": {"id": dense1, "name": "bogus", "type": "REMOTE_TEXT_EMBEDDING"}
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(provider.calls(), 0, "matching chunked doc must skip model");
+    let (_, d1) = node.send(Method::GET, "/sem_fcl/_doc/1", None).await;
+    assert_eq!(
+        d1["_source"]["p_semantic_info"]["chunks"][0]["text"],
+        "abcde"
+    );
+
+    // Changing model_id invalidates reuse and re-embeds.
+    let (st, mr) = node
+        .send(
+            Method::PUT,
+            "/sem_fcl/_mapping",
+            Some(
+                &json!({
+                    "properties": {
+                        "p": {
+                            "type": "semantic",
+                            "model_id": dense2,
+                            "skip_existing_embedding": true,
+                            "chunking": [{"algorithm": "fixed_char_length", "parameters": {"char_limit": 5, "overlap_rate": 0.2}}]
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mr}");
+    provider.reset_stats();
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_fcl/_doc/1?refresh=true",
+            Some(r#"{"p":"abcdefghijklm"}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(provider.calls(), 1, "model_id change must re-embed");
+    let (_, d1) = node.send(Method::GET, "/sem_fcl/_doc/1", None).await;
+    assert_eq!(d1["_source"]["p_semantic_info"]["model"]["id"], dense2);
+
+    // Empty string on chunked field fails with 400 empty docs.
+    let (st, err) = node
+        .send(Method::PUT, "/sem_fcl/_doc/2", Some(r#"{"p":""}"#))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["reason"], "empty docs");
+
+    // 3. skip_existing_embedding: false re-embeds on unrelated _update; true skips.
+    create_semantic_index_with_skip(&node, "sem_skip_f", &dense1, false, false).await;
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_skip_f/_doc/1",
+            Some(r#"{"title":"v1","passage":"rust"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    provider.reset_stats();
+    let (st, _) = node
+        .send(
+            Method::POST,
+            "/sem_skip_f/_update/1",
+            Some(r#"{"doc":{"title":"v2"}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        provider.calls(),
+        1,
+        "skip_existing_embedding=false must re-embed on _update"
+    );
+
+    // 4. Finding #2 security: callers without unmasked read access to the semantic field must
+    //    not reuse the stored embedding (no equality oracle).
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_sec_skip",
+            Some(
+                &json!({
+                    "settings": {"index.knn": true, "number_of_shards": 1, "number_of_replicas": 0},
+                    "mappings": {
+                        "properties": {
+                            "passage": {
+                                "type": "semantic",
+                                "model_id": dense1,
+                                "skip_existing_embedding": true
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_sec_skip/_doc/1?refresh=true",
+            Some(r#"{"passage":"secret rust"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+
+    let fls_sec = quorix_common::SecurityContext::unrestricted().with_fls(
+        quorix_common::FlsPolicy::Exclude(vec!["passage".to_owned()]),
+    );
+    provider.reset_stats();
+    node.engine
+        .index_doc(
+            "sem_sec_skip",
+            Some("1"),
+            br#"{"passage":"secret rust"}"#,
+            &quorix_http::WriteOptions {
+                user: Some(fls_sec),
+                ..quorix_http::WriteOptions::default()
+            },
+        )
+        .expect("index with FLS caller");
+    assert_eq!(
+        provider.calls(),
+        1,
+        "FLS-hidden semantic field must not reuse existing embedding"
+    );
+
+    let masked_sec = quorix_common::SecurityContext::unrestricted().with_masking(vec![
+        quorix_common::FieldMaskingRule::new("passage", quorix_common::MaskingAlgorithm::Redact),
+    ]);
+    provider.reset_stats();
+    node.engine
+        .index_doc(
+            "sem_sec_skip",
+            Some("1"),
+            br#"{"passage":"secret rust"}"#,
+            &quorix_http::WriteOptions {
+                user: Some(masked_sec),
+                ..quorix_http::WriteOptions::default()
+            },
+        )
+        .expect("index with masked caller");
+    assert_eq!(
+        provider.calls(),
+        1,
+        "masked semantic field must not reuse existing embedding"
+    );
+
+    #[derive(Debug)]
+    struct WriteOnlyPolicy;
+    impl quorix_common::AccessPolicy for WriteOnlyPolicy {
+        fn allows_cluster(&self, _action: &str) -> bool {
+            true
+        }
+        fn allows_index(&self, action: &str, _names: &[&str]) -> bool {
+            !action.starts_with("indices:data/read/")
+        }
+        fn index_rules(&self, _names: &[&str]) -> quorix_common::IndexRules {
+            quorix_common::IndexRules::default()
+        }
+        fn has_rules(&self) -> bool {
+            false
+        }
+    }
+    let write_only = quorix_common::SecurityContext::new(
+        quorix_common::Principal::new("writer"),
+        quorix_common::Tenant::Global,
+        0,
+    )
+    .with_access(Arc::new(WriteOnlyPolicy));
+    provider.reset_stats();
+    node.engine
+        .index_doc(
+            "sem_sec_skip",
+            Some("1"),
+            br#"{"passage":"secret rust"}"#,
+            &quorix_http::WriteOptions {
+                user: Some(write_only),
+                ..quorix_http::WriteOptions::default()
+            },
+        )
+        .expect("index with write-only caller");
+    assert_eq!(
+        provider.calls(),
+        1,
+        "write-only caller without read permission must not reuse existing embedding"
+    );
+
+    // Unrestricted caller with the same text DOES reuse the stored embedding.
+    provider.reset_stats();
+    node.engine
+        .index_doc(
+            "sem_sec_skip",
+            Some("1"),
+            br#"{"passage":"secret rust"}"#,
+            &quorix_http::WriteOptions::default(),
+        )
+        .expect("index with unrestricted caller");
+    assert_eq!(provider.calls(), 0);
+
+    // Caller granted read permission only through an alias DOES reuse via `access_names`.
+    let (st, ar) = node
+        .send(
+            Method::POST,
+            "/_aliases",
+            Some(r#"{"actions":[{"add":{"index":"sem_sec_skip","alias":"sem_sec_alias"}}]}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ar}");
+    #[derive(Debug)]
+    struct AliasReadPolicy;
+    impl quorix_common::AccessPolicy for AliasReadPolicy {
+        fn allows_cluster(&self, _action: &str) -> bool {
+            true
+        }
+        fn allows_index(&self, action: &str, names: &[&str]) -> bool {
+            if action.starts_with("indices:data/read/") {
+                names.contains(&"sem_sec_alias")
+            } else {
+                true
+            }
+        }
+        fn index_rules(&self, _names: &[&str]) -> quorix_common::IndexRules {
+            quorix_common::IndexRules::default()
+        }
+        fn has_rules(&self) -> bool {
+            false
+        }
+    }
+    let alias_reader = quorix_common::SecurityContext::new(
+        quorix_common::Principal::new("alias-reader"),
+        quorix_common::Tenant::Global,
+        0,
+    )
+    .with_access(Arc::new(AliasReadPolicy));
+    provider.reset_stats();
+    node.engine
+        .index_doc(
+            "sem_sec_skip",
+            Some("1"),
+            br#"{"passage":"secret rust"}"#,
+            &quorix_http::WriteOptions {
+                user: Some(alias_reader),
+                ..quorix_http::WriteOptions::default()
+            },
+        )
+        .expect("index with alias-authorized reader");
+    assert_eq!(
+        provider.calls(),
+        0,
+        "read permission granted via alias must allow embedding reuse"
+    );
+
+    // 5. Finding #5: updating model_id explicitly clears stale model_selection so GET _mapping
+    //    can be re-applied cleanly.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_ms_clear",
+            Some(r#"{"settings":{"index.knn":true,"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"p":{"type":"semantic","model_selection":{"language_option":"ENGLISH","model_type":"DENSE"}}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, mr) = node
+        .send(
+            Method::PUT,
+            "/sem_ms_clear/_mapping",
+            Some(
+                &json!({"properties": {"p": {"type": "semantic", "model_id": dense2}}}).to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mr}");
+    let (_, mapped) = node.send(Method::GET, "/sem_ms_clear/_mapping", None).await;
+    let p_map = &mapped["sem_ms_clear"]["mappings"]["properties"]["p"];
+    assert_eq!(p_map["model_id"], dense2);
+    assert!(p_map.get("model_selection").is_none(), "{p_map}");
+    let (st, re_mr) = node
+        .send(
+            Method::PUT,
+            "/sem_ms_clear/_mapping",
+            Some(&json!({"properties": {"p": p_map}}).to_string()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{re_mr}");
 
     node.shutdown().await;
 }

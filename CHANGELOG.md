@@ -7,17 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- Searches over remote clusters (`remote:index`) support `_shard_doc` sorting with point in time and `search_after` across multiple clusters and visit every document once with accurate totals, where OpenSearch 3.10.1 can lose documents at page boundaries ([#193](https://github.com/emresimseeek/quorix/issues/193)).
-- `GET /_search/point_in_time/_all` and `DELETE /_search/point_in_time/_all` now report and close mixed (local and remote) point-in-time contexts completely; purely remote contexts stay untouched, matching OpenSearch 3.10.1 ([#193](https://github.com/emresimseeek/quorix/issues/193)).
-- Deleting a point in time or clearing a scroll by id after a remote cluster alias was removed closes the remaining clusters and reports the missing one as unsuccessful instead of failing with `400` ([#193](https://github.com/emresimseeek/quorix/issues/193)).
+- `semantic` fields support `model_selection`, `skip_existing_embedding: true`, `max_chunk_limit`, and `fixed_char_length` chunking as in OpenSearch 3.10.1. In a cluster, these options are refused until every present node supports them; use the new options only when all nodes run the new version. When `max_chunk_limit` is omitted on `fixed_token_length` or `delimiter`, it stays unlimited to preserve 1.2.1 index behavior (OpenSearch 3.10.1 defaults to `100`) ([#194](https://github.com/emresimseeek/quorix/issues/194)).
 
 ### Changed
 
 - Searches that sort a range by time do less work: alone, 4,560 instead of 3,886 of them run per second on 3 GB of logs, and the slowest
   one percent takes 3.7 ms instead of 5.0 ms.
 - The hits of a page are read from several shards at the same time, for pages of up to 100 hits. This halves the time to load them.
+
+### Fixed
+
+- `semantic` fields keep `*_semantic_info` when set to `null` or removed via `_update`, re-embed on `_update` when `skip_existing_embedding` is `false`, and return `400 mapper_parsing_exception` for invalid `skip_existing_embedding` values ([#194](https://github.com/emresimseeek/quorix/issues/194)).
+- Searches over remote clusters (`remote:index`) support `_shard_doc` sorting with point in time and `search_after` across multiple clusters and visit every document once with accurate totals, where OpenSearch 3.10.1 can lose documents at page boundaries ([#193](https://github.com/emresimseeek/quorix/issues/193)).
+- `GET /_search/point_in_time/_all` and `DELETE /_search/point_in_time/_all` now report and close mixed (local and remote) point-in-time contexts completely; purely remote contexts stay untouched, matching OpenSearch 3.10.1 ([#193](https://github.com/emresimseeek/quorix/issues/193)).
+- Deleting a point in time or clearing a scroll by id after a remote cluster alias was removed closes the remaining clusters and reports the missing one as unsuccessful instead of failing with `400` ([#193](https://github.com/emresimseeek/quorix/issues/193)).
 
 ## [1.2.1] - 2026-12-29
 
@@ -955,8 +960,7 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
   `quorix migrate` copies the data of a running cluster.
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
-- Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true` and `fixed_char_length` chunking are refused. A field that is set to `null`, emptied or removed also loses its
-  `*_semantic_info`, which OpenSearch keeps.
+- Fields of the type `semantic`: `fixed_char_length` snaps to the next UTF-8 character boundary when `char_limit` lands inside a surrogate pair (for example emoji), whereas OpenSearch 3.10.1 splits unpaired UTF-16 surrogates. With `skip_existing_embedding: true`, the embedding is reused when the node handling the request holds a copy of the document.
 - Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after` and `_shard_doc`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)). `_shard_doc` visits every document once across clusters, where OpenSearch 3.10.1 can lose documents at page boundaries; as in OpenSearch 3.10.1, `GET/DELETE /_search/point_in_time/_all` handles local and mixed contexts only. An idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive; ask for a `scroll` time that is longer than one cluster can deliver alone, or use a point in time with `search_after`.
 - Targets of `_split`, `_shrink` or `_clone` that 1.1.2 or older left unfinished stay blocked for reads and writes; delete them and
   run the operation again.

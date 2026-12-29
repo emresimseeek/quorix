@@ -9,14 +9,19 @@
 use std::collections::{BTreeMap, HashMap};
 
 use quorix_common::{
-    ClusterState, FieldMapping, FieldType, FlsPolicy, IndexMapping, QuorixError, QuorixResult,
-    SecurityContext,
+    BreakerKind, COMPAT_SEMANTIC_OPTIONS_ATTR, CircuitBreakerRegistry, ClusterState, FieldMapping,
+    FieldType, FlsPolicy, IndexMapping, MemoryReservation, QuorixError, QuorixResult,
+    SecurityContext, node_supports_semantic_options,
 };
-use quorix_index::mapping::{DEFAULT_SEMANTIC_INFO_SUFFIX, SUPPORTED_RAW_FIELD_TYPES};
+use quorix_index::mapping::{
+    DEFAULT_FIXED_CHAR_LIMIT, DEFAULT_MAX_CHUNK_LIMIT, DEFAULT_SEMANTIC_INFO_SUFFIX,
+    DISABLED_MAX_CHUNK_LIMIT, SUPPORTED_RAW_FIELD_TYPES,
+};
 use quorix_index::{
-    collect_semantic_info_paths, mapping_has_semantic_fields, semantic_chunking_enabled,
-    semantic_chunking_json, semantic_info_field_path, semantic_model_id, semantic_search_analyzer,
-    semantic_search_model_id, semantic_sparse_config_json,
+    collect_semantic_info_paths, mapping_has_semantic_fields, parse_model_selection_value,
+    semantic_chunking_enabled, semantic_chunking_json, semantic_info_field_path, semantic_model_id,
+    semantic_search_analyzer, semantic_search_model_id, semantic_skip_existing,
+    semantic_sparse_config_json,
 };
 use quorix_query::{
     EmbeddingProvider, KnnQuery, NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseQuery,
@@ -25,11 +30,14 @@ use quorix_query::{
 use quorix_search::{NeuralEmbeddingAdapter, NeuralInferenceProvider};
 use serde_json::{Map, Value, json};
 
+use crate::engine::ClusterSettings;
 use crate::ingest::processors::{
     chunk_fixed_tokens, float_vec_to_ingest, prune_sparse_map, sparse_map_to_ingest,
 };
 use crate::ingest::{IngestDoc, IngestValue};
 use crate::ml_handler::MlHttpState;
+
+const MODEL_SELECTION_SETTING_PREFIX: &str = "plugins.neural_search.model_selection.model_id.";
 
 const DEFAULT_PRUNE_RATIO: f64 = 0.1;
 const DEFAULT_TOKEN_LIMIT: usize = 384;
@@ -215,10 +223,34 @@ pub(crate) fn semantic_fls_policy(
 // Mapping Transformer (`SemanticMappingTransformer` + `SemanticInfoConfigBuilder`)
 // ---------------------------------------------------------------------------------------------
 
+struct ModelSelectionSpec {
+    language_option: String,
+    model_type: String,
+    is_dense: bool,
+}
+
+impl ModelSelectionSpec {
+    fn profile_key(&self) -> String {
+        format!(
+            "{}.{}",
+            self.model_type.to_ascii_lowercase(),
+            self.language_option.to_ascii_lowercase()
+        )
+    }
+
+    fn normalized_json(&self) -> Value {
+        json!({
+            "language_option": self.language_option,
+            "model_type": self.model_type,
+        })
+    }
+}
+
 struct PendingSemanticField {
     full_path: String,
     info_field_name: Option<String>,
     model_id: String,
+    model_selection: Option<ModelSelectionSpec>,
     chunking_enabled: bool,
     search_analyzer_set: bool,
     dense_config: Option<Map<String, Value>>,
@@ -226,13 +258,16 @@ struct PendingSemanticField {
 }
 
 /// Transforms a create-index (`is_create_index = true`) or put-mapping (`is_create_index = false`)
-/// JSON body by adding generated `*_semantic_info` sibling fields for every `semantic` field.
+/// JSON body by adding generated `*_semantic_info` sibling fields for every `semantic` field and
+/// resolving any `model_selection` objects against `cluster_settings`.
 ///
 /// Returns `Ok(None)` when the body contains no `semantic` fields (zero DOM allocation).
 pub(crate) fn transform_semantic_mapping(
     index_name: &str,
     body: &[u8],
     ml_state: &MlHttpState,
+    cluster_settings: &ClusterSettings,
+    cluster_state: Option<&ClusterState>,
     is_create_index: bool,
 ) -> QuorixResult<Option<Vec<u8>>> {
     if !body.windows(8).any(|w| w == b"semantic") && !body.windows(2).any(|w| w == b"\\u") {
@@ -264,13 +299,29 @@ pub(crate) fn transform_semantic_mapping(
     };
 
     let mut collected = Vec::new();
-    collect_semantic_from_json(index_name, properties, "", 0, &mut collected)?;
+    collect_semantic_from_json(
+        index_name,
+        properties,
+        "",
+        0,
+        cluster_settings,
+        cluster_state,
+        &mut collected,
+    )?;
     if collected.is_empty() {
         return Ok(None);
     }
 
+    struct SemanticAddition {
+        full_path: String,
+        info_field_name: Option<String>,
+        info_cfg: Value,
+        resolved_model_id: String,
+        ms_json: Option<Value>,
+    }
+
     let mut model_cache: HashMap<String, ResolvedModel> = HashMap::new();
-    let mut additions: Vec<(String, Option<String>, Value)> = Vec::with_capacity(collected.len());
+    let mut additions: Vec<SemanticAddition> = Vec::with_capacity(collected.len());
     for pending in collected {
         let model = match model_cache.get(&pending.model_id) {
             Some(m) => m.clone(),
@@ -291,6 +342,15 @@ pub(crate) fn transform_semantic_mapping(
                 m
             }
         };
+        if let Some(ref ms) = pending.model_selection
+            && model.is_dense != ms.is_dense
+        {
+            let actual = if model.is_dense { "DENSE" } else { "SPARSE" };
+            return Err(illegal(format!(
+                "Failed to transform the mapping for the semantic field at {} due to The model [{}] is a {actual} model, which does not match the requested model_type [{}].",
+                pending.full_path, model.id, ms.model_type
+            )));
+        }
         let info_cfg = build_semantic_info_json(&model, &pending).map_err(|err| {
             illegal(format!(
                 "Failed to transform the mapping for the semantic field at {} due to {}",
@@ -298,11 +358,28 @@ pub(crate) fn transform_semantic_mapping(
                 err.formatted_reason()
             ))
         })?;
-        additions.push((pending.full_path, pending.info_field_name, info_cfg));
+        let ms_json = pending
+            .model_selection
+            .as_ref()
+            .map(ModelSelectionSpec::normalized_json);
+        additions.push(SemanticAddition {
+            full_path: pending.full_path,
+            info_field_name: pending.info_field_name,
+            info_cfg,
+            resolved_model_id: pending.model_id,
+            ms_json,
+        });
     }
 
-    for (full_path, custom_name, info_cfg) in additions {
-        set_semantic_info_field(properties, &full_path, custom_name.as_deref(), info_cfg);
+    for add in additions {
+        set_semantic_info_field(
+            properties,
+            &add.full_path,
+            add.info_field_name.as_deref(),
+            add.info_cfg,
+            Some(&add.resolved_model_id),
+            add.ms_json,
+        );
     }
 
     let out = serde_json::to_vec(&root).map_err(|e| QuorixError::Internal {
@@ -312,11 +389,36 @@ pub(crate) fn transform_semantic_mapping(
     Ok(Some(out))
 }
 
+fn check_cluster_supports_semantic_option(
+    cluster_state: Option<&ClusterState>,
+    option: &str,
+) -> QuorixResult<()> {
+    let Some(state) = cluster_state else {
+        return Ok(());
+    };
+    if let Some(old_node) = state
+        .nodes
+        .values()
+        .filter(|n| n.present)
+        .find(|n| !node_supports_semantic_options(n))
+    {
+        return Err(QuorixError::IllegalState {
+            reason: format!(
+                "Cannot use semantic field option [{option}] while node [{}] does not advertise support for semantic field options ({COMPAT_SEMANTIC_OPTIONS_ATTR}=true)",
+                old_node.id
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn collect_semantic_from_json(
     index_name: &str,
     properties: &Map<String, Value>,
     prefix: &str,
     depth: usize,
+    cluster_settings: &ClusterSettings,
+    cluster_state: Option<&ClusterState>,
     out: &mut Vec<PendingSemanticField>,
 ) -> QuorixResult<()> {
     if depth > 1000 {
@@ -334,22 +436,88 @@ fn collect_semantic_from_json(
             format!("{prefix}.{name}")
         };
         if obj.get("type").and_then(Value::as_str) == Some("semantic") {
-            if obj.get("model_selection").is_some() {
-                return Err(illegal(format!(
-                    "[model_selection] is not supported for semantic field [{full_path}]; specify [model_id] explicitly"
-                )));
+            if obj.get("model_selection").is_some_and(|v| !v.is_null()) {
+                check_cluster_supports_semantic_option(cluster_state, "model_selection")?;
             }
-            let model_id = match obj.get("model_id") {
-                None | Some(Value::Null) => {
-                    return Err(illegal(format!(
-                        "model_id is required for the semantic field at {full_path}"
-                    )));
+            if obj
+                .get("skip_existing_embedding")
+                .is_some_and(|v| v == &Value::Bool(true) || v.as_str() == Some("true"))
+            {
+                check_cluster_supports_semantic_option(
+                    cluster_state,
+                    "skip_existing_embedding: true",
+                )?;
+            }
+            if let Some(items) = obj.get("chunking").and_then(Value::as_array) {
+                if items.iter().any(|it| {
+                    it.get("algorithm").and_then(Value::as_str) == Some("fixed_char_length")
+                }) {
+                    check_cluster_supports_semantic_option(cluster_state, "fixed_char_length")?;
                 }
-                Some(Value::String(s)) if !s.is_empty() => s.clone(),
-                Some(_) => {
-                    return Err(illegal(format!(
-                        "model_id should be a non-empty string for the semantic field at {full_path}"
-                    )));
+                if items.iter().any(|it| {
+                    it.get("parameters")
+                        .and_then(|p| p.get("max_chunk_limit"))
+                        .is_some_and(|v| !v.is_null())
+                }) {
+                    check_cluster_supports_semantic_option(cluster_state, "max_chunk_limit")?;
+                }
+            }
+            let (model_id, model_selection) = match obj
+                .get("model_selection")
+                .filter(|v| !v.is_null())
+            {
+                Some(ms_val) => {
+                    let (language_option, model_type) = parse_model_selection_value(ms_val)
+                        .map_err(|msg| QuorixError::MapperParsing {
+                            reason: msg,
+                            index: Some(index_name.to_owned()),
+                            caused_by: None,
+                        })?;
+                    let spec = ModelSelectionSpec {
+                        is_dense: model_type == "DENSE",
+                        language_option,
+                        model_type,
+                    };
+                    let setting_key =
+                        format!("{MODEL_SELECTION_SETTING_PREFIX}{}", spec.profile_key());
+                    let resolved = crate::cluster_settings::stored_text(cluster_settings, &setting_key)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            illegal(format!(
+                                "No model_id is configured for the model_selection [language_option={}, model_type={}]. Deploy a {} model and set the cluster setting [{setting_key}] to its model_id, then retry.",
+                                spec.language_option, spec.model_type, spec.model_type
+                            ))
+                        })?;
+                    if let Some(supplied) = obj.get("model_id").filter(|v| !v.is_null()) {
+                        let Some(supplied_str) = supplied.as_str() else {
+                            return Err(illegal(format!(
+                                "The model_id for the semantic field at {full_path} must be a string."
+                            )));
+                        };
+                        if supplied_str != resolved {
+                            return Err(illegal(format!(
+                                "The provided model_id [{supplied_str}] for the semantic field at {full_path} does not match the model_id [{resolved}] resolved from model_selection [language_option={}, model_type={}]. Provide the matching model_id or omit it.",
+                                spec.language_option, spec.model_type
+                            )));
+                        }
+                    }
+                    (resolved, Some(spec))
+                }
+                None => {
+                    let mid = match obj.get("model_id") {
+                        None | Some(Value::Null) => {
+                            return Err(illegal(format!(
+                                "model_id is required for the semantic field at {full_path}"
+                            )));
+                        }
+                        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                        Some(_) => {
+                            return Err(illegal(format!(
+                                "model_id should be a non-empty string for the semantic field at {full_path}"
+                            )));
+                        }
+                    };
+                    (mid, None)
                 }
             };
             let info_field_name = match obj.get("semantic_info_field_name") {
@@ -427,6 +595,7 @@ fn collect_semantic_from_json(
                 full_path: full_path.clone(),
                 info_field_name,
                 model_id,
+                model_selection,
                 chunking_enabled,
                 search_analyzer_set,
                 dense_config,
@@ -434,7 +603,15 @@ fn collect_semantic_from_json(
             });
         }
         if let Some(sub_props) = obj.get("properties").and_then(Value::as_object) {
-            collect_semantic_from_json(index_name, sub_props, &full_path, depth + 1, out)?;
+            collect_semantic_from_json(
+                index_name,
+                sub_props,
+                &full_path,
+                depth + 1,
+                cluster_settings,
+                cluster_state,
+                out,
+            )?;
         }
     }
     Ok(())
@@ -548,6 +725,8 @@ fn set_semantic_info_field(
     full_path: &str,
     custom_info_name: Option<&str>,
     info_cfg: Value,
+    resolved_model_id: Option<&str>,
+    normalized_model_selection: Option<Value>,
 ) {
     let parts: Vec<&str> = full_path.split('.').collect();
     let leaf = parts[parts.len() - 1];
@@ -598,6 +777,14 @@ fn set_semantic_info_field(
         }
         current = props;
     }
+    if let Some(field_obj) = current.get_mut(leaf).and_then(Value::as_object_mut) {
+        if let Some(mid) = resolved_model_id {
+            field_obj.insert("model_id".to_owned(), Value::String(mid.to_owned()));
+        }
+        if let Some(ms) = normalized_model_selection {
+            field_obj.insert("model_selection".to_owned(), ms);
+        }
+    }
     current.insert(info_name, info_cfg);
 }
 
@@ -610,21 +797,78 @@ enum ChunkerSpec {
     FixedTokenLength {
         token_limit: usize,
         overlap_rate: f64,
+        max_chunk_limit: i64,
+    },
+    FixedCharLength {
+        char_limit: usize,
+        overlap_rate: f64,
+        max_chunk_limit: i64,
     },
     Delimiter {
         delimiter: String,
+        max_chunk_limit: i64,
     },
+}
+
+impl ChunkerSpec {
+    fn max_chunk_limit(&self) -> i64 {
+        match self {
+            Self::FixedTokenLength {
+                max_chunk_limit, ..
+            }
+            | Self::FixedCharLength {
+                max_chunk_limit, ..
+            }
+            | Self::Delimiter {
+                max_chunk_limit, ..
+            } => *max_chunk_limit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedEmbedding {
+    Dense(usize),
+    Sparse,
+    Any,
 }
 
 #[derive(Debug, Clone)]
 struct SemanticFieldSpec {
     mapping_path: String,
+    info_full_path: String,
     info_leaf: String,
     model_id: String,
     chunking_enabled: bool,
+    skip_existing_embedding: bool,
+    expected_embedding: ExpectedEmbedding,
     chunkers: Vec<ChunkerSpec>,
     prune_type: String,
     prune_ratio: Option<f64>,
+}
+
+fn expected_embedding_from_mapping(
+    info_field: Option<&FieldMapping>,
+    chunking_enabled: bool,
+) -> ExpectedEmbedding {
+    let Some(emb_field) = info_field.and_then(|info| {
+        if chunking_enabled {
+            info.sub_fields
+                .get("chunks")
+                .and_then(|c| c.sub_fields.get("embedding"))
+        } else {
+            info.sub_fields.get("embedding")
+        }
+    }) else {
+        return ExpectedEmbedding::Any;
+    };
+    match emb_field.field_type {
+        FieldType::KnnVector => emb_field.knn.as_ref().map_or(ExpectedEmbedding::Any, |k| {
+            ExpectedEmbedding::Dense(k.dimension as usize)
+        }),
+        FieldType::SparseVector => ExpectedEmbedding::Sparse,
+        _ => ExpectedEmbedding::Any,
+    }
 }
 
 fn collect_semantic_specs(
@@ -649,13 +893,19 @@ fn collect_semantic_specs(
                 .unwrap_or(&info_full)
                 .to_owned();
             let chunking_enabled = semantic_chunking_enabled(field);
+            let skip_existing_embedding = semantic_skip_existing(field).unwrap_or(false);
+            let expected_embedding =
+                expected_embedding_from_mapping(fields.get(&info_leaf), chunking_enabled);
             let chunkers = parse_chunkers(semantic_chunking_json(field), chunking_enabled);
             let (prune_type, prune_ratio) = parse_sparse_prune(semantic_sparse_config_json(field));
             out.push(SemanticFieldSpec {
                 mapping_path: path,
+                info_full_path: info_full,
                 info_leaf,
                 model_id: model_id.to_owned(),
                 chunking_enabled,
+                skip_existing_embedding,
+                expected_embedding,
                 chunkers,
                 prune_type,
                 prune_ratio,
@@ -679,6 +929,7 @@ fn parse_chunkers(raw: Option<&str>, enabled: bool) -> Vec<ChunkerSpec> {
         return vec![ChunkerSpec::FixedTokenLength {
             token_limit: DEFAULT_TOKEN_LIMIT,
             overlap_rate: 0.0,
+            max_chunk_limit: DISABLED_MAX_CHUNK_LIMIT,
         }];
     };
     let mut chunkers = Vec::new();
@@ -691,6 +942,9 @@ fn parse_chunkers(raw: Option<&str>, enabled: bool) -> Vec<ChunkerSpec> {
             .and_then(Value::as_str)
             .unwrap_or("fixed_token_length");
         let params = obj.get("parameters").and_then(Value::as_object);
+        let explicit_max_chunk_limit = params
+            .and_then(|p| p.get("max_chunk_limit"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()));
         match alg {
             "delimiter" => {
                 let delim = params
@@ -698,21 +952,43 @@ fn parse_chunkers(raw: Option<&str>, enabled: bool) -> Vec<ChunkerSpec> {
                     .and_then(Value::as_str)
                     .unwrap_or("\n\n")
                     .to_owned();
-                chunkers.push(ChunkerSpec::Delimiter { delimiter: delim });
+                chunkers.push(ChunkerSpec::Delimiter {
+                    delimiter: delim,
+                    // Omitted `max_chunk_limit` stays unlimited to preserve 1.2.1 index behavior.
+                    max_chunk_limit: explicit_max_chunk_limit.unwrap_or(DISABLED_MAX_CHUNK_LIMIT),
+                });
+            }
+            "fixed_char_length" => {
+                let limit = params
+                    .and_then(|p| p.get("char_limit"))
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
+                    .map_or(DEFAULT_FIXED_CHAR_LIMIT, |n| (n as usize).max(1));
+                let overlap = params
+                    .and_then(|p| p.get("overlap_rate"))
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok()))
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 0.5);
+                chunkers.push(ChunkerSpec::FixedCharLength {
+                    char_limit: limit,
+                    overlap_rate: overlap,
+                    max_chunk_limit: explicit_max_chunk_limit.unwrap_or(DEFAULT_MAX_CHUNK_LIMIT),
+                });
             }
             _ => {
                 let limit = params
                     .and_then(|p| p.get("token_limit"))
-                    .and_then(Value::as_u64)
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
                     .map_or(DEFAULT_TOKEN_LIMIT, |n| (n as usize).max(1));
                 let overlap = params
                     .and_then(|p| p.get("overlap_rate"))
-                    .and_then(Value::as_f64)
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok()))
                     .unwrap_or(0.0)
                     .clamp(0.0, 0.5);
                 chunkers.push(ChunkerSpec::FixedTokenLength {
                     token_limit: limit,
                     overlap_rate: overlap,
+                    // Omitted `max_chunk_limit` stays unlimited to preserve 1.2.1 index behavior.
+                    max_chunk_limit: explicit_max_chunk_limit.unwrap_or(DISABLED_MAX_CHUNK_LIMIT),
                 });
             }
         }
@@ -721,6 +997,7 @@ fn parse_chunkers(raw: Option<&str>, enabled: bool) -> Vec<ChunkerSpec> {
         chunkers.push(ChunkerSpec::FixedTokenLength {
             token_limit: DEFAULT_TOKEN_LIMIT,
             overlap_rate: 0.0,
+            max_chunk_limit: DISABLED_MAX_CHUNK_LIMIT,
         });
     }
     chunkers
@@ -748,35 +1025,293 @@ fn parse_sparse_prune(raw: Option<&str>) -> (String, Option<f64>) {
     (prune_type.to_owned(), Some(ratio))
 }
 
-fn apply_chunkers(text: &str, chunkers: &[ChunkerSpec]) -> Vec<String> {
-    let Some((first, rest)) = chunkers.split_first() else {
-        return vec![text.to_owned()];
+fn hits_max_chunk_limit(
+    chunk_result_size: usize,
+    runtime_max_chunk_limit: i64,
+    chunk_string_count: usize,
+) -> bool {
+    runtime_max_chunk_limit != DISABLED_MAX_CHUNK_LIMIT
+        && (chunk_result_size as i64).saturating_add(chunk_string_count as i64)
+            >= runtime_max_chunk_limit
+}
+
+/// Minimum estimated allocation size (bytes) below which semantic chunking skips atomic
+/// request circuit-breaker accounting.
+const SEMANTIC_BREAKER_THRESHOLD_BYTES: u64 = 64 * 1024;
+/// Estimated heap cost per chunk across `String`, `IngestValue::Object`, `ModelBatch`, and JSON.
+const ESTIMATED_BYTES_PER_CHUNK: u64 = 256;
+
+fn advance_utf16(text: &str, start_b: usize, units: usize) -> usize {
+    let mut used = 0usize;
+    let mut pos = start_b;
+    for ch in text[start_b..].chars() {
+        pos += ch.len_utf8();
+        used += ch.len_utf16();
+        if used >= units {
+            return pos;
+        }
+    }
+    text.len()
+}
+
+/// Tracks cumulative estimated chunking memory across a whole field value and all chunker
+/// stages, reserving increments from `BreakerKind::Request` once total exceeds the threshold.
+struct ChunkBudget<'a> {
+    breakers: Option<&'a CircuitBreakerRegistry>,
+    reservations: &'a mut Vec<MemoryReservation>,
+    accounted_bytes: u64,
+    reserved_bytes: u64,
+}
+
+impl<'a> ChunkBudget<'a> {
+    fn new(
+        breakers: Option<&'a CircuitBreakerRegistry>,
+        reservations: &'a mut Vec<MemoryReservation>,
+    ) -> Self {
+        Self {
+            breakers,
+            reservations,
+            accounted_bytes: 0,
+            reserved_bytes: 0,
+        }
+    }
+
+    fn charge(&mut self, bytes: u64) -> QuorixResult<()> {
+        self.accounted_bytes = self.accounted_bytes.saturating_add(bytes);
+        let need = self.accounted_bytes.saturating_sub(self.reserved_bytes);
+        if self.accounted_bytes > SEMANTIC_BREAKER_THRESHOLD_BYTES
+            && need >= SEMANTIC_BREAKER_THRESHOLD_BYTES
+            && let Some(br) = self.breakers
+        {
+            self.reservations
+                .push(br.reserve(BreakerKind::Request, need)?);
+            self.reserved_bytes = self.reserved_bytes.saturating_add(need);
+        }
+        Ok(())
+    }
+}
+
+fn chunk_fixed_chars(
+    text: &str,
+    char_limit: usize,
+    overlap_rate: f64,
+    runtime_max_chunk_limit: i64,
+    chunk_string_count: usize,
+    budget: &mut ChunkBudget<'_>,
+) -> QuorixResult<Vec<String>> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = char_limit.max(1);
+    let overlap = ((limit as f64) * overlap_rate).floor() as usize;
+    let step = limit.saturating_sub(overlap).max(1);
+
+    // UTF-8 byte length is an exact upper bound on UTF-16 code units (4B -> 2 units, 1-3B -> 1).
+    let raw_est = text.len().div_ceil(step) as u64;
+    let est_chunks = if runtime_max_chunk_limit != DISABLED_MAX_CHUNK_LIMIT {
+        let cap = (runtime_max_chunk_limit - chunk_string_count as i64).max(1) as u64;
+        raw_est.min(cap)
+    } else {
+        raw_est
     };
-    let mut current = run_one_chunker(text, first);
+    let est_bytes = est_chunks
+        .saturating_mul(ESTIMATED_BYTES_PER_CHUNK.saturating_add(limit.min(text.len()) as u64));
+    budget.charge(est_bytes)?;
+
+    let total_bytes = text.len();
+    let mut out = Vec::new();
+    let mut start_b = 0usize;
+    while start_b < total_bytes {
+        if hits_max_chunk_limit(out.len(), runtime_max_chunk_limit, chunk_string_count) {
+            let rest_bytes = (total_bytes - start_b) as u64;
+            let extra = rest_bytes.saturating_sub(limit.min(total_bytes) as u64);
+            budget.charge(extra)?;
+            out.push(text[start_b..].to_owned());
+            break;
+        }
+        let end_b = advance_utf16(text, start_b, limit);
+        if end_b >= total_bytes {
+            out.push(text[start_b..].to_owned());
+            break;
+        }
+        out.push(text[start_b..end_b].to_owned());
+        // Always advance strictly past `start_b` so a character outside the BMP is never repeated.
+        start_b = if overlap == 0 {
+            end_b
+        } else {
+            advance_utf16(text, start_b, step)
+        };
+    }
+    Ok(out)
+}
+
+fn apply_chunkers(
+    text: &str,
+    chunkers: &[ChunkerSpec],
+    budget: &mut ChunkBudget<'_>,
+) -> QuorixResult<Vec<String>> {
+    let Some((first, rest)) = chunkers.split_first() else {
+        return Ok(vec![text.to_owned()]);
+    };
+    let mut current = if text.is_empty() {
+        Vec::new()
+    } else {
+        run_one_chunker(text, first, first.max_chunk_limit(), 1, budget)?
+    };
     for chunker in rest {
         let mut next = Vec::new();
+        let mut runtime_max = chunker.max_chunk_limit();
+        let mut remaining = current.len();
         for s in &current {
-            next.extend(run_one_chunker(s, chunker));
+            if s.is_empty() {
+                remaining = remaining.saturating_sub(1);
+                continue;
+            }
+            let produced = run_one_chunker(s, chunker, runtime_max, remaining, budget)?;
+            remaining = remaining.saturating_sub(1);
+            if runtime_max != DISABLED_MAX_CHUNK_LIMIT {
+                runtime_max -= produced.len() as i64;
+            }
+            next.extend(produced);
         }
         current = next;
     }
-    current
+    Ok(current)
 }
 
-fn run_one_chunker(text: &str, chunker: &ChunkerSpec) -> Vec<String> {
+fn chunk_fixed_tokens_limited(
+    text: &str,
+    token_limit: usize,
+    overlap_rate: f64,
+    runtime_max_chunk_limit: i64,
+    chunk_string_count: usize,
+    budget: &mut ChunkBudget<'_>,
+) -> QuorixResult<Vec<String>> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = token_limit.max(1);
+    if tokens.len() <= limit {
+        return Ok(vec![tokens.join(" ")]);
+    }
+    let overlap = ((limit as f64) * overlap_rate).floor() as usize;
+    let step = limit.saturating_sub(overlap).max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < tokens.len() {
+        if hits_max_chunk_limit(chunks.len(), runtime_max_chunk_limit, chunk_string_count) {
+            let rest_bytes: u64 = tokens[start..]
+                .iter()
+                .map(|t| (t.len() as u64).saturating_add(1))
+                .sum();
+            budget.charge(rest_bytes)?;
+            chunks.push(tokens[start..].join(" "));
+            break;
+        }
+        let end = (start + limit).min(tokens.len());
+        let mut chunk = tokens[start..end].join(" ");
+        if end < tokens.len() {
+            chunk.push(' ');
+        }
+        chunks.push(chunk);
+        if end == tokens.len() {
+            break;
+        }
+        start += step;
+    }
+    Ok(chunks)
+}
+
+fn run_one_chunker(
+    text: &str,
+    chunker: &ChunkerSpec,
+    runtime_max_chunk_limit: i64,
+    chunk_string_count: usize,
+    budget: &mut ChunkBudget<'_>,
+) -> QuorixResult<Vec<String>> {
     match chunker {
         ChunkerSpec::FixedTokenLength {
             token_limit,
             overlap_rate,
-        } => chunk_fixed_tokens(text, *token_limit, *overlap_rate),
-        ChunkerSpec::Delimiter { delimiter } => {
-            if delimiter.is_empty() {
-                vec![text.to_owned()]
-            } else {
-                text.split_inclusive(delimiter.as_str())
-                    .map(str::to_owned)
-                    .collect()
+            ..
+        } => {
+            // Count tokens in O(1) memory before allocating `Vec<&str>` or chunk strings.
+            let token_count = text.split_whitespace().count();
+            if token_count == 0 {
+                return Ok(Vec::new());
             }
+            let limit = (*token_limit).max(1);
+            let overlap = ((limit as f64) * overlap_rate).floor() as usize;
+            let step = limit.saturating_sub(overlap).max(1);
+            let raw_chunks = if token_count <= limit {
+                1u64
+            } else {
+                token_count.saturating_sub(limit).div_ceil(step) as u64 + 1
+            };
+            let est_chunks = if runtime_max_chunk_limit != DISABLED_MAX_CHUNK_LIMIT {
+                let cap = (runtime_max_chunk_limit - chunk_string_count as i64).max(1) as u64;
+                raw_chunks.min(cap)
+            } else {
+                raw_chunks
+            };
+            let token_vec_bytes =
+                (token_count as u64).saturating_mul(std::mem::size_of::<&str>() as u64);
+            let avg_chunk_bytes = (text.len() as u64).div_ceil(raw_chunks.max(1));
+            budget.charge(
+                token_vec_bytes.saturating_add(
+                    est_chunks
+                        .saturating_mul(ESTIMATED_BYTES_PER_CHUNK.saturating_add(avg_chunk_bytes)),
+                ),
+            )?;
+            if runtime_max_chunk_limit == DISABLED_MAX_CHUNK_LIMIT {
+                Ok(chunk_fixed_tokens(text, *token_limit, *overlap_rate))
+            } else {
+                chunk_fixed_tokens_limited(
+                    text,
+                    *token_limit,
+                    *overlap_rate,
+                    runtime_max_chunk_limit,
+                    chunk_string_count,
+                    budget,
+                )
+            }
+        }
+        ChunkerSpec::FixedCharLength {
+            char_limit,
+            overlap_rate,
+            ..
+        } => chunk_fixed_chars(
+            text,
+            *char_limit,
+            *overlap_rate,
+            runtime_max_chunk_limit,
+            chunk_string_count,
+            budget,
+        ),
+        ChunkerSpec::Delimiter { delimiter, .. } => {
+            if delimiter.is_empty() {
+                budget.charge(ESTIMATED_BYTES_PER_CHUNK.saturating_add(text.len() as u64))?;
+                return Ok(vec![text.to_owned()]);
+            }
+            let mut out = Vec::new();
+            let mut start = 0usize;
+            while let Some(rel) = text[start..].find(delimiter.as_str()) {
+                if hits_max_chunk_limit(out.len(), runtime_max_chunk_limit, chunk_string_count) {
+                    break;
+                }
+                let end = start + rel + delimiter.len();
+                budget.charge(ESTIMATED_BYTES_PER_CHUNK.saturating_add((end - start) as u64))?;
+                out.push(text[start..end].to_owned());
+                start = end;
+            }
+            if start < text.len() {
+                budget.charge(
+                    ESTIMATED_BYTES_PER_CHUNK.saturating_add((text.len() - start) as u64),
+                )?;
+                out.push(text[start..].to_owned());
+            }
+            Ok(out)
         }
     }
 }
@@ -799,7 +1334,14 @@ struct SemanticWorkItem {
 enum InfoCleanup {
     Remove(Vec<PathSeg>),
     SetNull(Vec<PathSeg>),
-    TruncateArray { path: Vec<PathSeg>, len: usize },
+    TruncateArray {
+        path: Vec<PathSeg>,
+        len: usize,
+    },
+    SetValue {
+        path: Vec<PathSeg>,
+        value: IngestValue,
+    },
 }
 
 struct ModelBatch<'a> {
@@ -826,6 +1368,20 @@ fn value_kind_name(val: &IngestValue) -> &'static str {
     }
 }
 
+fn embedding_value_matches(val: &IngestValue, expected: ExpectedEmbedding) -> bool {
+    match expected {
+        ExpectedEmbedding::Dense(dim) => matches!(
+            val,
+            IngestValue::Array(a)
+                if a.len() == dim
+                    && a.iter()
+                        .all(|e| matches!(e, IngestValue::Float(_) | IngestValue::Int(_)))
+        ),
+        ExpectedEmbedding::Sparse => matches!(val, IngestValue::Object(_)),
+        ExpectedEmbedding::Any => matches!(val, IngestValue::Array(_) | IngestValue::Object(_)),
+    }
+}
+
 fn info_matches_spec(info: &IngestValue, spec: &SemanticFieldSpec) -> bool {
     let IngestValue::Object(map) = info else {
         return false;
@@ -837,13 +1393,76 @@ fn info_matches_spec(info: &IngestValue, spec: &SemanticFieldSpec) -> bool {
         return false;
     }
     if spec.chunking_enabled {
-        matches!(map.get("chunks"), Some(IngestValue::Array(_))) && !map.contains_key("embedding")
+        let Some(IngestValue::Array(chunks)) = map.get("chunks") else {
+            return false;
+        };
+        !map.contains_key("embedding")
+            && chunks.iter().all(|c| {
+                matches!(
+                    c,
+                    IngestValue::Object(cm)
+                        if cm
+                            .get("embedding")
+                            .is_some_and(|e| embedding_value_matches(e, spec.expected_embedding))
+                )
+            })
     } else {
-        map.contains_key("embedding") && !map.contains_key("chunks")
+        !map.contains_key("chunks")
+            && map
+                .get("embedding")
+                .is_some_and(|e| embedding_value_matches(e, spec.expected_embedding))
     }
 }
 
-struct DocWorkCtx<'a> {
+fn existing_chunks_match(info: &IngestValue, expected_chunks: &[String]) -> bool {
+    let IngestValue::Object(map) = info else {
+        return false;
+    };
+    let Some(IngestValue::Array(existing_chunks)) = map.get("chunks") else {
+        return false;
+    };
+    if existing_chunks.len() != expected_chunks.len() {
+        return false;
+    }
+    existing_chunks.iter().zip(expected_chunks).all(|(c, exp)| {
+        matches!(
+            c,
+            IngestValue::Object(cm)
+                if cm.get("text").and_then(IngestValue::as_str) == Some(exp.as_str())
+        )
+    })
+}
+
+/// Checks whether an existing document's `*_semantic_info` can be reused for `spec` and `chunks`
+/// (matching OpenSearch 3.10.1 `SemanticFieldProcessor.applyReusableEmbeddingsAndFilterUnprocessedFields`).
+fn can_reuse_existing_info(
+    spec: &SemanticFieldSpec,
+    existing_val: Option<&IngestValue>,
+    incoming_val: &IngestValue,
+    existing_info: Option<&IngestValue>,
+    computed_chunks: Option<&[String]>,
+) -> bool {
+    if existing_val != Some(incoming_val) {
+        return false;
+    }
+    let Some(info) = existing_info else {
+        return false;
+    };
+    if !info_matches_spec(info, spec) {
+        return false;
+    }
+    if spec.chunking_enabled {
+        let Some(chunks) = computed_chunks else {
+            return false;
+        };
+        if !existing_chunks_match(info, chunks) {
+            return false;
+        }
+    }
+    true
+}
+
+struct DocWorkCtx<'a, 'b> {
     doc_idx: usize,
     spec_idx: usize,
     spec: &'a SemanticFieldSpec,
@@ -851,6 +1470,9 @@ struct DocWorkCtx<'a> {
     pending: &'a mut Vec<PendingWorkItem>,
     cleanups: &'a mut Vec<InfoCleanup>,
     skip_empty: bool,
+    has_doc_id: bool,
+    can_reuse_for_caller: bool,
+    chunk_budget: &'a mut ChunkBudget<'b>,
 }
 
 struct PendingWorkItem {
@@ -886,7 +1508,7 @@ fn collect_doc_work_obj(
     prev_map: Option<&BTreeMap<String, IngestValue>>,
     depth: usize,
     current_path: &mut Vec<PathSeg>,
-    ctx: &mut DocWorkCtx<'_>,
+    ctx: &mut DocWorkCtx<'_, '_>,
 ) -> QuorixResult<()> {
     let key = ctx.parts[depth];
     let val_opt = map.get(key);
@@ -897,37 +1519,41 @@ fn collect_doc_work_obj(
         let prev_info_val_opt = prev_map.and_then(|pm| pm.get(&ctx.spec.info_leaf));
         match val_opt {
             None | Some(IngestValue::Null) => {
-                // Remove stale sibling `*_semantic_info` when the source field is cleared or removed.
-                if info_val_opt.is_some() {
-                    ctx.cleanups.push(InfoCleanup::Remove(path_with_leaf(
-                        current_path,
-                        &ctx.spec.info_leaf,
-                    )));
-                }
+                // OpenSearch 3.10.1 keeps existing `*_semantic_info` when the source field is set
+                // to `null` or removed during an update.
                 Ok(())
             }
             Some(IngestValue::Str(text)) => {
                 if text.trim().is_empty() && ctx.skip_empty {
-                    if info_val_opt.is_some() {
-                        ctx.cleanups.push(InfoCleanup::Remove(path_with_leaf(
-                            current_path,
-                            &ctx.spec.info_leaf,
-                        )));
-                    }
-                    return Ok(());
-                }
-                let unchanged = prev_val_opt == val_opt
-                    && info_val_opt.is_some()
-                    && info_val_opt == prev_info_val_opt
-                    && info_val_opt.is_some_and(|info| info_matches_spec(info, ctx.spec));
-                if unchanged {
                     return Ok(());
                 }
                 let info_path = path_with_leaf(current_path, &ctx.spec.info_leaf);
+                let val_ref = val_opt.expect("matched Some(Str)");
                 if ctx.spec.chunking_enabled {
-                    let chunks = apply_chunkers(text, &ctx.spec.chunkers);
+                    let chunks = apply_chunkers(text, &ctx.spec.chunkers, ctx.chunk_budget)?;
                     if chunks.is_empty() {
                         return Err(illegal("empty docs"));
+                    }
+                    if ctx.spec.skip_existing_embedding
+                        && ctx.has_doc_id
+                        && ctx.can_reuse_for_caller
+                        && can_reuse_existing_info(
+                            ctx.spec,
+                            prev_val_opt,
+                            val_ref,
+                            prev_info_val_opt,
+                            Some(&chunks),
+                        )
+                    {
+                        if let Some(ex_info) = prev_info_val_opt
+                            && info_val_opt != Some(ex_info)
+                        {
+                            ctx.cleanups.push(InfoCleanup::SetValue {
+                                path: info_path,
+                                value: ex_info.clone(),
+                            });
+                        }
+                        return Ok(());
                     }
                     ctx.pending.push(PendingWorkItem {
                         doc_idx: ctx.doc_idx,
@@ -936,6 +1562,27 @@ fn collect_doc_work_obj(
                         chunks: PendingChunks::Many(chunks),
                     });
                 } else {
+                    if ctx.spec.skip_existing_embedding
+                        && ctx.has_doc_id
+                        && ctx.can_reuse_for_caller
+                        && can_reuse_existing_info(
+                            ctx.spec,
+                            prev_val_opt,
+                            val_ref,
+                            prev_info_val_opt,
+                            None,
+                        )
+                    {
+                        if let Some(ex_info) = prev_info_val_opt
+                            && info_val_opt != Some(ex_info)
+                        {
+                            ctx.cleanups.push(InfoCleanup::SetValue {
+                                path: info_path,
+                                value: ex_info.clone(),
+                            });
+                        }
+                        return Ok(());
+                    }
                     ctx.pending.push(PendingWorkItem {
                         doc_idx: ctx.doc_idx,
                         spec_idx: ctx.spec_idx,
@@ -946,17 +1593,9 @@ fn collect_doc_work_obj(
                 Ok(())
             }
             Some(IngestValue::Array(items)) => {
-                if items.is_empty() {
-                    if info_val_opt.is_some() {
-                        ctx.cleanups.push(InfoCleanup::Remove(path_with_leaf(
-                            current_path,
-                            &ctx.spec.info_leaf,
-                        )));
-                    }
-                    return Ok(());
-                }
-                let all_null = items.iter().all(|it| matches!(it, IngestValue::Null));
-                if all_null {
+                // OpenSearch 3.10.1 rejects top-level arrays on `semantic` fields, so keep the
+                // previous array cleanup behavior (remove empty/all-null, null elements, truncate).
+                if items.is_empty() || items.iter().all(|it| matches!(it, IngestValue::Null)) {
                     if info_val_opt.is_some() {
                         ctx.cleanups.push(InfoCleanup::Remove(path_with_leaf(
                             current_path,
@@ -983,7 +1622,7 @@ fn collect_doc_work_obj(
                     let prev_info_elem = prev_info_arr.and_then(|a| a.get(i));
                     match item {
                         IngestValue::Null => {
-                            if info_elem.is_some_and(|v| !matches!(v, IngestValue::Null)) {
+                            if !matches!(info_elem, Some(IngestValue::Null)) {
                                 let mut p = path_with_leaf(current_path, &ctx.spec.info_leaf);
                                 p.push(PathSeg::Index(i));
                                 ctx.cleanups.push(InfoCleanup::SetNull(p));
@@ -991,26 +1630,41 @@ fn collect_doc_work_obj(
                         }
                         IngestValue::Str(text) => {
                             if text.trim().is_empty() && ctx.skip_empty {
-                                if info_elem.is_some_and(|v| !matches!(v, IngestValue::Null)) {
+                                if !matches!(info_elem, Some(IngestValue::Null)) {
                                     let mut p = path_with_leaf(current_path, &ctx.spec.info_leaf);
                                     p.push(PathSeg::Index(i));
                                     ctx.cleanups.push(InfoCleanup::SetNull(p));
                                 }
                                 continue;
                             }
-                            let unchanged = prev_item == Some(item)
-                                && info_elem.is_some()
-                                && info_elem == prev_info_elem
-                                && info_elem.is_some_and(|info| info_matches_spec(info, ctx.spec));
-                            if unchanged {
-                                continue;
-                            }
                             let mut info_path = path_with_leaf(current_path, &ctx.spec.info_leaf);
                             info_path.push(PathSeg::Index(i));
                             if ctx.spec.chunking_enabled {
-                                let chunks = apply_chunkers(text, &ctx.spec.chunkers);
+                                let chunks =
+                                    apply_chunkers(text, &ctx.spec.chunkers, ctx.chunk_budget)?;
                                 if chunks.is_empty() {
                                     return Err(illegal("empty docs"));
+                                }
+                                if ctx.spec.skip_existing_embedding
+                                    && ctx.has_doc_id
+                                    && ctx.can_reuse_for_caller
+                                    && can_reuse_existing_info(
+                                        ctx.spec,
+                                        prev_item,
+                                        item,
+                                        prev_info_elem,
+                                        Some(&chunks),
+                                    )
+                                {
+                                    if let Some(ex_info) = prev_info_elem
+                                        && info_elem != Some(ex_info)
+                                    {
+                                        ctx.cleanups.push(InfoCleanup::SetValue {
+                                            path: info_path,
+                                            value: ex_info.clone(),
+                                        });
+                                    }
+                                    continue;
                                 }
                                 ctx.pending.push(PendingWorkItem {
                                     doc_idx: ctx.doc_idx,
@@ -1019,6 +1673,27 @@ fn collect_doc_work_obj(
                                     chunks: PendingChunks::Many(chunks),
                                 });
                             } else {
+                                if ctx.spec.skip_existing_embedding
+                                    && ctx.has_doc_id
+                                    && ctx.can_reuse_for_caller
+                                    && can_reuse_existing_info(
+                                        ctx.spec,
+                                        prev_item,
+                                        item,
+                                        prev_info_elem,
+                                        None,
+                                    )
+                                {
+                                    if let Some(ex_info) = prev_info_elem
+                                        && info_elem != Some(ex_info)
+                                    {
+                                        ctx.cleanups.push(InfoCleanup::SetValue {
+                                            path: info_path,
+                                            value: ex_info.clone(),
+                                        });
+                                    }
+                                    continue;
+                                }
                                 ctx.pending.push(PendingWorkItem {
                                     doc_idx: ctx.doc_idx,
                                     spec_idx: ctx.spec_idx,
@@ -1068,7 +1743,7 @@ fn collect_doc_work_intermediate(
     prev_node: Option<&IngestValue>,
     depth: usize,
     current_path: &mut Vec<PathSeg>,
-    ctx: &mut DocWorkCtx<'_>,
+    ctx: &mut DocWorkCtx<'_, '_>,
 ) -> QuorixResult<()> {
     match node {
         IngestValue::Object(map) => {
@@ -1109,6 +1784,10 @@ fn apply_info_cleanup(root: &mut BTreeMap<String, IngestValue>, cleanup: InfoCle
             true
         }
         InfoCleanup::TruncateArray { path, len } => truncate_ingest_array(root, &path, len),
+        InfoCleanup::SetValue { path, value } => {
+            set_ingest_at_path(root, &path, value);
+            true
+        }
     }
 }
 
@@ -1245,7 +1924,7 @@ fn set_ingest_at_path(
                 }
                 if let IngestValue::Array(arr) = node {
                     if arr.len() <= *idx {
-                        arr.resize_with(*idx + 1, || IngestValue::Object(BTreeMap::new()));
+                        arr.resize_with(*idx + 1, || IngestValue::Null);
                     }
                     if tail.is_empty() {
                         arr[*idx] = value;
@@ -1265,23 +1944,43 @@ enum EmbeddingResult {
     Sparse(HashMap<String, f32>),
 }
 
+/// Batch lookup callback returning the current stored `_source` of each `(id, routing)` pair
+/// in order for `skip_existing_embedding: true` reuse checks.
+pub(crate) type ExistingDocLookup<'a> = dyn Fn(&[(String, Option<String>)]) -> QuorixResult<Vec<Option<BTreeMap<String, IngestValue>>>>
+    + 'a;
+
 /// Applies automatic semantic field chunking and embedding generation across a batch of documents.
 ///
 /// Reuses `provider` in bounded batches of [`SEMANTIC_INGEST_BATCH_SIZE`] documents/texts, with a
 /// bounded fallback budget to isolate failing documents without retrying every chunk one by one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_semantic_fields_batch(
     mapping: &IndexMapping,
     ml_state: &MlHttpState,
     docs: &mut [IngestDoc],
     errors: &mut [Option<QuorixError>],
     provider: Option<&dyn NeuralInferenceProvider>,
+    existing_lookup: Option<&ExistingDocLookup<'_>>,
+    caller_sec: Option<&SecurityContext>,
+    breakers: Option<&CircuitBreakerRegistry>,
 ) {
     let positions: Vec<usize> = (0..docs.len()).collect();
-    apply_semantic_fields_subset(mapping, ml_state, docs, errors, &positions, provider);
+    apply_semantic_fields_subset(
+        mapping,
+        ml_state,
+        docs,
+        errors,
+        &positions,
+        provider,
+        existing_lookup,
+        caller_sec,
+        breakers,
+    );
 }
 
 /// Applies automatic semantic field ingestion to the subset of `docs` named by `positions`
 /// without cloning the documents.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_semantic_fields_subset(
     mapping: &IndexMapping,
     ml_state: &MlHttpState,
@@ -1289,6 +1988,9 @@ pub(crate) fn apply_semantic_fields_subset(
     errors: &mut [Option<QuorixError>],
     positions: &[usize],
     provider: Option<&dyn NeuralInferenceProvider>,
+    existing_lookup: Option<&ExistingDocLookup<'_>>,
+    caller_sec: Option<&SecurityContext>,
+    breakers: Option<&CircuitBreakerRegistry>,
 ) {
     let mut specs = Vec::new();
     collect_semantic_specs("", &mapping.fields, &mut specs);
@@ -1311,6 +2013,9 @@ pub(crate) fn apply_semantic_fields_subset(
             errors,
             chunk_positions,
             None,
+            existing_lookup,
+            caller_sec,
+            breakers,
             &mut models,
             &mut remaining_fallback,
             provider,
@@ -1320,19 +2025,22 @@ pub(crate) fn apply_semantic_fields_subset(
 }
 
 /// Applies automatic semantic field ingestion to a single updated document, reusing existing
-/// `*_semantic_info` when a field's value, model ID, and chunking shape are unchanged, and
-/// removing stale `*_semantic_info` when a field is cleared or removed.
+/// `*_semantic_info` when `skip_existing_embedding: true` and the field's value, model ID, and
+/// chunking texts are unchanged.
 ///
 /// When `before_model` is provided, it is called once immediately before the first model call
 /// (never when no model call is needed).
 ///
-/// Returns `Ok(true)` when the document was modified (embedding written or stale info removed).
+/// Returns `Ok(true)` when the document was modified.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_semantic_fields_update(
     mapping: &IndexMapping,
     ml_state: &MlHttpState,
     doc: &mut IngestDoc,
     prev_source: Option<&BTreeMap<String, IngestValue>>,
     provider: Option<&dyn NeuralInferenceProvider>,
+    caller_sec: Option<&SecurityContext>,
+    breakers: Option<&CircuitBreakerRegistry>,
     before_model: Option<&mut dyn FnMut() -> QuorixResult<()>>,
 ) -> QuorixResult<bool> {
     let mut specs = Vec::new();
@@ -1357,6 +2065,9 @@ pub(crate) fn apply_semantic_fields_update(
         &mut errs,
         &positions,
         prev_source,
+        None,
+        caller_sec,
+        breakers,
         &mut models,
         &mut remaining_fallback,
         provider,
@@ -1377,6 +2088,9 @@ fn run_semantic_sub_batch<'a>(
     errors: &mut [Option<QuorixError>],
     positions: &[usize],
     single_prev: Option<&BTreeMap<String, IngestValue>>,
+    existing_lookup: Option<&ExistingDocLookup<'_>>,
+    caller_sec: Option<&SecurityContext>,
+    breakers: Option<&CircuitBreakerRegistry>,
     models: &mut HashMap<&'a str, Result<ResolvedModel, QuorixError>>,
     remaining_fallback: &mut usize,
     provider: Option<&dyn NeuralInferenceProvider>,
@@ -1386,20 +2100,79 @@ fn run_semantic_sub_batch<'a>(
     let mut cleanups: Vec<(usize, InfoCleanup)> = Vec::new();
     let mut path_buf = Vec::new();
     let mut doc_cleanups: Vec<InfoCleanup> = Vec::new();
+    let mut reservations: Vec<MemoryReservation> = Vec::new();
 
+    type ExistingDocCache =
+        HashMap<(String, Option<String>), Option<BTreeMap<String, IngestValue>>>;
+    // Load existing docs once per sub-batch (at most SEMANTIC_INGEST_BATCH_SIZE entries) when any
+    // semantic field enables `skip_existing_embedding`.
+    let any_skip = specs.iter().any(|s| s.skip_existing_embedding);
+    let mut existing_cache: ExistingDocCache = HashMap::new();
+    if single_prev.is_none()
+        && any_skip
+        && let Some(lookup) = existing_lookup
+    {
+        let mut keys_to_fetch: Vec<(String, Option<String>)> = Vec::new();
+        for &doc_idx in positions {
+            if docs[doc_idx].dropped || errors[doc_idx].is_some() {
+                continue;
+            }
+            let Some(ref id) = docs[doc_idx].id else {
+                continue;
+            };
+            let key = (id.clone(), docs[doc_idx].routing.clone());
+            if !keys_to_fetch.contains(&key) {
+                keys_to_fetch.push(key);
+            }
+        }
+        if !keys_to_fetch.is_empty() {
+            match lookup(&keys_to_fetch) {
+                Ok(found) => {
+                    for (key, doc_opt) in keys_to_fetch.into_iter().zip(found) {
+                        existing_cache.insert(key, doc_opt);
+                    }
+                }
+                Err(err) => {
+                    for &doc_idx in positions {
+                        if docs[doc_idx].dropped || errors[doc_idx].is_some() {
+                            continue;
+                        }
+                        if docs[doc_idx].id.is_some() {
+                            errors[doc_idx] = Some(err.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // One chunking budget covers the whole sub-batch (all documents, fields, array elements, and
+    // chunker stages); `reservations` is dropped on every exit path.
+    let mut chunk_budget = ChunkBudget::new(breakers, &mut reservations);
     for &doc_idx in positions {
         if docs[doc_idx].dropped || errors[doc_idx].is_some() {
             continue;
         }
-        let prev_map = if positions.len() == 1 {
+        let prev_map = if positions.len() == 1 && single_prev.is_some() {
             single_prev
+        } else if !existing_cache.is_empty() {
+            docs[doc_idx].id.as_ref().and_then(|id| {
+                existing_cache
+                    .get(&(id.clone(), docs[doc_idx].routing.clone()))
+                    .and_then(Option::as_ref)
+            })
         } else {
             None
         };
+        let has_doc_id = docs[doc_idx].id.is_some();
         let pending_start = pending.len();
         doc_cleanups.clear();
         let mut failed = false;
         for (spec_idx, spec) in specs.iter().enumerate() {
+            let can_reuse_for_caller = caller_sec.is_none_or(|s| {
+                s.can_access_field_unmasked(&spec.mapping_path)
+                    && s.can_access_field_unmasked(&spec.info_full_path)
+            });
             path_buf.clear();
             let mut ctx = DocWorkCtx {
                 doc_idx,
@@ -1409,6 +2182,9 @@ fn run_semantic_sub_batch<'a>(
                 pending: &mut pending,
                 cleanups: &mut doc_cleanups,
                 skip_empty: provider.is_none(),
+                has_doc_id,
+                can_reuse_for_caller,
+                chunk_budget: &mut chunk_budget,
             };
             if let Err(err) =
                 collect_doc_work_obj(&docs[doc_idx].source, prev_map, 0, &mut path_buf, &mut ctx)
@@ -1534,6 +2310,36 @@ fn run_semantic_sub_batch<'a>(
                 let list = shared_docs.entry((item.model_idx, tid)).or_default();
                 if !list.contains(&item.doc_idx) {
                     list.push(item.doc_idx);
+                }
+            }
+        }
+    }
+
+    // Reserve estimated heap bytes for dense embeddings copied into each work item.
+    if let Some(br) = breakers {
+        let mut emb_bytes: u64 = 0;
+        let elem_bytes = std::mem::size_of::<IngestValue>() as u64;
+        for item in &work_items {
+            let model_id = specs[item.spec_idx].model_id.as_str();
+            if let Some(Ok(model)) = models.get(model_id)
+                && let Some(dim) = model.embedding_dimension
+            {
+                let item_bytes = (item.chunk_ids.len() as u64)
+                    .saturating_mul(u64::from(dim))
+                    .saturating_mul(elem_bytes);
+                emb_bytes = emb_bytes.saturating_add(item_bytes);
+            }
+        }
+        if emb_bytes > SEMANTIC_BREAKER_THRESHOLD_BYTES {
+            match br.reserve(BreakerKind::Request, emb_bytes) {
+                Ok(res) => reservations.push(res),
+                Err(err) => {
+                    for item in &work_items {
+                        if errors[item.doc_idx].is_none() {
+                            errors[item.doc_idx] = Some(err.clone());
+                        }
+                    }
+                    return modified;
                 }
             }
         }
@@ -2508,14 +3314,90 @@ mod tests {
         );
 
         let ml = MlHttpState::new();
+        let settings = ClusterSettings::default();
         let err = transform_semantic_mapping(
             "sem-v1",
             br#"{"mappings":{"properties":{"passage":{"type":"\u0073emantic","model_id":"missing"}}}}"#,
             &ml,
+            &settings,
+            None,
             true,
         )
         .expect_err("unicode-escaped semantic type must not bypass mapping transformer");
         assert!(err.to_string().contains("missing"), "{err}");
+
+        // Rolling upgrade guard: refuse new options while any cluster node lacks compat attr.
+        let mut old_node = quorix_common::ClusterNode {
+            id: quorix_common::NodeId::new("old-1").expect("node id"),
+            raft_id: 1,
+            name: "old-1".to_owned(),
+            control_addr: "127.0.0.1:1".to_owned(),
+            data_addr: "127.0.0.1:2".to_owned(),
+            http_addr: "127.0.0.1:3".to_owned(),
+            roles: vec!["data".to_owned()],
+            version: "1.2.1".to_owned(),
+            attributes: BTreeMap::new(),
+            present: true,
+            placement_version: 5,
+            process_id: String::new(),
+        };
+        let mixed = state
+            .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                node: old_node.clone(),
+            })
+            .expect("join old")
+            .next_state;
+        for body in [
+            br#"{"mappings":{"properties":{"p":{"type":"semantic","model_selection":{"language_option":"ENGLISH","model_type":"DENSE"}}}}}"#.as_slice(),
+            br#"{"mappings":{"properties":{"p":{"type":"semantic","model_id":"m1","skip_existing_embedding":true}}}}"#.as_slice(),
+            br#"{"mappings":{"properties":{"p":{"type":"semantic","model_id":"m1","chunking":[{"algorithm":"fixed_char_length"}]}}}}"#.as_slice(),
+            br#"{"mappings":{"properties":{"p":{"type":"semantic","model_id":"m1","chunking":[{"algorithm":"fixed_token_length","parameters":{"max_chunk_limit":50}}]}}}}"#.as_slice(),
+            br#"{"mappings":{"properties":{"p":{"type":"semantic","model_id":"m1","chunking":[{"algorithm":"delimiter","parameters":{"max_chunk_limit":50}}]}}}}"#.as_slice(),
+        ] {
+            let err = transform_semantic_mapping("sem-v1", body, &ml, &settings, Some(&mixed), true)
+                .expect_err("older node must block new semantic option");
+            assert!(err.to_string().contains("old-1"), "{err}");
+            assert!(err.to_string().contains(COMPAT_SEMANTIC_OPTIONS_ATTR), "{err}");
+        }
+        // A node that left (`present: false`) must not block forever.
+        let departed_state = mixed
+            .apply_delta_pure(ClusterStateDelta::NodeLeft {
+                node_id: old_node.id.clone(),
+            })
+            .expect("node left")
+            .next_state;
+        assert!(
+            check_cluster_supports_semantic_option(Some(&departed_state), "max_chunk_limit")
+                .is_ok()
+        );
+        old_node
+            .attributes
+            .insert(COMPAT_SEMANTIC_OPTIONS_ATTR.to_owned(), "true".to_owned());
+        let upgraded = state
+            .apply_delta_pure(ClusterStateDelta::NodeJoined { node: old_node })
+            .expect("join upgraded")
+            .next_state;
+        assert!(
+            check_cluster_supports_semantic_option(Some(&upgraded), "fixed_char_length").is_ok()
+        );
+
+        // Omitted `max_chunk_limit` stays unlimited on 1.2.1 chunkers and defaults to 100 on
+        // `fixed_char_length`.
+        let tok_c = parse_chunkers(
+            Some(r#"[{"algorithm":"fixed_token_length","parameters":{"token_limit":10}}]"#),
+            true,
+        );
+        assert_eq!(tok_c[0].max_chunk_limit(), DISABLED_MAX_CHUNK_LIMIT);
+        let del_c = parse_chunkers(
+            Some(r#"[{"algorithm":"delimiter","parameters":{"delimiter":","}}]"#),
+            true,
+        );
+        assert_eq!(del_c[0].max_chunk_limit(), DISABLED_MAX_CHUNK_LIMIT);
+        let chr_c = parse_chunkers(
+            Some(r#"[{"algorithm":"fixed_char_length","parameters":{"char_limit":10}}]"#),
+            true,
+        );
+        assert_eq!(chr_c[0].max_chunk_limit(), DEFAULT_MAX_CHUNK_LIMIT);
     }
 
     #[test]
@@ -2532,6 +3414,8 @@ mod tests {
             "a.c",
             None,
             json!({ "properties": { "embedding": { "type": "knn_vector" } } }),
+            None,
+            None,
         );
         assert!(
             !root_props.contains_key("a.c"),
@@ -2557,6 +3441,8 @@ mod tests {
             "a.b.c",
             None,
             json!({ "properties": { "embedding": { "type": "knn_vector" } } }),
+            None,
+            None,
         );
         assert!(!nested_props.contains_key("a.b.c"), "{nested_props:?}");
         let nb = nested_props["a"]["properties"]["b"]["properties"]
@@ -2564,6 +3450,201 @@ mod tests {
             .expect("a.b.props");
         assert_eq!(nb["c"]["type"], "semantic");
         assert!(nb.contains_key("c_semantic_info"));
+    }
+
+    #[test]
+    fn fixed_char_length_handles_surrogates_without_duplicating_and_trips_breaker() {
+        let mut res = Vec::new();
+        let mut b = ChunkBudget::new(None, &mut res);
+        assert_eq!(
+            chunk_fixed_chars("😀ab", 1, 0.0, DISABLED_MAX_CHUNK_LIMIT, 1, &mut b).unwrap(),
+            vec!["😀", "a", "b"]
+        );
+        assert_eq!(
+            chunk_fixed_chars("😀ab", 2, 0.5, DISABLED_MAX_CHUNK_LIMIT, 1, &mut b).unwrap(),
+            vec!["😀", "ab"]
+        );
+        assert_eq!(
+            chunk_fixed_chars("a😀b😀c😀d", 5, 0.2, DISABLED_MAX_CHUNK_LIMIT, 1, &mut b).unwrap(),
+            vec!["a😀b😀", "😀c😀", "d"]
+        );
+        assert_eq!(
+            chunk_fixed_chars("abcdefghijklm", 3, 0.0, 2, 1, &mut b).unwrap(),
+            vec!["abc", "defghijklm"]
+        );
+
+        let breakers = quorix_common::CircuitBreakerRegistry::with_batch_size(
+            quorix_common::BreakerLimits {
+                parent: 1024 * 1024,
+                request: 1024 * 1024,
+                in_flight_requests: 1024 * 1024,
+                fielddata: 1024 * 1024,
+                knn: 1024 * 1024,
+                script: 1024 * 1024,
+            },
+            0,
+        );
+        // 1. fixed_char_length unlimited on 10 MiB trips breaker.
+        let big = "x".repeat(10 * 1024 * 1024);
+        let mut res = Vec::new();
+        let mut b = ChunkBudget::new(Some(&breakers), &mut res);
+        let err = chunk_fixed_chars(&big, 1, 0.0, DISABLED_MAX_CHUNK_LIMIT, 1, &mut b)
+            .expect_err("10 MiB text with char_limit=1 and unlimited chunks must trip breaker");
+        assert_eq!(err.status_code(), 429, "{err}");
+
+        // 1b. fixed_char_length char_limit=1, max_chunk_limit=1 on 10 MiB reserves the remainder.
+        let mut res = Vec::new();
+        let mut b = ChunkBudget::new(Some(&breakers), &mut res);
+        let err = chunk_fixed_chars(&big, 1, 0.0, 1, 1, &mut b)
+            .expect_err("10 MiB remainder chunk must trip breaker before copying");
+        assert_eq!(err.status_code(), 429, "{err}");
+
+        // 2. delimiter unlimited trips breaker.
+        let delim_big = "a,".repeat(10_000);
+        let mut res = Vec::new();
+        let mut b = ChunkBudget::new(Some(&breakers), &mut res);
+        let err = apply_chunkers(
+            &delim_big,
+            &[ChunkerSpec::Delimiter {
+                delimiter: ",".to_owned(),
+                max_chunk_limit: DISABLED_MAX_CHUNK_LIMIT,
+            }],
+            &mut b,
+        )
+        .expect_err("delimiter with unlimited chunks must trip breaker");
+        assert_eq!(err.status_code(), 429, "{err}");
+
+        // 3. fixed_token_length unlimited trips breaker before allocating tokens.
+        let tok_big = "a ".repeat(10_000);
+        let mut res = Vec::new();
+        let mut b = ChunkBudget::new(Some(&breakers), &mut res);
+        let err = apply_chunkers(
+            &tok_big,
+            &[ChunkerSpec::FixedTokenLength {
+                token_limit: 1,
+                overlap_rate: 0.0,
+                max_chunk_limit: DISABLED_MAX_CHUNK_LIMIT,
+            }],
+            &mut b,
+        )
+        .expect_err("fixed_token_length with unlimited chunks must trip breaker");
+        assert_eq!(err.status_code(), 429, "{err}");
+
+        // 4. Chain of chunkers where each piece is small individually still trips the shared
+        // breaker.
+        let piece = (0..100).map(|_| "w").collect::<Vec<_>>().join(",");
+        let chain_text = (0..100)
+            .map(|_| piece.as_str())
+            .collect::<Vec<_>>()
+            .join(";");
+        let mut res = Vec::new();
+        let mut b = ChunkBudget::new(Some(&breakers), &mut res);
+        let err = apply_chunkers(
+            &chain_text,
+            &[
+                ChunkerSpec::Delimiter {
+                    delimiter: ";".to_owned(),
+                    max_chunk_limit: DISABLED_MAX_CHUNK_LIMIT,
+                },
+                ChunkerSpec::Delimiter {
+                    delimiter: ",".to_owned(),
+                    max_chunk_limit: DISABLED_MAX_CHUNK_LIMIT,
+                },
+            ],
+            &mut b,
+        )
+        .expect_err("chained chunkers exceeding breaker across whole field must return 429");
+        assert_eq!(err.status_code(), 429, "{err}");
+
+        // 5. Many array elements sharing one batch budget trip the breaker before allocating 50 MB.
+        let elem = "a".repeat(200);
+        let mut res = Vec::new();
+        let mut b = ChunkBudget::new(Some(&breakers), &mut res);
+        let mut tripped = None;
+        for _ in 0..1_000 {
+            if let Err(err) = chunk_fixed_chars(&elem, 1, 0.0, DISABLED_MAX_CHUNK_LIMIT, 1, &mut b)
+            {
+                tripped = Some(err);
+                break;
+            }
+        }
+        let err = tripped.expect("1000 array elements must trip the shared batch breaker");
+        assert_eq!(err.status_code(), 429, "{err}");
+
+        // 6. Reuse check verifies embedding presence and dense dimension from the mapping.
+        let spec_dense = SemanticFieldSpec {
+            mapping_path: "p".to_owned(),
+            info_full_path: "p_semantic_info".to_owned(),
+            info_leaf: "p_semantic_info".to_owned(),
+            model_id: "m1".to_owned(),
+            chunking_enabled: true,
+            skip_existing_embedding: true,
+            expected_embedding: ExpectedEmbedding::Dense(2),
+            chunkers: Vec::new(),
+            prune_type: "max_ratio".to_owned(),
+            prune_ratio: None,
+        };
+        let make_info = |chunks: Vec<IngestValue>| {
+            IngestValue::Object(BTreeMap::from([
+                (
+                    "model".to_owned(),
+                    IngestValue::Object(BTreeMap::from([(
+                        "id".to_owned(),
+                        IngestValue::Str("m1".to_owned()),
+                    )])),
+                ),
+                ("chunks".to_owned(), IngestValue::Array(chunks)),
+            ]))
+        };
+        let make_chunk = |text: &str, emb: Option<IngestValue>| {
+            let mut m = BTreeMap::from([("text".to_owned(), IngestValue::Str(text.to_owned()))]);
+            if let Some(e) = emb {
+                m.insert("embedding".to_owned(), e);
+            }
+            IngestValue::Object(m)
+        };
+        let good = make_info(vec![make_chunk(
+            "hi",
+            Some(IngestValue::Array(vec![
+                IngestValue::Float(1.0),
+                IngestValue::Int(0),
+            ])),
+        )]);
+        let missing_emb = make_info(vec![make_chunk("hi", None)]);
+        let wrong_dim = make_info(vec![make_chunk(
+            "hi",
+            Some(IngestValue::Array(vec![IngestValue::Float(1.0)])),
+        )]);
+        assert!(info_matches_spec(&good, &spec_dense));
+        assert!(!info_matches_spec(&missing_emb, &spec_dense));
+        assert!(!info_matches_spec(&wrong_dim, &spec_dense));
+
+        // 7. Skipped array slots align with `null` instead of `{}`.
+        let mut root = BTreeMap::new();
+        set_ingest_at_path(
+            &mut root,
+            &[
+                PathSeg::Key("p_semantic_info".to_owned()),
+                PathSeg::Index(1),
+            ],
+            IngestValue::Str("info".to_owned()),
+        );
+        set_ingest_at_path(
+            &mut root,
+            &[
+                PathSeg::Key("p_semantic_info".to_owned()),
+                PathSeg::Index(2),
+            ],
+            IngestValue::Null,
+        );
+        assert_eq!(
+            root.get("p_semantic_info"),
+            Some(&IngestValue::Array(vec![
+                IngestValue::Null,
+                IngestValue::Str("info".to_owned()),
+                IngestValue::Null,
+            ]))
+        );
     }
 
     #[test]

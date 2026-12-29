@@ -93,12 +93,21 @@ impl SingleNodeEngine {
             {
                 let mut docs = [doc];
                 let mut errs = [None];
+                let unrestricted = SecurityContext::unrestricted();
+                let caller_sec = caller.unwrap_or(&unrestricted);
+                let lookup = |keys: &[(String, Option<String>)]| {
+                    self.load_semantic_existing_docs(&meta.name, keys, caller_sec)
+                };
+                let caller_scoped = caller.map(|s| self.index_security(s, &meta.name));
                 crate::semantic::apply_semantic_fields_batch(
                     &meta.mapping,
                     self.ml_state(),
                     &mut docs,
                     &mut errs,
                     neural.as_deref(),
+                    Some(&lookup),
+                    caller_scoped.as_deref(),
+                    Some(&self.breakers()),
                 );
                 if let Some(err) = errs[0].take() {
                     return Err(err);
@@ -237,6 +246,12 @@ impl SingleNodeEngine {
                     let Some(meta) = state.index_by_name(&target_idx) else {
                         continue;
                     };
+                    let unrestricted = SecurityContext::unrestricted();
+                    let caller_sec = caller.unwrap_or(&unrestricted);
+                    let lookup = |keys: &[(String, Option<String>)]| {
+                        self.load_semantic_existing_docs(&target_idx, keys, caller_sec)
+                    };
+                    let caller_scoped = caller.map(|s| self.index_security(s, &target_idx));
                     crate::semantic::apply_semantic_fields_subset(
                         &meta.mapping,
                         self.ml_state(),
@@ -244,6 +259,9 @@ impl SingleNodeEngine {
                         &mut errs,
                         &positions,
                         neural.as_deref(),
+                        Some(&lookup),
+                        caller_scoped.as_deref(),
+                        Some(&self.breakers()),
                     );
                 }
             });

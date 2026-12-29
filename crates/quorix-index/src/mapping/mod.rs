@@ -71,16 +71,20 @@ pub use schema::{
     validate_template_mapping_dates,
 };
 pub use semantic::{
-    DEFAULT_SEMANTIC_INFO_SUFFIX, FIELD_META_SEMANTIC_CHUNKING, FIELD_META_SEMANTIC_DENSE_CONFIG,
+    DEFAULT_FIXED_CHAR_LIMIT, DEFAULT_MAX_CHUNK_LIMIT, DEFAULT_SEMANTIC_INFO_SUFFIX,
+    DISABLED_MAX_CHUNK_LIMIT, FIELD_META_SEMANTIC_CHUNKING, FIELD_META_SEMANTIC_DENSE_CONFIG,
     FIELD_META_SEMANTIC_INFO_FIELD_NAME, FIELD_META_SEMANTIC_MODEL_ID,
-    FIELD_META_SEMANTIC_RAW_FIELD_TYPE, FIELD_META_SEMANTIC_SEARCH_ANALYZER,
-    FIELD_META_SEMANTIC_SEARCH_MODEL_ID, FIELD_META_SEMANTIC_SKIP_EXISTING,
-    FIELD_META_SEMANTIC_SPARSE_CONFIG, SUPPORTED_PRUNE_TYPES, SUPPORTED_RAW_FIELD_TYPES,
-    collect_semantic_info_paths, mapping_has_semantic_fields, raw_field_type_from_str,
+    FIELD_META_SEMANTIC_MODEL_SELECTION, FIELD_META_SEMANTIC_RAW_FIELD_TYPE,
+    FIELD_META_SEMANTIC_SEARCH_ANALYZER, FIELD_META_SEMANTIC_SEARCH_MODEL_ID,
+    FIELD_META_SEMANTIC_SKIP_EXISTING, FIELD_META_SEMANTIC_SPARSE_CONFIG,
+    SUPPORTED_LANGUAGE_OPTIONS, SUPPORTED_MODEL_TYPES, SUPPORTED_PRUNE_TYPES,
+    SUPPORTED_RAW_FIELD_TYPES, collect_semantic_info_paths, mapping_has_semantic_fields,
+    mapping_has_semantic_skip_existing, parse_model_selection_value, raw_field_type_from_str,
     semantic_chunking_enabled, semantic_chunking_json, semantic_dense_config_json,
-    semantic_info_field_name, semantic_info_field_path, semantic_model_id, semantic_raw_field_type,
-    semantic_raw_field_type_str, semantic_search_analyzer, semantic_search_model_id,
-    semantic_skip_existing, semantic_sparse_config_json,
+    semantic_info_field_name, semantic_info_field_path, semantic_model_id,
+    semantic_model_selection_json, semantic_raw_field_type, semantic_raw_field_type_str,
+    semantic_search_analyzer, semantic_search_model_id, semantic_skip_existing,
+    semantic_sparse_config_json,
 };
 pub use text_params::{
     FAST_PHRASE_SUFFIX, FIELD_META_PARAMS, FieldParams, FreqFilter, INDEX_PREFIX_SUFFIX,

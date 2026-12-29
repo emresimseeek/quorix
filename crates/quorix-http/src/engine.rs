@@ -6891,7 +6891,16 @@ impl SingleNodeEngine {
             None => body.to_vec(),
         };
         let transformed_body = if strict {
-            crate::semantic::transform_semantic_mapping(name, &merged_body, self.ml_state(), true)?
+            let cs = self.cluster_settings();
+            let state = self.store.current_state();
+            crate::semantic::transform_semantic_mapping(
+                name,
+                &merged_body,
+                self.ml_state(),
+                &cs,
+                Some(&state),
+                true,
+            )?
         } else {
             None
         };
@@ -8365,8 +8374,16 @@ impl SingleNodeEngine {
             .extra
             .get("index.knn")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let transformed_body =
-            crate::semantic::transform_semantic_mapping(name, body, self.ml_state(), false)?;
+        let cs = self.cluster_settings();
+        let state = self.store.current_state();
+        let transformed_body = crate::semantic::transform_semantic_mapping(
+            name,
+            body,
+            self.ml_state(),
+            &cs,
+            Some(&state),
+            false,
+        )?;
         let effective_body = transformed_body.as_deref().unwrap_or(body);
         let mut delta = parse_put_mapping_delta_with_knn(
             name,
@@ -13133,6 +13150,15 @@ impl SingleNodeEngine {
                     {
                         let mut docs = [ingest_doc];
                         let mut errs = [None];
+                        let unrestricted = SecurityContext::unrestricted();
+                        let caller_sec = opts.user.as_ref().unwrap_or(&unrestricted);
+                        let lookup = |keys: &[(String, Option<String>)]| {
+                            self.load_semantic_existing_docs(&meta.name, keys, caller_sec)
+                        };
+                        let caller_scoped = opts
+                            .user
+                            .as_ref()
+                            .map(|s| self.index_security(s, &meta.name));
                         crate::ml_handler::with_optional_ml_caller_security(
                             opts.user.as_ref(),
                             || {
@@ -13142,6 +13168,9 @@ impl SingleNodeEngine {
                                     &mut docs,
                                     &mut errs,
                                     neural.as_deref(),
+                                    Some(&lookup),
+                                    caller_scoped.as_deref(),
+                                    Some(&self.breakers()),
                                 );
                             },
                         );
@@ -13362,6 +13391,15 @@ impl SingleNodeEngine {
                         {
                             let mut docs = [ingest_doc];
                             let mut errs = [None];
+                            let unrestricted = SecurityContext::unrestricted();
+                            let caller_sec = opts.user.as_ref().unwrap_or(&unrestricted);
+                            let lookup = |keys: &[(String, Option<String>)]| {
+                                self.load_semantic_existing_docs(backing_index, keys, caller_sec)
+                            };
+                            let caller_scoped = opts
+                                .user
+                                .as_ref()
+                                .map(|s| self.index_security(s, backing_index));
                             crate::ml_handler::with_optional_ml_caller_security(
                                 opts.user.as_ref(),
                                 || {
@@ -13371,6 +13409,9 @@ impl SingleNodeEngine {
                                         &mut docs,
                                         &mut errs,
                                         neural.as_deref(),
+                                        Some(&lookup),
+                                        caller_scoped.as_deref(),
+                                        Some(&self.breakers()),
                                     );
                                 },
                             );
@@ -15092,14 +15133,54 @@ impl SingleNodeEngine {
                     return Err(self.semantic_conflict_err(shard, id));
                 }
             }
-            let prev_doc = match &prev_source {
-                Some(src) => Some(crate::ingest::IngestDoc::from_json_source(
-                    shard.name.clone(),
-                    Some(id.to_owned()),
-                    update_routing.clone(),
-                    src,
-                )?),
-                None => None,
+            let has_skip_existing = quorix_index::mapping_has_semantic_skip_existing(&meta.mapping);
+            let prev_doc = if has_skip_existing {
+                match &prev_source {
+                    Some(src) => {
+                        let allowed_for_reuse = opts.user.as_ref().is_none_or(|sec| {
+                            let names = self.access_names(&shard.name);
+                            let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                            !sec.has_dls()
+                                && sec.check_index("indices:data/read/get", &name_refs).is_ok()
+                        });
+                        if allowed_for_reuse {
+                            Some(crate::ingest::IngestDoc::from_json_source(
+                                shard.name.clone(),
+                                Some(id.to_owned()),
+                                update_routing.clone(),
+                                src,
+                            )?)
+                        } else if let Some(sec) = opts.user.as_ref() {
+                            // Enforce caller DLS / read permissions when deciding reuse.
+                            self.load_semantic_existing_docs(
+                                &shard.name,
+                                &[(id.to_owned(), update_routing.clone())],
+                                sec,
+                            )?
+                            .into_iter()
+                            .next()
+                            .flatten()
+                            .map(|source| crate::ingest::IngestDoc {
+                                index: shard.name.clone(),
+                                id: Some(id.to_owned()),
+                                routing: update_routing.clone(),
+                                source,
+                                ingest_meta: BTreeMap::new(),
+                                dropped: false,
+                                version: None,
+                                version_type: None,
+                                if_seq_no: None,
+                                if_primary_term: None,
+                                executed: Vec::new(),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
             };
             let mut before_model = || -> QuorixResult<()> {
                 if !batch.permits.is_empty() {
@@ -15107,6 +15188,10 @@ impl SingleNodeEngine {
                 }
                 Ok(())
             };
+            let caller_scoped = opts
+                .user
+                .as_ref()
+                .map(|s| self.index_security(s, &shard.name));
             let sem_modified =
                 crate::ml_handler::with_optional_ml_caller_security(opts.user.as_ref(), || {
                     crate::semantic::apply_semantic_fields_update(
@@ -15115,6 +15200,8 @@ impl SingleNodeEngine {
                         &mut candidate_doc,
                         prev_doc.as_ref().map(|d| &d.source),
                         neural.as_deref(),
+                        caller_scoped.as_deref(),
+                        Some(&self.breakers()),
                         Some(&mut before_model),
                     )
                 })?;
@@ -15276,6 +15363,57 @@ impl SingleNodeEngine {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Batch-loads the current stored `_source` of each `(id, routing)` pair under `sec` for
+    /// `skip_existing_embedding: true` reuse checks.
+    ///
+    /// Documents the caller cannot read (missing read permission, DLS filter, or `Forbidden`)
+    /// or that are not held locally on this node are returned as `None` so callers cannot infer
+    /// equality from errors or model call counts, and the text is embedded again.
+    pub(crate) fn load_semantic_existing_docs(
+        &self,
+        index: &str,
+        keys: &[(String, Option<String>)],
+        sec: &SecurityContext,
+    ) -> QuorixResult<Vec<Option<BTreeMap<String, crate::ingest::IngestValue>>>> {
+        let mut out: Vec<Option<BTreeMap<String, crate::ingest::IngestValue>>> =
+            (0..keys.len()).map(|_| None).collect();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let names = self.access_names(index);
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        if sec
+            .check_index("indices:data/read/get", &name_refs)
+            .is_err()
+        {
+            return Ok(out);
+        }
+        let scoped = self.index_security(sec, index);
+        let scoped = scoped.as_ref();
+        for (slot, (id, routing)) in keys.iter().enumerate() {
+            match self.get_doc_with_routing(index, id, routing.as_deref(), true, false, scoped) {
+                Ok(Some(snap)) => {
+                    let doc = crate::ingest::IngestDoc::from_json_source(
+                        snap.index,
+                        Some(snap.id),
+                        snap.routing,
+                        &snap.source,
+                    )?;
+                    out[slot] = Some(doc.source);
+                }
+                Ok(None)
+                | Err(
+                    QuorixError::Forbidden { .. }
+                    | QuorixError::Unauthorized { .. }
+                    | QuorixError::NoLocalCopy { .. }
+                    | QuorixError::NoShardAvailable { .. },
+                ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_doc_with_security(

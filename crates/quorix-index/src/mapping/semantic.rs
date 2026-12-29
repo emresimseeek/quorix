@@ -29,6 +29,20 @@ pub const FIELD_META_SEMANTIC_DENSE_CONFIG: &str = "__quorix_semantic_dense_conf
 pub const FIELD_META_SEMANTIC_SPARSE_CONFIG: &str = "__quorix_semantic_sparse_config";
 /// Reserved meta key storing explicit `skip_existing_embedding` (`"true"` / `"false"`).
 pub const FIELD_META_SEMANTIC_SKIP_EXISTING: &str = "__quorix_semantic_skip_existing";
+/// Reserved meta key storing serialized normalized `model_selection` JSON object.
+pub const FIELD_META_SEMANTIC_MODEL_SELECTION: &str = "__quorix_semantic_model_selection";
+
+/// Default character limit for `fixed_char_length` chunking (matching OpenSearch 3.10.1).
+pub const DEFAULT_FIXED_CHAR_LIMIT: usize = 2048;
+/// Default maximum number of chunks per field (matching OpenSearch 3.10.1 `Chunker.DEFAULT_MAX_CHUNK_LIMIT`).
+pub const DEFAULT_MAX_CHUNK_LIMIT: i64 = 100;
+/// Sentinel disabling `max_chunk_limit` (matching OpenSearch 3.10.1 `Chunker.DISABLED_MAX_CHUNK_LIMIT`).
+pub const DISABLED_MAX_CHUNK_LIMIT: i64 = -1;
+
+/// Supported `model_selection.language_option` values (OpenSearch 3.10.1).
+pub const SUPPORTED_LANGUAGE_OPTIONS: [&str; 2] = ["ENGLISH", "MULTILINGUAL"];
+/// Supported `model_selection.model_type` values (OpenSearch 3.10.1).
+pub const SUPPORTED_MODEL_TYPES: [&str; 2] = ["SPARSE", "DENSE"];
 
 /// Default suffix appended to a semantic field leaf name for its generated info object.
 pub const DEFAULT_SEMANTIC_INFO_SUFFIX: &str = "_semantic_info";
@@ -100,7 +114,8 @@ impl RawSemanticParams<'_> {
 /// Validated semantic parameters ready to persist into `FieldMapping.meta`.
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedSemanticParams {
-    pub model_id: String,
+    pub model_id: Option<String>,
+    pub model_selection_json: Option<String>,
     pub search_model_id: Option<String>,
     pub raw_field_type: String,
     pub semantic_info_field_name: Option<String>,
@@ -228,6 +243,57 @@ pub fn semantic_skip_existing(field: &FieldMapping) -> Option<bool> {
     meta_str(field, FIELD_META_SEMANTIC_SKIP_EXISTING).map(|v| v == "true")
 }
 
+/// Returns the serialized normalized `model_selection` JSON object if set.
+#[must_use]
+pub fn semantic_model_selection_json(field: &FieldMapping) -> Option<&str> {
+    meta_str(field, FIELD_META_SEMANTIC_MODEL_SELECTION)
+}
+
+/// Validates and normalizes a `model_selection` JSON value matching OpenSearch 3.10.1
+/// `ModelSelection`. Returns `(language_option, model_type)` in uppercase.
+pub fn parse_model_selection_value(val: &Value) -> Result<(String, String), String> {
+    let Some(map) = val.as_object() else {
+        return Err("[model_selection] must be a Map".to_owned());
+    };
+    for key in map.keys() {
+        if key != "language_option" && key != "model_type" {
+            return Err(format!(
+                "Unsupported parameter [{key}] in [model_selection]"
+            ));
+        }
+    }
+    let normalize = |raw: Option<&Value>, field: &str, default: &str, supported: &[&str]| {
+        let Some(v) = raw.filter(|v| !v.is_null()) else {
+            return Ok(default.to_owned());
+        };
+        let disp = match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let upper = disp.to_ascii_uppercase();
+        if !supported.contains(&upper.as_str()) {
+            return Err(format!(
+                "Unsupported [{field}] value [{disp}]. It should be one of [{}].",
+                supported.join(", ")
+            ));
+        }
+        Ok(upper)
+    };
+    let lang = normalize(
+        map.get("language_option"),
+        "language_option",
+        "ENGLISH",
+        &SUPPORTED_LANGUAGE_OPTIONS,
+    )?;
+    let model_type = normalize(
+        map.get("model_type"),
+        "model_type",
+        "SPARSE",
+        &SUPPORTED_MODEL_TYPES,
+    )?;
+    Ok((lang, model_type))
+}
+
 /// Returns `true` when chunking is enabled (`true` or non-empty/empty array config).
 #[must_use]
 pub fn semantic_chunking_enabled(field: &FieldMapping) -> bool {
@@ -264,6 +330,19 @@ pub fn mapping_has_semantic_fields(mapping: &IndexMapping) -> bool {
     walk(&mapping.fields)
 }
 
+/// Returns `true` when `mapping` declares at least one `FieldType::Semantic` field with
+/// `skip_existing_embedding: true` at any depth.
+#[must_use]
+pub fn mapping_has_semantic_skip_existing(mapping: &IndexMapping) -> bool {
+    fn walk(fields: &BTreeMap<String, FieldMapping>) -> bool {
+        fields.values().any(|f| {
+            (f.field_type == FieldType::Semantic && semantic_skip_existing(f) == Some(true))
+                || walk(&f.sub_fields)
+        })
+    }
+    walk(&mapping.fields)
+}
+
 /// Collects `(field_path, info_field_path)` pairs for every `semantic` field in `mapping`.
 #[must_use]
 pub fn collect_semantic_info_paths(mapping: &IndexMapping) -> Vec<(String, String)> {
@@ -292,27 +371,39 @@ pub fn collect_semantic_info_paths(mapping: &IndexMapping) -> Vec<(String, Strin
 }
 
 /// Validates semantic parameters on a `FieldType::Semantic` mapping node and returns normalized
-/// values to persist. Enforces OpenSearch 3.10.1 error wording and refuses separable unsupported
-/// parameters (`model_selection`, `skip_existing_embedding: true`, `fixed_char_length`) with 400.
+/// values to persist. Enforces OpenSearch 3.10.1 error wording.
 pub(crate) fn parse_semantic_params(
     index_name: &str,
     full_path: &str,
     leaf_name: &str,
     raw: &RawSemanticParams<'_>,
 ) -> QuorixResult<ParsedSemanticParams> {
-    if raw.model_selection.is_some() {
-        return Err(illegal(format!(
-            "[model_selection] is not supported for semantic field [{full_path}]; specify [model_id] explicitly"
-        )));
-    }
+    let model_selection_json = match raw.model_selection {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            let (lang, model_type) =
+                parse_model_selection_value(val).map_err(|msg| mapper_err(index_name, msg))?;
+            Some(
+                serde_json::json!({
+                    "language_option": lang,
+                    "model_type": model_type,
+                })
+                .to_string(),
+            )
+        }
+    };
 
     let model_id = match raw.model_id {
         None | Some(Value::Null) => {
-            return Err(illegal(format!(
-                "model_id is required for the semantic field at {full_path}"
-            )));
+            if model_selection_json.is_some() {
+                None
+            } else {
+                return Err(illegal(format!(
+                    "model_id is required for the semantic field at {full_path}"
+                )));
+            }
         }
-        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         Some(_) => {
             return Err(illegal(format!(
                 "model_id should be a non-empty string for the semantic field at {full_path}"
@@ -457,21 +548,24 @@ pub(crate) fn parse_semantic_params(
 
     let skip_existing_embedding = match raw.skip_existing_embedding {
         None | Some(Value::Null) => None,
-        Some(Value::Bool(false)) => Some(false),
-        Some(Value::Bool(true)) => {
-            return Err(illegal(format!(
-                "[skip_existing_embedding: true] is not supported for semantic field [{full_path}] yet"
-            )));
-        }
-        Some(_) => {
-            return Err(illegal(format!(
-                "skip_existing_embedding should be a boolean for the semantic field at {full_path}"
-            )));
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) if s == "true" => Some(true),
+        Some(Value::String(s)) if s == "false" => Some(false),
+        Some(other) => {
+            let disp = match other {
+                Value::String(s) => s.clone(),
+                v => v.to_string(),
+            };
+            return Err(mapper_err(
+                index_name,
+                format!("Failed to parse value [{disp}] as only [true] or [false] are allowed."),
+            ));
         }
     };
 
     Ok(ParsedSemanticParams {
         model_id,
+        model_selection_json,
         search_model_id,
         raw_field_type,
         semantic_info_field_name,
@@ -480,6 +574,35 @@ pub(crate) fn parse_semantic_params(
         dense_config_json,
         sparse_config_json,
         skip_existing_embedding,
+    })
+}
+
+fn parse_chunker_i64(val: &Value, param: &str, index_name: &str) -> QuorixResult<i64> {
+    match val {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse::<i64>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        mapper_err(
+            index_name,
+            format!("Parameter [{param}] must be of java.lang.Integer type"),
+        )
+    })
+}
+
+fn parse_chunker_f64(val: &Value, param: &str, index_name: &str) -> QuorixResult<f64> {
+    match val {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.parse::<f64>().ok(),
+        _ => None,
+    }
+    .filter(|f| f.is_finite())
+    .ok_or_else(|| {
+        mapper_err(
+            index_name,
+            format!("Parameter [{param}] must be of java.lang.Double type"),
+        )
     })
 }
 
@@ -494,7 +617,7 @@ fn validate_chunking_entry(index_name: &str, item: &Value) -> QuorixResult<()> {
         if key != "algorithm" && key != "parameters" {
             return Err(mapper_err(
                 index_name,
-                format!("Unsupported parameter [{key}] in [chunking]"),
+                format!("[chunking] does not support parameters [[{key}]]"),
             ));
         }
     }
@@ -504,19 +627,14 @@ fn validate_chunking_entry(index_name: &str, item: &Value) -> QuorixResult<()> {
         .ok_or_else(|| {
             mapper_err(
                 index_name,
-                "[algorithm] is required and must be a string in [chunking]",
+                "[algorithm] is required to configure the chunking strategy.",
             )
         })?;
-    if alg == "fixed_char_length" {
-        return Err(illegal(
-            "[fixed_char_length] chunking algorithm is not supported yet; use [fixed_token_length] or [delimiter]",
-        ));
-    }
-    if alg != "fixed_token_length" && alg != "delimiter" {
+    if alg != "fixed_token_length" && alg != "fixed_char_length" && alg != "delimiter" {
         return Err(mapper_err(
             index_name,
             format!(
-                "[{alg}] is not a valid chunking algorithm. A valid algorithm should be [fixed_token_length, delimiter]."
+                "[{alg}] is not a valid chunking algorithm. A valid algorithm should be [fixed_token_length, fixed_char_length, delimiter]."
             ),
         ));
     }
@@ -527,25 +645,56 @@ fn validate_chunking_entry(index_name: &str, item: &Value) -> QuorixResult<()> {
                 "parameters in chunking should be a Map.",
             ));
         };
+        if let Some(max_limit) = pobj.get("max_chunk_limit") {
+            let n = parse_chunker_i64(max_limit, "max_chunk_limit", index_name)?;
+            if n <= 0 && n != DISABLED_MAX_CHUNK_LIMIT {
+                return Err(mapper_err(
+                    index_name,
+                    "Parameter [max_chunk_limit] must be positive or -1 to disable this parameter",
+                ));
+            }
+        }
         match alg {
             "fixed_token_length" => {
                 if let Some(limit) = pobj.get("token_limit") {
-                    let ok = limit.as_i64().is_some_and(|n| n >= 1);
-                    if !ok {
+                    let n = parse_chunker_i64(limit, "token_limit", index_name)?;
+                    if n <= 0 {
                         return Err(mapper_err(
                             index_name,
-                            "[fixed_token_length] token_limit must be a positive integer",
+                            "Parameter [token_limit] must be positive.",
                         ));
                     }
                 }
                 if let Some(overlap) = pobj.get("overlap_rate") {
-                    let ok = overlap
-                        .as_f64()
-                        .is_some_and(|f| f.is_finite() && (0.0..=0.5).contains(&f));
-                    if !ok {
+                    let f = parse_chunker_f64(overlap, "overlap_rate", index_name)?;
+                    if !(0.0..=0.5).contains(&f) {
                         return Err(mapper_err(
                             index_name,
-                            "[fixed_token_length] overlap_rate must be in [0.0, 0.5]",
+                            format!(
+                                "Parameter [overlap_rate] must be between 0.0 and 0.5, but was {f}"
+                            ),
+                        ));
+                    }
+                }
+            }
+            "fixed_char_length" => {
+                if let Some(limit) = pobj.get("char_limit") {
+                    let n = parse_chunker_i64(limit, "char_limit", index_name)?;
+                    if n <= 0 {
+                        return Err(mapper_err(
+                            index_name,
+                            "Parameter [char_limit] must be positive.",
+                        ));
+                    }
+                }
+                if let Some(overlap) = pobj.get("overlap_rate") {
+                    let f = parse_chunker_f64(overlap, "overlap_rate", index_name)?;
+                    if !(0.0..=0.5).contains(&f) {
+                        return Err(mapper_err(
+                            index_name,
+                            format!(
+                                "Parameter [overlap_rate] must be between 0.0 and 0.5, but was {f}"
+                            ),
                         ));
                     }
                 }
@@ -745,7 +894,23 @@ pub(crate) fn apply_semantic_params(
         }
     }
 
-    set_meta(field, FIELD_META_SEMANTIC_MODEL_ID, Some(parsed.model_id));
+    if let Some(model_id) = parsed.model_id {
+        let model_changed =
+            existing.is_some_and(|old| semantic_model_id(old) != Some(model_id.as_str()));
+        set_meta(field, FIELD_META_SEMANTIC_MODEL_ID, Some(model_id));
+        // Clear a stale `model_selection` when an update switches `model_id` explicitly without
+        // supplying a matching `model_selection`, so `GET _mapping` remains re-applicable.
+        if model_changed && parsed.model_selection_json.is_none() {
+            set_meta(field, FIELD_META_SEMANTIC_MODEL_SELECTION, None);
+        }
+    }
+    if existing.is_none() || parsed.model_selection_json.is_some() {
+        set_meta(
+            field,
+            FIELD_META_SEMANTIC_MODEL_SELECTION,
+            parsed.model_selection_json,
+        );
+    }
     set_meta(
         field,
         FIELD_META_SEMANTIC_RAW_FIELD_TYPE,
