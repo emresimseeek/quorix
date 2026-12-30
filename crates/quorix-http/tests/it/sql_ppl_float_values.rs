@@ -295,3 +295,69 @@ async fn sql_float_column_filled_by_copy_to_reads_its_doc_value() {
     assert_eq!(v["datarows"], serde_json::json!([[1.5]]));
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_and_ppl_preserve_keyword_array_order_and_duplicates_from_source() {
+    let n = node().await;
+    let mapping = r#"{"mappings":{"properties":{"k":{"type":"keyword"}}}}"#;
+    let (st, r) = n.call("PUT", "/mv_src", mapping).await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    let (st, r) = n
+        .call(
+            "PUT",
+            "/mv_src/_doc/1?refresh=true",
+            r#"{"k":["c","a","c","b"]}"#,
+        )
+        .await;
+    assert!(st.is_success(), "{r}");
+
+    // SQL and PPL projections return `_source` order and duplicates as in OpenSearch 3.10.1.
+    let v = sql(&n, "SELECT k FROM mv_src").await;
+    assert_eq!(v["datarows"], serde_json::json!([[["c", "a", "c", "b"]]]));
+
+    let (st, ppl_fields) = n
+        .call(
+            "POST",
+            "/_plugins/_ppl",
+            r#"{"query":"source=mv_src | fields k"}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ppl_fields}");
+    assert_eq!(
+        ppl_fields["datarows"],
+        serde_json::json!([[["c", "a", "c", "b"]]])
+    );
+
+    // Doc values stay a sorted set: `terms` and `value_count` count each distinct value once.
+    let (st, agg_res) = n
+        .call(
+            "POST",
+            "/mv_src/_search",
+            r#"{"size":0,"aggs":{"t":{"terms":{"field":"k"}},"vc":{"value_count":{"field":"k"}}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{agg_res}");
+    assert_eq!(agg_res["aggregations"]["vc"]["value"], 3, "{agg_res}");
+    let mut buckets: Vec<(String, i64)> = agg_res["aggregations"]["t"]["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .map(|b| {
+            (
+                b["key"].as_str().expect("key").to_owned(),
+                b["doc_count"].as_i64().expect("doc_count"),
+            )
+        })
+        .collect();
+    buckets.sort();
+    assert_eq!(
+        buckets,
+        vec![
+            ("a".to_owned(), 1),
+            ("b".to_owned(), 1),
+            ("c".to_owned(), 1)
+        ]
+    );
+
+    n.shutdown().await;
+}

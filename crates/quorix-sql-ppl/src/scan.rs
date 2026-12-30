@@ -978,13 +978,7 @@ impl QuorixTableProvider {
         projected_schema
             .fields()
             .iter()
-            .filter(|f| {
-                matches!(f.data_type(), DataType::Float64)
-                    && f.metadata()
-                        .get("quorix.field_type")
-                        .is_some_and(|t| t == "scaled_float" || t == "half_float")
-                    && !doc_value_fields.contains(f.name())
-            })
+            .filter(|f| needs_source_field(f, &doc_value_fields))
             .map(|f| f.name().clone())
             .collect()
     }
@@ -1551,13 +1545,7 @@ impl MultiIndexScanExec {
             let member_source_fields: BTreeSet<String> = scan_schema
                 .fields()
                 .iter()
-                .filter(|f| {
-                    matches!(f.data_type(), DataType::Float64)
-                        && f.metadata()
-                            .get(FIELD_TYPE_METADATA_KEY)
-                            .is_some_and(|t| t == "scaled_float" || t == "half_float")
-                        && !self.doc_value_fields.contains(f.name())
-                })
+                .filter(|f| needs_source_field(f, &self.doc_value_fields))
                 .map(|f| f.name().clone())
                 .collect();
             let member_pushed: Vec<Query> = self
@@ -1824,8 +1812,24 @@ fn build_record_batch(
 
         let is_list = multi_value_fields.contains(name) || matches!(data_type, DataType::List(_));
         let col = if is_list {
-            match (dv_opt, data_type) {
-                (Some(dv), DataType::List(item_field)) => build_list_column(&dv, item_field, docs)?,
+            match data_type {
+                DataType::List(item_field)
+                    if source_fields.contains(name)
+                        && is_dict_utf8_type(item_field.data_type())
+                        && let Some(sources) = source_values.as_deref() =>
+                {
+                    build_source_keyword_list_column(
+                        dv_opt.as_ref(),
+                        sources,
+                        name,
+                        item_field,
+                        docs,
+                    )?
+                }
+                DataType::List(item_field) => match dv_opt {
+                    Some(dv) => build_list_column(&dv, item_field, docs)?,
+                    None => new_null_array(data_type, docs.len()),
+                },
                 _ => new_null_array(data_type, docs.len()),
             }
         } else if let DataType::Struct(fields) = data_type {
@@ -1835,7 +1839,9 @@ fn build_record_batch(
             }
         } else if matches!(data_type, DataType::Dictionary(_, _)) {
             match dv_opt {
-                Some(dv) if dv.is_sorted_keyword() => build_scalar_column(&dv, data_type, docs)?,
+                Some(dv) if dv.is_sorted_keyword() => {
+                    build_keyword_dict_scalar(seg, sec, &dv, name, docs, source_values.as_deref())?
+                }
                 _ => build_dict_from_sources(source_values.as_deref(), name, data_type, docs.len()),
             }
         } else if source_fields.contains(name)
@@ -2147,24 +2153,48 @@ fn build_scalar_column(
             if !dv.is_sorted_keyword() {
                 return Ok(new_null_array(data_type, docs.len()));
             }
-            build_keyword_dict_scalar(dv, docs)
+            let mut ord_to_local: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut doc_ords = Vec::new();
+            let mut raw_keys: Vec<Option<u32>> = Vec::with_capacity(docs.len());
+            for &(doc_id, _) in docs {
+                doc_ords.clear();
+                dv.doc_ordinals(doc_id, &mut doc_ords).map_err(dv_err)?;
+                if let Some(&ord) = doc_ords.first() {
+                    ord_to_local.entry(ord).or_insert(0);
+                    raw_keys.push(Some(ord));
+                } else {
+                    raw_keys.push(None);
+                }
+            }
+            finish_keyword_dict(dv, &mut ord_to_local, &raw_keys)
         }
         _ => Ok(new_null_array(data_type, docs.len())),
     }
 }
 
+/// Reads a scalar `Dictionary<UInt32, Utf8>` column from doc values. If any document holds
+/// multiple values for the column, fetches `_source` only for those rows (respecting FLS and
+/// masking) so the first value matches `_source` order instead of the sorted-set minimum.
 fn build_keyword_dict_scalar(
+    seg: &dyn SegmentReader,
+    sec: &SecurityContext,
     dv: &quorix_index::ScopedDocValues<'_>,
+    field_name: &str,
     docs: &[(u32, f32)],
+    prefetched_sources: Option<&[Option<serde_json::Value>]>,
 ) -> DfResult<ArrayRef> {
-    let mut keys_builder = UInt32Builder::with_capacity(docs.len());
     let mut ord_to_local: BTreeMap<u32, u32> = BTreeMap::new();
     let mut doc_ords = Vec::new();
     let mut raw_keys: Vec<Option<u32>> = Vec::with_capacity(docs.len());
+    let mut multi_rows: Vec<(usize, (u32, f32))> = Vec::new();
 
-    for &(doc_id, _) in docs {
+    for (row, &doc_entry) in docs.iter().enumerate() {
         doc_ords.clear();
-        dv.doc_ordinals(doc_id, &mut doc_ords).map_err(dv_err)?;
+        dv.doc_ordinals(doc_entry.0, &mut doc_ords)
+            .map_err(dv_err)?;
+        if doc_ords.len() > 1 {
+            multi_rows.push((row, doc_entry));
+        }
         if let Some(&ord) = doc_ords.first() {
             ord_to_local.entry(ord).or_insert(0);
             raw_keys.push(Some(ord));
@@ -2173,25 +2203,67 @@ fn build_keyword_dict_scalar(
         }
     }
 
-    let mut dict_values = StringBuilder::new();
-    let mut term_buf = Vec::new();
-    for (local_idx, (ord, slot)) in ord_to_local.iter_mut().enumerate() {
-        *slot = local_idx as u32;
-        term_buf.clear();
-        if dv.decode_ord_into(*ord, &mut term_buf).map_err(dv_err)? {
-            dict_values.append_value(String::from_utf8_lossy(&term_buf));
-        } else {
-            dict_values.append_null();
-        }
+    // Fast path: every row is single-valued (zero `_source` I/O).
+    if multi_rows.is_empty() {
+        return finish_keyword_dict(dv, &mut ord_to_local, &raw_keys);
     }
 
-    for key_opt in raw_keys {
-        match key_opt.and_then(|ord| ord_to_local.get(&ord).copied()) {
-            Some(local) => keys_builder.append_value(local),
+    let multi_source_values: Option<Vec<Option<serde_json::Value>>> =
+        if prefetched_sources.is_some() {
+            None
+        } else {
+            let mv_docs: Vec<(u32, f32)> = multi_rows.iter().map(|&(_, d)| d).collect();
+            fetch_source_values(seg, sec, &mv_docs)
+        };
+    let mut overrides: BTreeMap<usize, String> = BTreeMap::new();
+    for (idx, &(row, _)) in multi_rows.iter().enumerate() {
+        let source_opt = if let Some(all) = prefetched_sources {
+            all.get(row).and_then(Option::as_ref)
+        } else {
+            multi_source_values
+                .as_deref()
+                .and_then(|v| v.get(idx))
+                .and_then(Option::as_ref)
+        };
+        if let Some(raw) = source_opt.and_then(|s| lookup_source_value(s, field_name)) {
+            let first = match raw {
+                serde_json::Value::Array(items) => items.first(),
+                other => Some(other),
+            };
+            if let Some(text) = first.and_then(source_value_to_string) {
+                overrides.insert(row, text);
+            }
+        }
+    }
+    if overrides.is_empty() {
+        return finish_keyword_dict(dv, &mut ord_to_local, &raw_keys);
+    }
+
+    let mut dict_values = StringBuilder::new();
+    let mut str_to_local: BTreeMap<String, u32> = BTreeMap::new();
+    let mut keys_builder = UInt32Builder::with_capacity(docs.len());
+    let mut term_buf = Vec::new();
+    for (row, key_opt) in raw_keys.into_iter().enumerate() {
+        let text = if let Some(s) = overrides.get(&row) {
+            Some(s.as_str().to_owned())
+        } else if let Some(ord) = key_opt {
+            term_buf.clear();
+            if dv.decode_ord_into(ord, &mut term_buf).map_err(dv_err)? {
+                Some(String::from_utf8_lossy(&term_buf).into_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match text {
+            Some(t) => {
+                let local = push_interned_term(&mut str_to_local, &mut dict_values, t);
+                keys_builder.append_value(local);
+            }
             None => keys_builder.append_null(),
         }
     }
-
     let dict = DictionaryArray::<UInt32Type>::try_new(
         keys_builder.finish(),
         Arc::new(dict_values.finish()),
@@ -2203,6 +2275,168 @@ fn build_keyword_dict_scalar(
         )
     })?;
     Ok(Arc::new(dict))
+}
+
+fn push_interned_term(
+    table: &mut BTreeMap<String, u32>,
+    dict_values: &mut StringBuilder,
+    term: String,
+) -> u32 {
+    if let Some(&existing) = table.get(&term) {
+        return existing;
+    }
+    let next = table.len() as u32;
+    dict_values.append_value(&term);
+    table.insert(term, next);
+    next
+}
+
+fn finish_keyword_dict(
+    dv: &quorix_index::ScopedDocValues<'_>,
+    ord_to_local: &mut BTreeMap<u32, u32>,
+    raw_keys: &[Option<u32>],
+) -> DfResult<ArrayRef> {
+    let mut dict_values = StringBuilder::new();
+    let mut term_buf = Vec::new();
+    for (local_idx, (ord, slot)) in ord_to_local.iter_mut().enumerate() {
+        *slot = local_idx as u32;
+        term_buf.clear();
+        if dv.decode_ord_into(*ord, &mut term_buf).map_err(dv_err)? {
+            dict_values.append_value(String::from_utf8_lossy(&term_buf));
+        } else {
+            dict_values.append_null();
+        }
+    }
+    let mut keys_builder = UInt32Builder::with_capacity(raw_keys.len());
+    for &key_opt in raw_keys {
+        match key_opt.and_then(|ord| ord_to_local.get(&ord).copied()) {
+            Some(local) => keys_builder.append_value(local),
+            None => keys_builder.append_null(),
+        }
+    }
+    let dict = DictionaryArray::<UInt32Type>::try_new(
+        keys_builder.finish(),
+        Arc::new(dict_values.finish()),
+    )
+    .map_err(|e| {
+        DataFusionError::ArrowError(
+            Box::new(e),
+            Some("failed to construct DictionaryArray".to_owned()),
+        )
+    })?;
+    Ok(Arc::new(dict))
+}
+
+fn is_dict_utf8_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Dictionary(k, v)
+        if matches!(k.as_ref(), DataType::UInt32) && matches!(v.as_ref(), DataType::Utf8))
+}
+
+fn needs_source_field(field: &Field, doc_value_fields: &BTreeSet<String>) -> bool {
+    if doc_value_fields.contains(field.name()) {
+        return false;
+    }
+    let is_source_float = matches!(field.data_type(), DataType::Float64)
+        && field
+            .metadata()
+            .get(FIELD_TYPE_METADATA_KEY)
+            .is_some_and(|t| t == "scaled_float" || t == "half_float");
+    let is_multi_valued_dict = matches!(
+        field.data_type(),
+        DataType::List(item) if is_dict_utf8_type(item.data_type())
+    );
+    is_source_float || is_multi_valued_dict
+}
+
+/// Builds a multi-valued keyword/ip `List` column from `_source` so original array order and
+/// duplicates are preserved (keyword/ip doc values are sorted sets per document). Falls back to
+/// doc values per document when `_source` is absent or excludes the field.
+fn build_source_keyword_list_column(
+    dv: Option<&quorix_index::ScopedDocValues<'_>>,
+    sources: &[Option<serde_json::Value>],
+    field_name: &str,
+    item_field: &Arc<Field>,
+    docs: &[(u32, f32)],
+) -> DfResult<ArrayRef> {
+    let mut offsets: Vec<i32> = Vec::with_capacity(docs.len() + 1);
+    offsets.push(0);
+    let mut value_to_local: BTreeMap<String, u32> = BTreeMap::new();
+    let mut dict_values = StringBuilder::new();
+    let mut flat_keys: Vec<u32> = Vec::new();
+    let mut doc_ords = Vec::new();
+    let mut term_buf = Vec::new();
+
+    for (row, &(doc_id, _)) in docs.iter().enumerate() {
+        let from_source = sources
+            .get(row)
+            .and_then(Option::as_ref)
+            .and_then(|source| lookup_source_value(source, field_name));
+        match from_source {
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    if let Some(text) = source_value_to_string(item) {
+                        flat_keys.push(push_interned_term(
+                            &mut value_to_local,
+                            &mut dict_values,
+                            text,
+                        ));
+                    }
+                }
+            }
+            Some(other) => {
+                if let Some(text) = source_value_to_string(other) {
+                    flat_keys.push(push_interned_term(
+                        &mut value_to_local,
+                        &mut dict_values,
+                        text,
+                    ));
+                }
+            }
+            None => {
+                if let Some(dv) = dv
+                    && dv.is_sorted_keyword()
+                {
+                    doc_ords.clear();
+                    dv.doc_ordinals(doc_id, &mut doc_ords).map_err(dv_err)?;
+                    for &ord in &doc_ords {
+                        term_buf.clear();
+                        if dv.decode_ord_into(ord, &mut term_buf).map_err(dv_err)? {
+                            flat_keys.push(push_interned_term(
+                                &mut value_to_local,
+                                &mut dict_values,
+                                String::from_utf8_lossy(&term_buf).into_owned(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        offsets.push(flat_keys.len() as i32);
+    }
+
+    let dict = DictionaryArray::<UInt32Type>::try_new(
+        datafusion::arrow::array::UInt32Array::from(flat_keys),
+        Arc::new(dict_values.finish()),
+    )
+    .map_err(|e| {
+        DataFusionError::ArrowError(
+            Box::new(e),
+            Some("failed to construct source DictionaryArray".to_owned()),
+        )
+    })?;
+    let list = ListArray::try_new(
+        Arc::clone(item_field),
+        OffsetBuffer::new(offsets.into()),
+        Arc::new(dict),
+        None,
+    )
+    .map_err(|e| {
+        DataFusionError::ArrowError(
+            Box::new(e),
+            Some("failed to construct source ListArray".to_owned()),
+        )
+    })?;
+    Ok(Arc::new(list))
 }
 
 fn build_list_column(
