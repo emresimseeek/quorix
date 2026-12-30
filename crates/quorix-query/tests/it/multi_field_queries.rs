@@ -662,6 +662,7 @@ fn combined_fields_bm25f_matches_reference_oracle() {
     let opts = QueryExecOptions {
         bm25,
         enable_cbo: true,
+        knn_checked: false,
     };
 
     let q = parse_query_dsl(

@@ -148,6 +148,7 @@ fn unboosted(mut query: Query) -> Query {
         Query::ParentId(q) => q.boost = 1.0,
         Query::TermsLookup(q) => q.boost = 1.0,
         Query::Knn(q) => q.boost = 1.0,
+        Query::KnnResolved(_) => {}
         Query::Neural(q) => q.boost = 1.0,
         Query::NeuralSparse(q) => q.boost = 1.0,
         Query::Hybrid(q) => q.boost = 1.0,
@@ -609,6 +610,9 @@ impl<'a> Fields<'a> {
                 inner: vec![self.build(&q.organic)],
             },
             Query::Knn(q) => self.other(query, format!("knn(field={}, k={:?})", q.field, q.k)),
+            Query::KnnResolved(q) => {
+                self.other(query, format!("Within top {} doc(s)", q.total_winners()))
+            }
             Query::Neural(q) => {
                 self.other(query, format!("neural(field={}, k={:?})", q.field, q.k))
             }
@@ -770,6 +774,7 @@ impl<'a> Fields<'a> {
             Query::RankFeature(q) => hidden(&q.field),
             Query::RankFeatures(q) => hidden(&q.field),
             Query::Knn(q) => hidden(&q.field),
+            Query::KnnResolved(q) => hidden(&q.field),
             Query::Neural(q) => hidden(&q.field),
             Query::NeuralSparse(q) => hidden(&q.field),
             Query::TermsLookup(q) => hidden(&q.field),

@@ -268,7 +268,7 @@ fn run_count(input: &ProfileInput<'_>, sub: &SearchScope, query: Query) -> Measu
     let started = Instant::now();
     let result = input
         .engine
-        .search_scope_with_aggs(sub, &request, None, None, input.sec, false);
+        .search_scope_with_aggs(sub, &request, None, None, None, input.sec, false);
     Measure {
         nanos: nanos(started),
         matched: result.map_or(0, |r| r.response.total_hits.value),
@@ -1161,10 +1161,15 @@ fn run_aggs(input: &ProfileInput<'_>, sub: &SearchScope, path: &[&AggNode], empt
     };
     let request = count_request(input.request, query);
     let started = Instant::now();
-    let result =
-        input
-            .engine
-            .search_scope_with_aggs(sub, &request, Some(&tree), None, input.sec, false);
+    let result = input.engine.search_scope_with_aggs(
+        sub,
+        &request,
+        Some(&tree),
+        None,
+        None,
+        input.sec,
+        false,
+    );
     let nanos = nanos(started);
     match result {
         Ok(result) => AggRun {

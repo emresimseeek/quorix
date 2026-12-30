@@ -433,19 +433,88 @@ impl Explainer<'_> {
                     boost,
                 )
             }
-            Node::Other { query, text, inner } => match self.run(query.clone()) {
-                Some(score) => {
-                    let details = inner
-                        .iter()
-                        .map(|q| self.explain(q, 1.0))
-                        .filter(|found| found.matched)
-                        .map(|found| found.explanation)
-                        .collect();
-                    matched(score * boost, text.clone(), details)
+            Node::Other { query, text, inner } => {
+                if let Query::KnnResolved(resolved) = query {
+                    return self.explain_knn_resolved(resolved, boost);
                 }
-                None => no_match_in(text, self.doc),
-            },
+                match self.run(query.clone()) {
+                    Some(score) => {
+                        let details = inner
+                            .iter()
+                            .map(|q| self.explain(q, 1.0))
+                            .filter(|found| found.matched)
+                            .map(|found| found.explanation)
+                            .collect();
+                        matched(score * boost, text.clone(), details)
+                    }
+                    None => no_match_in(text, self.doc),
+                }
+            }
         }
+    }
+
+    fn explain_knn_resolved(&self, resolved: &quorix_query::KnnResolvedQuery, boost: f32) -> Found {
+        let total_winners = resolved.total_winners();
+        let seg_hits = match resolved.hits_for_segment(self.segment.segment_ulid()) {
+            Ok(h) => h,
+            Err(err) => {
+                return no_match(
+                    format!("Not in top {total_winners} doc(s): {err}"),
+                    Vec::new(),
+                );
+            }
+        };
+        if let Ok(idx) = seg_hits.doc_ids.binary_search(&self.doc) {
+            let desc = if resolved.k.is_some() {
+                format!("Within top {total_winners} doc(s)")
+            } else {
+                format!("Matched radial knn on field \"{}\"", resolved.field)
+            };
+            let score = seg_hits.scores[idx] * resolved.boost * boost;
+            return matched(score, desc, Vec::new());
+        }
+        let prefix = format!("Not in top {total_winners} doc(s): ");
+        if let Some(meta) = resolved.explain_meta.as_deref() {
+            if let Some(filter_q) = meta.origin.filter.as_deref()
+                && self.run(filter_q.clone()).is_none()
+            {
+                return no_match(format!("{prefix}excluded by filter"), Vec::new());
+            }
+            match quorix_query::knn_doc_score(
+                self.segment,
+                &meta.origin.field,
+                &meta.origin.vector,
+                self.doc,
+                self.sec,
+            ) {
+                Ok(Some(score)) => {
+                    if let Some(min_s) = meta.min_top_k_score {
+                        if score < min_s {
+                            return no_match(
+                                format!("{prefix}score {score} < minimum top-K score {min_s}"),
+                                Vec::new(),
+                            );
+                        }
+                        return no_match(
+                            format!(
+                                "{prefix}score {score} >= minimum top-K score {min_s} (tie-break or approximate-search miss)"
+                            ),
+                            Vec::new(),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    return no_match(
+                        format!("{prefix}no vector value in field \"{}\"", meta.origin.field),
+                        Vec::new(),
+                    );
+                }
+                Err(err) => {
+                    return no_match(format!("{prefix}vector scoring failed: {err}"), Vec::new());
+                }
+            }
+        }
+        no_match(format!("Not in top {total_winners} doc(s)"), Vec::new())
     }
 
     fn explain_leaf(&self, leaf: &ConstantLeaf, boost: f32) -> Found {

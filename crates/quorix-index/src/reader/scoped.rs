@@ -3871,6 +3871,88 @@ impl<'a> ScopedVectorReader<'a> {
         search_on_disk_filtered(segment, query, &effective_nodes, &eff_params).await
     }
 
+    /// Computes the raw similarity score for a single `doc_id` without executing a k-NN graph
+    /// search. Returns `Ok(None)` when `doc_id` has no vector or is hidden by live/DLS docs.
+    pub fn score_single_doc(&self, query: &[f32], doc_id: u32) -> QuorixResult<Option<f32>> {
+        if !self.live_docs.is_live(doc_id) {
+            return Ok(None);
+        }
+        let Some(vec_idx) = self.doc_ids().iter().position(|&d| d == doc_id) else {
+            return Ok(None);
+        };
+        let vec_idx_u32 = vec_idx as u32;
+        match self.source {
+            ScopedVectorSource::Empty => Ok(None),
+            ScopedVectorSource::OnDiskQvec(q) => Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "on_disk .qvec field '{}' does not support synchronous single-doc scoring",
+                    q.field_name
+                ),
+            }),
+            ScopedVectorSource::InMemoryHnsw(h) => {
+                h.index.score_node(query, vec_idx_u32, h.score_transform)
+            }
+            ScopedVectorSource::FlatFastScan(_) | ScopedVectorSource::BinaryHamming(_) => {
+                let mut only = RoaringBitmap::new();
+                only.insert(doc_id);
+                let params = FilteredSearchParams::new(1);
+                let (hits, _) = self.search_filtered(query, Some(&only), &params)?;
+                Ok(hits.first().map(|&(_, s)| s))
+            }
+        }
+    }
+
+    /// Scores every live document in `targets` in a single pass over `doc_ids`, returning
+    /// `(doc_id, raw_score)` pairs with the segment's score transform applied when present.
+    pub fn score_doc_ids(
+        &self,
+        query: &[f32],
+        targets: &RoaringBitmap,
+        cancel: Option<&quorix_common::CancellationToken>,
+    ) -> QuorixResult<Vec<(u32, f32)>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        match self.source {
+            ScopedVectorSource::Empty => Ok(Vec::new()),
+            ScopedVectorSource::OnDiskQvec(q) => Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "on_disk .qvec field '{}' does not support synchronous batch doc scoring",
+                    q.field_name
+                ),
+            }),
+            ScopedVectorSource::InMemoryHnsw(h) => {
+                let mut out = Vec::new();
+                for (vec_idx, &doc_id) in h.doc_ids.iter().enumerate() {
+                    if let Some(cancel) = cancel {
+                        cancel.check()?;
+                    }
+                    if !targets.contains(doc_id) || !self.live_docs.is_live(doc_id) {
+                        continue;
+                    }
+                    if let Some(score) =
+                        h.index
+                            .score_node(query, vec_idx as u32, h.score_transform)?
+                    {
+                        out.push((doc_id, score));
+                    }
+                }
+                Ok(out)
+            }
+            ScopedVectorSource::FlatFastScan(_) | ScopedVectorSource::BinaryHamming(_) => {
+                let mut params = FilteredSearchParams::new(targets.len() as usize);
+                if let Some(cancel) = cancel {
+                    params = params.with_cancel(cancel.clone());
+                }
+                let (hits, _) = self.search_filtered(query, Some(targets), &params)?;
+                Ok(hits)
+            }
+        }
+    }
+
     /// Runs filtered k-NN search enforcing `effective_live_docs = live_docs & dls_bitset`
     /// (and `user_filter` before evaluation in `PreFilter` mode or after mandatory DLS
     /// filtering in `PostFilter` mode), returning `(doc_id, score)` sorted by descending score.

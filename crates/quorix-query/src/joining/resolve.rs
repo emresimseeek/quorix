@@ -53,6 +53,7 @@ fn eval_group(
         QueryExecOptions {
             bm25,
             enable_cbo: true,
+            knn_checked: false,
         },
     )?;
     let mut out = vec![Vec::new(); group.len()];

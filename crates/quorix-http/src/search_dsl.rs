@@ -3908,6 +3908,7 @@ mod tests {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: vec![Some(extras)],
+            resolved_unit_queries: Vec::new(),
             terminated_early: None,
             omit_hit_id: false,
             suggest_json: None,

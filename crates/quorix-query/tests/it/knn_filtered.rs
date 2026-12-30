@@ -395,7 +395,20 @@ fn nested_knn_parent_diversification_inner_hits_and_dls_fls() {
             .any(|h| h.doc_id == chunks_per_parent as u32)
     );
 
-    let defs = extract_inner_hit_defs(&q).expect("definitions");
+    let cancel = quorix_common::CancellationToken::new();
+    let rewritten = quorix_query::rewrite_knn_on_shard(
+        q.clone(),
+        &quorix_query::KnnRewriteContext {
+            segments: &[&seg],
+            sec: &sec_all,
+            analyzers: &analyzers,
+            cancel: &cancel,
+            breakers: None,
+            keep_explain_meta: true,
+        },
+    )
+    .expect("rewrite nested knn");
+    let defs = extract_inner_hit_defs(&rewritten).expect("definitions");
     let prepared =
         PreparedInnerHit::new(&defs[0], &seg, &sec_all, &analyzers, Bm25Params::default())
             .expect("inner hits");
@@ -623,4 +636,93 @@ fn query_dsl_knn_engine_score_and_radial_parity() {
         ),
         Err(QuorixError::IllegalArgument { .. })
     ));
+}
+
+#[test]
+fn root_knn_skips_child_vectors_in_legacy_segment() {
+    use quorix_index::{BlockJoinBlock, BlockJoinWriter};
+
+    let mut qseg = QsegWriter::new(SegmentUlid::from_bytes([90u8; 16]), 2).expect("qseg writer");
+    qseg.add_field_infos(&FieldInfosProto {
+        schema_version: 1,
+        fields: vec![FieldInfoEntry {
+            field_id: 1,
+            name: "v".to_owned(),
+            field_type: "knn_vector".to_owned(),
+            multi_valued: false,
+            indexed: true,
+            doc_values: false,
+            stored: false,
+            norms: false,
+            has_positions: false,
+            has_offsets: false,
+            analyzer: None,
+            similarity: None,
+        }],
+    })
+    .expect("field infos");
+
+    // Legacy segment shape: child doc 0 carries a closer vector than root doc 1 inside root `v`.
+    let vecs: Vec<f32> = vec![1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0];
+    let hnsw = HnswIndex::build_from_flat(
+        &vecs,
+        4,
+        HnswConfig {
+            m: 8,
+            ef_construction: 16,
+            metric: DistanceMetric::L2,
+            quantization: HnswQuantization::Fp32,
+            block_size: 8,
+            seed: 90,
+            num_threads: 1,
+        },
+    )
+    .expect("build hnsw");
+    let mut vec_w = VectorSectionWriter::new();
+    vec_w
+        .add_hnsw_field("v", vec![0, 1], hnsw, Some(&vecs))
+        .expect("add hnsw");
+    vec_w.write_to_qseg(&mut qseg).expect("write vectors");
+
+    let bj = BlockJoinWriter::from_blocks(2, &[BlockJoinBlock::new(0, 1).expect("block")])
+        .expect("block join");
+    bj.write_to_qseg(&mut qseg).expect("write block join");
+
+    let (bytes, _) = qseg.into_bytes().expect("bytes");
+    let seg = QsegSegmentReader::from_qseg(
+        Arc::new(QsegReader::open_bytes(bytes).expect("open qseg")),
+        None,
+        None,
+    )
+    .expect("reader");
+
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let cancel = quorix_common::CancellationToken::new();
+    let q = parse_query_dsl(r#"{"knn":{"v":{"vector":[1,0,0,0],"k":1}}}"#).expect("parse");
+    let rewritten = quorix_query::rewrite_knn_on_shard(
+        q,
+        &quorix_query::KnnRewriteContext {
+            segments: &[&seg],
+            sec: &sec,
+            analyzers: &analyzers,
+            cancel: &cancel,
+            breakers: None,
+            keep_explain_meta: false,
+        },
+    )
+    .expect("rewrite");
+    let res = execute_query_on_segment(
+        &rewritten,
+        &seg,
+        &sec,
+        &analyzers,
+        QueryExecOptions::default(),
+    )
+    .expect("exec");
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(
+        res.hits[0].doc_id, 1,
+        "root knn must ignore child doc 0 even when child vector is closer"
+    );
 }

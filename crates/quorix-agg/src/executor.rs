@@ -271,14 +271,10 @@ pub(crate) fn execute_aggs_all_docs_fallback(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     breaker: Option<&CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
 ) -> QuorixResult<BTreeMap<String, AggResult>> {
-    execute_aggs_with_matches(
-        tree,
-        segments,
-        sec,
-        breaker,
-        &MatchSource::all(segments.len()),
-    )
+    let all = MatchSource::all(segments.len());
+    execute_aggs_with_matches_and_scores(tree, segments, sec, breaker, cancel, &all, |_, _| 1.0_f32)
 }
 
 /// Executes all aggregations in `tree` over `segments` using caller-supplied per-batch
@@ -338,7 +334,9 @@ pub fn execute_aggs_with_matches(
     breaker: Option<&CircuitBreakerRegistry>,
     matches: &MatchSource,
 ) -> QuorixResult<BTreeMap<String, AggResult>> {
-    execute_aggs_with_matches_and_scores(tree, segments, sec, breaker, matches, |_, _| 1.0_f32)
+    execute_aggs_with_matches_and_scores(tree, segments, sec, breaker, None, matches, |_, _| {
+        1.0_f32
+    })
 }
 
 /// [`execute_aggs_with_matches`] with per-document relevance scores for the sampler aggregations.
@@ -347,20 +345,18 @@ pub fn execute_aggs_with_matches_and_scores<S>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     breaker: Option<&CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
     matches: &MatchSource,
     score_for_doc: S,
 ) -> QuorixResult<BTreeMap<String, AggResult>>
 where
     S: Fn(usize, u32) -> f32 + Sync,
 {
-    execute_aggs_inner(
-        tree,
-        segments,
-        sec,
-        AggContext::new(breaker).with_scores(&score_for_doc),
-        Some(matches),
-        matches.fill_fn(),
-    )
+    let mut ctx = AggContext::new(breaker).with_scores(&score_for_doc);
+    if let Some(cancel) = cancel {
+        ctx = ctx.with_cancel(cancel);
+    }
+    execute_aggs_inner(tree, segments, sec, ctx, Some(matches), matches.fill_fn())
 }
 
 /// Whether some aggregation of `tree` needs the names of the indices: `terms` on `_index`, and
@@ -385,6 +381,7 @@ pub fn execute_aggs_per_index<S>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     breaker: Option<&CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
     owners: &[usize],
     index_names: &[String],
     matches: Option<&MatchSource>,
@@ -393,10 +390,13 @@ pub fn execute_aggs_per_index<S>(
 where
     S: Fn(usize, u32) -> f32 + Sync,
 {
-    let ctx = AggContext::new(breaker)
+    let mut ctx = AggContext::new(breaker)
         .with_scores(&score_for_doc)
         .with_owners(owners)
         .with_index_names(index_names);
+    if let Some(cancel) = cancel {
+        ctx = ctx.with_cancel(cancel);
+    }
     match matches {
         Some(matches) => {
             execute_aggs_inner(tree, segments, sec, ctx, Some(matches), matches.fill_fn())

@@ -60,20 +60,47 @@ pub(crate) fn with_joins_resolved<'q>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
+    breakers: Option<&quorix_common::CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
 ) -> QuorixResult<std::borrow::Cow<'q, Query>> {
-    if !quorix_query::join_scope::contains_join(query) {
+    let has_join = quorix_query::join_scope::contains_join(query);
+    let has_knn = quorix_query::join_scope::contains_knn(query);
+    if !has_join && !has_knn {
         return Ok(std::borrow::Cow::Borrowed(query));
     }
     let readers: Vec<&dyn SegmentReader> = segments.iter().map(|s| s.as_ref()).collect();
-    Ok(std::borrow::Cow::Owned(
-        quorix_query::join_scope::resolve_joins(
-            query.clone(),
+    let mut owned = query.clone();
+    if has_join {
+        owned = quorix_query::join_scope::resolve_joins(
+            owned,
             &readers,
             sec,
             analyzers,
             QueryExecOptions::default().bm25,
-        )?,
-    ))
+        )?;
+    }
+    if has_knn {
+        let owned_cancel;
+        let eff_cancel = match cancel {
+            Some(c) => c,
+            None => {
+                owned_cancel = quorix_common::CancellationToken::new();
+                &owned_cancel
+            }
+        };
+        owned = quorix_query::knn_rewrite::rewrite_knn_on_shard(
+            owned,
+            &quorix_query::knn_rewrite::KnnRewriteContext {
+                segments: &readers,
+                sec,
+                analyzers,
+                cancel: eff_cancel,
+                breakers,
+                keep_explain_meta: false,
+            },
+        )?;
+    }
+    Ok(std::borrow::Cow::Owned(owned))
 }
 
 /// Evaluates an embedded `quorix_query::Query` on each segment, returning sorted per-segment
@@ -83,13 +110,18 @@ fn eval_query_per_segment<F>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
+    breakers: Option<&quorix_common::CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
     fill_mask: &mut F,
 ) -> QuorixResult<(Vec<Vec<u32>>, u64)>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    let opts = QueryExecOptions::default();
-    let query = &*with_joins_resolved(query, segments, sec, analyzers)?;
+    let opts = QueryExecOptions {
+        knn_checked: true,
+        ..QueryExecOptions::default()
+    };
+    let query = &*with_joins_resolved(query, segments, sec, analyzers, breakers, cancel)?;
     let mut per_seg = vec![Vec::new(); segments.len()];
     let mut total = 0_u64;
     let mut mask = SelectionMask::new_empty();
@@ -151,8 +183,15 @@ where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
     let analyzers = AnalyzerRegistry::with_builtins();
-    let (per_seg, doc_count) =
-        eval_query_per_segment(&spec.filter, segments, sec, &analyzers, fill_mask)?;
+    let (per_seg, doc_count) = eval_query_per_segment(
+        &spec.filter,
+        segments,
+        sec,
+        &analyzers,
+        ctx.breaker(),
+        ctx.cancel(),
+        fill_mask,
+    )?;
     let sub_res = if !sub_aggs.is_empty() {
         run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
@@ -196,7 +235,15 @@ where
     let mut matched_per_seg: Vec<HashSet<u32>> = vec![HashSet::new(); segments.len()];
 
     for query in &queries {
-        let (docs, count) = eval_query_per_segment(query, segments, sec, &analyzers, fill_mask)?;
+        let (docs, count) = eval_query_per_segment(
+            query,
+            segments,
+            sec,
+            &analyzers,
+            ctx.breaker(),
+            ctx.cancel(),
+            fill_mask,
+        )?;
         if spec.other_bucket {
             for (seg_idx, seg_docs) in docs.iter().enumerate() {
                 for &d in seg_docs {

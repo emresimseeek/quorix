@@ -1135,6 +1135,9 @@ pub struct EngineSearchResult {
     pub profile: Option<serde_json::Value>,
     /// Additional per-hit JSON members (e.g. `highlight`, `inner_hits`) aligned with hits.
     pub hit_extras: Vec<Option<serde_json::Map<String, serde_json::Value>>>,
+    /// Per-unit shard-rewritten query when the search contained a `knn` clause (empty otherwise),
+    /// shared with `inner_hits` and aggregations so vectors are never searched twice.
+    pub(crate) resolved_unit_queries: Vec<Option<Query>>,
     /// Whether `terminate_after` stopped collection early (`Some(false)` when explicitly requested
     /// and not reached; `None` when omitted from the response).
     pub terminated_early: Option<bool>,
@@ -3110,12 +3113,94 @@ pub struct SearchScope {
     pub(crate) slice_shards: BTreeMap<String, Vec<u32>>,
 }
 
+/// Per-target and per-shard-unit prepared queries built once for a request, together with a
+/// single cancellation/deadline token.
+pub(crate) struct PreparedSearch {
+    pub(crate) analyzers: Arc<AnalyzerRegistry>,
+    /// Target-adapted `SearchRequest` templates (one per index target).
+    pub(crate) targets: Vec<SearchRequest>,
+    /// Target-adapted `post_filter` (one per index target).
+    pub(crate) post_filters: Vec<Option<Query>>,
+    /// Per-unit shard-rewritten `main_query` (populated only when any target contains `knn`).
+    pub(crate) main_units: Vec<Option<Query>>,
+    /// Per-unit shard-rewritten `post_filter` (populated only when any target contains `knn`).
+    pub(crate) pf_units: Vec<Option<Query>>,
+    /// Single deadline/cancellation token shared by k-NN rewrite, query, hybrid, and aggs.
+    pub(crate) cancel: CancellationToken,
+}
+
+impl PreparedSearch {
+    pub(crate) fn main_has_knn(&self) -> bool {
+        !self.main_units.is_empty()
+    }
+
+    pub(crate) fn pf_has_knn(&self) -> bool {
+        !self.pf_units.is_empty()
+    }
+
+    pub(crate) fn main_query(&self, group: usize, target: usize) -> &Query {
+        self.main_units
+            .get(group)
+            .and_then(Option::as_ref)
+            .unwrap_or(&self.targets[target].query)
+    }
+
+    pub(crate) fn post_filter_query(&self, group: usize, target: usize) -> Option<&Query> {
+        self.pf_units
+            .get(group)
+            .and_then(Option::as_ref)
+            .or_else(|| self.post_filters[target].as_ref())
+    }
+
+    /// Query used for collecting hits (`main_query AND post_filter` when `post_filter` is set).
+    /// When `main` is already a `Bool` wrapper around `Hybrid` (e.g. an alias filter), appends
+    /// `post_filter` to its `filter` list instead of double-wrapping `bool.must`.
+    pub(crate) fn hit_query(&self, group: usize, target: usize) -> Query {
+        let main = self.main_query(group, target);
+        match self.post_filter_query(group, target) {
+            None => main.clone(),
+            Some(pf) => match main {
+                Query::Bool(b)
+                    if b.must.len() == 1
+                        && b.should.is_empty()
+                        && b.must_not.is_empty()
+                        && matches!(b.must[0], Query::Hybrid(_)) =>
+                {
+                    let mut out = b.clone();
+                    out.filter.push(pf.clone());
+                    Query::Bool(out)
+                }
+                _ => Query::Bool(BoolQuery {
+                    must: vec![main.clone()],
+                    filter: vec![pf.clone()],
+                    should: Vec::new(),
+                    must_not: Vec::new(),
+                    minimum_should_match: None,
+                    boost: 1.0,
+                }),
+            },
+        }
+    }
+
+    /// Whether every target's main query matches all documents (with unit boost when scoring).
+    pub(crate) fn all_match_all(&self, needs_scores: bool) -> bool {
+        !self.main_has_knn()
+            && self.targets.iter().all(|req| {
+                matches!(&req.query, Query::MatchAll(m)
+                    if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits())
+            })
+    }
+}
+
 /// What a query step keeps for its fetch step: the request of every index and the state of the
 /// coordinator. It is dropped with the search; the segments belong to the [`SearchScope`].
 pub(crate) struct QueryContext {
     groups: Vec<quorix_search::SearchGroup>,
     analyzers: Arc<AnalyzerRegistry>,
     state: quorix_search::QueryState,
+    /// Per-unit shard-rewritten `main_query` (never includes `post_filter`), shared with
+    /// distributed fetch `inner_hits`. Empty when `main_query` contains no `knn` clause.
+    resolved_main_queries: Vec<Option<Query>>,
     force_shard_doc: bool,
 }
 
@@ -3373,23 +3458,6 @@ impl SearchScope {
             .get(segment)
             .and_then(|&owner| self.resolved.indices.get(owner))
             .map_or("", String::as_str)
-    }
-
-    /// Segments with the document positions of the hits that belong to them, one entry per target
-    /// that has hits: target position, and per hit its position in `hits`, segment and document.
-    pub(crate) fn hits_by_target(
-        &self,
-        hits: &[quorix_search::SearchHitDocument],
-    ) -> BTreeMap<usize, Vec<(usize, usize, u32)>> {
-        let mut out: BTreeMap<usize, Vec<(usize, usize, u32)>> = BTreeMap::new();
-        for (pos, hit) in hits.iter().enumerate() {
-            if let Some(&owner) = self.snapshot.owners.get(hit.segment_index) {
-                out.entry(owner)
-                    .or_default()
-                    .push((pos, hit.segment_index, hit.doc_id));
-            }
-        }
-        out
     }
 }
 
@@ -4546,7 +4614,7 @@ type SegmentFilterEval = (quorix_query::SegmentFilterMatch, Option<usize>);
 
 /// Runs the query of every index over all segments of that index, so that the scores use the
 /// statistics of the whole shard. Returns the matches and the scores of each segment.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn scored_matches_per_segment(
     segments: &[Arc<dyn SegmentReader>],
     owners: &[usize],
@@ -4554,6 +4622,7 @@ fn scored_matches_per_segment(
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
     breakers: &CircuitBreakerRegistry,
+    cancel: &CancellationToken,
     min_score: Option<f32>,
 ) -> QuorixResult<(
     Vec<quorix_agg::SegmentMatches>,
@@ -4571,12 +4640,27 @@ fn scored_matches_per_segment(
             .collect();
         let shard: Vec<&dyn SegmentReader> =
             ordinals.iter().map(|&i| segments[i].as_ref()).collect();
-        let result = quorix_query::execute_query_on_shard(
+        let rewritten_opt = quorix_query::rewrite_knn_if_needed(
             query,
+            &quorix_query::KnnRewriteContext {
+                segments: &shard,
+                sec,
+                analyzers,
+                cancel,
+                breakers: Some(breakers),
+                keep_explain_meta: false,
+            },
+        )?;
+        let effective = rewritten_opt.as_ref().unwrap_or(query);
+        let result = quorix_query::execute_query_on_shard(
+            effective,
             &shard,
             sec,
             analyzers,
-            quorix_query::QueryExecOptions::default(),
+            quorix_query::QueryExecOptions {
+                knn_checked: true,
+                ..quorix_query::QueryExecOptions::default()
+            },
         )?;
         for hit in result.hits {
             if min_score.is_some_and(|threshold| {
@@ -5549,6 +5633,7 @@ impl SingleNodeEngine {
     pub fn try_set_breakers(&self, breakers: CircuitBreakerRegistry) -> QuorixResult<()> {
         self.flushed_budget.bind_breakers(breakers.clone())?;
         *self.breakers.write().unwrap_or_else(|e| e.into_inner()) = breakers.clone();
+        self.coordinator.set_breakers(breakers.clone());
         self.filter_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -5981,6 +6066,7 @@ impl SingleNodeEngine {
             ism_backend.bind(&engine);
             job_hooks.bind(&engine);
         }
+        engine.coordinator.set_breakers(engine.breaker_registry());
         engine.load_durable_state()?;
         Ok(engine)
     }
@@ -6201,19 +6287,6 @@ impl SingleNodeEngine {
             })
             .or_else(|| crate::semantic::first_neural_model_id(query, None));
         Err(no_embedding_provider(model_id.as_deref()))
-    }
-
-    pub(crate) fn rewrite_neural_for_search(
-        &self,
-        query: &Query,
-        record_stats: bool,
-    ) -> QuorixResult<Query> {
-        self.rewrite_neural_for_search_with_mapping_and_analyzers(
-            query,
-            None,
-            Some(&self.analyzers),
-            record_stats,
-        )
     }
 
     pub(crate) fn rewrite_neural_for_search_with_mapping_and_analyzers(
@@ -16040,23 +16113,23 @@ impl SingleNodeEngine {
         analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
         needs_scores: bool,
+        cancel: &CancellationToken,
         min_score: Option<f32>,
     ) -> QuorixResult<(
         Vec<quorix_agg::SegmentMatches>,
         Vec<hashbrown::HashMap<u32, f32>>,
     )> {
-        if scope.has_unit_groups()
-            && per_target_queries
-                .iter()
-                .any(quorix_query::join_scope::contains_join)
-        {
+        let has_special = per_target_queries
+            .iter()
+            .any(quorix_query::join_scope::contains_join_or_knn_any);
+        if scope.has_unit_groups() && (needs_scores || has_special) {
             let mut unit_owners = Vec::with_capacity(segments.len());
             let mut unit_queries = Vec::with_capacity(scope.snapshot.units.len());
             for (unit_idx, unit) in scope.snapshot.units.iter().enumerate() {
                 unit_queries.push(per_target_queries[unit.target].clone());
                 unit_owners.resize(unit_owners.len() + unit.segments.len(), unit_idx);
             }
-            return self.evaluate_filter_docs_per_segment(
+            return self.evaluate_filter_docs_inner(
                 segments,
                 seg_del_gens,
                 &unit_owners,
@@ -16064,10 +16137,12 @@ impl SingleNodeEngine {
                 analyzers,
                 sec,
                 needs_scores,
+                has_special,
+                cancel,
                 min_score,
             );
         }
-        self.evaluate_filter_docs_per_segment(
+        self.evaluate_filter_docs_inner(
             segments,
             seg_del_gens,
             owners,
@@ -16075,6 +16150,8 @@ impl SingleNodeEngine {
             analyzers,
             sec,
             needs_scores,
+            has_special,
+            cancel,
             min_score,
         )
     }
@@ -16090,6 +16167,42 @@ impl SingleNodeEngine {
         analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
         needs_scores: bool,
+        cancel: &CancellationToken,
+        min_score: Option<f32>,
+    ) -> QuorixResult<(
+        Vec<quorix_agg::SegmentMatches>,
+        Vec<hashbrown::HashMap<u32, f32>>,
+    )> {
+        let has_special = per_target_queries
+            .iter()
+            .any(quorix_query::join_scope::contains_join_or_knn_any);
+        self.evaluate_filter_docs_inner(
+            segments,
+            seg_del_gens,
+            owners,
+            per_target_queries,
+            analyzers,
+            sec,
+            needs_scores,
+            has_special,
+            cancel,
+            min_score,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_filter_docs_inner(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        seg_del_gens: &[u64],
+        owners: &[usize],
+        per_target_queries: &[Query],
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        needs_scores: bool,
+        has_special: bool,
+        cancel: &CancellationToken,
         min_score: Option<f32>,
     ) -> QuorixResult<(
         Vec<quorix_agg::SegmentMatches>,
@@ -16103,38 +16216,66 @@ impl SingleNodeEngine {
                 analyzers,
                 sec,
                 &self.breaker_registry(),
+                cancel,
                 min_score,
             );
         }
         // The relatives of a document sit in any segment of its index, and a new segment changes
-        // what an older one matches: such matches are found first and never cached.
-        let mut joined = vec![false; per_target_queries.len()];
+        // what an older one matches: such matches are found first and never cached. Likewise,
+        // shard-level k-NN winners depend on every segment in the unit and are never cached per
+        // segment.
+        let mut non_cacheable = vec![false; per_target_queries.len()];
         let mut resolved_queries = std::borrow::Cow::Borrowed(per_target_queries);
-        for (target, query) in per_target_queries.iter().enumerate() {
-            if !quorix_query::join_scope::contains_join(query) {
-                continue;
+        if has_special {
+            let breakers = self.breaker_registry();
+            for (target, query) in per_target_queries.iter().enumerate() {
+                let has_join = quorix_query::join_scope::contains_join(query);
+                let has_knn_any = quorix_query::contains_knn_or_resolved(query);
+                if !has_join && !has_knn_any {
+                    continue;
+                }
+                non_cacheable[target] = true;
+                if !has_join && !quorix_query::contains_knn(query) {
+                    continue;
+                }
+                let shard: Vec<&dyn SegmentReader> = segments
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| owners.get(i).copied().unwrap_or(0) == target)
+                    .map(|(_, segment)| segment.as_ref())
+                    .collect();
+                let mut next = query.clone();
+                if has_join {
+                    next = quorix_query::join_scope::resolve_joins(
+                        next,
+                        &shard,
+                        sec,
+                        analyzers,
+                        quorix_query::QueryExecOptions::default().bm25,
+                    )?;
+                }
+                if let Some(rewritten) = quorix_query::rewrite_knn_if_needed(
+                    &next,
+                    &quorix_query::KnnRewriteContext {
+                        segments: &shard,
+                        sec,
+                        analyzers,
+                        cancel,
+                        breakers: Some(&breakers),
+                        keep_explain_meta: false,
+                    },
+                )? {
+                    next = rewritten;
+                }
+                resolved_queries.to_mut()[target] = next;
             }
-            joined[target] = true;
-            let shard: Vec<&dyn SegmentReader> = segments
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| owners.get(i).copied().unwrap_or(0) == target)
-                .map(|(_, segment)| segment.as_ref())
-                .collect();
-            resolved_queries.to_mut()[target] = quorix_query::join_scope::resolve_joins(
-                query.clone(),
-                &shard,
-                sec,
-                analyzers,
-                quorix_query::QueryExecOptions::default().bm25,
-            )?;
         }
         let per_target_queries: &[Query] = &resolved_queries;
         let can_cache = !sec.has_dls() && !sec.has_fls() && !sec.has_masking();
         let query_keys: Vec<Option<String>> = per_target_queries
             .iter()
-            .zip(&joined)
-            .map(|(q, &joined)| (can_cache && !joined).then(|| format!("{q:?}")))
+            .zip(&non_cacheable)
+            .map(|(q, &skip)| (can_cache && !skip).then(|| format!("{q:?}")))
             .collect();
 
         let mut per_seg_docs: Vec<Option<quorix_agg::SegmentMatches>> = vec![None; segments.len()];
@@ -16539,7 +16680,13 @@ impl SingleNodeEngine {
             return self.search_scope(&wrapped, &inner, sec, force_shard_doc);
         }
         let started = std::time::Instant::now();
-        let result = self.search_scope_inner(scope, request, sec, force_shard_doc);
+        let cancel = request
+            .timeout
+            .map_or_else(CancellationToken::new, CancellationToken::with_timeout);
+        let result = (|| {
+            let prepared = self.prepare_search(scope, request, None, sec, cancel)?;
+            self.search_scope_with_prepared(scope, request, &prepared, sec, force_shard_doc)
+        })();
         let took = started.elapsed();
         let fetched = result.as_ref().is_ok_and(|r| !r.response.hits.is_empty());
         let search_pool = self.pools().pool(PoolKind::Search);
@@ -16552,10 +16699,162 @@ impl SingleNodeEngine {
         result
     }
 
-    fn search_scope_inner(
+    /// Builds per-target and per-shard-unit prepared queries once for a request, together with a
+    /// single cancellation/deadline token.
+    ///
+    /// `main_query` and `post_filter` are rewritten independently for each target (alias filters,
+    /// derived types, terms lookups, field aliases, `_index`, neural) and then resolved once per
+    /// shard unit when they contain a `knn` clause. Non-k-NN targets leave `main_units`/`pf_units`
+    /// untouched with no per-unit cloning. Memory reservations for resolved k-NN winners live
+    /// inside `KnnResolvedQuery::mem_reservation` until this value (and any copies) drops.
+    pub(crate) fn prepare_search(
         &self,
         scope: &SearchScope,
         request: &SearchRequest,
+        post_filter: Option<&Query>,
+        sec: &SecurityContext,
+        cancel: CancellationToken,
+    ) -> QuorixResult<PreparedSearch> {
+        let analyzers = self.analyzers_for_targets(&scope.indices);
+        let group_count = scope.group_count();
+        if group_count == 0 {
+            return Ok(PreparedSearch {
+                analyzers,
+                targets: Vec::new(),
+                post_filters: Vec::new(),
+                main_units: Vec::new(),
+                pf_units: Vec::new(),
+                cancel,
+            });
+        }
+        let target_count = scope.indices.len();
+        let mut targets: Vec<SearchRequest> = Vec::with_capacity(target_count);
+        let mut post_filters: Vec<Option<Query>> = Vec::with_capacity(target_count);
+        let mut main_has_knn_per_target: Vec<bool> = Vec::with_capacity(target_count);
+        let mut pf_has_knn_per_target: Vec<bool> = Vec::with_capacity(target_count);
+
+        for target in 0..target_count {
+            let mut req = self.request_for_target(scope, target, request, &analyzers, sec)?;
+            let target_mapping = scope
+                .snapshot
+                .shards
+                .get(target)
+                .map(|s| s.mapping_snapshot.load());
+            let target_analyzers = scope
+                .indices
+                .get(target)
+                .map(|n| self.analyzers_for_index(n));
+            req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                &req.query,
+                target_mapping.as_deref().map(|v| &**v),
+                target_analyzers.as_deref(),
+                target == 0,
+            )?;
+            req.counted_segments = quorix_search::CountedSegments(scope.counted.clone());
+            for clause in &mut req.rescore {
+                clause.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &clause.query,
+                    target_mapping.as_deref().map(|v| &**v),
+                    target_analyzers.as_deref(),
+                    false,
+                )?;
+            }
+            let main_knn = quorix_query::contains_knn(&req.query);
+            main_has_knn_per_target.push(main_knn);
+            if main_knn {
+                // Push `hybrid.filter` and alias filters into sub-queries before k-NN rewrite so
+                // hybrid sub-queries are resolved once per shard with their real filters.
+                req.query = quorix_search::push_hybrid_filters(req.query);
+            }
+
+            let (rewritten_pf, pf_knn) = match post_filter {
+                Some(pf) => {
+                    let pf_req = SearchRequest {
+                        query: pf.clone(),
+                        sort: Vec::new(),
+                        rescore: Vec::new(),
+                        collapse: None,
+                        index_boosts: Vec::new(),
+                        ..request.clone()
+                    };
+                    let mut pf_target =
+                        self.request_for_target(scope, target, &pf_req, &analyzers, sec)?;
+                    pf_target.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                        &pf_target.query,
+                        target_mapping.as_deref().map(|v| &**v),
+                        target_analyzers.as_deref(),
+                        false,
+                    )?;
+                    let pf_knn = quorix_query::contains_knn(&pf_target.query);
+                    (Some(pf_target.query), pf_knn)
+                }
+                None => (None, false),
+            };
+            pf_has_knn_per_target.push(pf_knn);
+            targets.push(req);
+            post_filters.push(rewritten_pf);
+        }
+
+        let any_main_knn = main_has_knn_per_target.iter().any(|&v| v);
+        let any_pf_knn = pf_has_knn_per_target.iter().any(|&v| v);
+        let mut main_units = if any_main_knn {
+            vec![None; group_count]
+        } else {
+            Vec::new()
+        };
+        let mut pf_units = if any_pf_knn {
+            vec![None; group_count]
+        } else {
+            Vec::new()
+        };
+
+        if any_main_knn || any_pf_knn {
+            let breakers = self.breaker_registry();
+            for group in 0..group_count {
+                let target = scope.group_target(group);
+                let range = scope.group_segment_range(group);
+                let readers: Vec<&dyn SegmentReader> = scope.snapshot.segments[range]
+                    .iter()
+                    .map(Arc::as_ref)
+                    .collect();
+                let ctx = quorix_query::KnnRewriteContext {
+                    segments: &readers,
+                    sec,
+                    analyzers: &analyzers,
+                    cancel: &cancel,
+                    breakers: Some(&breakers),
+                    keep_explain_meta: request.explain,
+                };
+                if any_main_knn && main_has_knn_per_target[target] {
+                    let resolved =
+                        quorix_query::rewrite_knn_on_shard(targets[target].query.clone(), &ctx)?;
+                    main_units[group] = Some(resolved);
+                }
+                if any_pf_knn
+                    && pf_has_knn_per_target[target]
+                    && let Some(pf) = post_filters[target].as_ref()
+                {
+                    let resolved = quorix_query::rewrite_knn_on_shard(pf.clone(), &ctx)?;
+                    pf_units[group] = Some(resolved);
+                }
+            }
+        }
+
+        Ok(PreparedSearch {
+            analyzers,
+            targets,
+            post_filters,
+            main_units,
+            pf_units,
+            cancel,
+        })
+    }
+
+    pub(crate) fn search_scope_with_prepared(
+        &self,
+        scope: &SearchScope,
+        request: &SearchRequest,
+        prepared: &PreparedSearch,
         sec: &SecurityContext,
         force_shard_doc: bool,
     ) -> QuorixResult<EngineSearchResult> {
@@ -16566,7 +16865,7 @@ impl SingleNodeEngine {
         let (mut answer, context) = crate::request_phases::run(
             &self.request_stats,
             crate::request_phases::Phase::Query,
-            || self.query_scope(scope, request, sec, force_shard_doc),
+            || self.query_scope(scope, request, prepared, sec, force_shard_doc),
         )?;
         // Every group carries the same window.
         let (from, size) = context
@@ -16597,6 +16896,7 @@ impl SingleNodeEngine {
             name.clone_into(&mut hit.index);
             hit_indices.push(name.to_owned());
         }
+        let resolved_unit_queries = context.resolved_main_queries.clone();
         Ok(EngineSearchResult {
             response,
             hit_indices,
@@ -16605,6 +16905,7 @@ impl SingleNodeEngine {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: Vec::new(),
+            resolved_unit_queries,
             terminated_early: None,
             omit_hit_id: false,
             suggest_json: None,
@@ -16621,10 +16922,10 @@ impl SingleNodeEngine {
         &self,
         scope: &SearchScope,
         request: &SearchRequest,
+        prepared: &PreparedSearch,
         sec: &SecurityContext,
         force_shard_doc: bool,
     ) -> QuorixResult<(QueryAnswer, QueryContext)> {
-        let analyzers = self.analyzers_for_targets(&scope.indices);
         let group_count = scope.group_count();
         let mut groups = Vec::with_capacity(group_count.max(1));
         if group_count == 0 {
@@ -16633,12 +16934,6 @@ impl SingleNodeEngine {
                 request: request.clone(),
             });
         } else {
-            let cache_templates = group_count > scope.indices.len();
-            let mut per_target_req: Vec<Option<SearchRequest>> = if cache_templates {
-                vec![None; scope.indices.len()]
-            } else {
-                Vec::new()
-            };
             let local_bases: Vec<u32> = if !scope.shard_bases.is_empty() {
                 scope
                     .indices
@@ -16663,40 +16958,13 @@ impl SingleNodeEngine {
             };
             for group in 0..group_count {
                 let target = scope.group_target(group);
-                let mut req = if cache_templates && let Some(template) = &per_target_req[target] {
-                    template.clone()
-                } else {
-                    let mut req =
-                        self.request_for_target(scope, target, request, &analyzers, sec)?;
-                    let target_mapping = scope
-                        .snapshot
-                        .shards
-                        .get(target)
-                        .map(|s| s.mapping_snapshot.load());
-                    let target_analyzers = scope
-                        .indices
-                        .get(target)
-                        .map(|n| self.analyzers_for_index(n));
-                    req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-                        &req.query,
-                        target_mapping.as_deref().map(|v| &**v),
-                        target_analyzers.as_deref(),
-                        target == 0,
-                    )?;
-                    req.counted_segments = quorix_search::CountedSegments(scope.counted.clone());
-                    for clause in &mut req.rescore {
-                        clause.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-                            &clause.query,
-                            target_mapping.as_deref().map(|v| &**v),
-                            target_analyzers.as_deref(),
-                            false,
-                        )?;
-                    }
-                    if cache_templates {
-                        per_target_req[target] = Some(req.clone());
-                    }
-                    req
-                };
+                let mut req = prepared.targets[target].clone();
+                if prepared.main_has_knn()
+                    || prepared.pf_has_knn()
+                    || prepared.post_filters[target].is_some()
+                {
+                    req.query = prepared.hit_query(group, target);
+                }
                 let shard_num = scope.group_shard(group).map_or(0, |s| s.key.shard);
                 req.shard_ordinal = local_bases
                     .get(target)
@@ -16712,15 +16980,16 @@ impl SingleNodeEngine {
         let (answer, state) = self.coordinator.query(
             &scope.snapshot.segments,
             &groups,
-            &analyzers,
+            &prepared.analyzers,
             sec,
-            CancellationToken::new(),
+            prepared.cancel.clone(),
             force_shard_doc,
         )?;
         let context = QueryContext {
             groups,
-            analyzers,
+            analyzers: Arc::clone(&prepared.analyzers),
             state,
+            resolved_main_queries: prepared.main_units.clone(),
             force_shard_doc,
         };
         Ok((answer, context))
@@ -16763,61 +17032,105 @@ impl SingleNodeEngine {
             return self.explain_search_hits(&wrapped, &inner, docs, sec);
         }
         let analyzers = self.analyzers_for_targets(&scope.indices);
-        let mut req = self.request_for_target(scope, 0, request, &analyzers, sec)?;
-        let target_mapping = scope
-            .snapshot
-            .shards
-            .first()
-            .map(|s| s.mapping_snapshot.load());
-        req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-            &req.query,
-            target_mapping.as_deref().map(|v| &**v),
-            Some(&analyzers),
-            true,
-        )?;
-        let seg_refs: Vec<&dyn SegmentReader> =
-            scope.snapshot.segments.iter().map(AsRef::as_ref).collect();
-        let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
-            &req.query, &seg_refs, &seg_refs, sec, &analyzers, req.bm25,
-        )?;
         let cancel = CancellationToken::new();
-        let mut scores = vec![None; docs.len()];
-        let mut windows: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        let group_count = scope.group_count();
+        let mut by_group: BTreeMap<usize, Vec<(usize, usize, u32)>> = BTreeMap::new();
         for (pos, &(seg_idx, doc_id)) in docs.iter().enumerate() {
-            windows
-                .entry((seg_idx, doc_id as usize / quorix_query::MICRO_BATCH_DOCS))
+            let group = (0..group_count)
+                .find(|&g| scope.group_segment_range(g).contains(&seg_idx))
+                .unwrap_or(0);
+            by_group
+                .entry(group)
                 .or_default()
-                .push(pos);
+                .push((pos, seg_idx, doc_id));
         }
-        for ((seg_idx, window), positions) in windows {
-            let Some(segment) = scope.snapshot.segments.get(seg_idx) else {
-                continue;
+        let mut out: Vec<Option<quorix_search::ScoreExplanation>> = vec![None; docs.len()];
+        let mut per_target_req: HashMap<usize, SearchRequest> = HashMap::new();
+        for (group, entries) in by_group {
+            let target = scope.group_target(group);
+            let req = if let Some(cached) = per_target_req.get(&target) {
+                cached.clone()
+            } else {
+                let mut req = self.request_for_target(scope, target, request, &analyzers, sec)?;
+                let target_mapping = scope
+                    .snapshot
+                    .shards
+                    .get(target)
+                    .map(|s| s.mapping_snapshot.load());
+                let target_analyzers = scope
+                    .indices
+                    .get(target)
+                    .map(|n| self.analyzers_for_index(n));
+                req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &req.query,
+                    target_mapping.as_deref().map(|v| &**v),
+                    target_analyzers.as_deref(),
+                    target == 0,
+                )?;
+                per_target_req.insert(target, req.clone());
+                req
             };
-            plan.eval_segment_window_range_public(
-                segment.as_ref(),
-                seg_idx,
-                window,
-                window + 1,
-                sec,
-                &analyzers,
-                &cancel,
-                true,
-                |_base_doc, mask, window_scores| {
-                    for &pos in &positions {
-                        let rel = docs[pos].1 as usize % quorix_query::MICRO_BATCH_DOCS;
-                        if mask.is_set(rel) {
-                            scores[pos] = Some(window_scores.0[rel]);
-                        }
-                    }
-                    Ok(())
+            let range = scope.group_segment_range(group);
+            let seg_refs: Vec<&dyn SegmentReader> = scope.snapshot.segments[range.clone()]
+                .iter()
+                .map(AsRef::as_ref)
+                .collect();
+            let breakers = self.breaker_registry();
+            let rewritten_query = quorix_query::rewrite_knn_on_shard(
+                req.query,
+                &quorix_query::KnnRewriteContext {
+                    segments: &seg_refs,
+                    sec,
+                    analyzers: &analyzers,
+                    cancel: &cancel,
+                    breakers: Some(&breakers),
+                    keep_explain_meta: true,
                 },
             )?;
-        }
-        Ok(docs
-            .iter()
-            .zip(scores)
-            .map(|(&(seg_idx, doc_id), score)| {
-                quorix_search::explain_document(
+            let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
+                &rewritten_query,
+                &seg_refs,
+                &seg_refs,
+                sec,
+                &analyzers,
+                req.bm25,
+            )?;
+            let mut scores: Vec<Option<f32>> = vec![None; entries.len()];
+            let mut windows: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+            for (local_pos, &(_, seg_idx, doc_id)) in entries.iter().enumerate() {
+                let rel_seg = seg_idx - range.start;
+                windows
+                    .entry((rel_seg, doc_id as usize / quorix_query::MICRO_BATCH_DOCS))
+                    .or_default()
+                    .push(local_pos);
+            }
+            for ((rel_seg, window), positions) in windows {
+                let Some(&segment) = seg_refs.get(rel_seg) else {
+                    continue;
+                };
+                plan.eval_segment_window_range_public(
+                    segment,
+                    rel_seg,
+                    window,
+                    window + 1,
+                    sec,
+                    &analyzers,
+                    &cancel,
+                    true,
+                    |_base_doc, mask, window_scores| {
+                        for &local_pos in &positions {
+                            let rel =
+                                entries[local_pos].2 as usize % quorix_query::MICRO_BATCH_DOCS;
+                            if mask.is_set(rel) {
+                                scores[local_pos] = Some(window_scores.0[rel]);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            for ((pos, seg_idx, doc_id), score) in entries.into_iter().zip(scores) {
+                out[pos] = Some(quorix_search::explain_document(
                     &plan,
                     scope.snapshot.segments[seg_idx].as_ref(),
                     doc_id,
@@ -16825,9 +17138,10 @@ impl SingleNodeEngine {
                     None,
                     sec,
                     &analyzers,
-                )
-            })
-            .collect())
+                ));
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// The phase times of the searches this node received.
@@ -16996,36 +17310,18 @@ impl SingleNodeEngine {
         &self,
         scope: &SearchScope,
         request: &SearchRequest,
-        post_filter: Option<&Query>,
+        prepared: &PreparedSearch,
         sec: &SecurityContext,
         several: bool,
         scroll: bool,
-        global_stats: Option<Arc<quorix_query::GlobalDfsStats>>,
         hybrid_fetch_depth: Option<usize>,
     ) -> QuorixResult<QueryStepRun> {
-        let mut request = request.clone();
-        request.global_stats = global_stats;
-        let mut scope = Arc::new(scope.clone());
-        if !request.derived.is_empty() {
-            scope = self.with_derived_overlays(scope, &request.derived);
-            request.derived.clear();
-        }
-        if let Some(pf) = post_filter {
-            request.query = Query::Bool(BoolQuery {
-                must: vec![request.query.clone()],
-                filter: vec![pf.clone()],
-                should: Vec::new(),
-                must_not: Vec::new(),
-                minimum_should_match: None,
-                boost: 1.0,
-            });
-        }
+        let scope = Arc::new(scope.clone());
         scope.for_each_shard(|shard| {
             shard.search_total.fetch_add(1, Ordering::Relaxed);
         });
         let started = std::time::Instant::now();
         if let Some(fetch_depth) = hybrid_fetch_depth {
-            let analyzers = self.analyzers_for_targets(&scope.indices);
             let group_count = scope.group_count();
             let mut groups = Vec::with_capacity(group_count.max(1));
             if group_count == 0 {
@@ -17034,39 +17330,10 @@ impl SingleNodeEngine {
                     request: request.clone(),
                 });
             } else {
-                let cache_templates = group_count > scope.indices.len();
-                let mut per_target_req: Vec<Option<SearchRequest>> = if cache_templates {
-                    vec![None; scope.indices.len()]
-                } else {
-                    Vec::new()
-                };
                 for group in 0..group_count {
                     let target = scope.group_target(group);
-                    let req = if cache_templates && let Some(template) = &per_target_req[target] {
-                        template.clone()
-                    } else {
-                        let mut req =
-                            self.request_for_target(&scope, target, &request, &analyzers, sec)?;
-                        let target_mapping = scope
-                            .snapshot
-                            .shards
-                            .get(target)
-                            .map(|s| s.mapping_snapshot.load());
-                        req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-                            &req.query,
-                            target_mapping.as_deref().map(|v| &**v),
-                            scope
-                                .indices
-                                .get(target)
-                                .map(|n| self.analyzers_for_index(n))
-                                .as_deref(),
-                            target == 0,
-                        )?;
-                        if cache_templates {
-                            per_target_req[target] = Some(req.clone());
-                        }
-                        req
-                    };
+                    let mut req = prepared.targets[target].clone();
+                    req.query = prepared.hit_query(group, target);
                     groups.push(quorix_search::SearchGroup {
                         segments: scope.group_segment_range(group),
                         request: req,
@@ -17076,9 +17343,9 @@ impl SingleNodeEngine {
             let result = self.coordinator.query_hybrid(
                 &scope.snapshot.segments,
                 &groups,
-                &analyzers,
+                &prepared.analyzers,
                 sec,
-                CancellationToken::new(),
+                prepared.cancel.clone(),
                 fetch_depth,
             );
             let took = started.elapsed();
@@ -17151,8 +17418,9 @@ impl SingleNodeEngine {
             });
             let context = QueryContext {
                 groups,
-                analyzers,
+                analyzers: Arc::clone(&prepared.analyzers),
                 state,
+                resolved_main_queries: prepared.main_units.clone(),
                 force_shard_doc: scroll,
             };
             return Ok(QueryStepRun {
@@ -17167,7 +17435,7 @@ impl SingleNodeEngine {
                 hybrid_subqueries: Some(hybrid_subqueries),
             });
         }
-        let result = self.query_scope(&scope, &request, sec, scroll);
+        let result = self.query_scope(&scope, request, prepared, sec, scroll);
         let took = started.elapsed();
         let search_pool = self.pools().pool(PoolKind::Search);
         scope.for_each_shard(|shard| {
@@ -17265,6 +17533,7 @@ impl SingleNodeEngine {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: Vec::new(),
+            resolved_unit_queries: context.resolved_main_queries.clone(),
             terminated_early: None,
             omit_hit_id: false,
             suggest_json: None,
@@ -17277,12 +17546,14 @@ impl SingleNodeEngine {
 
     /// Runs aggregations over `scope`: on split scopes with partial-aggregation support, each
     /// shard unit collects its own `shard_size` partial state before reducing and finalizing.
+    #[allow(clippy::too_many_arguments)]
     fn execute_scope_aggs(
         &self,
         scope: &SearchScope,
         tree: &quorix_agg::AggTree,
         sec: &SecurityContext,
         breakers: &CircuitBreakerRegistry,
+        cancel: Option<&CancellationToken>,
         matches: Option<&quorix_agg::MatchSource>,
         score_of: impl Fn(usize, u32) -> f32 + Sync,
     ) -> QuorixResult<BTreeMap<String, quorix_agg::AggResult>> {
@@ -17307,6 +17578,7 @@ impl SingleNodeEngine {
                 segments,
                 sec,
                 Some(breakers),
+                cancel,
                 agg_owners,
                 agg_names,
                 matches,
@@ -17322,6 +17594,7 @@ impl SingleNodeEngine {
                 segments,
                 sec,
                 Some(breakers),
+                cancel,
                 owners,
                 &scope.indices,
                 matches,
@@ -17334,10 +17607,18 @@ impl SingleNodeEngine {
                 segments,
                 sec,
                 Some(breakers),
+                cancel,
                 match_source,
                 score_of,
             ),
-            None => quorix_agg::execute_aggs(tree, segments, sec, Some(breakers)),
+            None => quorix_agg::star_tree::execute_aggs_with_star_tree_stats_cancel(
+                tree,
+                segments,
+                sec,
+                Some(breakers),
+                cancel,
+            )
+            .map(|(results, _)| results),
         }
     }
 
@@ -17346,12 +17627,14 @@ impl SingleNodeEngine {
     ///
     /// `post_filter` filters returned hits only: aggregations run over the documents matched by
     /// `request.query` (plus any alias filters).
+    #[allow(clippy::too_many_arguments)]
     pub fn search_scope_with_aggs(
         &self,
         scope: &SearchScope,
         request: &SearchRequest,
         aggs: Option<&quorix_agg::AggTree>,
         post_filter: Option<&Query>,
+        terminate_after: Option<u64>,
         sec: &SecurityContext,
         force_shard_doc: bool,
     ) -> QuorixResult<EngineSearchResult> {
@@ -17364,6 +17647,7 @@ impl SingleNodeEngine {
                 &inner,
                 aggs,
                 post_filter,
+                terminate_after,
                 sec,
                 force_shard_doc,
             );
@@ -17385,6 +17669,10 @@ impl SingleNodeEngine {
                 return Err(too_many_buckets_error(max_buckets, declared));
             }
         }
+        let cancel = request
+            .timeout
+            .map_or_else(CancellationToken::new, CancellationToken::with_timeout);
+        let prepared = self.prepare_search(scope, request, post_filter, sec, cancel)?;
         // Fast path for filtered `size: 0` aggregation queries with no `post_filter`:
         // evaluate segment queries ONCE, derive `total_hits` directly, and only collect
         // per-doc scores when the aggregation tree actually consumes scores.
@@ -17397,9 +17685,7 @@ impl SingleNodeEngine {
             let breakers = self.breaker_registry();
             let tree = &self.agg_tree_of_scope(scope, tree, &request.derived, sec)?;
             let needs_scores = request.min_score.is_some() || agg_tree_needs_scores(tree);
-
-            let (per_target_queries, all_match_all) =
-                self.queries_of_scope(scope, &request.query, needs_scores, sec)?;
+            let all_match_all = prepared.all_match_all(needs_scores);
 
             let mut total_matched = 0u64;
             let agg_results = if segments.is_empty() {
@@ -17416,19 +17702,24 @@ impl SingleNodeEngine {
                         quorix_common::BitsetView::count_ones(&segment.effective_live_docs(sec)),
                     ));
                 }
-                let results =
-                    self.execute_scope_aggs(scope, tree, sec, &breakers, None, |_, _| 1.0)?;
+                let results = self.execute_scope_aggs(
+                    scope,
+                    tree,
+                    sec,
+                    &breakers,
+                    Some(&prepared.cancel),
+                    None,
+                    |_, _| 1.0,
+                )?;
                 enforce_returned_bucket_limit(&results, max_buckets)?;
                 results
             } else {
-                let analyzers = self.analyzers_for_targets(&resolved.indices);
-                let (per_seg_docs, per_seg_scores) = self.eval_scope_filter_docs(
+                let (per_seg_docs, per_seg_scores) = self.eval_prepared_filter_docs(
                     scope,
+                    &prepared,
                     segments,
                     del_gens,
                     owners,
-                    &per_target_queries,
-                    &analyzers,
                     sec,
                     needs_scores,
                     request.min_score,
@@ -17453,6 +17744,7 @@ impl SingleNodeEngine {
                     tree,
                     sec,
                     &breakers,
+                    Some(&prepared.cancel),
                     Some(&match_source),
                     score_of,
                 )?;
@@ -17473,7 +17765,7 @@ impl SingleNodeEngine {
                     caused_by: None,
                 },
             )?;
-            return Ok(EngineSearchResult {
+            let mut result = EngineSearchResult {
                 response: SearchResponse {
                     took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     timed_out: false,
@@ -17491,6 +17783,7 @@ impl SingleNodeEngine {
                 pipeline_telemetry: None,
                 profile: None,
                 hit_extras: Vec::new(),
+                resolved_unit_queries: prepared.main_units.clone(),
                 terminated_early: None,
                 omit_hit_id: false,
                 suggest_json: None,
@@ -17498,21 +17791,23 @@ impl SingleNodeEngine {
                 shards_skipped: 0,
                 num_reduce_phases: 1,
                 shards_unavailable: 0,
-            });
+            };
+            if let Some(limit) = terminate_after.filter(|&l| l > 0) {
+                self.apply_terminate_after(
+                    scope,
+                    request,
+                    &prepared,
+                    limit,
+                    &mut result,
+                    sec,
+                    force_shard_doc,
+                )?;
+            }
+            return Ok(result);
         }
 
-        let mut hit_request = request.clone();
-        if let Some(pf) = post_filter {
-            hit_request.query = Query::Bool(BoolQuery {
-                must: vec![request.query.clone()],
-                filter: vec![pf.clone()],
-                should: Vec::new(),
-                must_not: Vec::new(),
-                minimum_should_match: None,
-                boost: 1.0,
-            });
-        }
-        let mut result = self.search_scope(scope, &hit_request, sec, force_shard_doc)?;
+        let mut result =
+            self.search_scope_with_prepared(scope, request, &prepared, sec, force_shard_doc)?;
 
         if let Some(tree) = aggs
             && !tree.is_empty()
@@ -17521,7 +17816,6 @@ impl SingleNodeEngine {
             let tree = &self.agg_tree_of_scope(scope, tree, &request.derived, sec)?;
             let needs_scores = request.min_score.is_some() || agg_tree_needs_scores(tree);
 
-            // Merge request-level and mapped `derived` fields for aggregation evaluation.
             let merged_derived = request.derived.clone();
             let has_derived_agg = !merged_derived.is_empty()
                 && tree.aggs.values().any(|spec| {
@@ -17531,62 +17825,7 @@ impl SingleNodeEngine {
                             if merged_derived.contains_key(m.primary_field())
                     )
                 });
-
-            // Rewrite aliases for each target index and combine with any alias filters.
-            let mut per_target_queries: Vec<Query> = Vec::with_capacity(resolved.indices.len());
-            let mut all_match_all = true;
-            for (idx_pos, idx_name) in resolved.indices.iter().enumerate() {
-                let filters = resolved.filters_for(idx_name);
-                let mut q = if filters.is_empty() {
-                    request.query.clone()
-                } else {
-                    wrap_query_with_alias_filters(&request.query, filters)?
-                };
-                if !merged_derived.is_empty()
-                    && let Some(field_name) =
-                        quorix_search::derived::derived_query_field(&q, &merged_derived)
-                            .map(str::to_owned)
-                    && let Some(spec) = merged_derived.get(&field_name).cloned()
-                {
-                    let analyzers = self.analyzers_for_targets(&resolved.indices);
-                    let mapping_guard = shards.get(idx_pos).map(|s| s.mapping_snapshot.load());
-                    let matching_ids = evaluate_derived_query_ids(
-                        &segments[scope.segment_range(idx_pos)],
-                        mapping_guard.as_deref().map(Arc::as_ref),
-                        &field_name,
-                        &spec,
-                        &q,
-                        sec,
-                        &analyzers,
-                    )?;
-                    q = Query::Ids(quorix_query::IdsQuery {
-                        values: matching_ids,
-                        boost: 1.0,
-                    });
-                }
-                if let Some(shard) = shards.get(idx_pos) {
-                    let mapping = shard.mapping_snapshot.load();
-                    q = self.resolve_terms_lookups(&q, sec)?;
-                    q = rewrite_query_for_index(&q, &mapping)?;
-                    self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
-                    if scope.segment_range(idx_pos).is_empty() {
-                        check_values_against_mapping(&q, &mapping, sec)?;
-                    }
-                    q = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-                        &q,
-                        Some(&mapping),
-                        Some(&self.analyzers_for_index(&shard.name)),
-                        false,
-                    )?;
-                } else {
-                    q = self.rewrite_neural_for_search(&q, false)?;
-                }
-                if !matches!(&q, Query::MatchAll(m) if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits())
-                {
-                    all_match_all = false;
-                }
-                per_target_queries.push(q);
-            }
+            let all_match_all = prepared.all_match_all(needs_scores);
 
             let mut derived_per_seg_docs: Option<Vec<Vec<u32>>> = None;
             let agg_results = if segments.is_empty() {
@@ -17602,19 +17841,24 @@ impl SingleNodeEngine {
                 && !has_derived_agg
                 && request.min_score.is_none()
             {
-                let results =
-                    self.execute_scope_aggs(scope, tree, sec, &breakers, None, |_, _| 1.0)?;
+                let results = self.execute_scope_aggs(
+                    scope,
+                    tree,
+                    sec,
+                    &breakers,
+                    Some(&prepared.cancel),
+                    None,
+                    |_, _| 1.0,
+                )?;
                 enforce_returned_bucket_limit(&results, max_buckets)?;
                 results
             } else {
-                let analyzers = self.analyzers_for_targets(&resolved.indices);
-                let (per_seg_docs, per_seg_scores) = self.eval_scope_filter_docs(
+                let (per_seg_docs, per_seg_scores) = self.eval_prepared_filter_docs(
                     scope,
+                    &prepared,
                     segments,
                     del_gens,
                     owners,
-                    &per_target_queries,
-                    &analyzers,
                     sec,
                     needs_scores,
                     request.min_score,
@@ -17651,6 +17895,7 @@ impl SingleNodeEngine {
                     tree,
                     sec,
                     &breakers,
+                    Some(&prepared.cancel),
                     Some(&match_source),
                     score_of,
                 )?;
@@ -17739,6 +17984,18 @@ impl SingleNodeEngine {
             result.aggregations_json = Some(json);
         }
 
+        if let Some(limit) = terminate_after.filter(|&l| l > 0) {
+            self.apply_terminate_after(
+                scope,
+                request,
+                &prepared,
+                limit,
+                &mut result,
+                sec,
+                force_shard_doc,
+            )?;
+        }
+
         Ok(result)
     }
 
@@ -17796,58 +18053,82 @@ impl SingleNodeEngine {
             .lookup(&hit.id)
     }
 
-    /// Returns the first `limit` matching document `_id`s in segment `doc_id` order
-    /// (used to match OpenSearch `terminate_after` semantics when sorting is requested).
-    pub fn first_n_matching_ids(
+    /// Evaluates the main query of `prepared` (never `post_filter`) per segment for aggregations
+    /// or `terminate_after`. Uses per-unit queries when any target contained a `knn` clause.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(super) fn eval_prepared_filter_docs(
         &self,
         scope: &SearchScope,
-        query: &Query,
-        limit: usize,
+        prepared: &PreparedSearch,
+        segments: &[Arc<dyn SegmentReader>],
+        del_gens: &[u64],
+        owners: &[usize],
         sec: &SecurityContext,
-    ) -> QuorixResult<Vec<String>> {
-        let resolved = &scope.resolved;
-        let TargetSnapshot {
-            segments,
-            owners,
-            shards,
-            del_gens,
-            ..
-        } = scope.snapshot.as_ref();
-        let mut per_target_queries = Vec::with_capacity(resolved.indices.len());
-        for (idx_pos, idx_name) in resolved.indices.iter().enumerate() {
-            let filters = resolved.filters_for(idx_name);
-            let mut q = if filters.is_empty() {
-                query.clone()
-            } else {
-                wrap_query_with_alias_filters(query, filters)?
-            };
-            if let Some(shard) = shards.get(idx_pos) {
-                let mapping = shard.mapping_snapshot.load();
-                q = self.resolve_terms_lookups(&q, sec)?;
-                q = rewrite_query_for_index(&q, &mapping)?;
-                self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
-                q = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-                    &q,
-                    Some(&mapping),
-                    Some(&self.analyzers_for_index(&shard.name)),
-                    false,
-                )?;
-            } else {
-                q = self.rewrite_neural_for_search(&q, false)?;
+        needs_scores: bool,
+        min_score: Option<f32>,
+    ) -> QuorixResult<(
+        Vec<quorix_agg::SegmentMatches>,
+        Vec<hashbrown::HashMap<u32, f32>>,
+    )> {
+        if prepared.main_has_knn() {
+            let mut unit_owners = Vec::with_capacity(segments.len());
+            let mut unit_queries = Vec::with_capacity(scope.group_count());
+            for group in 0..scope.group_count() {
+                let target = scope.group_target(group);
+                unit_queries.push(prepared.main_query(group, target).clone());
+                unit_owners.resize(
+                    unit_owners.len() + scope.group_segment_range(group).len(),
+                    group,
+                );
             }
-            per_target_queries.push(q);
+            return self.evaluate_filter_docs_per_segment(
+                segments,
+                del_gens,
+                &unit_owners,
+                &unit_queries,
+                &prepared.analyzers,
+                sec,
+                needs_scores,
+                &prepared.cancel,
+                min_score,
+            );
         }
-        let analyzers = self.analyzers_for_targets(&resolved.indices);
-        let (per_seg_docs, _) = self.eval_scope_filter_docs(
+        let per_target: std::borrow::Cow<'_, [Query]> = if prepared.targets.len() == 1 {
+            std::borrow::Cow::Borrowed(std::slice::from_ref(&prepared.targets[0].query))
+        } else {
+            std::borrow::Cow::Owned(prepared.targets.iter().map(|r| r.query.clone()).collect())
+        };
+        self.eval_scope_filter_docs(
             scope,
             segments,
             del_gens,
             owners,
-            &per_target_queries,
-            &analyzers,
+            &per_target,
+            &prepared.analyzers,
             sec,
-            false,
-            None,
+            needs_scores,
+            &prepared.cancel,
+            min_score,
+        )
+    }
+
+    /// Returns the first `limit` matching document `_id`s in segment `doc_id` order
+    /// (used for `terminate_after` when sorting is requested).
+    fn first_n_matching_ids(
+        &self,
+        scope: &SearchScope,
+        prepared: &PreparedSearch,
+        limit: usize,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Vec<String>> {
+        let TargetSnapshot {
+            segments,
+            owners,
+            del_gens,
+            ..
+        } = scope.snapshot.as_ref();
+        let (per_seg_docs, _) = self.eval_prepared_filter_docs(
+            scope, prepared, segments, del_gens, owners, sec, false, None,
         )?;
         let mut out = Vec::with_capacity(limit);
         for (seg_idx, docs) in per_seg_docs.into_iter().enumerate() {
@@ -17875,62 +18156,131 @@ impl SingleNodeEngine {
         Ok(out)
     }
 
-    /// Restricts `scope` to the first `limit` matching documents of each shard unit (or target
-    /// index when not split) using per-segment doc-id bitsets (never `_id`), so the same `_id`
-    /// under two routings does not collide across units and query scoring is preserved.
-    /// Returns `Ok(None)` when no unit exceeded `limit`.
+    /// Limits `result` to the first `limit` matching documents per shard unit, reusing the
+    /// request's `prepared` queries, `post_filter`, and `cancel` token.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_terminate_after(
+        &self,
+        scope: &SearchScope,
+        request: &SearchRequest,
+        prepared: &PreparedSearch,
+        limit: u64,
+        result: &mut EngineSearchResult,
+        sec: &SecurityContext,
+        force_shard_doc: bool,
+    ) -> QuorixResult<()> {
+        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+        if scope.has_unit_groups() || scope.indices.len() > 1 {
+            let Some(capped_scope) =
+                self.cap_scope_to_first_n_per_unit(scope, prepared, cap, sec)?
+            else {
+                result.terminated_early = Some(false);
+                return Ok(());
+            };
+            let mut limited = self.search_scope_with_prepared(
+                &capped_scope,
+                request,
+                prepared,
+                sec,
+                force_shard_doc,
+            )?;
+            limited.aggregations_json = result.aggregations_json.take();
+            limited.terminated_early = Some(true);
+            *result = limited;
+            return Ok(());
+        }
+        let exceeded_total = result.response.total_hits.value > limit;
+        if !exceeded_total && result.response.hits.len() as u64 <= limit {
+            result.terminated_early = Some(false);
+            return Ok(());
+        }
+        if !request.sort.is_empty() {
+            let first_ids = self.first_n_matching_ids(scope, prepared, cap, sec)?;
+            if !first_ids.is_empty() {
+                let ids_filter = Query::Ids(quorix_query::IdsQuery {
+                    values: first_ids,
+                    boost: 1.0,
+                });
+                let group_count = scope.group_count();
+                let mut pf_units = Vec::with_capacity(group_count);
+                for group in 0..group_count {
+                    let target = scope.group_target(group);
+                    let combined = match prepared.post_filter_query(group, target) {
+                        None => ids_filter.clone(),
+                        Some(pf) => Query::Bool(BoolQuery {
+                            must: Vec::new(),
+                            filter: vec![pf.clone(), ids_filter.clone()],
+                            should: Vec::new(),
+                            must_not: Vec::new(),
+                            minimum_should_match: None,
+                            boost: 1.0,
+                        }),
+                    };
+                    pf_units.push(Some(combined));
+                }
+                let limited_targets = prepared
+                    .targets
+                    .iter()
+                    .map(|req| SearchRequest {
+                        from: 0,
+                        size: cap,
+                        ..req.clone()
+                    })
+                    .collect();
+                let limited_prepared = PreparedSearch {
+                    analyzers: Arc::clone(&prepared.analyzers),
+                    targets: limited_targets,
+                    post_filters: prepared.post_filters.clone(),
+                    main_units: prepared.main_units.clone(),
+                    pf_units,
+                    cancel: prepared.cancel.clone(),
+                };
+                let limited_req = SearchRequest {
+                    from: 0,
+                    size: cap,
+                    ..request.clone()
+                };
+                let mut limited = self.search_scope_with_prepared(
+                    scope,
+                    &limited_req,
+                    &limited_prepared,
+                    sec,
+                    force_shard_doc,
+                )?;
+                limited.response.total_hits.value = limit;
+                limited.aggregations_json = result.aggregations_json.take();
+                *result = limited;
+            }
+        } else {
+            if exceeded_total {
+                result.response.total_hits.value = limit;
+            }
+            result.response.hits.truncate(cap);
+            result.hit_indices.truncate(cap);
+        }
+        result.terminated_early = Some(true);
+        Ok(())
+    }
+
+    /// Restricts `scope` to the first `limit` matching documents of each shard unit using
+    /// per-segment doc-id bitsets, preserving scoring and avoiding `_id` collisions across units.
     pub(crate) fn cap_scope_to_first_n_per_unit(
         &self,
         scope: &SearchScope,
-        query: &Query,
+        prepared: &PreparedSearch,
         limit: usize,
         sec: &SecurityContext,
     ) -> QuorixResult<Option<SearchScope>> {
-        let resolved = &scope.resolved;
         let TargetSnapshot {
             segments,
             readers,
             owners,
-            shards,
-            del_gens,
             rules,
+            del_gens,
             ..
         } = scope.snapshot.as_ref();
-        let mut per_target_queries = Vec::with_capacity(resolved.indices.len());
-        for (idx_pos, idx_name) in resolved.indices.iter().enumerate() {
-            let filters = resolved.filters_for(idx_name);
-            let mut q = if filters.is_empty() {
-                query.clone()
-            } else {
-                wrap_query_with_alias_filters(query, filters)?
-            };
-            if let Some(shard) = shards.get(idx_pos) {
-                let mapping = shard.mapping_snapshot.load();
-                q = self.resolve_terms_lookups(&q, sec)?;
-                q = rewrite_query_for_index(&q, &mapping)?;
-                self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
-                q = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-                    &q,
-                    Some(&mapping),
-                    Some(&self.analyzers_for_index(&shard.name)),
-                    false,
-                )?;
-            } else {
-                q = self.rewrite_neural_for_search(&q, false)?;
-            }
-            per_target_queries.push(q);
-        }
-        let analyzers = self.analyzers_for_targets(&resolved.indices);
-        let (per_seg_docs, _) = self.eval_scope_filter_docs(
-            scope,
-            segments,
-            del_gens,
-            owners,
-            &per_target_queries,
-            &analyzers,
-            sec,
-            false,
-            None,
+        let (per_seg_docs, _) = self.eval_prepared_filter_docs(
+            scope, prepared, segments, del_gens, owners, sec, false, None,
         )?;
         let mut allowed_per_seg: Vec<Option<Arc<quorix_common::FixedBitset>>> =
             vec![None; segments.len()];
@@ -17996,25 +18346,6 @@ impl SingleNodeEngine {
         }))
     }
 
-    /// Runs `request` capped to the first `limit` matching documents of each shard unit using
-    /// per-segment doc-id bitsets (never `_id`), so the same `_id` under two routings does not
-    /// collide across units. Returns `Ok(None)` when no unit exceeded `limit`.
-    pub(crate) fn terminate_after_units(
-        &self,
-        scope: &SearchScope,
-        request: &SearchRequest,
-        limit: usize,
-        sec: &SecurityContext,
-    ) -> QuorixResult<Option<EngineSearchResult>> {
-        let Some(capped_scope) =
-            self.cap_scope_to_first_n_per_unit(scope, &request.query, limit, sec)?
-        else {
-            return Ok(None);
-        };
-        self.search_scope(&capped_scope, request, sec, false)
-            .map(Some)
-    }
-
     /// Populates `hit_extras[idx]["matched_queries"]` for named sub-queries (`_name`).
     pub fn populate_matched_queries(
         &self,
@@ -18030,33 +18361,57 @@ impl SingleNodeEngine {
         let analyzers = self.analyzers_for_targets(&scope.indices);
         let mut matched_per_hit: Vec<Vec<(String, f32)>> =
             vec![Vec::new(); result.response.hits.len()];
-        for (target, group) in scope.hits_by_target(&result.response.hits) {
+        let group_count = scope.group_count();
+        let mut by_group: std::collections::BTreeMap<usize, Vec<(usize, usize, u32)>> =
+            std::collections::BTreeMap::new();
+        for (pos, hit) in result.response.hits.iter().enumerate() {
+            let group = (0..group_count)
+                .find(|&g| scope.group_segment_range(g).contains(&hit.segment_index))
+                .unwrap_or(0);
+            by_group
+                .entry(group)
+                .or_default()
+                .push((pos, hit.segment_index, hit.doc_id));
+        }
+        let mut target_queries: Vec<Option<Vec<(String, Query)>>> = vec![None; scope.indices.len()];
+        for (group_idx, group) in by_group {
+            let target = scope.group_target(group_idx);
             let Some(shard) = scope.snapshot.shards.get(target) else {
                 continue;
             };
-            let mapping = shard.mapping_snapshot.load();
-            let range = scope.segment_range(target);
+            if target_queries[target].is_none() {
+                let mapping = shard.mapping_snapshot.load();
+                let target_analyzers = scope
+                    .indices
+                    .get(target)
+                    .map(|n| self.analyzers_for_index(n));
+                let mut prepared = Vec::with_capacity(named_queries.len());
+                for (name, query) in named_queries {
+                    let query = self.resolve_terms_lookups(query, sec)?;
+                    let mut query = rewrite_query_for_index(&query, &mapping)?;
+                    self.rewrite_index_field(scope, target, &mut query, sec)?;
+                    let query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                        &query,
+                        Some(&mapping),
+                        target_analyzers.as_deref(),
+                        false,
+                    )?;
+                    prepared.push((name.clone(), query));
+                }
+                target_queries[target] = Some(prepared);
+            }
+            let Some(prepared) = target_queries[target].as_deref() else {
+                continue;
+            };
+            let range = scope.group_segment_range(group_idx);
             let docs: Vec<(usize, u32)> = group
                 .iter()
                 .map(|&(_, segment, doc_id)| (segment - range.start, doc_id))
                 .collect();
-            for (name, query) in named_queries {
-                let query = self.resolve_terms_lookups(query, sec)?;
-                let mut query = rewrite_query_for_index(&query, &mapping)?;
-                self.rewrite_index_field(scope, target, &mut query, sec)?;
-                let query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-                    &query,
-                    Some(&mapping),
-                    scope
-                        .indices
-                        .get(target)
-                        .map(|n| self.analyzers_for_index(n))
-                        .as_deref(),
-                    false,
-                )?;
+            for (name, query) in prepared {
                 let scores = self.coordinator.score_docs(
                     &scope.snapshot.segments[range.clone()],
-                    &query,
+                    query,
                     &docs,
                     &analyzers,
                     sec,
@@ -19387,44 +19742,58 @@ impl SingleNodeEngine {
         self.require_embedding_provider_for_scope(scope, &request.query)?;
         let mut failures = Vec::new();
         let allow_expensive = self.allow_expensive_queries();
-        for (position, shard) in scope.snapshot.shards.iter().enumerate() {
+        let group_count = scope.group_count();
+        let mut per_target_req: HashMap<usize, CountRequest> = HashMap::new();
+        for group in 0..group_count {
+            let position = scope.group_target(group);
+            let Some(shard) = scope.group_shard(group) else {
+                continue;
+            };
+            let shard_num = shard.key.shard;
             shard.search_total.fetch_add(1, Ordering::Relaxed);
+            let range = scope.group_segment_range(group);
             let part = (|| {
-                let limits =
-                    crate::search_limits::Limits::of(self, std::slice::from_ref(&shard.name));
-                crate::search_limits::check_query(&request.query, &limits)?;
-                if !allow_expensive {
-                    let index = std::slice::from_ref(&shard.name);
-                    let string_field = |field: &str| self.field_kind(index, field);
-                    crate::search_limits::check_expensive(&request.query, &string_field)
-                        .map_err(QuorixError::query_creation_failed)?;
-                }
-                let mapping = shard.mapping_snapshot.load();
-                let mut req = request.clone();
-                if !allow_expensive {
-                    crate::search_limits::forbid_expensive_query_strings(&mut req.query);
-                }
-                if let Some(name) = scope.indices.get(position) {
-                    let filters = scope.filters_for(name);
-                    if !filters.is_empty() {
-                        req.query = wrap_query_with_alias_filters(&req.query, filters)?;
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    per_target_req.entry(position)
+                {
+                    let limits =
+                        crate::search_limits::Limits::of(self, std::slice::from_ref(&shard.name));
+                    crate::search_limits::check_query(&request.query, &limits)?;
+                    if !allow_expensive {
+                        let index = std::slice::from_ref(&shard.name);
+                        let string_field = |field: &str| self.field_kind(index, field);
+                        crate::search_limits::check_expensive(&request.query, &string_field)
+                            .map_err(QuorixError::query_creation_failed)?;
                     }
+                    let mapping = shard.mapping_snapshot.load();
+                    let mut req = request.clone();
+                    if !allow_expensive {
+                        crate::search_limits::forbid_expensive_query_strings(&mut req.query);
+                    }
+                    if let Some(name) = scope.indices.get(position) {
+                        let filters = scope.filters_for(name);
+                        if !filters.is_empty() {
+                            req.query = wrap_query_with_alias_filters(&req.query, filters)?;
+                        }
+                    }
+                    req.query = self.resolve_terms_lookups(&req.query, sec)?;
+                    req.query = rewrite_query_for_index(&req.query, &mapping)?;
+                    self.rewrite_index_field(scope, position, &mut req.query, sec)?;
+                    if scope.segment_range(position).is_empty() {
+                        check_values_against_mapping(&req.query, &mapping, sec)?;
+                    }
+                    req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                        &req.query,
+                        Some(&mapping),
+                        Some(&self.analyzers_for_index(&shard.name)),
+                        position == 0,
+                    )?;
+                    entry.insert(req);
                 }
-                req.query = self.resolve_terms_lookups(&req.query, sec)?;
-                req.query = rewrite_query_for_index(&req.query, &mapping)?;
-                self.rewrite_index_field(scope, position, &mut req.query, sec)?;
-                if scope.segment_range(position).is_empty() {
-                    check_values_against_mapping(&req.query, &mapping, sec)?;
-                }
-                req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-                    &req.query,
-                    Some(&mapping),
-                    Some(&self.analyzers_for_index(&shard.name)),
-                    position == 0,
-                )?;
+                let req = &per_target_req[&position];
                 self.coordinator.count(
-                    &scope.snapshot.segments[scope.segment_range(position)],
-                    &req,
+                    &scope.snapshot.segments[range],
+                    req,
                     &analyzers,
                     sec,
                     CancellationToken::new(),
@@ -19436,12 +19805,16 @@ impl SingleNodeEngine {
                     response.timed_out |= part.timed_out;
                 }
                 Err(err) if is_shard_error(&err) => {
-                    failures.push(self.shard_failure(&shard.name, err));
+                    if scope.has_unit_groups() {
+                        failures.push(self.unit_failure(&shard.name, shard_num, err));
+                    } else {
+                        failures.push(self.shard_failure(&shard.name, err));
+                    }
                 }
                 Err(err) => return Err(err),
             }
         }
-        let total = scope.indices.len();
+        let total = group_count;
         if !failures.is_empty() && (failures.len() == total || !allow_partial) {
             return Err(failed_phase(total, failures));
         }
@@ -21695,91 +22068,6 @@ pub(crate) fn extract_mapped_derived_fields(
     out
 }
 
-/// Evaluates a top-level `derived` query across `segments`, restricting candidates to root
-/// documents (`_quorix_root = "1"`) when the index mapping contains `nested` fields so child
-/// documents without parent fields do not trigger Painless missing-field errors.
-fn evaluate_derived_query_ids(
-    segments: &[Arc<dyn SegmentReader>],
-    mapping: Option<&IndexMapping>,
-    field_name: &str,
-    spec: &quorix_index::DerivedFieldSpec,
-    query: &Query,
-    sec: &SecurityContext,
-    analyzers: &AnalyzerRegistry,
-) -> QuorixResult<Vec<String>> {
-    let has_nested = mapping.is_some_and(mapping_has_nested_fields);
-    let mut matching_ids = Vec::new();
-    for seg in segments {
-        let matching_docs: Vec<u32> = if has_nested {
-            let mut eval = quorix_query::DerivedFieldEvaluator::compile(field_name, spec.clone())?;
-            let root_q = Query::Term(quorix_query::TermQuery {
-                doc_freq: None,
-                field: QUORIX_ROOT_FIELD.to_owned(),
-                value: quorix_query::TermValue::String("1".to_owned()),
-                boost: 1.0,
-            });
-            let opts = quorix_query::QueryExecOptions::default();
-            let root_hits = quorix_query::execute_query_on_segment(
-                &root_q,
-                seg.as_ref(),
-                sec,
-                analyzers,
-                opts,
-            )?;
-            let candidates: Vec<u32> = root_hits.hits.into_iter().map(|h| h.doc_id).collect();
-            let sources: Vec<Option<Vec<u8>>> =
-                if eval.references_source() && !candidates.is_empty() {
-                    let raw = block_on_ready(seg.fetch_stored_sources(&candidates, sec))?;
-                    raw.into_iter()
-                        .map(|maybe| {
-                            maybe
-                                .map(|b| quorix_search::derived::project_source_for_script(&b, sec))
-                                .transpose()
-                        })
-                        .collect::<QuorixResult<Vec<_>>>()?
-                } else {
-                    vec![None; candidates.len()]
-                };
-            let mut docs = Vec::new();
-            for (&doc_id, maybe_src) in candidates.iter().zip(sources.iter()) {
-                let emitted = quorix_search::derived::eval_derived_for_doc(
-                    seg.as_ref(),
-                    doc_id,
-                    &mut eval,
-                    sec,
-                    maybe_src.as_deref(),
-                )?;
-                if quorix_query::emitted_values_match_query(&emitted, query) {
-                    docs.push(doc_id);
-                }
-            }
-            docs
-        } else {
-            quorix_search::derived::execute_derived_query_on_segment(
-                seg.as_ref(),
-                field_name,
-                spec,
-                query,
-                sec,
-                analyzers,
-            )?
-            .matching_docs
-        };
-        if matching_docs.is_empty() {
-            continue;
-        }
-        let id_idx = seg.id_primary_index(sec);
-        let mut by_doc: HashMap<u32, String> = HashMap::new();
-        for (id, entry) in id_idx.iter().flatten() {
-            by_doc.insert(entry.doc_id, id.to_owned());
-        }
-        for doc_id in matching_docs {
-            matching_ids.push(by_doc.remove(&doc_id).unwrap_or_else(|| doc_id.to_string()));
-        }
-    }
-    Ok(matching_ids)
-}
-
 /// Encodes `scaled_float` literals inside the queries of `filter` / `filters`
 /// aggregations (recursively through sub-aggregations), which never pass
 /// through [`rewrite_query_for_index`].
@@ -22466,6 +22754,12 @@ fn rewrite_query_aliases(
                 out.filter = Some(Box::new(rewrite_query_aliases(filter, mapping)?));
             }
             Query::Knn(out)
+        }
+        Query::KnnResolved(_) => {
+            return Err(QuorixError::Internal {
+                reason: "resolved knn query must not be rewritten for field aliases".to_owned(),
+                caused_by: None,
+            });
         }
         Query::Neural(q) => {
             let mut out = q.clone();
