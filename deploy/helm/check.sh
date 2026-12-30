@@ -121,7 +121,7 @@ chart_app_version=$(awk '/^appVersion:/{gsub(/"/,"",$2); print $2}' "$here/quori
 echo "$default_out" | grep -qF "image: \"ghcr.io/emresimseeek/quorix:$chart_app_version\"" || {
   echo "default image did not fall back to appVersion $chart_app_version" >&2; exit 1
 }
-for ok_tag in 1.1.1 v1.1.1 1.2.1 1.2.1-rc.1 latest k8s-test; do
+for ok_tag in 1.1.1 v1.1.1 1.3.0 1.3.0-rc.1 latest k8s-test; do
   helm_cmd template quorix "$chart_path" --set-string "image.tag=$ok_tag" | grep -qF "image: \"ghcr.io/emresimseeek/quorix:$ok_tag\"" || {
     echo "allowed image.tag=$ok_tag did not render" >&2; exit 1
   }

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-31
+
 This version closes faults that could lose or change confirmed data after a crash. Everybody who runs 1.0.0 to 1.2.1 should update.
 Several kinds of searches and aggregations that became slow with the size of an index are faster by factors of 2 to 350.
 
@@ -1113,7 +1115,8 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - `percentiles` with `hdr` supports negative values via signed octaves instead of throwing `array_index_out_of_bounds_exception`
   and dropping the shard as OpenSearch 3.10.1 does.
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/emresimseeek/quorix/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/emresimseeek/quorix/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/emresimseeek/quorix/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/emresimseeek/quorix/compare/v1.1.1...v1.1.2
