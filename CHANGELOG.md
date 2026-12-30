@@ -64,6 +64,9 @@ Before you update:
 
 ### Fixed
 
+- After a crash during a segment merge, deleted documents could reappear and updated documents could be returned twice when the
+  merge carried both previously committed deletes and newer uncommitted deletes ([#228](https://github.com/emresimseeek/quorix/issues/228)).
+  To repair an affected index, run `POST /_reindex` into a new index (replacing or deduplicating any affected documents).
 - PPL now validates scalar and aggregate function names and argument counts at plan time (returning HTTP `400` `SemanticCheckException` naming the function instead of `null`), matches OpenSearch 3.10.1 (`plugins.calcite.enabled=true`) behavior for common math (including `md5`, `sha1` and `sha2`), string, date/time, conditional, type/conversion, JSON, IP (`cidrmatch`), multi-value, and aggregate (`c`, `distinct_count_approx`, `var_pop`, `var_samp`, `stddev_pop`, `stddev_samp`, `median`, `percentile`, `percentile_approx`, `first`/`earliest`, `last`/`latest`, `list`, `values`, `take`) functions including empty-input `stats` rows and integral `eventstats`/`streamstats sum` types, and merges index mapping fields into local single-index and multi-index/wildcard SQL/PPL schemas so mapped fields with no indexed values read as `null` instead of `400 Field [...] not found.` ([#213](https://github.com/emresimseeek/quorix/issues/213)).
 - Metadata field names (`_id`, `_source`) are now accepted inside `object` and `nested` mappings (reserved only at the document
   root), and `strict_date_optional_time` accepts trailing `T` (`2026-12-22T`) and comma fractional separators with matching range
