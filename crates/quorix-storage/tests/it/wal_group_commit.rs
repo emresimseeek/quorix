@@ -616,3 +616,107 @@ async fn orphan_temp_cleanup_and_post_recovery_resumption() {
     assert_eq!(final_replay.into_records(), vec![r1, r2, r3, r4, r5]);
     assert_eq!(buf_pool.stats().checked_out, 0);
 }
+
+/// An append starts in the rest of the active file only when all of it fits there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_that_needs_another_file_starts_at_its_beginning() {
+    let dir = TempDir::new("append_start");
+    let io = make_native_io();
+    let buf_pool = AlignedBufPool::with_capacity(8);
+    let shard = [0xD9; 16];
+    let block = WAL_BLOCK_SIZE as u64;
+    let seg_size = block * 4;
+    let seg_pool = Arc::new(
+        WalSegmentPool::new(
+            Arc::clone(&io),
+            Arc::clone(&buf_pool),
+            dir.path.clone(),
+            WalSegmentPoolConfig::default()
+                .with_segment_size(seg_size)
+                .with_max_recycled_segments(2),
+        )
+        .expect("segment pool"),
+    );
+    let mut writer = WalWriter::open(
+        Arc::clone(&seg_pool),
+        GroupCommitConfig::new(shard)
+            .with_segment_size(seg_size)
+            .with_max_frame_bytes(WAL_BLOCK_SIZE),
+    )
+    .await
+    .expect("writer");
+    // Each frame of one block holds a bit less than the block, so `blocks` frames are needed.
+    let record = |seq: u64, blocks: usize| {
+        make_record(
+            seq,
+            1,
+            "r",
+            deterministic_payload(blocks * WAL_BLOCK_SIZE - 1024, 0x5C),
+        )
+    };
+    let mut written = Vec::new();
+    // (blocks, file and offset of the first frame, file of the last one)
+    let cases = [
+        // The first file of the log, larger than a file.
+        (6, 1, 0, 2),
+        // Fits exactly into the two blocks that are left.
+        (2, 2, 2 * block, 2),
+        // The offset is at the end of the file.
+        (1, 3, 0, 3),
+        // One block more than the three that are left: nothing is written into them.
+        (4, 4, 0, 4),
+        // Larger than a file.
+        (5, 5, 0, 6),
+        // Larger than a file again, while the last file of the chain has room left.
+        (5, 7, 0, 8),
+    ];
+    for (seq, (blocks, start_gen, start_offset, end_gen)) in cases.into_iter().enumerate() {
+        let rec = record(seq as u64, blocks);
+        let receipt = writer
+            .append_records(1, std::slice::from_ref(&rec))
+            .await
+            .expect("append");
+        assert_eq!(
+            (
+                receipt.start_wal_gen,
+                receipt.start_frame_offset,
+                receipt.end_wal_gen
+            ),
+            (start_gen, start_offset, end_gen),
+            "append {seq}"
+        );
+        written.push(rec);
+    }
+
+    // Retired files are used again with their old frames; an early rotation into one leaves
+    // nothing that replay takes for a record.
+    writer.retire_before(7).await.expect("retire");
+    for seq in 6..9_u64 {
+        let rec = record(seq, 3);
+        writer
+            .append_records(1, std::slice::from_ref(&rec))
+            .await
+            .expect("append into a recycled file");
+        written.push(rec);
+    }
+    let replay = replay_wal_dir(
+        io.as_ref(),
+        &buf_pool,
+        &dir.path,
+        shard,
+        7,
+        WalReplayOptions::default(),
+    )
+    .await
+    .expect("replay");
+    // The old frames in the rest of the last file end the log; they are not damage.
+    assert!(
+        replay
+            .truncation
+            .as_ref()
+            .is_none_or(|t| t.wal_gen == 10 && !t.is_interior_corruption),
+        "{:?}",
+        replay.truncation
+    );
+    assert_eq!(replay.into_records(), written.split_off(5));
+}

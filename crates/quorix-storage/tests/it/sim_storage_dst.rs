@@ -330,7 +330,7 @@ async fn append_incomplete_continuation_across_gen(
     let encoded_payload = encode_records(&records).expect("encode incomplete payload");
     let mut cursor = writer.cursor();
     let plans = cursor
-        .plan_payload_frames(tracker.term, records.len() as u32, encoded_payload.len())
+        .plan_append_frames(tracker.term, records.len() as u32, encoded_payload.len())
         .expect("plan continuation");
     assert!(
         plans.len() >= 2,
@@ -823,7 +823,7 @@ fn power_loss_dst_1000_seeds_crash_consistency() {
                         let payload = encode_records(&recs).expect("encode tail");
                         let mut cursor = writer.cursor();
                         let plans = cursor
-                            .plan_payload_frames(tracker.term, recs.len() as u32, payload.len())
+                            .plan_append_frames(tracker.term, recs.len() as u32, payload.len())
                             .expect("plan tail");
                         let plan = &plans[0];
                         let tail_path = wal_pool.segment_path(plan.ctx.wal_gen);
@@ -2523,5 +2523,70 @@ fn wal_file_with_an_incomplete_last_block_opens_up_to_its_last_record() {
             );
             assert_eq!(replay.into_records(), vec![rec]);
         }
+    });
+}
+
+/// An append that moved on to the next file and failed there leaves the writer where it was, and
+/// the retry moves on again.
+#[test]
+fn sim_a_failed_append_into_the_next_file_is_retried_there() {
+    run_current_thread(async {
+        let io = Arc::new(SimStorageIo::new());
+        let buf_pool = AlignedBufPool::with_capacity(4);
+        let shard = [0xF4; 16];
+        let wal_dir = PathBuf::from("/sim/retry-rotated/wal");
+        io.create_dir_all(&wal_dir).expect("mkdir wal");
+        let pool = Arc::new(
+            WalSegmentPool::new(
+                Arc::clone(&io),
+                Arc::clone(&buf_pool),
+                wal_dir.clone(),
+                WalSegmentPoolConfig::default().with_segment_size(16 * 1024),
+            )
+            .expect("pool"),
+        );
+        let cfg = GroupCommitConfig::new(shard)
+            .with_initial_wal_gen(1)
+            .with_initial_lsn(1)
+            .with_segment_size(16 * 1024)
+            .with_max_frame_bytes(WAL_BLOCK_SIZE);
+        let mut writer = WalWriter::open(pool, cfg).await.expect("open writer");
+        let lead = lazy_wal_record(0, 1, "lead", vec![b'a'; 64]);
+        writer
+            .append_records(1, std::slice::from_ref(&lead))
+            .await
+            .expect("lead");
+        let before = writer.cursor();
+
+        io.inject_fault(SimFaultRule::one_shot(
+            SimFaultOp::WriteAt,
+            SimFaultKind::NoSpace,
+        ));
+        let big = lazy_wal_record(1, 1, "big", vec![b'b'; 14 * 1024]);
+        writer
+            .append_records(1, std::slice::from_ref(&big))
+            .await
+            .expect_err("the disk is full");
+        assert_eq!(writer.cursor(), before);
+        assert_eq!(writer.current_wal_gen(), 1);
+
+        let receipt = writer
+            .append_records(1, std::slice::from_ref(&big))
+            .await
+            .expect("retry");
+        assert_eq!((receipt.start_wal_gen, receipt.start_frame_offset), (2, 0));
+        let _ = io.simulate_power_loss(7);
+        let replay = replay_wal_dir(
+            io.as_ref(),
+            &buf_pool,
+            &wal_dir,
+            shard,
+            1,
+            WalReplayOptions::default(),
+        )
+        .await
+        .expect("replay");
+        assert!(replay.is_clean(), "{:?}", replay.truncation);
+        assert_eq!(replay.into_records(), vec![lead, big]);
     });
 }
