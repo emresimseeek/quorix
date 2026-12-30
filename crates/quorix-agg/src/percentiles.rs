@@ -137,6 +137,25 @@ impl HdrHistogram {
         self.total_count == 0
     }
 
+    /// Upper bound on additional heap bytes that the next [`Self::record`] call may allocate.
+    #[must_use]
+    pub(crate) fn next_record_bytes(&self, value: f64) -> u64 {
+        if !value.is_finite() || value == 0.0 || value.is_subnormal() {
+            return 0;
+        }
+        let (exp, _) = self.decompose(value.abs());
+        let octaves = if value > 0.0 {
+            &self.pos_octaves
+        } else {
+            &self.neg_octaves
+        };
+        if octaves.contains_key(&exp) {
+            0
+        } else {
+            (self.sub_len.saturating_mul(8) + 64) as u64
+        }
+    }
+
     /// Records a single finite `f64` observation.
     #[inline]
     pub fn record(&mut self, value: f64) {
@@ -518,6 +537,15 @@ impl PercentileSketch {
             PercentileMethod::Hdr {
                 number_of_significant_value_digits,
             } => Self::Hdr(HdrHistogram::new(number_of_significant_value_digits)),
+        }
+    }
+
+    /// Upper bound on additional heap bytes that the next [`Self::push`] call may allocate.
+    #[must_use]
+    pub(crate) fn next_push_bytes(&self, value: f64) -> u64 {
+        match self {
+            Self::TDigest(td) => td.next_push_bytes(value),
+            Self::Hdr(hdr) => hdr.next_record_bytes(value),
         }
     }
 

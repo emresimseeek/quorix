@@ -24,6 +24,10 @@ Before you update:
 
 ### Changed
 
+- Buckets inside buckets (`terms`, `date_histogram`, `histogram`, `range`, `date_range`, `filters` with metrics below them)
+  are computed in one pass over the documents instead of one pass for each bucket. On 1 million documents
+  `terms` (1,000 buckets) with `avg` takes 10 ms instead of 233 ms, `date_histogram` (10 minutes) with `terms` and `avg`
+  142 ms instead of 303 ms ([#212](https://github.com/emresimseeek/quorix/issues/212)).
 - Searches that sort a range by time do less work: alone, 4,560 instead of 3,886 of them run per second on 3 GB of logs, and the slowest
   one percent takes 3.7 ms instead of 5.0 ms.
 - The hits of a page are read from several shards at the same time, for pages of up to 100 hits. This halves the time to load them.

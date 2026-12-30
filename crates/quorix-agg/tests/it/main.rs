@@ -10,6 +10,7 @@ mod histogram_range_integration;
 mod hot_path_100k;
 mod joining_aggs;
 mod metric_aggs_integration;
+mod one_pass_parity;
 mod parse_errors;
 mod partial_aggs;
 mod partial_rules;

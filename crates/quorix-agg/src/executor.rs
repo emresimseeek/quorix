@@ -56,7 +56,7 @@ use crate::wrapper_buckets::{
 
 /// Below this many documents, sum-like metrics run in document order so their last digits
 /// match the reference.
-const ORDERED_SUM_PARALLEL_MIN_DOCS: u64 = 2_000_000;
+pub(crate) const ORDERED_SUM_PARALLEL_MIN_DOCS: u64 = 2_000_000;
 
 enum FusedSketchAcc {
     Percentiles(PercentilesAccumulator),
@@ -262,6 +262,36 @@ pub fn execute_aggs(
     let (results, _stats) =
         crate::star_tree::execute_aggs_with_star_tree_stats(tree, segments, sec, breaker)?;
     Ok(results)
+}
+
+/// Test-only helper executing `tree` through the reference multi-pass path with caller masks.
+#[doc(hidden)]
+pub fn execute_aggs_reference_with_masks<F>(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+    fill_mask: F,
+) -> QuorixResult<BTreeMap<String, AggResult>>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let ctx = AggContext::new(breaker).without_one_pass();
+    execute_aggs_inner(tree, segments, sec, ctx, None, fill_mask)
+}
+
+/// Test-only helper executing `tree` through the reference multi-pass path (bypassing one-pass
+/// batching) so parity tests can compare results bit-for-bit.
+#[doc(hidden)]
+pub fn execute_aggs_reference(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+) -> QuorixResult<BTreeMap<String, AggResult>> {
+    let all = MatchSource::all(segments.len());
+    let ctx = AggContext::new(breaker).without_one_pass();
+    execute_aggs_inner(tree, segments, sec, ctx, Some(&all), all.fill_fn())
 }
 
 /// Internal fallback entry point executing the standard 1024-doc scan without `STAR_TREE`
@@ -875,6 +905,28 @@ fn execute_fused_siblings(
     Ok(())
 }
 
+/// Validates field types and `top_hits` sort mappings for every node in `tree`, including
+/// sub-aggregations that would otherwise be skipped when a parent bucket matches zero documents.
+fn validate_agg_tree(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+) -> QuorixResult<()> {
+    for (_, spec) in tree.iter() {
+        crate::term_filters::require_number_or_date_field(&spec.kind, segments, sec)?;
+        crate::term_filters::reject_range_field_for(&spec.kind, segments, sec)?;
+        // Another node may map the field, so a part leaves the check to the last step.
+        if ctx.partial().is_none() {
+            crate::term_filters::require_sort_fields_mapped(&spec.kind, segments)?;
+        }
+        if !spec.sub_aggs.is_empty() {
+            validate_agg_tree(&spec.sub_aggs, segments, sec, ctx)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_aggs_inner<F>(
     tree: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
@@ -906,13 +958,8 @@ where
 
     let now_ms = quorix_query::moment::now_millis();
 
+    validate_agg_tree(tree, segments, sec, ctx)?;
     for (name, spec) in tree.iter() {
-        crate::term_filters::require_number_or_date_field(&spec.kind, segments, sec)?;
-        crate::term_filters::reject_range_field_for(&spec.kind, segments, sec)?;
-        // Another node may map the field, so a part leaves the check to the last step.
-        if ctx.partial().is_none() {
-            crate::term_filters::require_sort_fields_mapped(&spec.kind, segments)?;
-        }
         if let AggKind::AutoDateHistogram(auto) = &spec.kind {
             // The largest inner interval below years is 30.
             let ceiling = ctx.max_buckets() / 30;
@@ -1790,8 +1837,43 @@ where
         }
     }
 
+    let mut one_pass_skip: hashbrown::HashSet<String> = hashbrown::HashSet::new();
+    if !ctx.skip_one_pass() && !segments.is_empty() {
+        let mut one_pass_tracker = AggMemoryTracker::new(ctx.breaker());
+        let mut one_pass_out = BTreeMap::new();
+        match crate::batch_agg::try_execute_one_pass(
+            tree,
+            segments,
+            sec,
+            ctx,
+            &mut one_pass_tracker,
+            now_ms,
+            matches,
+            &mut fill_mask,
+            &mut one_pass_out,
+        ) {
+            Ok(handled) => {
+                one_pass_skip = handled;
+                for (k, v) in one_pass_out {
+                    out.insert(k, v);
+                }
+            }
+            // If the one-pass engine exhausts the request *memory* breaker while holding all
+            // bucket state simultaneously, drop its tracker to release everything and let the
+            // per-bucket reference path answer within the same breaker limit. Never swallow
+            // `too_many_buckets_exception`.
+            Err(QuorixError::CircuitBreaking { reason, .. })
+                if !reason.contains(crate::traits::TOO_MANY_BUCKETS_MARKER) =>
+            {
+                drop(one_pass_out);
+                drop(one_pass_tracker);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
     for (name, spec) in tree.iter() {
-        if fused_skip.contains(name.as_str()) {
+        if fused_skip.contains(name.as_str()) || one_pass_skip.contains(name.as_str()) {
             continue;
         }
         match spec.kind {

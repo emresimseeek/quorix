@@ -243,7 +243,7 @@ impl Default for WelfordState {
 
 /// One step of Kahan summation; a non-finite value is added to the tally as is.
 #[inline]
-fn kahan_add(sum: &mut f64, delta: &mut f64, value: f64) {
+pub(crate) fn kahan_add(sum: &mut f64, delta: &mut f64, value: f64) {
     if !value.is_finite() {
         *sum += value;
     }
@@ -511,7 +511,7 @@ impl Render {
 }
 
 #[inline]
-fn format_metric_value(
+pub(crate) fn format_metric_value(
     value: Option<f64>,
     format: Option<&str>,
     render: &Render,
@@ -539,7 +539,7 @@ fn format_metric_value(
 /// `stats` companions: dates render as strings, `boolean` as a JSON boolean and `unsigned_long`
 /// as a JSON number, like OpenSearch.
 #[inline]
-fn format_stats_value(
+pub(crate) fn format_stats_value(
     value: Option<f64>,
     format: Option<&str>,
     render: &Render,

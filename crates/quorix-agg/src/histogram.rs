@@ -1212,7 +1212,7 @@ pub(crate) fn run_sub_aggs_for_bucket(
 }
 
 /// Checks if a field exists and is readable under FLS (returns `Ok(())` if missing/unmapped).
-fn check_field_fls(
+pub(crate) fn check_field_fls(
     segments: &[Arc<dyn SegmentReader>],
     field: &str,
     sec: &SecurityContext,
@@ -1277,20 +1277,20 @@ impl DocBucketDedup {
 
 /// How the buckets of a `date_histogram` are cut when the zone decides where they start.
 #[derive(Clone, Copy)]
-enum Step {
+pub(crate) enum Step {
     Calendar(CalendarInterval),
     Fixed(i64),
 }
 
 impl Step {
-    fn floor(self, ms: i64, tz: &TimeZone) -> QuorixResult<i64> {
+    pub(crate) fn floor(self, ms: i64, tz: &TimeZone) -> QuorixResult<i64> {
         match self {
             Self::Calendar(cal) => floor_calendar_ms(ms, cal, tz),
             Self::Fixed(interval) => crate::fixed_local::floor_fixed_local_ms(ms, interval, tz),
         }
     }
 
-    fn next(self, ms: i64, tz: &TimeZone) -> QuorixResult<i64> {
+    pub(crate) fn next(self, ms: i64, tz: &TimeZone) -> QuorixResult<i64> {
         match self {
             Self::Calendar(cal) => next_calendar_ms(ms, cal, tz),
             Self::Fixed(interval) => crate::fixed_local::next_fixed_local_ms(ms, interval, tz),
@@ -1421,7 +1421,7 @@ pub(crate) fn numbers_to_fill(
 }
 
 /// Fails when zero-filling a range of `span` buckets would pass `search.max_buckets`.
-fn check_empty_bucket_span(
+pub(crate) fn check_empty_bucket_span(
     min_doc_count: u64,
     span: i128,
     ctx: &AggContext<'_>,
@@ -1437,7 +1437,12 @@ fn check_empty_bucket_span(
 }
 
 /// `hard_bounds` hold on the key of the bucket (the lower edge), and the maximum is exclusive.
-fn outside_hard_bounds(spec: &HistogramSpec, bucket: i64, interval: f64, offset: f64) -> bool {
+pub(crate) fn outside_hard_bounds(
+    spec: &HistogramSpec,
+    bucket: i64,
+    interval: f64,
+    offset: f64,
+) -> bool {
     spec.hard_bounds.as_ref().is_some_and(|hb| {
         let key = bucket as f64 * interval + offset;
         key < hb.min || key > hb.max
@@ -1445,12 +1450,12 @@ fn outside_hard_bounds(spec: &HistogramSpec, bucket: i64, interval: f64, offset:
 }
 
 #[inline]
-fn numeric_bucket_index(value: f64, interval: f64, offset: f64) -> i64 {
+pub(crate) fn numeric_bucket_index(value: f64, interval: f64, offset: f64) -> i64 {
     ((value - offset) / interval).floor() as i64
 }
 
 #[inline]
-fn numeric_bucket_key(bucket_idx: i64, interval: f64, offset: f64) -> f64 {
+pub(crate) fn numeric_bucket_key(bucket_idx: i64, interval: f64, offset: f64) -> f64 {
     (bucket_idx as f64) * interval + offset
 }
 
@@ -3497,7 +3502,7 @@ fn execute_utc_calendar_dense_buckets(
     Ok(raw_buckets)
 }
 
-fn empty_date_histogram_result(keyed: bool) -> DateHistogramResult {
+pub(crate) fn empty_date_histogram_result(keyed: bool) -> DateHistogramResult {
     if keyed {
         DateHistogramResult::Keyed {
             buckets: IndexMap::new(),

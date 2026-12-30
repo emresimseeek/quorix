@@ -48,6 +48,7 @@ pub struct AggContext<'a> {
     nested_path: Option<&'a str>,
     declared: Option<&'a DeclaredFields>,
     partial: Option<&'a PartialRun>,
+    skip_one_pass: bool,
 }
 
 impl<'a> AggContext<'a> {
@@ -63,7 +64,23 @@ impl<'a> AggContext<'a> {
             nested_path: None,
             declared: None,
             partial: None,
+            skip_one_pass: false,
         }
+    }
+
+    /// Disables the single-pass batched aggregation executor (used by parity tests and fallback
+    /// subtrees).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn without_one_pass(self) -> Self {
+        Self {
+            skip_one_pass: true,
+            ..self
+        }
+    }
+
+    pub(crate) const fn skip_one_pass(&self) -> bool {
+        self.skip_one_pass
     }
 
     /// Propagates the request cancellation token into nested query/k-NN evaluations.
@@ -96,6 +113,7 @@ impl<'a> AggContext<'a> {
             nested_path: path,
             declared: self.declared,
             partial: self.partial,
+            skip_one_pass: self.skip_one_pass,
         }
     }
 

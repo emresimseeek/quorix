@@ -168,7 +168,7 @@ impl CompiledFilterPair {
         Ok(Self { include, exclude })
     }
 
-    fn compile(spec: &TermsAggSpec) -> QuorixResult<Self> {
+    pub(crate) fn compile(spec: &TermsAggSpec) -> QuorixResult<Self> {
         Self::from_options(spec.include.as_ref(), spec.exclude.as_ref())
     }
 
@@ -217,7 +217,10 @@ fn effective_min_doc_count(spec: &TermsAggSpec, allow_min_doc_count_zero: bool) 
 
 /// Returns the final minimum document count enforced on output buckets after DLS clamping.
 #[inline]
-fn effective_final_min_doc_count(spec: &TermsAggSpec, allow_min_doc_count_zero: bool) -> u64 {
+pub(crate) fn effective_final_min_doc_count(
+    spec: &TermsAggSpec,
+    allow_min_doc_count_zero: bool,
+) -> u64 {
     if !allow_min_doc_count_zero && spec.min_doc_count == 0 {
         1
     } else {
@@ -1292,7 +1295,7 @@ pub(crate) fn compare_terms_buckets(
     compare_bucket_keys(&a.key, &b.key)
 }
 
-fn sort_terms_buckets(buckets: &mut [TermsBucket], criteria: &[TermsOrderCriterion]) {
+pub(crate) fn sort_terms_buckets(buckets: &mut [TermsBucket], criteria: &[TermsOrderCriterion]) {
     buckets.sort_by(|a, b| compare_terms_buckets(a, b, criteria));
 }
 
@@ -1828,6 +1831,30 @@ fn merge_per_index<S: SortedTermStream>(
         buckets,
     };
     Ok((result, most_terms))
+}
+
+/// Converts a `missing` substitution into the key domain of `col_kind`, keeping it as a literal
+/// bucket when it does not convert.
+pub(crate) fn missing_bucket_key(missing: &TermsMissing, col_kind: ColumnKind) -> BucketKey {
+    missing_numeric_key(missing, col_kind)
+        .map_or_else(|| missing.to_bucket_key(), NumericBucketKey::to_bucket_key)
+}
+
+/// Visits every numeric/date/boolean value present in `segment` (for `min_doc_count: 0`).
+pub(crate) fn for_each_uncounted_numeric_key(
+    segment: &dyn SegmentReader,
+    field: &str,
+    sec: &SecurityContext,
+    mut on_key: impl FnMut(BucketKey),
+) -> QuorixResult<()> {
+    let mut counts = HashMap::new();
+    add_uncounted_numbers(segment, field, sec, false, &mut counts)?;
+    for k in counts.into_keys() {
+        if let AnyBucketKey::Numeric(nk) = k {
+            on_key(nk.to_bucket_key());
+        }
+    }
+    Ok(())
 }
 
 /// Converts a `missing` substitution into the key domain of a numeric, date or boolean column;

@@ -115,7 +115,7 @@ const fn fmix64(mut k: u64) -> u64 {
 }
 
 #[inline]
-fn hash_missing(missing: &TermsMissing) -> u64 {
+pub(crate) fn hash_missing(missing: &TermsMissing) -> u64 {
     match missing {
         TermsMissing::String(s) => hash64(s.as_bytes()),
         TermsMissing::Integer(v) => hash64(&v.to_le_bytes()),
@@ -221,6 +221,31 @@ impl HllPlusPlus {
     #[inline]
     pub fn insert_bytes(&mut self, data: &[u8]) {
         self.insert_hash(hash64(data));
+    }
+
+    /// Upper bound on additional heap bytes that the next [`Self::insert_hash`] call may allocate
+    /// before it executes (for reserving against the request circuit breaker up front).
+    #[must_use]
+    pub(crate) fn next_insert_bytes(&self) -> u64 {
+        match &self.storage {
+            HllStorage::Dense(_) => 0,
+            HllStorage::Sparse { hashes, .. } => {
+                let vec_grow = if hashes.len() == hashes.capacity() {
+                    let cur = hashes.capacity();
+                    let next = cur.max(4).saturating_mul(2);
+                    (next - cur).saturating_mul(core::mem::size_of::<u64>()) as u64
+                } else {
+                    0
+                };
+                let compact_limit = self.precision_threshold.saturating_mul(2).max(64);
+                let promote_grow = if hashes.len().saturating_add(1) >= compact_limit {
+                    1_u64 << self.precision
+                } else {
+                    0
+                };
+                vec_grow.saturating_add(promote_grow)
+            }
+        }
     }
 
     /// Inserts a precomputed 64-bit hash into the sketch.

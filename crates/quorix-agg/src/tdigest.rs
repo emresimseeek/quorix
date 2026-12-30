@@ -132,6 +132,37 @@ impl TDigest {
         (!self.is_empty()).then_some(self.max)
     }
 
+    /// Upper bound on additional heap bytes that the next [`Self::push`] call may allocate.
+    #[must_use]
+    pub(crate) fn next_push_bytes(&self, value: f64) -> u64 {
+        if !value.is_finite() {
+            return 0;
+        }
+        let temp_grow = if self.temp_mean.len() == self.temp_mean.capacity() {
+            let cur = self.temp_mean.capacity();
+            let next = cur.max(4).saturating_mul(2);
+            (next - cur).saturating_mul(core::mem::size_of::<f64>()) as u64
+        } else {
+            0
+        };
+        let merge_grow = if self.temp_mean.len() + self.mean.len() + 1 >= self.buffer_size {
+            let total = self.temp_mean.len() + self.mean.len();
+            let order_g = total.saturating_sub(self.order.capacity()) * 4;
+            let out_g = total
+                .saturating_sub(self.out_mean.capacity())
+                .max(total.saturating_sub(self.out_weight.capacity()))
+                * 16;
+            let mean_g = total
+                .saturating_sub(self.mean.capacity())
+                .max(total.saturating_sub(self.weight.capacity()))
+                * 16;
+            (order_g + out_g + mean_g) as u64
+        } else {
+            0
+        };
+        temp_grow.saturating_add(merge_grow)
+    }
+
     /// Adds a single finite observation with weight `1.0`; other values are ignored.
     #[inline]
     pub fn push(&mut self, value: f64) {

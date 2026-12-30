@@ -2019,6 +2019,13 @@ impl<'a> ScopedDocValues<'a> {
         self
     }
 
+    /// Returns `true` when field masking rewrites keyword values read through this view.
+    #[inline]
+    #[must_use]
+    pub const fn is_masked(&self) -> bool {
+        self.value_mask.is_some()
+    }
+
     fn masked(&self, mut value: Vec<u8>) -> Vec<u8> {
         if let Some(mask) = &self.value_mask {
             value = mask(&value);

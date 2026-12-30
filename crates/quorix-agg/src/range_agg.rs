@@ -183,7 +183,7 @@ const DEFAULT_BOUND_FORMAT: &str = "strict_date_optional_time||epoch_millis";
 
 /// A `from` or `to` of a `date_range`. OpenSearch reads a number as the text of its whole part
 /// with the format, so `2021` is a year unless the format says otherwise.
-fn parse_range_bound_ms(
+pub(crate) fn parse_range_bound_ms(
     bound: &DateBound,
     tz: &TimeZone,
     now_ms: i64,
