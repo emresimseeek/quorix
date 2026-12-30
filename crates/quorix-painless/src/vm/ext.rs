@@ -33,6 +33,8 @@ pub(crate) enum Native {
     NumberFormat(Box<super::text::NumberFormat>),
     Symbols(Box<super::text::Symbols>),
     DateFormat(Box<super::text::DateFormat>),
+    /// A boxed Java `char` (`Character`), refused by xcontent serialization as in OpenSearch.
+    Char(u16),
     Date(i64),
     Calendar(Box<super::text::Calendar>),
     TimeZone(crate::stdlib_time::ZoneId),
@@ -112,6 +114,7 @@ impl Native {
                 RegValue::Collector(_) => "Collector",
                 RegValue::Builder(_) => "StringBuilder",
                 RegValue::GeoPoint(_) => "GeoPoint",
+                RegValue::BytesRef(_) => "BytesRef",
                 RegValue::UnsignedLong(_) => "BigInteger",
                 RegValue::Exception { .. } => "Exception",
                 _ => "Object",
@@ -136,6 +139,7 @@ impl Native {
             Self::NumberFormat(_) => "DecimalFormat",
             Self::Symbols(_) => "DecimalFormatSymbols",
             Self::DateFormat(_) => "SimpleDateFormat",
+            Self::Char(_) => "Character",
             Self::Date(_) => "Date",
             Self::Calendar(_) => "GregorianCalendar",
             Self::TimeZone(_) => "TimeZone",
@@ -163,6 +167,8 @@ impl Native {
                 *b == crate::stdlib_big::BigInt::from(*a)
             }
             (Self::Boxed(RegValue::GeoPoint(a)), Self::Boxed(RegValue::GeoPoint(b))) => a == b,
+            (Self::Boxed(RegValue::BytesRef(a)), Self::Boxed(RegValue::BytesRef(b))) => a == b,
+            (Self::Char(a), Self::Char(b)) => a == b,
             (Self::Boxed(RegValue::Builder(a)), Self::Boxed(RegValue::Builder(b)))
             | (Self::Boxed(RegValue::Iter(a)), Self::Boxed(RegValue::Iter(b)))
             | (Self::Boxed(RegValue::Matcher(a)), Self::Boxed(RegValue::Matcher(b))) => a == b,
@@ -406,6 +412,7 @@ impl Executor<'_, '_> {
             | RegValue::Optional(_)
             | RegValue::UnsignedLong(_)
             | RegValue::GeoPoint(_)
+            | RegValue::BytesRef(_)
             | RegValue::Builder(_)
             | RegValue::Iter(_)
             | RegValue::Matcher(_) => Some(Native::Boxed(value.clone())),
@@ -705,6 +712,16 @@ impl Executor<'_, '_> {
                 self.date_format_method(receiver, format, method, args)?
             }
             Native::Date(millis) => self.date_method(receiver, *millis, method, args)?,
+            Native::Char(code) => match method {
+                "charValue" => Some(receiver.clone()),
+                "intValue" => Some(RegValue::I32(i32::from(*code))),
+                "toString" => {
+                    let s = char::from_u32(u32::from(*code))
+                        .map_or_else(String::new, |c| c.to_string());
+                    Some(self.alloc_str_value(&s)?)
+                }
+                _ => None,
+            },
             Native::Calendar(calendar) => self.calendar_method(receiver, calendar, method, args)?,
             Native::TimeZone(zone) => self.time_zone_method(zone, method, args)?,
             _ => self.util_method(receiver, &native, method, args)?,
@@ -894,6 +911,11 @@ impl Executor<'_, '_> {
                     .native(value)
                     .cloned()
                     .ok_or(ScriptError::IllegalState)?;
+                // Leave `Character` objects in place so `check_walkable` rejects them as
+                // `illegal_argument_exception` during xcontent serialization (matches OpenSearch).
+                if matches!(native, Native::Char(_)) {
+                    return Ok(value);
+                }
                 self.export_native(&native, depth)
             }
             ValueTag::List => {
@@ -924,6 +946,11 @@ impl Executor<'_, '_> {
                     return box_value(self.map_from(out)?);
                 }
                 for (key, item) in entries {
+                    // Ingest scripts alias `ctx._source = ctx` until after execution, where
+                    // `check_walkable` rejects any remaining user-created self-references.
+                    if item == value {
+                        continue;
+                    }
                     self.spend_fuel()?;
                     let shown = self.export(item, depth + 1)?;
                     if shown != item {

@@ -1255,6 +1255,14 @@ impl ScriptArena {
                             "cannot return or export a function value".to_owned(),
                         ));
                     }
+                    (ValueTag::Object, _)
+                        if matches!(self.native(value), Some(crate::vm::ext::Native::Char(_))) =>
+                    {
+                        return Err(ScriptError::IllegalArgumentMessage(
+                            "cannot write xcontent for unknown value of type class java.lang.Character"
+                                .to_owned(),
+                        ));
+                    }
                     (ValueTag::Str, Some(handle)) => {
                         cost += self.str_byte_len(handle).unwrap_or(0) / DEF_VALUE_BYTES;
                     }

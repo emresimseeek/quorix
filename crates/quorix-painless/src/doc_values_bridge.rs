@@ -45,6 +45,8 @@ pub enum DocValuesFieldKind {
     Boolean,
     /// `keyword` / exact-value string.
     Keyword,
+    /// `binary` (raw bytes exposed as Lucene `BytesRef`).
+    Binary,
     /// `geo_point`.
     GeoPoint,
     /// `text` (fielddata disabled by default).
@@ -123,6 +125,8 @@ pub enum DocValuesRef<'a> {
     Boolean(&'a [bool]),
     /// Keyword doc values.
     Keyword(&'a [&'a str]),
+    /// Binary doc values (`BytesRef`).
+    Binary(&'a [&'a [u8]]),
     /// Geo-point doc values.
     GeoPoint(&'a [GeoPoint]),
     /// Text doc values (normally rejected before exposure).
@@ -149,6 +153,7 @@ impl<'a> DocValuesRef<'a> {
             Self::UnsignedLong(values) => values.len(),
             Self::Boolean(values) => values.len(),
             Self::Keyword(values) => values.len(),
+            Self::Binary(values) => values.len(),
             Self::GeoPoint(values) => values.len(),
             Self::Text(values) => values.len(),
         }
@@ -222,6 +227,8 @@ pub enum DocValue<'a> {
     Boolean(bool),
     /// Keyword string borrowed from the provider.
     Keyword(&'a str),
+    /// Binary bytes borrowed from the provider.
+    Binary(&'a [u8]),
     /// Geo-point.
     GeoPoint(GeoPoint),
 }
@@ -237,7 +244,7 @@ impl<'a> DocValue<'a> {
             Self::Double(v) => Some(v),
             Self::DateNanos(v) => Some(v as f64),
             Self::UnsignedLong(v) => Some(v as f64),
-            Self::Boolean(_) | Self::Keyword(_) | Self::GeoPoint(_) => None,
+            Self::Boolean(_) | Self::Keyword(_) | Self::Binary(_) | Self::GeoPoint(_) => None,
         }
     }
 
@@ -252,6 +259,7 @@ impl<'a> DocValue<'a> {
             | Self::Double(_)
             | Self::Boolean(_)
             | Self::Keyword(_)
+            | Self::Binary(_)
             | Self::GeoPoint(_) => None,
         }
     }
@@ -323,6 +331,7 @@ fn doc_value_at(values: DocValuesRef<'_>, index: usize) -> Option<DocValue<'_>> 
         DocValuesRef::UnsignedLong(items) => DocValue::UnsignedLong(*items.get(index)?),
         DocValuesRef::Boolean(items) => DocValue::Boolean(*items.get(index)?),
         DocValuesRef::Keyword(items) => DocValue::Keyword(items.get(index)?),
+        DocValuesRef::Binary(items) => DocValue::Binary(items.get(index)?),
         DocValuesRef::GeoPoint(items) => DocValue::GeoPoint(*items.get(index)?),
         DocValuesRef::Text(items) => DocValue::Keyword(items.get(index)?),
     })
@@ -338,6 +347,7 @@ fn doc_value_equals(left: DocValue<'_>, right: DocValue<'_>) -> bool {
     match (left, right) {
         (DocValue::Boolean(a), DocValue::Boolean(b)) => a == b,
         (DocValue::Keyword(a), DocValue::Keyword(b)) => a == b,
+        (DocValue::Binary(a), DocValue::Binary(b)) => a == b,
         (DocValue::GeoPoint(a), DocValue::GeoPoint(b)) => a.lat == b.lat && a.lon == b.lon,
         _ => false,
     }
@@ -606,6 +616,10 @@ impl<'a> ScriptDocValues<'a> {
                 let best = *items.iter().min().ok_or(ScriptError::IllegalState)?;
                 DocValue::Keyword(best)
             }
+            (DocValuesFieldKind::Binary, DocValuesRef::Binary(items)) => {
+                let best = *items.iter().min().ok_or(ScriptError::IllegalState)?;
+                DocValue::Binary(best)
+            }
             (DocValuesFieldKind::GeoPoint, DocValuesRef::GeoPoint(items)) => {
                 let mut best = *items.first().ok_or(ScriptError::IllegalState)?;
                 for &candidate in &items[1..] {
@@ -672,6 +686,9 @@ impl<'a> ScriptDocValues<'a> {
             }
             Some(DocValuesFieldKind::Keyword | DocValuesFieldKind::Text) => {
                 "org.opensearch.index.fielddata.ScriptDocValues.Strings"
+            }
+            Some(DocValuesFieldKind::Binary) => {
+                "org.opensearch.index.fielddata.ScriptDocValues.BytesRefs"
             }
             Some(DocValuesFieldKind::GeoPoint) => {
                 "org.opensearch.index.fielddata.ScriptDocValues.GeoPoints"

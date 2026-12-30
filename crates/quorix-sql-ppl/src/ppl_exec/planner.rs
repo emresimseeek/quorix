@@ -162,9 +162,14 @@ impl PplExecutor {
             collect_ppl_doc_value_fields(plan);
         let physical = self.lower_to_plan(plan, security)?;
         let task_ctx = self.session_ctx.task_ctx();
-        collect_plan(physical, task_ctx)
+        let batches = collect_plan(physical, task_ctx)
             .await
-            .map_err(df_to_quorix_error)
+            .map_err(df_to_quorix_error)?;
+        if ppl_output_names_score(plan) {
+            Ok(batches)
+        } else {
+            drop_score_column(batches).map_err(df_to_quorix_error)
+        }
     }
 
     /// Lowers a [`PplLogicalPlan`] into a DataFusion [`ExecutionPlan`] tree.
@@ -1816,6 +1821,71 @@ fn field_excluded_by(field: &str, pattern: &str) -> bool {
 
 /// Omits structural-conflict columns only when the table has conflicts, no command refers to
 /// them, and the plan limits output or explicitly excludes every conflicting column.
+fn ppl_output_names_score(plan: &PplLogicalPlan) -> bool {
+    match plan {
+        PplLogicalPlan::Project {
+            include: true,
+            fields,
+            ..
+        } => fields.iter().any(|f| f == SCORE_COLUMN_NAME),
+        PplLogicalPlan::Project { include: false, .. } => false,
+        PplLogicalPlan::Rename {
+            input, mappings, ..
+        } => {
+            mappings.iter().any(|(_, to)| to == SCORE_COLUMN_NAME) || ppl_output_names_score(input)
+        }
+        PplLogicalPlan::Eval {
+            input, assignments, ..
+        } => {
+            assignments.iter().any(|a| a.target == SCORE_COLUMN_NAME)
+                || ppl_output_names_score(input)
+        }
+        PplLogicalPlan::Filter { input, .. }
+        | PplLogicalPlan::Sort { input, .. }
+        | PplLogicalPlan::Head { input, .. }
+        | PplLogicalPlan::Dedup { input, .. }
+        | PplLogicalPlan::FillNull { input, .. }
+        | PplLogicalPlan::Parse { input, .. }
+        | PplLogicalPlan::Grok { input, .. }
+        | PplLogicalPlan::Rex { input, .. }
+        | PplLogicalPlan::Spath { input, .. }
+        | PplLogicalPlan::MvExpand { input, .. }
+        | PplLogicalPlan::EventStats { input, .. }
+        | PplLogicalPlan::StreamStats { input, .. }
+        | PplLogicalPlan::Lookup { input, .. } => ppl_output_names_score(input),
+        PplLogicalPlan::Join { left, right, .. } | PplLogicalPlan::Append { left, right } => {
+            ppl_output_names_score(left) || ppl_output_names_score(right)
+        }
+        PplLogicalPlan::Scan { .. }
+        | PplLogicalPlan::Stats { .. }
+        | PplLogicalPlan::Top { .. }
+        | PplLogicalPlan::Rare { .. }
+        | PplLogicalPlan::Patterns { .. }
+        | PplLogicalPlan::Describe { .. }
+        | PplLogicalPlan::Explain { .. } => false,
+    }
+}
+
+fn drop_score_column(batches: Vec<RecordBatch>) -> DfResult<Vec<RecordBatch>> {
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let schema = batch.schema();
+        if schema.index_of(SCORE_COLUMN_NAME).is_err() {
+            out.push(batch);
+            continue;
+        }
+        let indices: Vec<usize> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.name() != SCORE_COLUMN_NAME)
+            .map(|(idx, _)| idx)
+            .collect();
+        out.push(batch.project(&indices)?);
+    }
+    Ok(out)
+}
+
 fn compute_conflict_free_projection(
     schema: &Schema,
     demand: &ConflictScanDemand,

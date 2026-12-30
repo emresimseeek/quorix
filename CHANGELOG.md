@@ -75,6 +75,12 @@ Before you update:
   final pipeline is configured ([#221](https://github.com/emresimseeek/quorix/issues/221)).
 - Percolator indexing now validates fields referenced by `_exists_:<field>` in `query_string` queries
   ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- Painless `char` values are preserved as boxed `Character` objects and refused during xcontent serialization with HTTP `400`
+  `illegal_argument_exception` (`cannot write xcontent for unknown value of type class java.lang.Character`), and `binary` fields
+  with `doc_values: true` are exposed as Lucene `BytesRef` values supporting `utf8ToString()`, `toString()`, `length`, `offset`,
+  and `bytes`.
+- SQL `SELECT *` / `SELECT alias.*` (including subqueries, CTEs, joins, and remote shards) and PPL `source=index` no longer include
+  the virtual `_score` column unless the query names it ([#224](https://github.com/emresimseeek/quorix/issues/224)).
 - Search execution now records `indices.stats` search `groups`; `_cat/indices` accepts the `limit` query parameter; empty `_source`
   filters emit OpenSearch `Warning: 299` headers; `exists` on `_source` reports `query_shard_exception`; and negative `max_docs`
   in `_reindex` matches OpenSearch's error text ([#221](https://github.com/emresimseeek/quorix/issues/221)).
@@ -1053,9 +1059,6 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Aggregation profiler debug fields (`profile: true` internal `debug` maps) differ from OpenSearch and are not mirrored.
 - `percentiles` with `hdr` supports negative values via signed octaves instead of throwing `array_index_out_of_bounds_exception`
   and dropping the shard as OpenSearch 3.10.1 does.
-- Painless `binary` doc values and `BytesRef.utf8ToString()` are not yet implemented.
-- Painless `char` values are erased to 32-bit integers, so ingest scripts assigning a `char` literal serialize it as a number
-  instead of failing with `cannot write xcontent for unknown value of type class java.lang.Character`.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.1...HEAD
 [1.2.1]: https://github.com/emresimseeek/quorix/compare/v1.2.0...v1.2.1

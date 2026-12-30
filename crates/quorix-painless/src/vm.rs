@@ -440,6 +440,8 @@ enum RegValue {
         message: String,
     },
     GeoPoint(GeoPoint),
+    /// Lucene `BytesRef` backed by raw bytes from a `binary` doc-values field.
+    BytesRef(Vec<u8>),
     Builder(usize),
     Time(time_methods::TimeValue),
     /// Unsigned 64-bit doc value above `i64::MAX` (Java `BigInteger` in OpenSearch). Smaller
@@ -1304,6 +1306,10 @@ impl<'a, 'i> Executor<'a, 'i> {
             CoerceKind::F32 => Ok(RegValue::F32(self.to_f32(&value)?)),
             CoerceKind::F64 => Ok(RegValue::F64(self.to_f64(&value)?)),
             CoerceKind::Bool => Ok(RegValue::Bool(self.to_bool(&value)?)),
+            CoerceKind::Char => {
+                let code = self.to_i32(&value)? as u16;
+                self.native(ext::Native::Char(code))
+            }
             CoerceKind::Def => Ok(box_for_def(value)?),
             CoerceKind::Identity => Ok(value),
         }
@@ -1327,6 +1333,10 @@ impl<'a, 'i> Executor<'a, 'i> {
                     .as_f64()
                     .map(|v| v as i32)
                     .ok_or(ScriptError::IllegalState),
+                ValueTag::Object => match self.arena.native(*d) {
+                    Some(ext::Native::Char(c)) => Ok(i32::from(*c)),
+                    _ => Err(ScriptError::TypeError),
+                },
                 ValueTag::Null => Err(ScriptError::NullPointer),
                 _ => Err(ScriptError::TypeError),
             },
@@ -1349,6 +1359,10 @@ impl<'a, 'i> Executor<'a, 'i> {
                     .as_f64()
                     .map(|v| v as i64)
                     .ok_or(ScriptError::IllegalState),
+                ValueTag::Object => match self.arena.native(*d) {
+                    Some(ext::Native::Char(c)) => Ok(i64::from(*c)),
+                    _ => Err(ScriptError::TypeError),
+                },
                 ValueTag::Null => Err(ScriptError::NullPointer),
                 _ => Err(ScriptError::TypeError),
             },
@@ -1377,6 +1391,10 @@ impl<'a, 'i> Executor<'a, 'i> {
                     .as_f64()
                     .map(|v| v as f32)
                     .ok_or(ScriptError::IllegalState),
+                ValueTag::Object => match self.arena.native(*d) {
+                    Some(ext::Native::Char(c)) => Ok(f32::from(*c)),
+                    _ => Err(ScriptError::TypeError),
+                },
                 ValueTag::Null => Err(ScriptError::NullPointer),
                 _ => Err(ScriptError::TypeError),
             },
@@ -1399,6 +1417,10 @@ impl<'a, 'i> Executor<'a, 'i> {
                     .map(|v| v as f64)
                     .ok_or(ScriptError::IllegalState),
                 ValueTag::F64 => d.as_f64().ok_or(ScriptError::IllegalState),
+                ValueTag::Object => match self.arena.native(*d) {
+                    Some(ext::Native::Char(c)) => Ok(f64::from(*c)),
+                    _ => Err(ScriptError::TypeError),
+                },
                 ValueTag::Null => Err(ScriptError::NullPointer),
                 _ => Err(ScriptError::TypeError),
             },
@@ -1726,6 +1748,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             RegValue::Pattern(pattern) => Ok(pattern.source().to_owned()),
             RegValue::Exception { kind, message } => Ok(exception_text(kind, message)),
             RegValue::GeoPoint(point) => Ok(point.to_text()),
+            RegValue::BytesRef(bytes) => Ok(format_bytes_ref_hex(bytes)),
             RegValue::Builder(id) => Ok(self
                 .builders
                 .get(*id)
@@ -1866,6 +1889,22 @@ impl<'a, 'i> Executor<'a, 'i> {
         if let (Some(_), Some(_)) = (Self::numeric_kind_of(left), Self::numeric_kind_of(right)) {
             return self.numeric_eq(left, right);
         }
+        let char_of = |v: &RegValue| match v {
+            RegValue::Def(d) => match self.arena.native(*d) {
+                Some(ext::Native::Char(c)) => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Some(a), Some(b)) = (char_of(left), char_of(right)) {
+            return Ok(a == b);
+        }
+        if let (Some(c), Some(_)) = (char_of(left), Self::numeric_kind_of(right)) {
+            return Ok(i64::from(c) == self.to_i64(right)?);
+        }
+        if let (Some(_), Some(c)) = (Self::numeric_kind_of(left), char_of(right)) {
+            return Ok(self.to_i64(left)? == i64::from(c));
+        }
         if let (Some(left), Some(right)) = (self.object_form(left), self.object_form(right)) {
             return Ok(left.same(&right, self.arena));
         }
@@ -1882,6 +1921,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             (RegValue::GeoPoint(a), RegValue::GeoPoint(b)) => {
                 Ok(compare_f64(a.lat, b.lat) == 0 && compare_f64(a.lon, b.lon) == 0)
             }
+            (RegValue::BytesRef(a), RegValue::BytesRef(b)) => Ok(a == b),
             (
                 RegValue::Exception {
                     kind: ak,
@@ -2121,6 +2161,24 @@ impl<'a, 'i> Executor<'a, 'i> {
                 "lon" => Ok(RegValue::F64(point.lon)),
                 _ => Err(ScriptError::IllegalArgumentMessage(format!(
                     "dynamic getter [org.opensearch.common.geo.GeoPoint, {name}] not found"
+                ))),
+            },
+            RegValue::BytesRef(bytes) => match name {
+                "length" => Ok(RegValue::I32(
+                    i32::try_from(bytes.len()).unwrap_or(i32::MAX),
+                )),
+                "offset" => Ok(RegValue::I32(0)),
+                "bytes" => {
+                    let list = self.arena.alloc_list()?;
+                    let handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+                    for &b in &bytes {
+                        self.arena
+                            .list_push(handle, DefValue::from_i32(i32::from(b as i8)))?;
+                    }
+                    Ok(from_def(list))
+                }
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "dynamic getter [org.apache.lucene.util.BytesRef, {name}] not found"
                 ))),
             },
             RegValue::Def(def) if def.tag() == ValueTag::Map => {
@@ -2422,6 +2480,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             "Matcher" => matches!(value, RegValue::Matcher(_)),
             "GeoPoint" => matches!(value, RegValue::GeoPoint(_)),
+            "BytesRef" => matches!(value, RegValue::BytesRef(_)),
             _ if matches!(value, RegValue::Time(time) if time.type_name() == canonical) => true,
             "Object" => true,
             "def" => true,
@@ -2532,6 +2591,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             DocValue::UnsignedLong(v) => Ok(unsigned_to_reg(v)),
             DocValue::Boolean(v) => Ok(RegValue::Bool(v)),
             DocValue::Keyword(text) => Ok(from_def(self.arena.alloc_str(text)?)),
+            DocValue::Binary(bytes) => Ok(RegValue::BytesRef(bytes.to_vec())),
             DocValue::GeoPoint(point) => Ok(RegValue::GeoPoint(point)),
         }
     }
@@ -2601,6 +2661,7 @@ fn box_for_def(value: RegValue) -> Result<RegValue, ScriptError> {
         | RegValue::Optional(_)
         | RegValue::Exception { .. }
         | RegValue::GeoPoint(_)
+        | RegValue::BytesRef(_)
         | RegValue::Builder(_)
         | RegValue::UnsignedLong(_)
         | RegValue::Time(_) => Ok(value),
@@ -3110,6 +3171,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                         OwnedDocValue::Boolean(v) => v.to_string(),
                         OwnedDocValue::Keyword(text) => text,
                         OwnedDocValue::GeoPoint(point) => format!("{}, {}", point.lat, point.lon),
+                        OwnedDocValue::Binary(bytes) => format_bytes_ref_hex(&bytes),
                     }
                 } else {
                     provider.current_doc_id().to_string()
@@ -4228,6 +4290,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             | RegValue::Bool(_) => self.invoke_number_method(site, receiver, args),
             RegValue::DocField(field) => self.invoke_doc_method(field, &site.method, args),
             RegValue::GeoPoint(point) => self.invoke_geo_method(*point, &site.method, args),
+            RegValue::BytesRef(bytes) => self.invoke_bytes_ref_method(bytes, &site.method, args),
             RegValue::Exception { kind, message } => {
                 self.invoke_exception_method(kind, message, &site.method, args)
             }
@@ -4372,6 +4435,13 @@ impl<'a, 'i> Executor<'a, 'i> {
                 h
             }
             RegValue::GeoPoint(point) => hash_f64(point.lat) ^ hash_f64(point.lon),
+            RegValue::BytesRef(bytes) => {
+                let mut h: i32 = 1;
+                for &b in bytes {
+                    h = h.wrapping_mul(31).wrapping_add(i32::from(b as i8));
+                }
+                h
+            }
             RegValue::UnsignedLong(v) => (*v ^ (*v >> 32)) as i32,
             RegValue::Exception { kind, message } => {
                 let mut h: i32 = 0;
@@ -5591,6 +5661,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 DocValue::Boolean(v) => v.to_string(),
                 DocValue::Keyword(text) => text.to_owned(),
                 DocValue::GeoPoint(point) => point.to_text(),
+                DocValue::Binary(bytes) => format_bytes_ref_hex(bytes),
             });
         }
         Ok(format!("[{}]", parts.join(", ")))
@@ -5706,6 +5777,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             OwnedDocValue::UnsignedLong(v) => Ok(unsigned_to_reg(v)),
             OwnedDocValue::Boolean(v) => Ok(RegValue::Bool(v)),
             OwnedDocValue::Keyword(text) => self.alloc_str_value(&text),
+            OwnedDocValue::Binary(bytes) => Ok(RegValue::BytesRef(bytes)),
             OwnedDocValue::GeoPoint(point) => Ok(RegValue::GeoPoint(point)),
         }
     }
@@ -5731,11 +5803,36 @@ impl<'a, 'i> Executor<'a, 'i> {
                 },
                 OwnedDocValue::Boolean(v) => DefValue::from_bool(*v),
                 OwnedDocValue::Keyword(text) => self.arena.alloc_str(text)?,
+                OwnedDocValue::Binary(bytes) => {
+                    self.arena.alloc_str(&String::from_utf8_lossy(bytes))?
+                }
                 OwnedDocValue::GeoPoint(point) => self.arena.alloc_str(&point.to_text())?,
             };
             self.arena.list_push(handle, boxed)?;
         }
         Ok(from_def(list))
+    }
+
+    fn invoke_bytes_ref_method(
+        &mut self,
+        bytes: &[u8],
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        match method {
+            "utf8ToString" if args.is_empty() => {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                self.alloc_str_value(&text)
+            }
+            "toString" if args.is_empty() => {
+                let text = format_bytes_ref_hex(bytes);
+                self.alloc_str_value(&text)
+            }
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "dynamic method [org.apache.lucene.util.BytesRef, {method}/{}] not found",
+                args.len()
+            ))),
+        }
     }
 
     fn invoke_geo_method(
@@ -7285,7 +7382,22 @@ enum OwnedDocValue {
     UnsignedLong(u64),
     Boolean(bool),
     Keyword(String),
+    Binary(Vec<u8>),
     GeoPoint(GeoPoint),
+}
+
+fn format_bytes_ref_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(2 + bytes.len() * 3);
+    out.push('[');
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out.push(']');
+    out
 }
 
 fn to_owned_doc_value(value: DocValue<'_>) -> OwnedDocValue {
@@ -7299,6 +7411,7 @@ fn to_owned_doc_value(value: DocValue<'_>) -> OwnedDocValue {
         DocValue::UnsignedLong(v) => OwnedDocValue::UnsignedLong(v),
         DocValue::Boolean(v) => OwnedDocValue::Boolean(v),
         DocValue::Keyword(text) => OwnedDocValue::Keyword(text.to_owned()),
+        DocValue::Binary(bytes) => OwnedDocValue::Binary(bytes.to_vec()),
         DocValue::GeoPoint(point) => OwnedDocValue::GeoPoint(point),
     }
 }
