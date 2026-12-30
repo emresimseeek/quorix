@@ -64,6 +64,8 @@ Before you update:
 
 ### Fixed
 
+- `_rethrottle` is no longer ignored when it arrives before the slices of an update by query, delete by query or reindex have
+  started, or just before one of them goes to sleep ([#233](https://github.com/emresimseeek/quorix/issues/233)).
 - Confirmed writes could be lost after a restart when a large bulk request was written over two WAL files, or when a node
   stopped twice before a commit. 1.0.0 to 1.2.1 have the fault, single nodes too
   ([#226](https://github.com/emresimseeek/quorix/issues/226)).
