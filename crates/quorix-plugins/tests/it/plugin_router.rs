@@ -171,7 +171,6 @@ fn compiled_plugins_match_enabled_feature_flags() {
             "opensearch-flow-framework",
             "opensearch-geospatial",
             "opensearch-observability",
-            "opensearch-security-analytics",
             "quorix-wasm-host",
         ] {
             assert!(

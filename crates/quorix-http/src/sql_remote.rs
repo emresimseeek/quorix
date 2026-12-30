@@ -1214,7 +1214,9 @@ pub(crate) fn local_table_with_schema(
         ..ResolvedTarget::default()
     };
     let (scope, scoped_sec) = engine.open_sql_tables(&resolved, sec)?;
-    let schema = discover_unit_schema(engine, name, &scope, sec, multi_value_fields);
+    // Field rules belong to an index; the context of the whole request allows no field at all.
+    let index_sec = engine.index_security(sec, name);
+    let schema = discover_unit_schema(engine, name, &scope, &index_sec, multi_value_fields);
     Ok((scope.snapshot.segments.clone(), scoped_sec, schema))
 }
 

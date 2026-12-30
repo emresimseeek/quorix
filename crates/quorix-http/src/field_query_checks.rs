@@ -30,7 +30,12 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
         (FieldType::Binary, "term" | "terms" | "match" | "match_phrase" | "match_bool_prefix") => {
             Err(query_shard("Binary fields do not support searching"))
         }
-        (_, "phrase prefix") if ft != FieldType::Text && ft != FieldType::MatchOnlyText => {
+        (_, "phrase prefix")
+            if !matches!(
+                ft,
+                FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+            ) =>
+        {
             Err(query_shard(format!(
                 "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
                 ft.as_str()
@@ -39,7 +44,10 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
         (_, "fuzzy")
             if !matches!(
                 ft,
-                FieldType::Text | FieldType::Keyword | FieldType::MatchOnlyText
+                FieldType::Text
+                    | FieldType::Keyword
+                    | FieldType::MatchOnlyText
+                    | FieldType::SearchAsYouType
             ) =>
         {
             Err(query_shard(format!(
@@ -56,6 +64,7 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
                     | FieldType::Wildcard
                     | FieldType::FlatObject
                     | FieldType::MatchOnlyText
+                    | FieldType::SearchAsYouType
             ) =>
         {
             Err(query_shard(format!(

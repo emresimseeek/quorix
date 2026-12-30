@@ -731,6 +731,7 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
     let mut update = IndexSettingsUpdate::default();
     for (key, value) in flat {
         let short = key.strip_prefix("index.").unwrap_or(&key);
+        crate::index_settings::reject_unsupported_setting(short)?;
         // `index.index.x` is a setting named `index.x` below the index prefix.
         if !crate::index_settings::is_known(short) || short.starts_with("index.") {
             return Err(crate::index_settings::unknown_setting(&key));
@@ -1157,13 +1158,23 @@ impl<F> AdminHttpHandler<F> {
                 })
         });
         let shards_acknowledged = self.await_active_copies(&meta.name, wanted, timeout).await;
+        let warn_derived_source = crate::index_settings::create_body_has_derived_source_warning(
+            ctx.effective_body.as_ref(),
+        );
         let mut out = Vec::with_capacity(96);
         out.extend_from_slice(b"{\"acknowledged\":true,\"shards_acknowledged\":");
         write_bool(&mut out, shards_acknowledged);
         out.extend_from_slice(b",\"index\":");
         write_json_str(&mut out, &meta.name);
         out.push(b'}');
-        Ok(ok_json(StatusCode::OK, out))
+        let mut resp = ok_json(StatusCode::OK, out);
+        if warn_derived_source
+            && let Ok(val) =
+                hyper::header::HeaderValue::from_str(crate::index_settings::DERIVED_SOURCE_WARNING)
+        {
+            resp.headers_mut().append(hyper::header::WARNING, val);
+        }
+        Ok(resp)
     }
 
     /// Whether the new index `name` has the active copies asked for, waiting for them (on state
@@ -1556,10 +1567,16 @@ impl<F> AdminHttpHandler<F> {
             Ok(())
         })
         .await?;
-        Ok(ok_json(
-            StatusCode::OK,
-            br#"{"acknowledged":true}"#.to_vec(),
-        ))
+        let warn_derived_source =
+            crate::index_settings::settings_body_has_derived_source_warning(&ctx.effective_body);
+        let mut resp = ok_json(StatusCode::OK, br#"{"acknowledged":true}"#.to_vec());
+        if warn_derived_source
+            && let Ok(val) =
+                hyper::header::HeaderValue::from_str(crate::index_settings::DERIVED_SOURCE_WARNING)
+        {
+            resp.headers_mut().append(hyper::header::WARNING, val);
+        }
+        Ok(resp)
     }
 
     async fn op_indices_refresh(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {

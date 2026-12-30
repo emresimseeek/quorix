@@ -434,6 +434,15 @@ async fn dls_fls_and_permissions_are_enforced_on_remote_nodes() {
         "FLS leaked secret: {sql_res}"
     );
     assert_eq!(sql_res["total"], 2, "{sql_res}");
+    let mut columns: Vec<&str> = sql_res["schema"]
+        .as_array()
+        .expect("schema")
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .filter(|name| *name != "_score")
+        .collect();
+    columns.sort_unstable();
+    assert_eq!(columns, ["id", "tenant", "val"], "{sql_res}");
 
     let ppl_res = ok(
         coord,
