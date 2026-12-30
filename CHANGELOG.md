@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Searches that sort a range by time do less work: alone, 4,560 instead of 3,886 of them run per second on 3 GB of logs, and the slowest
   one percent takes 3.7 ms instead of 5.0 ms.
 - The hits of a page are read from several shards at the same time, for pages of up to 100 hits. This halves the time to load them.
+- Background merges now follow Lucene 10.6.0's `TieredMergePolicy` scoring and 50%-growth guard
+  ([#199](https://github.com/emresimseeek/quorix/issues/199)). In local release measurements on 5,000 documents with 10 KB
+  random-token texts, updates with frequent refreshes dropped from 7.94 to 5.20 CPU s/1k documents on one node (median of 5 runs;
+  23–32 segments vs 33) and from 15.42 to 11.12 CPU s/1k on three nodes with one replica (median of 5 runs; 48 vs 60 segments);
+  mixed updates dropped from 0.49 to 0.33 CPU s/1k (98 vs 106 segments).
 
 ### Fixed
 

@@ -571,9 +571,11 @@ impl TieredMergePolicy {
             let mut non_too_big_count: usize = 0;
             let mut tot_docs: u64 = 0;
             let mut tot_deletes: u64 = 0;
+            let mut min_segment_bytes: u64 = u64::MAX;
 
             for seg in &remaining {
                 let live_bytes = seg.estimated_live_bytes();
+                min_segment_bytes = min_segment_bytes.min(live_bytes);
                 tot_docs += u64::from(seg.doc_count);
                 tot_deletes += u64::from(seg.deleted_count);
                 if !is_too_big(seg, max_big_live_bytes, cfg.deletes_pct_allowed) {
@@ -587,7 +589,8 @@ impl TieredMergePolicy {
             } else {
                 (tot_deletes as f64) * 100.0 / (tot_docs as f64)
             };
-            let allowed_seg_count = compute_allowed_segment_count(tot_index_bytes, cfg);
+            let allowed_seg_count =
+                compute_allowed_segment_count(tot_index_bytes, min_segment_bytes, cfg);
             let over_tier_limit = non_too_big_count > allowed_seg_count;
             let must_reclaim_deletes = deletes_pct > cfg.deletes_pct_allowed;
 
@@ -642,29 +645,41 @@ fn is_too_big(seg: &SegmentMergeInfo, half_max_bytes: u64, deletes_pct_allowed: 
         && seg.delete_ratio() * 100.0 <= deletes_pct_allowed
 }
 
-fn compute_allowed_segment_count(tot_index_bytes: u64, cfg: &TieredMergeConfig) -> usize {
+fn merge_factor(cfg: &TieredMergeConfig) -> usize {
+    (cfg.max_merge_at_once as f64)
+        .min(cfg.segments_per_tier)
+        .floor()
+        .max(1.0) as usize
+}
+
+fn compute_allowed_segment_count(
+    tot_index_bytes: u64,
+    min_segment_bytes: u64,
+    cfg: &TieredMergeConfig,
+) -> usize {
     if tot_index_bytes == 0 {
         return 0;
     }
-    let mut level_size = cfg.floor_segment_bytes as f64;
+    let min_bytes = if min_segment_bytes == u64::MAX {
+        0
+    } else {
+        min_segment_bytes
+    };
+    let mut level_size = min_bytes.max(cfg.floor_segment_bytes) as f64;
     let mut bytes_left = tot_index_bytes as f64;
     let mut allowed = 0.0_f64;
     let max_bytes = cfg.max_merged_segment_bytes as f64;
-    let merge_factor = cfg.max_merge_at_once as f64;
+    let factor = merge_factor(cfg) as f64;
 
     loop {
         let seg_count_level = bytes_left / level_size;
-        if seg_count_level < cfg.segments_per_tier {
+        if seg_count_level < cfg.segments_per_tier || level_size >= max_bytes {
             allowed += seg_count_level.ceil();
             break;
         }
         allowed += cfg.segments_per_tier;
         bytes_left -= cfg.segments_per_tier * level_size;
-        level_size = (level_size * merge_factor).min(max_bytes);
-        if level_size >= max_bytes {
-            allowed += (bytes_left / max_bytes).ceil().max(0.0);
-            break;
-        }
+        level_size = (level_size * factor).min(max_bytes);
     }
 
     let capped = allowed.max(cfg.segments_per_tier.ceil());
@@ -679,104 +694,142 @@ fn pick_best_candidate(
     has_fully_deleted: bool,
 ) -> Option<(Vec<usize>, MergeCandidate)> {
     let mut best: Option<(Vec<usize>, MergeCandidate)> = None;
+    let factor = merge_factor(cfg);
 
     for start_idx in 0..remaining.len() {
         let mut indices = Vec::with_capacity(cfg.max_merge_at_once.min(remaining.len()));
+        let mut hit_too_large = false;
         let mut sum_live_bytes: u64 = 0;
+        let mut sum_total_bytes: u64 = 0;
         let mut sum_live_docs: u64 = 0;
-        let mut sum_total_docs: u64 = 0;
         let mut sum_reclaimed: u64 = 0;
 
         for (offset, seg) in remaining[start_idx..].iter().enumerate() {
             if indices.len() >= cfg.max_merge_at_once {
                 break;
             }
+            if indices.len() >= factor && sum_live_bytes >= cfg.floor_segment_bytes {
+                break;
+            }
+            if !indices.is_empty() && sum_live_bytes >= cfg.max_merged_segment_bytes {
+                break;
+            }
             let seg_live_bytes = seg.estimated_live_bytes();
             let seg_live_docs = u64::from(seg.live_doc_count());
             let next_live_docs = sum_live_docs.saturating_add(seg_live_docs);
-            if next_live_docs > u64::from(cfg.max_merged_doc_count) {
-                continue;
-            }
             let next_live_bytes = sum_live_bytes.saturating_add(seg_live_bytes);
-            if !indices.is_empty() && next_live_bytes > cfg.max_merged_segment_bytes {
+            if !indices.is_empty()
+                && (next_live_docs > u64::from(cfg.max_merged_doc_count)
+                    || next_live_bytes > cfg.max_merged_segment_bytes)
+            {
+                if next_live_bytes > cfg.max_merged_segment_bytes {
+                    hit_too_large = true;
+                }
                 continue;
             }
 
             indices.push(start_idx + offset);
             sum_live_bytes = next_live_bytes;
+            sum_total_bytes = sum_total_bytes.saturating_add(seg.size_bytes);
             sum_live_docs = next_live_docs;
-            sum_total_docs = sum_total_docs.saturating_add(u64::from(seg.doc_count));
             sum_reclaimed = sum_reclaimed.saturating_add(u64::from(seg.deleted_count));
+        }
 
-            let allow_single = indices.len() == 1
-                && sum_reclaimed > 0
-                && (sum_live_docs == 0
-                    || (must_reclaim_deletes
-                        && seg.delete_ratio() * 100.0 > cfg.deletes_pct_allowed));
-            let allow_multi = indices.len() >= 2
-                && (over_tier_limit || (must_reclaim_deletes && sum_reclaimed > 0));
-            let allow_fully_deleted_only =
-                has_fully_deleted && sum_live_docs == 0 && sum_reclaimed > 0;
+        if indices.is_empty() {
+            continue;
+        }
 
-            if !(allow_single || allow_multi || allow_fully_deleted_only) {
-                continue;
-            }
+        let max_seg = &remaining[indices[0]];
+        let allow_single = indices.len() == 1
+            && sum_reclaimed > 0
+            && (sum_live_docs == 0
+                || (must_reclaim_deletes
+                    && max_seg.delete_ratio() * 100.0 > cfg.deletes_pct_allowed));
+        let allow_multi =
+            indices.len() >= 2 && (over_tier_limit || (must_reclaim_deletes && sum_reclaimed > 0));
+        let allow_fully_deleted_only = has_fully_deleted && sum_live_docs == 0 && sum_reclaimed > 0;
+        if !(allow_single || allow_multi || allow_fully_deleted_only) {
+            continue;
+        }
 
-            let candidate = build_candidate(
-                remaining,
-                &indices,
-                sum_live_bytes,
-                sum_live_docs as u32,
-                sum_total_docs,
-                sum_reclaimed,
-                cfg,
-            );
-            let is_better = match &best {
-                None => true,
-                Some((_, prev)) => compare_candidates(&candidate, prev).is_lt(),
-            };
-            if is_better {
-                best = Some((indices.clone(), candidate));
-            }
+        // Match Lucene 10.6.0 TieredMergePolicy's O(N^2) guard: skip natural merges whose output
+        // is not at least 50% larger than the biggest input segment unless that segment is itself
+        // past deletes_pct_allowed (or the merge hits max_merged_segment_bytes).
+        if !hit_too_large
+            && !allow_fully_deleted_only
+            && (sum_live_bytes as f64) < (max_seg.estimated_live_bytes() as f64) * 1.5
+            && max_seg.delete_ratio() * 100.0 < cfg.deletes_pct_allowed
+        {
+            continue;
+        }
+
+        if indices.len() == 1 && sum_reclaimed == 0 {
+            continue;
+        }
+
+        if best.is_some() && !hit_too_large && indices.len() < factor && !allow_fully_deleted_only {
+            break;
+        }
+
+        let candidate = build_candidate(
+            remaining,
+            &indices,
+            hit_too_large,
+            sum_live_bytes,
+            sum_live_docs as u32,
+            sum_total_bytes,
+            sum_reclaimed,
+            cfg,
+        );
+        let is_better = match &best {
+            None => true,
+            Some((_, prev)) => compare_candidates(&candidate, prev).is_lt(),
+        };
+        if is_better {
+            best = Some((indices, candidate));
         }
     }
 
     best
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_candidate(
     remaining: &[SegmentMergeInfo],
     indices: &[usize],
+    hit_too_large: bool,
     estimated_merged_bytes: u64,
     estimated_merged_docs: u32,
-    total_docs: u64,
+    total_bytes: u64,
     reclaimed_deletes: u64,
     cfg: &TieredMergeConfig,
 ) -> MergeCandidate {
     let mut segments = Vec::with_capacity(indices.len());
-    let mut max_seg_bytes: u64 = 0;
+    let mut tot_after_merge_bytes_floored: u64 = 0;
 
     for &idx in indices {
         let seg = &remaining[idx];
         segments.push(seg.segment_ulid);
-        let live_bytes = seg.estimated_live_bytes().max(cfg.floor_segment_bytes);
-        max_seg_bytes = max_seg_bytes.max(live_bytes);
+        let seg_floored = seg.estimated_live_bytes().max(cfg.floor_segment_bytes);
+        tot_after_merge_bytes_floored = tot_after_merge_bytes_floored.saturating_add(seg_floored);
     }
 
     let score = if estimated_merged_docs == 0 && reclaimed_deletes > 0 {
         0.0
     } else {
-        let floored_sum = estimated_merged_bytes.max(cfg.floor_segment_bytes) as f64;
-        let skew = if indices.len() == 1 {
-            1.0 / (cfg.max_merge_at_once as f64)
+        let largest_floored = remaining[indices[0]]
+            .estimated_live_bytes()
+            .max(cfg.floor_segment_bytes);
+        let skew = if hit_too_large {
+            1.0 / cfg.segments_per_tier.max(1.0)
         } else {
-            (max_seg_bytes as f64) / floored_sum
+            (largest_floored as f64) / (tot_after_merge_bytes_floored.max(1) as f64)
         };
-        let size_bias = floored_sum.powf(0.05);
-        let non_del_ratio = if total_docs == 0 {
+        let size_bias = (estimated_merged_bytes.max(1) as f64).powf(0.05);
+        let non_del_ratio = if total_bytes == 0 {
             1.0
         } else {
-            (estimated_merged_docs as f64) / (total_docs as f64)
+            (estimated_merged_bytes as f64) / (total_bytes as f64)
         };
         let del_bias = non_del_ratio.powf(cfg.reclaim_deletes_weight);
         skew * size_bias * del_bias
@@ -936,5 +989,50 @@ mod background_tests {
         }
         // Every document is rewritten a logarithmic number of times, far below once per flush.
         assert!(rewritten_docs < total_docs * 5);
+    }
+
+    #[test]
+    fn tiny_flushes_do_not_pull_a_large_segment_with_few_deletes() {
+        let policy = TieredMergePolicy::background();
+        let big = seg(1_000, 32 * MIB, 1_650, 150);
+        let mut segments = vec![big];
+        // ~31.3 MiB total live bytes allows 11 segments (10 on the 2 MiB tier + 1 on 20 MiB),
+        // so 11 tiny segments beside `big` (12 total) exceed the allowance.
+        segments.extend((0..11).map(|n| seg(n, 200 * 1024, 20, 0)));
+        let candidate = policy
+            .find_background_merge(&segments)
+            .unwrap()
+            .expect("11 tiny segments beside a large segment must merge");
+        assert!(
+            !candidate.segments.contains(&big.segment_ulid),
+            "large segment with ~9% deletes must not be dragged into a tiny-segment merge"
+        );
+        assert_eq!(candidate.segments.len(), BACKGROUND_SEGMENTS_PER_TIER);
+    }
+
+    #[test]
+    fn score_floors_each_segment_and_uses_unfloored_total_for_size_bias() {
+        let cfg = TieredMergeConfig::default();
+        let floor = cfg.floor_segment_bytes;
+        let tiny = uniform(10, 100 * 1024);
+        let indices: Vec<usize> = (0..10).collect();
+        let tot_after: u64 = tiny.iter().map(|s| s.estimated_live_bytes()).sum();
+        let tot_before: u64 = tiny.iter().map(|s| s.size_bytes).sum();
+        let c = build_candidate(&tiny, &indices, false, tot_after, 10_000, tot_before, 0, &cfg);
+        let expected_skew = (floor as f64) / ((10 * floor) as f64);
+        let expected = expected_skew * (tot_after.max(1) as f64).powf(0.05);
+        assert!(
+            (c.score - expected).abs() <= 1e-12,
+            "got {}, expected {expected}",
+            c.score
+        );
+
+        let hit = build_candidate(&tiny, &indices, true, tot_after, 10_000, tot_before, 0, &cfg);
+        let expected_hit = (1.0 / cfg.segments_per_tier) * (tot_after.max(1) as f64).powf(0.05);
+        assert!(
+            (hit.score - expected_hit).abs() <= 1e-12,
+            "got {}, expected {expected_hit}",
+            hit.score
+        );
     }
 }
