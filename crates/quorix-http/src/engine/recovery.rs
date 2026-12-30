@@ -261,16 +261,8 @@ impl SingleNodeEngine {
                     caused_by: None,
                 })
         };
-        self.restore_unit_from_storage(&rec.name, key, rec.segment_paths, rec.live_docs, open)?;
-        self.finish_unit_recovery(
-            &rec.name,
-            key.shard,
-            rec.committed_max_seq_no,
-            rec.primary_term,
-            rec.global_checkpoint,
-            rec.wal_records,
-            false,
-        )
+        self.replace_recovered_shard(rec, open, false, None)?;
+        Ok(())
     }
 
     /// Applies the buffered operations until none is left, and then ends the recovery: the next
@@ -299,7 +291,7 @@ impl SingleNodeEngine {
             let mut pending = batches.into_iter();
             while let Some(batch) = pending.next() {
                 let BufferedBatch { term, ops } = batch;
-                match self.apply_replicated_now_of(key, term, ops.clone(), false) {
+                match self.apply_replicated_now_of(key, term, ops.clone(), false, false) {
                     Ok(_) => {}
                     Err(QuorixError::Replication {
                         fault: ReplicationFault::StalePrimaryTerm { .. },

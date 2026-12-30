@@ -26,12 +26,13 @@ use super::recovery::{
 };
 use super::recovery_settings::LiveSettings;
 use super::repl_calls::{
-    CopyCallError, call_ops, call_recovery_finalize, call_recovery_read, call_recovery_release,
-    call_recovery_start,
+    CopyCallError, call_checkpoints, call_ops, call_recovery_finalize, call_recovery_read,
+    call_recovery_release, call_recovery_start,
 };
 use super::repl_wire::{
-    FaultKind, MAX_APPLY_BYTES, OpsRequest, RecoveryFinalizeRequest, RecoveryReadRequest,
-    RecoveryReleaseRequest, RecoveryStartRequest, index_ref_for_placement, ops_from_wire,
+    CheckpointsRequest, FaultKind, MAX_APPLY_BYTES, OpsRequest, RecoveryFinalizeRequest,
+    RecoveryReadRequest, RecoveryReleaseRequest, RecoveryStartRequest, index_ref_for_placement,
+    ops_from_wire,
 };
 use super::replica_apply::{ApplyJob, EngineApplier, Work, apply_with_state, blocking_with_state};
 
@@ -513,6 +514,42 @@ impl RecoveryDriver {
         attempt: &Arc<Attempt>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<(), TryEnd> {
+        // Protect a returning copy from being overwritten by replica recovery while it is the
+        // `history_floor_holder` or already holds data at or above the shard's `history_floor`.
+        // Recovery may proceed only once the primary proves its own local checkpoint >= `floor`.
+        if let Some(alloc) = attempt.meta.unit_allocation(attempt.key.shard)
+            && let Some(floor) = alloc.history_floor
+        {
+            let is_holder = alloc.history_floor_holder.as_ref() == Some(&self.core.node_id);
+            let local_ok = self
+                .engine
+                .shard_checkpoints(attempt.key)
+                .is_ok_and(|cp| cp.local >= floor);
+            if is_holder || local_ok {
+                let state = self.core.state();
+                let index =
+                    index_ref_for_placement(attempt.key, &attempt.name, state.placement_version)?;
+                let req = CheckpointsRequest {
+                    index: Some(index),
+                    primary_term: attempt.term,
+                    state_version: state.state_version,
+                    sender: self.core.node_id.to_string(),
+                };
+                let source_local =
+                    call_checkpoints(&self.core.network, &attempt.primary, &req, START_TIMEOUT)
+                        .await
+                        .map_err(CopyCallError::into_error)?
+                        .local_checkpoint;
+                if source_local < floor {
+                    return Err(TryEnd::Failed(QuorixError::IllegalState {
+                        reason: format!(
+                            "refusing to overwrite local copy protected by history_floor [{floor}]: primary [{}] local_checkpoint is [{source_local}]",
+                            attempt.primary
+                        ),
+                    }));
+                }
+            }
+        }
         attempt.run.stage(RecoveryStageKind::Init);
         let engine = Arc::clone(&self.engine);
         let meta = Arc::clone(&attempt.meta);
@@ -891,6 +928,7 @@ impl RecoveryDriver {
                     // this copy as soon as it is in sync.
                     refresh: true,
                     global_checkpoint: -1,
+                    resync: false,
                 },
                 Instant::now() + MAPPING_WAIT,
             )

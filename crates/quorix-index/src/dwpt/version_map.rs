@@ -709,6 +709,16 @@ impl LiveVersionMap {
         }
     }
 
+    /// Ensures the next allocated shard sequence number is at least `min_next_seq_no` without
+    /// advancing `max_seq_no` or `local_checkpoint`.
+    ///
+    /// Used after promotion when another in-sync copy reported a higher `max_seq_no` so new
+    /// writes never reuse sequence numbers that another copy may already hold.
+    pub fn raise_next_seq_no(&self, min_next_seq_no: u64) {
+        let next = i64::try_from(min_next_seq_no).unwrap_or(i64::MAX);
+        self.next_seq_no.fetch_max(next, Ordering::AcqRel);
+    }
+
     /// Lets every sequence number up to the highest one that was seen count as completed, so
     /// holes that no operation will ever fill (a crash between taking a number and logging it)
     /// do not hold the checkpoint back. Only a node that is not replicated may do this.

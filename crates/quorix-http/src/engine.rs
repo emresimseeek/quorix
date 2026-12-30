@@ -291,6 +291,9 @@ pub(crate) struct WriteBatch {
     pub(crate) permits: BTreeMap<ShardKey, WritePermit>,
     /// Shard units written by this batch, refreshed when `refresh=true|wait_for`.
     pub(crate) touched: BTreeSet<(String, u32)>,
+    /// Monotonic `IndexShard::instance_id` that received each queued WAL entry, so a batch
+    /// cannot append into a reopened replacement shard's WAL that never applied it.
+    pub(crate) wal_instances: BTreeMap<ShardKey, u64>,
     /// Shard unit that received the most recent write attempt in this batch.
     pub(crate) last_key: Option<ShardKey>,
     /// Shard unit that received a deferred WAL record for the most recent item in this batch.
@@ -442,6 +445,13 @@ pub trait NodePersistence: Send + Sync {
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
         self.on_wal_records_batch(index, key, primary_term, records)
+    }
+
+    /// Returns the lowest sequence number currently buffered in memory (not yet persisted to the
+    /// WAL or committed) for `key` under `index.translog.durability: async`, or `None` when no
+    /// async records are pending.
+    fn async_wal_floor(&self, _key: ShardKey) -> Option<i64> {
+        None
     }
 
     /// Called whenever a `.qseg` segment is flushed so the bundle and `commit_<gen>.qmeta`
@@ -745,6 +755,16 @@ pub trait NodePersistence: Send + Sync {
         Err(QuorixError::IllegalState {
             reason: "this persistence cannot receive the files of an index".to_owned(),
         })
+    }
+
+    /// Reopens a shard from its durable state on disk after a tragic primary WAL append error.
+    /// Returns `None` when this persistence does not support reopening in place.
+    fn reopen_shard_data(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+    ) -> Option<QuorixResult<RecoveredIndexData>> {
+        None
     }
 
     /// Deletes retired `.qseg` segment files from disk after compaction commits a replacement.
@@ -2703,6 +2723,15 @@ pub(crate) struct IndexShard {
     /// conversion) so writers that waited on its tracker never write into a detached instance.
     pub(crate) detached: AtomicBool,
     pub(crate) translog_async: AtomicBool,
+    /// Set once a bulk WAL append fails on the primary after writing into the DWPT; subsequent
+    /// writes, refreshes, flushes, and commits are refused so the poisoned shard is replaced.
+    pub(crate) wal_failed: AtomicBool,
+    /// Unique identifier for this shard instance so deferred WAL appends never land in a
+    /// reopened replacement shard.
+    pub(crate) instance_id: u64,
+    /// Shared across in-flight WAL appends on this instance; taken exclusively during reopen
+    /// after `detached` is set to drain all old-instance appends before reopening the WAL.
+    pub(crate) wal_gate: std::sync::RwLock<()>,
     /// Primary term, global checkpoint and the operations that are kept for the other copies.
     pub(crate) repl: ShardReplication,
     pub(crate) index_total: AtomicU64,
@@ -2742,6 +2771,21 @@ impl IndexShard {
     /// `true` once [`Self::detach`] removed this shard instance from the live index table.
     pub(crate) fn is_detached(&self) -> bool {
         self.detached.load(Ordering::Acquire)
+    }
+
+    /// Marks this shard copy failed after a primary WAL append error and stops its merges.
+    /// Returns `true` on the first transition.
+    pub(crate) fn mark_wal_failed(&self) -> bool {
+        let first = !self.wal_failed.swap(true, Ordering::AcqRel);
+        if first {
+            self.stop_merges();
+        }
+        first
+    }
+
+    /// `true` once a primary WAL append failed on this shard copy.
+    pub(crate) fn is_wal_failed(&self) -> bool {
+        self.wal_failed.load(Ordering::Acquire)
     }
 }
 
@@ -5306,6 +5350,10 @@ pub struct SingleNodeEngine {
     pub(crate) pending_noops: AtomicUsize,
     /// Copies that are being recovered: the operations that reached them meanwhile.
     recoveries: Mutex<HashMap<ShardKey, recovery::RecoveryEntry>>,
+    /// Shards currently running a background reopen after a tragic primary WAL append error.
+    reopening_wal: Mutex<std::collections::HashSet<ShardKey>>,
+    /// Self weak reference used to spawn per-shard recovery retries from `&self` methods.
+    self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     pub(crate) remote_clusters: Arc<RemoteClusterRegistry>,
     pub(crate) remote_cluster_runtime: Arc<crate::remote_clusters::RemoteClusterRuntime>,
     pub(crate) ccr_replication: Arc<CcrReplicationManager>,
@@ -6046,6 +6094,8 @@ impl SingleNodeEngine {
             node_steps_enabled: std::sync::atomic::AtomicBool::new(false),
             remote_writer: std::sync::OnceLock::new(),
             recoveries: Mutex::new(HashMap::new()),
+            reopening_wal: Mutex::new(std::collections::HashSet::new()),
+            self_weak: std::sync::OnceLock::new(),
             pending_noops: AtomicUsize::new(0),
             remote_clusters: Arc::new(RemoteClusterRegistry::new()),
             remote_cluster_runtime: Arc::new(crate::remote_clusters::RemoteClusterRuntime::new()),
@@ -6138,6 +6188,7 @@ impl SingleNodeEngine {
         }
         engine.coordinator.set_breakers(engine.breaker_registry());
         engine.load_durable_state()?;
+        let _ = engine.self_weak.set(Arc::downgrade(&engine));
         Ok(engine)
     }
 
@@ -7465,6 +7516,12 @@ impl SingleNodeEngine {
             merges_stopped,
             detached: AtomicBool::new(false),
             translog_async: AtomicBool::new(translog_async),
+            wal_failed: AtomicBool::new(false),
+            instance_id: {
+                static NEXT_SHARD_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+                NEXT_SHARD_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+            },
+            wal_gate: std::sync::RwLock::new(()),
             repl: ShardReplication::new(),
             index_total: AtomicU64::new(0),
             delete_total: AtomicU64::new(0),
@@ -7541,9 +7598,32 @@ impl SingleNodeEngine {
         name: &str,
         key: ShardKey,
         segments: Vec<(SegmentUlid, std::path::PathBuf, u64, u128)>,
-        mut live_docs: BTreeMap<SegmentUlid, LiveDocs>,
+        live_docs: BTreeMap<SegmentUlid, LiveDocs>,
         open_qseg: F,
     ) -> QuorixResult<()>
+    where
+        F: Fn(&std::path::Path) -> QuorixResult<Arc<quorix_index::qseg::QsegReader>>,
+    {
+        let shard =
+            self.build_restored_unit_from_storage(name, key, segments, live_docs, open_qseg)?;
+        let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
+        let units = indices.entry(name.to_owned()).or_default();
+        units.retain(|existing| existing.key.shard != key.shard);
+        units.push(shard);
+        units.sort_by_key(|s| s.key.shard);
+        Ok(())
+    }
+
+    /// Builds and opens a restored shard unit completely outside `self.indices` so callers can
+    /// replay its WAL and refresh it before swapping it into place atomically.
+    pub(crate) fn build_restored_unit_from_storage<F>(
+        &self,
+        name: &str,
+        key: ShardKey,
+        segments: Vec<(SegmentUlid, std::path::PathBuf, u64, u128)>,
+        mut live_docs: BTreeMap<SegmentUlid, LiveDocs>,
+        open_qseg: F,
+    ) -> QuorixResult<Arc<IndexShard>>
     where
         F: Fn(&std::path::Path) -> QuorixResult<Arc<quorix_index::qseg::QsegReader>>,
     {
@@ -7607,12 +7687,7 @@ impl SingleNodeEngine {
             }
             shard.readers.publish(readers_snapshot);
         }
-        let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
-        let units = indices.entry(name.to_owned()).or_default();
-        units.retain(|existing| existing.key.shard != key.shard);
-        units.push(shard);
-        units.sort_by_key(|s| s.key.shard);
-        Ok(())
+        Ok(shard)
     }
 
     /// Restores an index from recovered metadata and `.qseg` bundles on disk.
@@ -9553,6 +9628,14 @@ impl SingleNodeEngine {
         persistence: Option<&dyn NodePersistence>,
         commit_live_docs: bool,
     ) -> QuorixResult<()> {
+        if shard.is_wal_failed() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{}][{}] failed after a WAL append error and cannot be refreshed or committed",
+                    shard.name, shard.key.shard
+                ),
+            });
+        }
         // The marks are cleared before the cut, so a write that arrives during the refresh sets
         // them again and is not lost; a refresh that leaves work behind or fails restores them.
         let refresh_started = std::time::Instant::now();
@@ -9616,6 +9699,14 @@ impl SingleNodeEngine {
         persistence: Option<&dyn NodePersistence>,
         commit_live_docs: bool,
     ) -> QuorixResult<bool> {
+        if shard.is_wal_failed() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{}][{}] failed after a WAL append error and cannot be refreshed or committed",
+                    shard.name, shard.key.shard
+                ),
+            });
+        }
         let refresh_started = std::time::Instant::now();
         let had_unrefreshed_writes = shard.has_unrefreshed_writes.swap(false, Ordering::AcqRel);
         let had_idle_refresh_pending = shard.idle_refresh_pending.swap(false, Ordering::AcqRel);
@@ -13204,13 +13295,19 @@ impl SingleNodeEngine {
     }
 
     /// Group-commits the WAL records that a `_bulk` request queued (one call per shard unit) and
-    /// then replicates every unit, including units whose WAL append failed. Because a bulk writes
-    /// into memory before the WAL append, the primary keeps those documents and must send them to
-    /// replicas so all copies stay equal without sequence gaps; [`FlushOutcome::wal_errors`] only
-    /// turns that unit's items into errors while sibling units answer normally.
+    /// replicates every unit whose WAL append succeeded. Units whose WAL append failed are not
+    /// sent to replicas, do not move checkpoints, are failed locally (stopping merges and
+    /// refusing future writes/flushes/commits so the poisoned DWPT is never persisted), and are
+    /// reported to the cluster hook as tragic primary failures.
     pub(crate) fn flush_wal_batch(&self, mut batch: WriteBatch) -> QuorixResult<FlushOutcome> {
         let wal = std::mem::take(&mut batch.wal);
+        let wal_instances = std::mem::take(&mut batch.wal_instances);
         let mut wal_errors = BTreeMap::new();
+        let instance_err = |index: &str, shard: u32| QuorixError::ServiceUnavailable {
+            reason: format!(
+                "shard [{index}][{shard}] was reopened or detached before its WAL append ran"
+            ),
+        };
         if let Some(p) = &self.persistence
             && !wal.is_empty()
         {
@@ -13218,43 +13315,73 @@ impl SingleNodeEngine {
                 let (key, (index, primary_term, mut records)) =
                     wal.into_iter().next().expect("single wal entry");
                 if !records.is_empty() {
-                    let async_durability = self
+                    let expected_id = wal_instances.get(&key).copied();
+                    let shard = self
                         .indices
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(&index)
                         .and_then(|units| units.iter().find(|s| s.key.shard == key.shard))
-                        .is_some_and(|shard| shard.translog_async.load(Ordering::Relaxed));
-                    records.sort_unstable_by_key(|entry| entry.seq_no);
-                    let appended = if async_durability {
-                        p.on_wal_records_batch_async(&index, key, primary_term, records)
-                    } else {
-                        p.on_wal_records_batch(&index, key, primary_term, records)
-                    };
-                    if let Err(err) = appended {
-                        wal_errors.insert(key, err);
+                        .cloned();
+                    match shard {
+                        Some(shard)
+                            if expected_id.is_none_or(|id| shard.instance_id == id)
+                                && !shard.is_detached() =>
+                        {
+                            let _wal_guard =
+                                shard.wal_gate.read().unwrap_or_else(|e| e.into_inner());
+                            if shard.is_detached() {
+                                wal_errors.insert(key, instance_err(&index, key.shard));
+                            } else {
+                                let async_durability = shard.translog_async.load(Ordering::Relaxed);
+                                records.sort_unstable_by_key(|entry| entry.seq_no);
+                                let appended = if async_durability {
+                                    p.on_wal_records_batch_async(&index, key, primary_term, records)
+                                } else {
+                                    p.on_wal_records_batch(&index, key, primary_term, records)
+                                };
+                                if let Err(err) = appended {
+                                    wal_errors.insert(key, err);
+                                }
+                            }
+                        }
+                        _ => {
+                            wal_errors.insert(key, instance_err(&index, key.shard));
+                        }
                     }
                 }
             } else {
                 let mut durable = Vec::with_capacity(wal.len());
                 let mut async_batches = Vec::new();
-                // Read translog durability flags under one short lock; never hold `indices` during I/O.
+                let mut held_shards = Vec::with_capacity(wal.len());
+                // Read and validate live shard instances under one short lock; never hold
+                // `indices` during I/O.
                 {
                     let indices = self.indices.read().unwrap_or_else(|e| e.into_inner());
                     for (key, (index, primary_term, records)) in wal {
                         if records.is_empty() {
                             continue;
                         }
-                        let async_durability = indices
+                        let expected_id = wal_instances.get(&key).copied();
+                        let Some(shard) = indices
                             .get(&index)
                             .and_then(|units| units.iter().find(|s| s.key.shard == key.shard))
-                            .is_some_and(|shard| shard.translog_async.load(Ordering::Relaxed));
+                            .cloned()
+                            .filter(|s| {
+                                expected_id.is_none_or(|id| s.instance_id == id) && !s.is_detached()
+                            })
+                        else {
+                            wal_errors.insert(key, instance_err(&index, key.shard));
+                            continue;
+                        };
+                        let async_durability = shard.translog_async.load(Ordering::Relaxed);
                         let target = ShardWalBatch {
                             index,
                             key,
                             primary_term,
                             records,
                         };
+                        held_shards.push(shard);
                         if async_durability {
                             async_batches.push(target);
                         } else {
@@ -13262,6 +13389,19 @@ impl SingleNodeEngine {
                         }
                     }
                 }
+                let mut guards = Vec::with_capacity(held_shards.len());
+                let mut detached_keys = BTreeSet::new();
+                for shard in &held_shards {
+                    let guard = shard.wal_gate.read().unwrap_or_else(|e| e.into_inner());
+                    if shard.is_detached() {
+                        detached_keys.insert(shard.key);
+                        wal_errors.insert(shard.key, instance_err(&shard.name, shard.key.shard));
+                    } else {
+                        guards.push(guard);
+                    }
+                }
+                async_batches.retain(|b| !detached_keys.contains(&b.key));
+                durable.retain(|b| !detached_keys.contains(&b.key));
                 for mut b in async_batches {
                     b.records.sort_unstable_by_key(|entry| entry.seq_no);
                     if let Err(err) =
@@ -13282,6 +13422,20 @@ impl SingleNodeEngine {
                     }
                 } else if durable.len() > 1 {
                     wal_errors.extend(p.on_wal_records_batches(durable));
+                }
+                drop(guards);
+            }
+        }
+        if !wal_errors.is_empty() {
+            for key in wal_errors.keys() {
+                if let Ok(shard) = self.shard_by_key(*key)
+                    && let Some((_, list)) = batch.ops.get(key)
+                {
+                    let bad: hashbrown::HashSet<u64> = list.iter().map(|op| op.seq_no).collect();
+                    shard
+                        .repl
+                        .lock_retained()
+                        .remove_seqs(&|seq| bad.contains(&seq));
                 }
             }
         }
@@ -29875,5 +30029,756 @@ mod tests {
             .test_before_pressure_flush
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    struct FailBulkWalPersistence {
+        fail_wal: AtomicBool,
+        flushed_segments: AtomicUsize,
+    }
+
+    impl NodePersistence for FailBulkWalPersistence {
+        fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_wal_records_batch(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _primary_term: u64,
+            _records: Vec<WalBatchEntry>,
+        ) -> QuorixResult<()> {
+            if self.fail_wal.load(Ordering::Acquire) {
+                return Err(internal("injected WAL append failure"));
+            }
+            Ok(())
+        }
+
+        fn on_segment_flushed(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _ulid: SegmentUlid,
+            _doc_count: u32,
+            _qseg_bytes: &[u8],
+            _file_xxh3_128: u128,
+            _active_segments: &[(SegmentUlid, u32, u64, u128)],
+            _max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<()> {
+            self.flushed_segments.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn on_segments_replaced(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _active_segments: &[(SegmentUlid, u32, u64, u128)],
+            _max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<()> {
+            Ok(())
+        }
+    }
+
+    struct FailSpyHook {
+        replicated: Mutex<Vec<ShardKey>>,
+        failed_primaries: Mutex<Vec<ShardKey>>,
+    }
+
+    impl ReplicationHook for FailSpyHook {
+        fn begin_write(
+            &self,
+            _uuid: &IndexUuid,
+            _index: &str,
+            _wait: Option<&str>,
+        ) -> QuorixResult<WritePermit> {
+            Ok(WritePermit {
+                term: 1,
+                guard: Box::new(()),
+            })
+        }
+
+        fn replicate(&self, batch: OpBatch) -> QuorixResult<ShardAck> {
+            self.replicated
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(batch.key);
+            Ok(ShardAck::single())
+        }
+
+        fn fail_primary_shard(&self, key: ShardKey, _index: &str, _error: &QuorixError) {
+            self.failed_primaries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(key);
+        }
+    }
+
+    #[test]
+    fn primary_bulk_wal_error_skips_replication_and_fails_shard() {
+        let persistence = Arc::new(FailBulkWalPersistence {
+            fail_wal: AtomicBool::new(true),
+            flushed_segments: AtomicUsize::new(0),
+        });
+        let hook = Arc::new(FailSpyHook {
+            replicated: Mutex::new(Vec::new()),
+            failed_primaries: Mutex::new(Vec::new()),
+        });
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            fresh_uuid(),
+            "wal-fail-test",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            2 * 1024 * 1024,
+            Some(Arc::clone(&persistence) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        engine
+            .set_replication_hook(Arc::clone(&hook) as Arc<dyn ReplicationHook>)
+            .expect("hook");
+        let uuid = engine
+            .create_index(
+                "wal_fail",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index")
+            .uuid;
+        let key = ShardKey::whole(uuid);
+
+        let mut batch = WriteBatch::default();
+        engine
+            .index_doc_canonical_by_name_with_wal_batch(
+                "wal_fail",
+                Some("doc1"),
+                br#"{"n":1}"#,
+                &WriteOptions::default(),
+                Some(&mut batch),
+            )
+            .expect("queued in DWPT");
+        let flushed = engine.flush_wal_batch(batch).expect("flush outcome");
+        assert!(flushed.wal_errors.contains_key(&key), "WAL error returned");
+        assert!(!flushed.acks.contains_key(&key), "no ack for failed unit");
+        assert!(
+            hook.replicated
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "failed WAL unit must not be replicated"
+        );
+        assert_eq!(
+            *hook
+                .failed_primaries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            vec![key],
+            "cluster hook must be notified to fail the primary shard"
+        );
+
+        let shard = engine.shard_by_key(key).expect("shard");
+        assert!(shard.is_wal_failed());
+        assert!(shard.merges_stopped.load(Ordering::Acquire));
+
+        // Poisoned DWPT must never be written to, refreshed, flushed, or served to peers.
+        assert!(
+            engine
+                .index_doc(
+                    "wal_fail",
+                    Some("doc2"),
+                    br#"{"n":2}"#,
+                    &WriteOptions::default(),
+                )
+                .is_err()
+        );
+        assert!(engine.refresh_index("wal_fail").is_err());
+        assert!(engine.flush_index("wal_fail").is_err());
+        assert!(engine.ops_above_of(key, -1).is_err());
+        assert_eq!(
+            persistence.flushed_segments.load(Ordering::Acquire),
+            0,
+            "poisoned DWPT must never flush a segment"
+        );
+
+        // A concurrent bulk on the same already-failed shard whose own WAL append succeeds must
+        // receive an explicit error ack instead of being silently dropped and acknowledged.
+        persistence.fail_wal.store(false, Ordering::Release);
+        let mut second = WriteBatch::default();
+        let shard = engine.shard_by_key(key).expect("shard");
+        second.ops.insert(
+            key,
+            (
+                "wal_fail".to_owned(),
+                vec![ReplicatedOp::no_op(99, shard.repl.term())],
+            ),
+        );
+        let second_flushed = engine.flush_wal_batch(second).expect("second flush");
+        assert!(
+            matches!(second_flushed.acks.get(&key), Some(Err(_))),
+            "good-WAL bulk on wal_failed shard must get an explicit error ack, got {:?}",
+            second_flushed.acks.get(&key)
+        );
+    }
+
+    struct ReopenOnceWalPersistence {
+        fail_wal: AtomicBool,
+        reopens: AtomicUsize,
+        index_name: String,
+    }
+
+    impl NodePersistence for ReopenOnceWalPersistence {
+        fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+            if self.fail_wal.swap(false, Ordering::AcqRel) {
+                return Err(internal("transient WAL error"));
+            }
+            Ok(())
+        }
+
+        fn on_wal_records_batch(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _primary_term: u64,
+            _records: Vec<WalBatchEntry>,
+        ) -> QuorixResult<()> {
+            if self.fail_wal.swap(false, Ordering::AcqRel) {
+                return Err(internal("transient bulk WAL error"));
+            }
+            Ok(())
+        }
+
+        fn on_segment_flushed(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _ulid: SegmentUlid,
+            _doc_count: u32,
+            _qseg_bytes: &[u8],
+            _file_xxh3_128: u128,
+            _active_segments: &[(SegmentUlid, u32, u64, u128)],
+            _max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_segments_replaced(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _active_segments: &[(SegmentUlid, u32, u64, u128)],
+            _max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn reopen_shard_data(
+            &self,
+            _index: &str,
+            key: ShardKey,
+        ) -> Option<QuorixResult<RecoveredIndexData>> {
+            self.reopens.fetch_add(1, Ordering::AcqRel);
+            Some(Ok(RecoveredIndexData {
+                name: self.index_name.clone(),
+                uuid: key.uuid,
+                shard: key.shard,
+                shard_dir: std::path::PathBuf::new(),
+                segment_paths: Vec::new(),
+                live_docs: BTreeMap::new(),
+                committed_max_seq_no: -1,
+                primary_term: 1,
+                global_checkpoint: None,
+                wal_records: Vec::new(),
+            }))
+        }
+    }
+
+    #[test]
+    fn single_copy_wal_error_reopens_from_durable_state_and_accepts_writes() {
+        let persistence = Arc::new(ReopenOnceWalPersistence {
+            fail_wal: AtomicBool::new(true),
+            reopens: AtomicUsize::new(0),
+            index_name: "reopen_idx".to_owned(),
+        });
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            fresh_uuid(),
+            "wal-reopen-test",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            2 * 1024 * 1024,
+            Some(Arc::clone(&persistence) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        let uuid = engine
+            .create_index(
+                "reopen_idx",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index")
+            .uuid;
+        let key = ShardKey::whole(uuid);
+
+        let mut batch = WriteBatch::default();
+        engine
+            .index_doc_canonical_by_name_with_wal_batch(
+                "reopen_idx",
+                Some("unconfirmed"),
+                br#"{"n":1}"#,
+                &WriteOptions::default(),
+                Some(&mut batch),
+            )
+            .expect("queued");
+        let flushed = engine.flush_wal_batch(batch).expect("flush");
+        assert!(flushed.wal_errors.contains_key(&key));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if persistence.reopens.load(Ordering::Acquire) > 0
+                && !engine.shard_by_key(key).expect("shard").is_wal_failed()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shard did not reopen in time");
+            std::thread::yield_now();
+        }
+
+        // Unconfirmed doc must not be visible after reopen, and new writes must succeed.
+        engine.refresh_index("reopen_idx").expect("refresh");
+        assert!(
+            engine
+                .get_doc("reopen_idx", "unconfirmed", true, false)
+                .expect("get")
+                .is_none(),
+            "unconfirmed doc must not be visible after reopen"
+        );
+        engine
+            .index_doc(
+                "reopen_idx",
+                Some("confirmed"),
+                br#"{"n":2}"#,
+                &WriteOptions::default(),
+            )
+            .expect("writes resume after reopen");
+        engine.refresh_index("reopen_idx").expect("refresh 2");
+        assert!(
+            engine
+                .get_doc("reopen_idx", "confirmed", true, false)
+                .expect("get 2")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn atomic_shard_reopen_never_exposes_unreplayed_shard() {
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            fresh_uuid(),
+            "atomic-reopen",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine =
+            SingleNodeEngine::with_store_and_persistence(store, pools, 2 * 1024 * 1024, None)
+                .expect("engine");
+        let uuid = engine
+            .create_index(
+                "atomic",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index")
+            .uuid;
+        let key = ShardKey::whole(uuid);
+
+        engine
+            .index_doc(
+                "atomic",
+                Some("old"),
+                br#"{"n":1}"#,
+                &WriteOptions::default(),
+            )
+            .expect("old");
+        engine.refresh_index("atomic").expect("refresh old");
+        let old_shard = engine.shard_by_key(key).expect("old shard");
+
+        // Barrier pauses the reopen thread AFTER building the new shard and BEFORE WAL replay
+        // completes; concurrent writes/searches must still see only the registered shard and
+        // never an empty/unreplayed instance.
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let wal_op = ReplicatedOp {
+            seq_no: 5,
+            primary_term: 1,
+            version: 1,
+            id: "wal-only".to_owned(),
+            kind: OpKind::Index {
+                source: Bytes::from_static(br#"{"n":5}"#),
+                routing: None,
+            },
+        };
+        let rec = RecoveredIndexData {
+            name: "atomic".to_owned(),
+            uuid,
+            shard: 0,
+            shard_dir: std::path::PathBuf::new(),
+            segment_paths: Vec::new(),
+            live_docs: BTreeMap::new(),
+            committed_max_seq_no: 4,
+            primary_term: 1,
+            global_checkpoint: None,
+            wal_records: vec![wal_op],
+        };
+
+        let eng_bg = Arc::clone(&engine);
+        let old_bg = Arc::clone(&old_shard);
+        let entered_bg = Arc::clone(&entered);
+        let release_bg = Arc::clone(&release);
+        let handle = std::thread::spawn(move || {
+            let new_shard = eng_bg
+                .build_restored_unit_from_storage(
+                    "atomic",
+                    key,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    |_| unreachable!("no segments"),
+                )
+                .expect("build");
+            entered_bg.wait();
+            release_bg.wait();
+            eng_bg
+                .finish_shard_recovery(
+                    &new_shard,
+                    rec.committed_max_seq_no,
+                    rec.primary_term,
+                    rec.global_checkpoint,
+                    rec.wal_records,
+                    true,
+                )
+                .expect("finish recovery");
+            let mut indices = eng_bg.indices.write().unwrap_or_else(|p| p.into_inner());
+            let units = indices.entry("atomic".to_owned()).or_default();
+            assert!(
+                units.iter().any(|u| Arc::ptr_eq(u, &old_bg)),
+                "old shard must stay registered until swap"
+            );
+            units.retain(|u| u.key.shard != key.shard);
+            units.push(new_shard);
+            units.sort_by_key(|s| s.key.shard);
+            drop(indices);
+            old_bg.detach();
+        });
+
+        entered.wait();
+        // Between open and end of replay, the old shard still serves search and writes.
+        assert_eq!(count_hits(&engine, "atomic", r#"{"match_all":{}}"#), 1);
+        assert!(
+            engine
+                .get_doc("atomic", "wal-only", true, false)
+                .expect("get")
+                .is_none()
+        );
+        release.wait();
+        handle.join().expect("join");
+
+        // Immediately after the atomic swap, `wal-only` is visible and new writes get seq > 5.
+        assert!(
+            engine
+                .get_doc("atomic", "wal-only", true, false)
+                .expect("get wal-only")
+                .is_some()
+        );
+        let after = engine
+            .index_doc(
+                "atomic",
+                Some("after"),
+                br#"{"n":6}"#,
+                &WriteOptions::default(),
+            )
+            .expect("write after");
+        assert!(
+            after.seq_no > 5,
+            "expected seq_no > 5, got {}",
+            after.seq_no
+        );
+    }
+
+    #[test]
+    fn overtaken_gap_fill_refuses_stale_term() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        let uuid = engine
+            .create_index(
+                "overtaken",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index")
+            .uuid;
+        let key = ShardKey::whole(uuid);
+
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                7,
+                vec![ReplicatedOp {
+                    seq_no: 1,
+                    primary_term: 7,
+                    version: 1,
+                    id: "d1".to_owned(),
+                    kind: OpKind::Index {
+                        source: Bytes::from_static(br#"{"n":1}"#),
+                        routing: None,
+                    },
+                }],
+                false,
+            )
+            .expect("apply seq 1 in term 7");
+        // Shard advances to term 8 before the overtaken term-7 promotion runs `fill_gaps`.
+        engine.set_primary_term(&uuid, 8).expect("raise term 8");
+
+        let err = engine
+            .fill_gaps_through_of(key, 7, 1)
+            .expect_err("stale gap fill must be refused");
+        assert!(
+            matches!(
+                err,
+                QuorixError::Replication {
+                    fault: quorix_common::ReplicationFault::StalePrimaryTerm { known: 8, got: 7 },
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            engine.checkpoints_of(key).expect("cp").local,
+            -1,
+            "hole 0 must remain unfilled after stale gap fill refusal"
+        );
+    }
+
+    #[test]
+    fn finish_reopen_or_continue_handles_second_wal_error() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        let uuid = engine
+            .create_index(
+                "reopen_flag",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index")
+            .uuid;
+        let key = ShardKey::whole(uuid);
+        let shard = engine.shard_by_key(key).expect("shard");
+
+        engine
+            .reopening_wal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key);
+        shard.mark_wal_failed();
+        assert!(
+            !engine.finish_reopen_or_continue(key),
+            "must continue reopening when shard is still wal_failed"
+        );
+        assert!(
+            engine
+                .reopening_wal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&key)
+        );
+
+        shard.wal_failed.store(false, Ordering::Release);
+        assert!(
+            engine.finish_reopen_or_continue(key),
+            "must exit once shard is no longer wal_failed"
+        );
+        assert!(
+            !engine
+                .reopening_wal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&key)
+        );
+    }
+
+    struct BatchCountingWalPersistence {
+        batch_sizes: Mutex<Vec<usize>>,
+    }
+
+    impl NodePersistence for BatchCountingWalPersistence {
+        fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            Ok(())
+        }
+        fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            Ok(())
+        }
+        fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+            Ok(())
+        }
+        fn on_wal_records_batch(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _primary_term: u64,
+            records: Vec<WalBatchEntry>,
+        ) -> QuorixResult<()> {
+            self.batch_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(records.len());
+            Ok(())
+        }
+        fn on_segment_flushed(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _ulid: SegmentUlid,
+            _doc_count: u32,
+            _qseg_bytes: &[u8],
+            _file_xxh3_128: u128,
+            _active_segments: &[(SegmentUlid, u32, u64, u128)],
+            _max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<()> {
+            Ok(())
+        }
+        fn on_segments_replaced(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _active_segments: &[(SegmentUlid, u32, u64, u128)],
+            _max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fill_gaps_through_counts_holes_and_writes_in_batches() {
+        let persistence = Arc::new(BatchCountingWalPersistence {
+            batch_sizes: Mutex::new(Vec::new()),
+        });
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            fresh_uuid(),
+            "gap-batch-test",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            2 * 1024 * 1024,
+            Some(Arc::clone(&persistence) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        let uuid = engine
+            .create_index(
+                "gap_batch",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index")
+            .uuid;
+        let key = ShardKey::whole(uuid);
+
+        let filled = engine
+            .fill_gaps_through_of(key, 1, 4999)
+            .expect("fill 5000 holes in batches");
+        assert_eq!(filled.len(), 5000);
+        assert_eq!(
+            *persistence
+                .batch_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            vec![4096, 904],
+            "holes must be written in bounded WAL batches"
+        );
+        assert_eq!(engine.checkpoints_of(key).expect("cp").local, 4999);
+    }
+
+    #[test]
+    fn flush_wal_batch_rejects_batch_bound_to_reopened_instance() {
+        let persistence = Arc::new(BatchCountingWalPersistence {
+            batch_sizes: Mutex::new(Vec::new()),
+        });
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            fresh_uuid(),
+            "wal-instance-bind",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            2 * 1024 * 1024,
+            Some(Arc::clone(&persistence) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        let uuid = engine
+            .create_index(
+                "inst_bind",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index")
+            .uuid;
+        let key = ShardKey::whole(uuid);
+
+        let mut batch = WriteBatch::default();
+        engine
+            .index_doc_canonical_by_name_with_wal_batch(
+                "inst_bind",
+                Some("old-doc"),
+                br#"{"n":1}"#,
+                &WriteOptions::default(),
+                Some(&mut batch),
+            )
+            .expect("queued on old instance");
+
+        // Replace the shard with a brand-new instance before `flush_wal_batch` runs.
+        let rec = RecoveredIndexData {
+            name: "inst_bind".to_owned(),
+            uuid,
+            shard: 0,
+            shard_dir: std::path::PathBuf::new(),
+            segment_paths: Vec::new(),
+            live_docs: BTreeMap::new(),
+            committed_max_seq_no: -1,
+            primary_term: 1,
+            global_checkpoint: None,
+            wal_records: Vec::new(),
+        };
+        engine
+            .replace_recovered_shard(rec, |_| unreachable!("no segments"), true, None)
+            .expect("replace");
+
+        let flushed = engine.flush_wal_batch(batch).expect("flush outcome");
+        assert!(
+            flushed.wal_errors.contains_key(&key),
+            "batch bound to old instance must fail WAL flush"
+        );
+        assert!(
+            persistence
+                .batch_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "old instance batch must never append into replacement shard WAL"
+        );
     }
 }

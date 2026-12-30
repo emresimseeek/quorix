@@ -11,9 +11,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::cluster::{
-    ClusterNode, HISTORY_PLACEMENT_VERSION, IndexAllocation, PRIMARY_TERM_PLACEMENT_VERSION,
-    RESIZE_OWNER_CUSTOM_KIND, RESIZE_OWNER_PLACEMENT_VERSION, ResizeOwner, SHARD_PLACEMENT_VERSION,
-    is_zero,
+    ClusterNode, HISTORY_PLACEMENT_VERSION, IndexAllocation, LATEST_PLACEMENT_VERSION,
+    PRIMARY_TERM_PLACEMENT_VERSION, RESIZE_OWNER_CUSTOM_KIND, RESIZE_OWNER_PLACEMENT_VERSION,
+    ResizeOwner, SHARD_PLACEMENT_VERSION, STEP_ASIDE_PLACEMENT_VERSION, is_zero,
 };
 
 fn has_resize_marker_and_blocks(settings: &IndexSettings) -> bool {
@@ -2765,6 +2765,38 @@ pub enum ClusterStateDelta {
         /// Minimum primary term the unit must hold afterwards.
         primary_term: u64,
     },
+    /// Moves primary ownership from `node_id` to an explicit in-sync `successor` in one atomic
+    /// transition (raising `primary_term` by 1 and demoting `node_id` into `recovering`).
+    /// Requires placement version 6.
+    StepAsidePrimary {
+        /// Target index UUID.
+        index_uuid: IndexUuid,
+        /// Shard unit (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
+        /// Current primary stepping aside.
+        node_id: NodeId,
+        /// Explicit in-sync copy promoted to primary.
+        successor: NodeId,
+        /// Term the stepping-aside primary currently serves.
+        primary_term: u64,
+    },
+    /// Raises the monotone confirmed sequence-number lower bound (`history_floor`) for a shard
+    /// unit (idempotent max). Cleared only by `allocate_stale_primary` with
+    /// `accept_data_loss: true` (new `history_id`). Requires placement version 6.
+    RaiseHistoryFloor {
+        /// Target index UUID.
+        index_uuid: IndexUuid,
+        /// Shard unit (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
+        /// Primary term the shard currently serves.
+        primary_term: u64,
+        /// Minimum confirmed sequence number that a primary must reach before activating.
+        floor: i64,
+        /// Node that reported holding `floor`.
+        holder: NodeId,
+    },
     /// Allocates an unassigned replica of a shard unit onto `node_id` (reroute
     /// `allocate_replica`). Requires placement version 4.
     AllocateReplica {
@@ -2917,6 +2949,8 @@ impl ClusterStateDelta {
             Self::ConvertLayout { .. } => "ConvertLayout",
             Self::ConversionReady { .. } => "ConversionReady",
             Self::RaisePrimaryTerm { .. } => "RaisePrimaryTerm",
+            Self::StepAsidePrimary { .. } => "StepAsidePrimary",
+            Self::RaiseHistoryFloor { .. } => "RaiseHistoryFloor",
             Self::AllocateReplica { .. } => "AllocateReplica",
             Self::AllocatePrimary { .. } => "AllocatePrimary",
             Self::RerouteBatch { .. } => "RerouteBatch",
@@ -2955,6 +2989,7 @@ impl ClusterStateDelta {
                 | Self::AllocateReplica { .. }
                 | Self::AllocatePrimary { .. }
                 | Self::RerouteBatch { .. }
+                | Self::StepAsidePrimary { .. }
         )
     }
 
@@ -2999,6 +3034,8 @@ impl ClusterStateDelta {
         match self {
             Self::SetPlacementVersion { version, .. } => Some(*version),
             Self::RaisePrimaryTerm { .. } => Some(PRIMARY_TERM_PLACEMENT_VERSION),
+            Self::StepAsidePrimary { .. } => Some(STEP_ASIDE_PLACEMENT_VERSION),
+            Self::RaiseHistoryFloor { .. } => Some(LATEST_PLACEMENT_VERSION),
             Self::CreateResizeTarget { .. }
             | Self::FinishResize { .. }
             | Self::RemoveResizeTarget { .. } => Some(RESIZE_OWNER_PLACEMENT_VERSION),
@@ -3312,6 +3349,20 @@ impl ClusterState {
                 node_id,
                 primary_term,
             } => self.apply_raise_primary_term(index_uuid, shard, node_id, primary_term),
+            ClusterStateDelta::StepAsidePrimary {
+                index_uuid,
+                shard,
+                node_id,
+                successor,
+                primary_term,
+            } => self.apply_step_aside_primary(index_uuid, shard, node_id, successor, primary_term),
+            ClusterStateDelta::RaiseHistoryFloor {
+                index_uuid,
+                shard,
+                primary_term,
+                floor,
+                holder,
+            } => self.apply_raise_history_floor(index_uuid, shard, primary_term, floor, holder),
             ClusterStateDelta::AllocateReplica {
                 index_uuid,
                 shard,

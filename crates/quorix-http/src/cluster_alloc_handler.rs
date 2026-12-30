@@ -348,6 +348,31 @@ fn op_allocation_explain(
     }
 
     let refused = refuse_by_deciders(engine, &view, known, shard, primary, &mut explanation);
+    if primary
+        && let Some(meta) = engine
+            .metadata_store()
+            .current_state()
+            .index_by_name(&index)
+        && let Some(alloc) = meta.unit_allocation(shard)
+        && let Some(floor) = alloc.history_floor
+    {
+        let key = quorix_common::ShardKey::new(meta.uuid, shard);
+        let own_local = engine.checkpoints_of(key).ok().map(|cp| cp.local);
+        let below_floor = own_local.is_none_or(|local| local < floor);
+        if below_floor {
+            let holder = alloc
+                .history_floor_holder
+                .as_ref()
+                .map_or("unknown", quorix_common::NodeId::as_str);
+            let local_text = own_local.map_or_else(|| "none".to_owned(), |v| v.to_string());
+            explanation.can_allocate = "no".to_owned();
+            let reason = format!(
+                "shard history_floor is [{floor}] (holder [{holder}]), own local_checkpoint is [{local_text}]; wait for a copy at or above [{floor}] or run allocate_stale_primary with accept_data_loss: true"
+            );
+            explanation.unassigned_info = Some(reason.clone());
+            explanation.allocate_explanation = reason;
+        }
+    }
 
     let current = placements
         .iter()

@@ -1364,12 +1364,12 @@ fn sim_storage_io_conformance_and_fault_injection() {
         // OpenFlags semantics.
         let dup = dir.join("dup.qseg");
         let f = io
-            .open_direct(&dup, OpenFlags::create_new())
+            .open_buffered(&dup, OpenFlags::create_new())
             .await
             .expect("create_new");
         drop(f);
         assert!(matches!(
-            io.open_direct(&dup, OpenFlags::create_new()).await,
+            io.open_buffered(&dup, OpenFlags::create_new()).await,
             Err(QuorixError::Io { .. })
         ));
         assert!(matches!(
@@ -1393,7 +1393,7 @@ fn sim_storage_io_conformance_and_fault_injection() {
         let tmp = dir.join("seg.qseg.tmp");
         let final_path = dir.join("seg.qseg");
         let file = io
-            .open_direct(&tmp, OpenFlags::create_truncate())
+            .open_buffered(&tmp, OpenFlags::create_truncate())
             .await
             .expect("open");
         io.preallocate_zeroed(&file, (SIM_PAGE_SIZE * 4) as u64)
@@ -1484,7 +1484,7 @@ fn sim_storage_io_conformance_and_fault_injection() {
 
         // One-shot & path-filtered EIO / ENOSPC fault injection on all ops.
         let rw = io
-            .open_direct(&final_path, OpenFlags::read_write())
+            .open_buffered(&final_path, OpenFlags::read_write())
             .await
             .expect("rw");
         io.inject_fault(SimFaultRule::one_shot(SimFaultOp::ReadAt, SimFaultKind::Io));
@@ -2461,5 +2461,67 @@ fn sim_wal_chain_rotation_commit_retire_crashes_at_every_step() {
         assert!(saw_two_file_retire, "expected retire after 2-file chain");
         assert!(saw_three_file_retire, "expected retire after 3-file chain");
         assert!(saw_retire, "expected retire_before to retire >= 1 file");
+    });
+}
+
+/// The last block of a WAL file can be incomplete. Linux refuses direct reads that are not whole blocks, so the bytes at
+/// the end have to be read as a block and cut afterwards.
+#[test]
+fn wal_file_with_an_incomplete_last_block_opens_up_to_its_last_record() {
+    run_current_thread(async {
+        for extra in [1usize, 16, WAL_BLOCK_SIZE - 1, WAL_BLOCK_SIZE + 5] {
+            let io = Arc::new(SimStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let wal_dir = PathBuf::from("/uneven/wal");
+            io.create_dir_all(&wal_dir).expect("mkdir");
+            let shard = [0xC7; 16];
+            let pool = Arc::new(
+                WalSegmentPool::new(
+                    Arc::clone(&io),
+                    Arc::clone(&buf_pool),
+                    wal_dir.clone(),
+                    WalSegmentPoolConfig::default().with_segment_size(WAL_BLOCK_SIZE as u64),
+                )
+                .expect("pool"),
+            );
+            let cfg = GroupCommitConfig::new(shard)
+                .with_segment_size(WAL_BLOCK_SIZE as u64)
+                .with_max_frame_bytes(WAL_BLOCK_SIZE);
+            let mut writer = WalWriter::open(pool, cfg).await.expect("open");
+            let rec = lazy_wal_record(0, 1, "kept", b"one".to_vec());
+            writer
+                .append_records(1, std::slice::from_ref(&rec))
+                .await
+                .expect("append");
+            drop(writer);
+
+            let path = wal_dir.join(quorix_storage::wal_segment_filename(1));
+            let file = io
+                .open_buffered(&path, OpenFlags::direct_wal_rw())
+                .await
+                .expect("open wal");
+            let mut garbage = buf_pool.acquire(extra);
+            garbage.extend_from_slice(&vec![0xA5; extra]);
+            let (res, _) = file
+                .write_at(WAL_BLOCK_SIZE as u64, garbage, SyncMode::Dsync)
+                .await;
+            assert_eq!(res.expect("garbage"), extra);
+
+            let replay = replay_wal_dir(
+                io.as_ref(),
+                &buf_pool,
+                &wal_dir,
+                shard,
+                1,
+                WalReplayOptions::default(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{extra} bytes behind the last frame: {err}"));
+            assert!(
+                !replay.torn_tails.is_empty(),
+                "{extra} bytes are a torn tail"
+            );
+            assert_eq!(replay.into_records(), vec![rec]);
+        }
     });
 }

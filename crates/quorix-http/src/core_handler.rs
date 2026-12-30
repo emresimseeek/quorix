@@ -6331,13 +6331,18 @@ mod shard_answer_tests {
             seen.iter()
                 .any(|(k, ids)| *k == key0 && ids.iter().any(|id| id == &id0))
         );
+        // A shard whose WAL append failed must not replicate the unlogged operation, and its
+        // `ops_above_of` must refuse while failed so no peer pulls unlogged operations.
         assert!(
-            seen.iter()
-                .any(|(k, ids)| *k == key1 && ids.iter().any(|id| id == &id1))
+            seen.iter().all(|(k, _)| *k != key1),
+            "WAL-failed unit 1 must not be replicated: {seen:?}"
         );
         drop(seen);
-        let retained1 = engine.ops_above_of(key1, -1).expect("retained unit 1");
-        assert!(retained1.iter().any(|op| op.id == id1));
+        let retained1 = engine.ops_above_of(key1, -1);
+        assert!(
+            matches!(retained1, Err(QuorixError::ServiceUnavailable { .. })),
+            "WAL-failed unit 1 must refuse ops_above_of, got {retained1:?}"
+        );
     }
 
     #[test]

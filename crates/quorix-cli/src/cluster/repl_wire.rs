@@ -365,6 +365,10 @@ pub struct ApplyRequest {
     /// Node id of the sender.
     #[prost(string, tag = "7")]
     pub sender: String,
+    /// `true` for promotion resend / resync batches, which are exempt from the replica's
+    /// reused-sequence-number guard across primary terms.
+    #[prost(bool, tag = "8")]
+    pub resync: bool,
 }
 
 /// Answer of `replica.apply`.

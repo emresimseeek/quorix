@@ -186,6 +186,7 @@ impl ReplicaService {
                 ops,
                 refresh: request.refresh,
                 global_checkpoint: request.global_checkpoint,
+                resync: request.resync,
             },
             deadline,
         )

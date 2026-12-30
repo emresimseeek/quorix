@@ -7,8 +7,9 @@ use super::{
     INDEX_BALANCE_PLACEMENT_VERSION, IndexAllocation, IndexMapping, IndexMetadata, IndexSettings,
     IndexSettingsUpdate, LATEST_PLACEMENT_VERSION, ML_ENCRYPTED_CREDENTIALS_ATTR,
     PLACEMENT_VERSION, PRIMARY_TERM_PLACEMENT_VERSION, RESIZE_OWNER_PLACEMENT_VERSION,
-    SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, ShardState, cluster::derive_shards_units,
-    reported_placement_version, should_split_new_index, should_split_new_index_with,
+    SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, STEP_ASIDE_PLACEMENT_VERSION, ShardState,
+    cluster::derive_shards_units, reported_placement_version, should_split_new_index,
+    should_split_new_index_with,
 };
 use crate::error::QuorixError;
 use crate::ids::{IndexUuid, NodeId};
@@ -372,6 +373,7 @@ fn copy_events_check_the_term_and_are_safe_to_repeat() {
         node_id: nid(node),
         primary_term: 1,
     };
+    // `CopyFailed` must stay refused for the primary so log replay matches 1.2.1.
     assert!(matches!(
         state.apply_delta_pure(fail("a")),
         Err(QuorixError::IllegalArgument { .. })
@@ -2443,6 +2445,8 @@ fn replanned_cost_in_steps_for_5000_units() {
                 converting: Vec::new(),
                 history_id: 0,
                 empty_primary: false,
+                history_floor: None,
+                history_floor_holder: None,
             });
         }
         let mut iter = allocs.into_iter();
@@ -5157,6 +5161,50 @@ fn create_resize_target_refuses_when_owner_presence_is_not_applied() {
     assert_eq!(err.status_code(), 503, "expected retryable 503, got: {err}");
 }
 
+#[test]
+fn step_aside_primary_switches_to_explicit_successor_in_one_transition() {
+    let mut state = join(&empty(), "a");
+    state = join(&state, "b");
+    state = join(&state, "c");
+    state = create(&state, 91, 2);
+    state = started(&state, 91, "b");
+    state = started(&state, 91, "c");
+    let uuid = IndexUuid::from_bytes([91; 16]);
+    let step_delta = |successor: &str, term: u64| ClusterStateDelta::StepAsidePrimary {
+        index_uuid: uuid,
+        shard: 0,
+        node_id: nid("a"),
+        successor: nid(successor),
+        primary_term: term,
+    };
+
+    // Refused below STEP_ASIDE_PLACEMENT_VERSION (6).
+    let mut v5 = state.clone();
+    v5.placement_version = RESIZE_OWNER_PLACEMENT_VERSION;
+    assert!(matches!(
+        v5.apply_delta_pure(step_delta("c", 1)),
+        Err(QuorixError::IllegalArgument { .. })
+    ));
+
+    // At v6, switches directly to the explicit successor `c` in one transition with term + 1
+    // and moves `a` into `recovering` while leaving `b` in sync.
+    state.placement_version = STEP_ASIDE_PLACEMENT_VERSION;
+    assert!(matches!(
+        state.apply_delta_pure(step_delta("a", 1)),
+        Err(QuorixError::IllegalArgument { .. })
+    ));
+    assert!(matches!(
+        state.apply_delta_pure(step_delta("c", 99)),
+        Err(QuorixError::VersionConflict { .. })
+    ));
+
+    let next = step(&state, step_delta("c", 1));
+    assert_eq!(
+        alloc(&next, 91),
+        (2, Some("c".into()), strs(&["b", "c"]), strs(&["a"]))
+    );
+}
+
 /// Deterministic xorshift64 PRNG for property tests (fixed seed, no external crate).
 fn next_rng(state: &mut u64) -> u64 {
     let mut x = *state;
@@ -5197,6 +5245,8 @@ fn insert_settled_split_index(
             converting: Vec::new(),
             history_id: 0,
             empty_primary: false,
+            history_floor: None,
+            history_floor_holder: None,
         });
     }
     let mut iter = allocs.into_iter();
@@ -5844,6 +5894,84 @@ fn rolling_upgrade_matches_pre_v6_and_rebalances_after_v6_switch() {
 }
 
 #[test]
+fn raise_history_floor_is_monotonic_and_cleared_only_by_allocate_primary() {
+    let mut state = join(&empty(), "a");
+    state = join(&state, "b");
+    state = create(&state, 92, 1);
+    state = started(&state, 92, "b");
+    state.placement_version = LATEST_PLACEMENT_VERSION;
+    let uuid = IndexUuid::from_bytes([92; 16]);
+    let term = state
+        .index_by_uuid(&uuid)
+        .unwrap()
+        .unit_allocation(0)
+        .unwrap()
+        .primary_term;
+
+    let raised = step(
+        &state,
+        ClusterStateDelta::RaiseHistoryFloor {
+            index_uuid: uuid,
+            shard: 0,
+            primary_term: term,
+            floor: 100,
+            holder: nid("b"),
+        },
+    );
+    let a0 = raised
+        .index_by_uuid(&uuid)
+        .unwrap()
+        .unit_allocation(0)
+        .unwrap();
+    assert_eq!(a0.history_floor, Some(100));
+    assert_eq!(a0.history_floor_holder, Some(nid("b")));
+
+    // Lower floor is an idempotent no-op (never lowers).
+    let lower = raised
+        .apply_delta_pure(ClusterStateDelta::RaiseHistoryFloor {
+            index_uuid: uuid,
+            shard: 0,
+            primary_term: term,
+            floor: 90,
+            holder: nid("a"),
+        })
+        .expect("lower floor ignored");
+    assert!(!lower.mutated);
+    assert_eq!(
+        lower
+            .next_state
+            .index_by_uuid(&uuid)
+            .unwrap()
+            .unit_allocation(0)
+            .unwrap()
+            .history_floor,
+        Some(100)
+    );
+
+    // Cleared only by `allocate_stale_primary` with `accept_data_loss: true` (new history_id).
+    let unassigned = step(&raised, ClusterStateDelta::NodeLeft { node_id: nid("b") });
+    let forced = step(
+        &unassigned,
+        ClusterStateDelta::AllocatePrimary {
+            index_uuid: uuid,
+            shard: 0,
+            node_id: nid("a"),
+            empty: false,
+            accept_data_loss: true,
+            defer_replicas: false,
+        },
+    );
+    let f0 = forced
+        .index_by_uuid(&uuid)
+        .unwrap()
+        .unit_allocation(0)
+        .unwrap();
+    assert_eq!(f0.history_floor, None);
+    assert_eq!(f0.history_floor_holder, None);
+    assert!(f0.history_id > a0.history_id);
+}
+
+#[test]
 fn primary_move_target_is_reserved_for_limits_and_primaries_enable_recovers() {
     // 1. With `allocation.enable=primaries`, moving a primary puts its target in `recovering`
     //    at v6 so the move completes instead of holding its slot forever.
@@ -6158,6 +6286,194 @@ fn random_clusters_with_limits_enable_and_inflight_moves_stay_valid() {
         }
         let again = state.clone().replanned();
         assert_eq!(again.indices, state.indices, "case {case}: not stable");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
+fn random_clusters_with_step_aside_missing_data_and_reroute_stay_valid() {
+    let all_names = ["n0", "n1", "n2", "n3", "n4"];
+    let mut rng = 0x5EED_1970_C0DE_2026u64;
+
+    let check = |state: &ClusterState, case: u32, step_idx: usize| {
+        let all_data_present = state
+            .nodes
+            .values()
+            .filter(|n| n.is_data())
+            .all(|n| n.present);
+        for meta in state.indices.values() {
+            for (unit, alloc) in meta.unit_allocations() {
+                // No primary without an in-sync copy.
+                if let Some(p) = &alloc.primary {
+                    assert!(
+                        alloc.in_sync.contains(p),
+                        "case {case} step {step_idx} {}[{unit}]: primary {p} not in in_sync {:?}",
+                        meta.name,
+                        alloc.in_sync
+                    );
+                }
+                // A red shard with all data copies present must not stay red.
+                if all_data_present && alloc.history_floor.is_none() {
+                    assert!(
+                        alloc.primary.is_some(),
+                        "case {case} step {step_idx} {}[{unit}]: stayed red with all data nodes present: {alloc:?}",
+                        meta.name
+                    );
+                }
+                // No duplicate wanted / in_sync entries (keeps `account` in/out symmetric).
+                let wanted_set: BTreeSet<&NodeId> = alloc.wanted.iter().collect();
+                assert_eq!(
+                    wanted_set.len(),
+                    alloc.wanted.len(),
+                    "case {case} step {step_idx} {}[{unit}]: duplicate wanted {:?}",
+                    meta.name,
+                    alloc.wanted
+                );
+                let in_sync_set: BTreeSet<&NodeId> = alloc.in_sync.iter().collect();
+                assert_eq!(
+                    in_sync_set.len(),
+                    alloc.in_sync.len(),
+                    "case {case} step {step_idx} {}[{unit}]: duplicate in_sync {:?}",
+                    meta.name,
+                    alloc.in_sync
+                );
+            }
+        }
+    };
+
+    for case in 0..30u32 {
+        let num_nodes = (3 + (next_rng(&mut rng) % 3)) as usize;
+        let nodes = &all_names[..num_nodes];
+        let mut state = nodes_up_v6(nodes);
+        let mut uuids = Vec::new();
+        for idx in 0..3u8 {
+            let uuid = IndexUuid::from_bytes([
+                case as u8, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xDD,
+            ]);
+            uuids.push(uuid);
+            state = apply(
+                &state,
+                ClusterStateDelta::CreateIndex {
+                    uuid,
+                    name: format!("r{case}-i{idx}"),
+                    settings: IndexSettings::new(1, 1 + (next_rng(&mut rng) % 2) as u32),
+                    mapping: IndexMapping::default(),
+                    shards: Vec::new(),
+                    primary_terms: Vec::new(),
+                },
+            );
+            state = finish_all_moves_and_recoveries(state);
+        }
+
+        for step_idx in 0..24 {
+            let uuid = uuids[(next_rng(&mut rng) as usize) % uuids.len()];
+            let Some(alloc) = state
+                .indices
+                .get(&uuid)
+                .and_then(|m| m.unit_allocation(0))
+                .cloned()
+            else {
+                continue;
+            };
+            let delta = match next_rng(&mut rng) % 5 {
+                0 => {
+                    // StepAsidePrimary to a random in-sync non-converting successor.
+                    let Some(p) = alloc.primary.clone() else {
+                        continue;
+                    };
+                    let Some(succ) = alloc
+                        .in_sync
+                        .iter()
+                        .find(|n| **n != p && !alloc.converting.contains(n))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    ClusterStateDelta::StepAsidePrimary {
+                        index_uuid: uuid,
+                        shard: 0,
+                        node_id: p,
+                        successor: succ,
+                        primary_term: alloc.primary_term,
+                    }
+                }
+                1 => {
+                    // RaiseHistoryFloor citing a peer node.
+                    let Some(peer) = state
+                        .nodes
+                        .iter()
+                        .find(|(_, n)| n.is_data())
+                        .map(|(id, _)| id.clone())
+                    else {
+                        continue;
+                    };
+                    let floor =
+                        alloc.history_floor.unwrap_or(-1) + 1 + (next_rng(&mut rng) % 5) as i64;
+                    ClusterStateDelta::RaiseHistoryFloor {
+                        index_uuid: uuid,
+                        shard: 0,
+                        primary_term: alloc.primary_term,
+                        floor,
+                        holder: peer,
+                    }
+                }
+                2 => {
+                    // NodeLeft for a random present node (keep at least 2 present nodes).
+                    let present: Vec<NodeId> = state
+                        .nodes
+                        .iter()
+                        .filter(|(_, n)| n.present)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if present.len() <= 2 {
+                        continue;
+                    }
+                    let victim = present[(next_rng(&mut rng) as usize) % present.len()].clone();
+                    ClusterStateDelta::NodeLeft { node_id: victim }
+                }
+                3 => {
+                    // NodeJoined bringing an absent node back.
+                    let Some(absent) = state
+                        .nodes
+                        .iter()
+                        .find(|(_, n)| !n.present)
+                        .map(|(id, _)| id.clone())
+                    else {
+                        continue;
+                    };
+                    ClusterStateDelta::NodeJoined {
+                        node: node_v(absent.as_str(), true, LATEST_PLACEMENT_VERSION),
+                    }
+                }
+                _ => {
+                    // `allocate_stale_primary` with `accept_data_loss: true` when unassigned.
+                    if alloc.primary.is_some() || alloc.in_sync.is_empty() {
+                        continue;
+                    }
+                    let Some(target) = state
+                        .nodes
+                        .iter()
+                        .find(|(_, n)| n.present && n.is_data())
+                        .map(|(id, _)| id.clone())
+                    else {
+                        continue;
+                    };
+                    ClusterStateDelta::AllocatePrimary {
+                        index_uuid: uuid,
+                        shard: 0,
+                        node_id: target,
+                        empty: false,
+                        accept_data_loss: true,
+                        defer_replicas: false,
+                    }
+                }
+            };
+            if let Ok(tr) = state.apply_delta_pure(delta) {
+                state = tr.next_state;
+            }
+            state = state.replanned();
+            check(&state, case, step_idx);
+        }
     }
 }
 

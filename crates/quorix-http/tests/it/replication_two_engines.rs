@@ -419,3 +419,314 @@ fn copy_keeps_the_same_operations_as_the_primary_for_every_delivery() {
         assert_eq!(primary_ops, copy_ops);
     }
 }
+
+/// Persistence double that reports an in-memory async WAL floor without changing real disk IO.
+struct AsyncFloorPersistence {
+    floor: std::sync::atomic::AtomicI64,
+}
+
+impl AsyncFloorPersistence {
+    fn new(floor: i64) -> Self {
+        Self {
+            floor: std::sync::atomic::AtomicI64::new(floor),
+        }
+    }
+}
+
+impl quorix_http::engine::NodePersistence for AsyncFloorPersistence {
+    fn on_index_created(&self, _index: &str, _key: quorix_common::ShardKey) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn on_index_deleted(&self, _index: &str, _key: quorix_common::ShardKey) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: quorix_common::ShardKey,
+        _op: &quorix_http::engine::WalOp<'_>,
+    ) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn async_wal_floor(&self, _key: quorix_common::ShardKey) -> Option<i64> {
+        let floor = self.floor.load(Ordering::Acquire);
+        (floor >= 0).then_some(floor)
+    }
+
+    fn on_segment_flushed(
+        &self,
+        _index: &str,
+        _key: quorix_common::ShardKey,
+        _ulid: quorix_common::SegmentUlid,
+        _doc_count: u32,
+        _qseg_bytes: &[u8],
+        _file_xxh3_128: u128,
+        _active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
+        _max_seq_no: u64,
+        _primary_term: u64,
+    ) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn on_segments_replaced(
+        &self,
+        _index: &str,
+        _key: quorix_common::ShardKey,
+        _active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
+        _max_seq_no: u64,
+        _primary_term: u64,
+    ) -> QuorixResult<()> {
+        Ok(())
+    }
+}
+
+struct TermHook(AtomicU64);
+
+impl ReplicationHook for TermHook {
+    fn begin_write(
+        &self,
+        _uuid: &IndexUuid,
+        _index: &str,
+        _wait: Option<&str>,
+    ) -> QuorixResult<WritePermit> {
+        Ok(WritePermit {
+            term: self.0.load(Ordering::Acquire),
+            guard: Box::new(()),
+        })
+    }
+
+    fn replicate(&self, _batch: OpBatch) -> QuorixResult<ShardAck> {
+        Ok(ShardAck::single())
+    }
+}
+
+fn index_op(seq_no: u64, term: u64, version: u64, id: &str, n: u64) -> ReplicatedOp {
+    ReplicatedOp {
+        seq_no,
+        primary_term: term,
+        version,
+        id: id.to_owned(),
+        kind: quorix_http::OpKind::Index {
+            source: quorix_http::Bytes::from(format!(r#"{{"n":{n}}}"#)),
+            routing: None,
+        },
+    }
+}
+
+/// Deterministic `a-d` scenario: A lost seq 0..=1 while B kept them and even saw global=1.
+/// Pulling from A's own local checkpoint and raising `next_seq_no` above B's `max_seq_no`
+/// prevents term 2 from reusing seq 0..=1 and diverging permanently.
+#[test]
+fn promotion_pulls_from_own_local_and_raises_next_seq_no_above_peer() {
+    let a = SingleNodeEngine::new().expect("engine a");
+    let b = SingleNodeEngine::new().expect("engine b");
+    let a_uuid = a.create_index("idx", MAPPING).expect("idx a").uuid;
+    let b_uuid = b.create_index("idx", MAPPING).expect("idx b").uuid;
+    let hook_a = Arc::new(TermHook(AtomicU64::new(1)));
+    a.set_replication_hook(Arc::clone(&hook_a) as Arc<dyn ReplicationHook>)
+        .expect("hook a");
+    b.set_replication_hook(Arc::new(KeepOnly)).expect("hook b");
+    let a_key = quorix_common::ShardKey::whole(a_uuid);
+    let b_key = quorix_common::ShardKey::whole(b_uuid);
+
+    // Both copies share seq 0 (global=0). B additionally holds term-1 ops 1 (500058) and
+    // 2 (4751) that A lost from its WAL before crash (still retained on B).
+    let shared = index_op(0, 1, 1, "seed", 1);
+    a.apply_replicated_ops(&a_uuid, 1, vec![shared.clone()], true)
+        .expect("seed a");
+    b.apply_replicated_ops(
+        &b_uuid,
+        1,
+        vec![
+            shared,
+            index_op(1, 1, 1, "500058", 10),
+            index_op(2, 1, 1, "4751", 20),
+        ],
+        true,
+    )
+    .expect("apply on b");
+    a.set_global_checkpoint(&a_uuid, 0).expect("global a");
+    b.set_global_checkpoint(&b_uuid, 0).expect("global b");
+
+    // Promote A to term 2: raise term on both, pull from A's OWN local (0), raise next_seq_no.
+    a.set_primary_term(&a_uuid, 2).expect("term a");
+    b.set_primary_term(&b_uuid, 2).expect("term b");
+    hook_a.0.store(2, Ordering::Release);
+    let a_cp = a.checkpoints_of(a_key).expect("cp a");
+    let b_cp = b.checkpoints_of(b_key).expect("cp b");
+    assert_eq!(a_cp.local, 0);
+    assert_eq!(b_cp.max_seq_no, 2);
+
+    let pulled = b.ops_above_of(b_key, a_cp.local).expect("pull from b");
+    assert_eq!(pulled.len(), 2);
+    a.apply_replicated_ops_with_mode(a_key, 2, pulled, false, true)
+        .expect("apply pulled");
+    a.raise_next_seq_no_of(
+        a_key,
+        u64::try_from(b_cp.max_seq_no)
+            .unwrap_or(0)
+            .saturating_add(1),
+    )
+    .expect("raise next seq");
+
+    // Write new docs on A (must get seq 3 and 4, never reusing 1 and 2).
+    let w1 = a
+        .index_doc(
+            "idx",
+            Some("500059"),
+            br#"{"n":30}"#,
+            &WriteOptions::default(),
+        )
+        .expect("write 500059");
+    let w2 = a
+        .index_doc(
+            "idx",
+            Some("2633"),
+            br#"{"n":40}"#,
+            &WriteOptions::default(),
+        )
+        .expect("write 2633");
+    assert_eq!(w1.seq_no, 3);
+    assert_eq!(w2.seq_no, 4);
+    assert_eq!(w1.primary_term, 2);
+    assert_eq!(w2.primary_term, 2);
+
+    let resend = a.ops_above_of(a_key, b_cp.local).expect("resend");
+    b.apply_replicated_ops_with_mode(b_key, 2, resend, true, true)
+        .expect("apply resend");
+    a.refresh_index("idx").expect("refresh a");
+
+    for id in ["seed", "500058", "4751", "500059", "2633"] {
+        let da = a
+            .get_doc("idx", id, true, false)
+            .expect("get a")
+            .expect("doc a");
+        let db = b
+            .get_doc("idx", id, true, false)
+            .expect("get b")
+            .expect("doc b");
+        assert_eq!(da.seq_no, db.seq_no, "seq mismatch on {id}");
+        assert_eq!(da.primary_term, db.primary_term, "term mismatch on {id}");
+        assert_eq!(da.version, db.version, "version mismatch on {id}");
+        assert_eq!(da.source, db.source, "source mismatch on {id}");
+    }
+
+    // Also verify `fill_gaps_through_of` closes an open range through `target_max` with WAL
+    // no-ops so `local_checkpoint` advances instead of sticking behind `next_seq_no`.
+    a.fill_gaps_through_of(a_key, 2, 7)
+        .expect("fill gaps through 7");
+    let after_fill = a.checkpoints_of(a_key).expect("cp after fill");
+    assert_eq!(after_fill.local, 7);
+    assert_eq!(after_fill.max_seq_no, 7);
+    let w3 = a
+        .index_doc(
+            "idx",
+            Some("after-fill"),
+            br#"{"n":50}"#,
+            &WriteOptions::default(),
+        )
+        .expect("write after fill");
+    assert_eq!(w3.seq_no, 8);
+}
+
+#[test]
+fn async_durability_caps_local_and_global_checkpoint_at_persisted_floor() {
+    let persistence = Arc::new(AsyncFloorPersistence::new(-1));
+    let store = Arc::new(quorix_common::LocalWalMetadataStore::in_memory(
+        IndexUuid::from_bytes([0x55; 16]),
+        "async-floor",
+    ));
+    let pools =
+        Arc::new(quorix_common::ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_store_and_persistence(
+        store,
+        pools,
+        2 * 1024 * 1024,
+        Some(Arc::clone(&persistence) as Arc<dyn quorix_http::engine::NodePersistence>),
+    )
+    .expect("engine");
+    let uuid = engine.create_index("idx", MAPPING).expect("idx").uuid;
+    let key = quorix_common::ShardKey::whole(uuid);
+
+    // Ops 0..=1 persisted (floor = 2 means seq 2.. are still unpersisted in memory).
+    persistence.floor.store(2, Ordering::Release);
+    let reply = engine
+        .apply_replicated_ops(
+            &uuid,
+            1,
+            vec![
+                index_op(0, 1, 1, "d0", 1),
+                index_op(1, 1, 1, "d1", 2),
+                index_op(2, 1, 1, "d2", 3),
+                index_op(3, 1, 1, "d3", 4),
+            ],
+            false,
+        )
+        .expect("apply ops");
+    assert_eq!(reply.max_seq_no, 3, "max_seq_no stays uncapped");
+    assert_eq!(reply.local_checkpoint, 1, "local capped at floor - 1");
+
+    let cp = engine.checkpoints_of(key).expect("cp");
+    assert_eq!(cp.local, 1);
+    assert_eq!(cp.max_seq_no, 3);
+
+    engine.set_global_checkpoint_of(key, 3).expect("set global");
+    assert_eq!(
+        engine.checkpoints_of(key).expect("cp").global,
+        1,
+        "global checkpoint cannot exceed persisted local"
+    );
+
+    // Once floor advances past seq 3, persisted local and global reach 3.
+    persistence.floor.store(-1, Ordering::Release);
+    assert_eq!(engine.checkpoints_of(key).expect("cp").local, 3);
+    engine
+        .set_global_checkpoint_of(key, 3)
+        .expect("set global after flush");
+    assert_eq!(engine.checkpoints_of(key).expect("cp").global, 3);
+}
+
+#[test]
+fn replica_guard_rejects_reused_seq_no_across_terms_and_exempts_resync_and_noop() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let uuid = engine.create_index("idx", MAPPING).expect("idx").uuid;
+    let key = quorix_common::ShardKey::whole(uuid);
+
+    engine
+        .apply_replicated_ops(
+            &uuid,
+            1,
+            vec![index_op(0, 1, 1, "a", 1), index_op(1, 1, 1, "b", 2)],
+            false,
+        )
+        .expect("term 1 apply");
+    engine.set_primary_term(&uuid, 2).expect("raise term 2");
+
+    // Normal write of term 2 reusing seq 1 (<= prev_term_max_seq=1) must fail.
+    let err = engine
+        .apply_replicated_ops_with_mode(key, 2, vec![index_op(1, 2, 1, "other", 99)], false, false)
+        .expect_err("reused seq_no must be rejected");
+    assert!(matches!(err, QuorixError::IllegalState { .. }), "{err:?}");
+
+    // Promotion resync with the same op is exempt.
+    engine
+        .apply_replicated_ops_with_mode(key, 2, vec![index_op(1, 2, 1, "other", 99)], false, true)
+        .expect("resync is exempt");
+
+    // Gap-filling NoOp is exempt even without resync flag.
+    engine
+        .apply_replicated_ops_with_mode(key, 2, vec![ReplicatedOp::no_op(1, 2)], false, false)
+        .expect("noop is exempt");
+
+    // Normal write with a new seq_no above prev_term_max_seq succeeds, and a duplicate in the
+    // same term is idempotently skipped.
+    engine
+        .apply_replicated_ops_with_mode(key, 2, vec![index_op(2, 2, 1, "c", 3)], false, false)
+        .expect("new seq in term 2");
+    engine
+        .apply_replicated_ops_with_mode(key, 2, vec![index_op(2, 2, 1, "c", 3)], false, false)
+        .expect("same-term retry is skipped");
+}

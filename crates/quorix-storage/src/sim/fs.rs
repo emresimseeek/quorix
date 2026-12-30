@@ -786,6 +786,7 @@ impl SimStorageIo {
             inode_id,
             readable: flags.read,
             writable: flags.write,
+            direct: false,
             _handle_token: handle_token,
         })
     }
@@ -798,6 +799,8 @@ pub struct SimFile {
     inode_id: InodeId,
     readable: bool,
     writable: bool,
+    /// Opened for direct I/O: offsets and lengths have to be whole blocks, as Linux demands it.
+    direct: bool,
     _handle_token: Arc<()>,
 }
 
@@ -812,6 +815,16 @@ impl fmt::Debug for SimFile {
 }
 
 impl SimFile {
+    fn check_blocks(&self, offset: u64, len: usize) -> QuorixResult<()> {
+        let block = crate::aligned_buf::PAGE_SIZE;
+        if self.direct && !(offset.is_multiple_of(block as u64) && len.is_multiple_of(block)) {
+            return Err(io_error(format!(
+                "Invalid argument (os error 22): direct I/O at offset {offset} with length {len}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Returns the stable internal [`InodeId`] backing this file handle.
     #[must_use]
     pub const fn inode_id(&self) -> InodeId {
@@ -841,6 +854,10 @@ impl RandomReadWrite for SimFile {
         if !self.readable {
             buf.clear();
             return (Err(io_error("file handle was not opened for reading")), buf);
+        }
+        if let Err(err) = self.check_blocks(offset, len) {
+            buf.clear();
+            return (Err(err), buf);
         }
 
         let mut state = self.state.lock().expect("sim storage mutex");
@@ -899,6 +916,9 @@ impl RandomReadWrite for SimFile {
     ) -> (QuorixResult<usize>, AlignedBuf) {
         if !self.writable {
             return (Err(io_error("file handle was not opened for writing")), buf);
+        }
+        if let Err(err) = self.check_blocks(offset, buf.len()) {
+            return (Err(err), buf);
         }
 
         let mut state = self.state.lock().expect("sim storage mutex");
@@ -971,7 +991,9 @@ impl StorageIo for SimStorageIo {
     type File = SimFile;
 
     async fn open_direct(&self, path: &Path, flags: OpenFlags) -> QuorixResult<Self::File> {
-        self.open_with_flags(path, flags)
+        let mut file = self.open_with_flags(path, flags)?;
+        file.direct = true;
+        Ok(file)
     }
 
     async fn open_buffered(&self, path: &Path, flags: OpenFlags) -> QuorixResult<Self::File> {

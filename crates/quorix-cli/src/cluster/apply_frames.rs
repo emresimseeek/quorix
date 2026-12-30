@@ -24,6 +24,8 @@ pub struct ApplyHead {
     pub refresh: bool,
     /// Node id of the sender.
     pub sender: String,
+    /// `true` for promotion resend / resync batches.
+    pub resync: bool,
 }
 
 /// Cuts `ops` into frames of at most `max_bytes` (a single larger operation is a frame of its
@@ -80,6 +82,7 @@ pub async fn send_frames(
             refresh: head.refresh && position + 1 == frames.len(),
             ops: frame.clone(),
             sender: head.sender.clone(),
+            resync: head.resync,
         };
         let reply = call_apply(network, node, &request, timeout).await?;
         buffered |= reply.buffered;

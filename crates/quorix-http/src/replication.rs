@@ -200,6 +200,10 @@ pub trait ReplicationHook: Send + Sync {
         }
         acks
     }
+
+    /// Reports a tragic WAL append failure on the primary copy of `key` so the cluster can fail
+    /// this copy and promote a healthy in-sync replica when one exists.
+    fn fail_primary_shard(&self, _key: ShardKey, _index: &str, _error: &QuorixError) {}
 }
 
 /// What a copy reports after it applied operations.
@@ -423,6 +427,23 @@ impl RetainedOps {
         self.release_untracked(released_untracked);
     }
 
+    /// Removes the operations with sequence numbers in `seqs` (used when a bulk WAL append fails
+    /// so unpersisted ops are not served to peers).
+    pub(crate) fn remove_seqs(&mut self, seqs: &impl Fn(u64) -> bool) {
+        let to_remove: Vec<u64> = self.ops.keys().copied().filter(|seq| seqs(*seq)).collect();
+        let mut released_untracked = 0usize;
+        for seq in to_remove {
+            if let Some(op) = self.ops.remove(&seq) {
+                let op_bytes = op.heap_bytes();
+                self.bytes = self.bytes.saturating_sub(op_bytes);
+                if i64::try_from(seq).is_ok_and(|s| s <= self.untracked_through) {
+                    released_untracked = released_untracked.saturating_add(op_bytes);
+                }
+            }
+        }
+        self.release_untracked(released_untracked);
+    }
+
     /// The operations with a sequence number above `seq_no`, in sequence order.
     pub(crate) fn above(&self, seq_no: i64) -> QuorixResult<Vec<ReplicatedOp>> {
         self.check_retained(seq_no)?;
@@ -477,6 +498,10 @@ impl Drop for RetainedOps {
 #[derive(Debug)]
 pub(crate) struct ShardReplication {
     primary_term: AtomicU64,
+    /// Term before the most recent raise (`0` until the term has been raised once).
+    prev_term: AtomicU64,
+    /// Highest sequence number seen at the moment of the most recent term raise (`-1` until raised).
+    prev_term_max_seq: AtomicI64,
     global_checkpoint: AtomicI64,
     pub(crate) retained: Mutex<RetainedOps>,
     /// No-ops of failed writes that the next replication takes along.
@@ -489,6 +514,8 @@ impl ShardReplication {
     pub(crate) const fn new() -> Self {
         Self {
             primary_term: AtomicU64::new(1),
+            prev_term: AtomicU64::new(0),
+            prev_term_max_seq: AtomicI64::new(-1),
             global_checkpoint: AtomicI64::new(GLOBAL_CHECKPOINT_UNTRACKED),
             retained: Mutex::new(RetainedOps::new()),
             noops: Mutex::new(Vec::new()),
@@ -506,9 +533,31 @@ impl ShardReplication {
         self.primary_term.load(Ordering::Acquire)
     }
 
-    /// Raises the term; returns `true` when it changed.
+    /// Raises the term without recording a previous-term sequence-number boundary (used when
+    /// initializing a shard from recovery or cluster state). Returns `true` when it changed.
     pub(crate) fn raise_term(&self, term: u64) -> bool {
         self.primary_term.fetch_max(term, Ordering::AcqRel) < term
+    }
+
+    /// Raises the term from `old_term` to `term`, recording `max_seq` as the sequence-number
+    /// boundary of the previous term. Caller must hold the exclusive operation permit so no
+    /// apply races with the update.
+    pub(crate) fn raise_term_from(&self, old_term: u64, term: u64, max_seq: i64) -> bool {
+        if self.primary_term.fetch_max(term, Ordering::AcqRel) < term {
+            self.prev_term_max_seq.store(max_seq, Ordering::Release);
+            self.prev_term.store(old_term, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The `(prev_term, prev_term_max_seq)` snapshot captured at the most recent term raise.
+    #[inline]
+    pub(crate) fn prev_term_boundary(&self) -> (u64, i64) {
+        let prev_term = self.prev_term.load(Ordering::Acquire);
+        let prev_max = self.prev_term_max_seq.load(Ordering::Acquire);
+        (prev_term, prev_max)
     }
 
     /// The global checkpoint, `None` while none was set.
