@@ -425,10 +425,24 @@ impl HnswIndex {
         dim: usize,
         config: HnswConfig,
     ) -> Result<Self, VectorError> {
+        Self::build_from_flat_cancellable(flat, dim, config, None)
+    }
+
+    /// Builds an `in_memory` HNSW index from a flat row-major FP32 dataset, aborting promptly
+    /// with [`VectorError::Cancelled`] when `cancel` becomes `true`.
+    pub fn build_from_flat_cancellable(
+        flat: &[f32],
+        dim: usize,
+        config: HnswConfig,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, VectorError> {
+        if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+            return Err(VectorError::Cancelled);
+        }
         let config = config.validate()?;
         let num_nodes = validate_flat_len(flat, dim)?;
         let store = HnswVectorStore::build_from_flat(flat, dim, config)?;
-        Self::build_from_store(flat, dim, num_nodes, config, store)
+        Self::build_from_store(flat, dim, num_nodes, config, store, cancel)
     }
 
     /// Builds an `in_memory` HNSW index from a flat row-major FP32 dataset reusing a fixed
@@ -442,7 +456,7 @@ impl HnswIndex {
         let config = config.validate()?;
         let num_nodes = validate_flat_len(flat, dim)?;
         let store = HnswVectorStore::build_from_flat_with_centroid(flat, dim, config, centroid)?;
-        Self::build_from_store(flat, dim, num_nodes, config, store)
+        Self::build_from_store(flat, dim, num_nodes, config, store, None)
     }
 
     fn build_from_store(
@@ -451,6 +465,7 @@ impl HnswIndex {
         num_nodes: usize,
         config: HnswConfig,
         store: HnswVectorStore,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self, VectorError> {
         let graph = if num_nodes == 0 {
             HnswGraph {
@@ -471,9 +486,9 @@ impl HnswIndex {
                 .map(|i| sample_level(config.seed, i as u64, config.m))
                 .collect();
             let adj = if config.num_threads <= 1 {
-                build_adjacency_single_threaded(flat, dim, &store, &levels, config)?
+                build_adjacency_single_threaded(flat, dim, &store, &levels, config, cancel)?
             } else {
-                build_adjacency_parallel(flat, dim, &store, &levels, config)?
+                build_adjacency_parallel(flat, dim, &store, &levels, config, cancel)?
             };
             pack_graph(config.m, &levels, adj)
         };
@@ -835,6 +850,7 @@ fn build_adjacency_single_threaded(
     store: &HnswVectorStore,
     levels: &[u8],
     config: HnswConfig,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<BuiltAdjacency, VectorError> {
     let n = levels.len();
     let exact_backend = ExactSimdBackend::detect();
@@ -852,6 +868,9 @@ fn build_adjacency_single_threaded(
     let mut visited = VisitedSet::new(n);
 
     for node_id in 1..n {
+        if cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+            return Err(VectorError::Cancelled);
+        }
         let q = &flat[node_id * dim..(node_id + 1) * dim];
         let pq = store.prepare_query(q)?;
         let node_lvl = levels[node_id];
@@ -934,6 +953,7 @@ fn build_adjacency_parallel(
     store: &HnswVectorStore,
     levels: &[u8],
     config: HnswConfig,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<BuiltAdjacency, VectorError> {
     let n = levels.len();
     let exact_backend = ExactSimdBackend::detect();
@@ -956,6 +976,13 @@ fn build_adjacency_parallel(
             scope.spawn(|| {
                 let mut visited = VisitedSet::new(n);
                 loop {
+                    if cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+                        let mut err = result.lock().expect("err mutex");
+                        if err.is_none() {
+                            *err = Some(VectorError::Cancelled);
+                        }
+                        break;
+                    }
                     let node_id = next_id.fetch_add(1, AtomicOrdering::Relaxed);
                     if node_id >= n {
                         break;

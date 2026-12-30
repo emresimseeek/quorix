@@ -29,7 +29,8 @@ use std::fmt;
 pub use bitplane::{BitplaneQuery4, QuantizedBitplane4};
 pub use cache::{
     KnnCacheKey, KnnCacheStats, KnnCircuitBreakerConfig, KnnEntryBreakdown, KnnGraphCache,
-    KnnGraphPin, KnnIndexCacheStats, parse_knn_memory_limit,
+    KnnGraphPin, KnnIndexCacheStats, MAX_KNN_INDEX_THREAD_QTY, default_knn_index_thread_qty,
+    parse_knn_memory_limit,
 };
 pub use diskann::{
     BeamSearchHit, BeamSearchParams, BeamSearchStats, DEFAULT_ADAPTIVE_BEAM_MAX_EXPANSION,
@@ -59,8 +60,11 @@ pub use hnsw::{
     AsyncFp32Rescorer, DEFAULT_EXACT_BRUTE_FORCE_THRESHOLD, DEFAULT_MAX_EF_INFLATION,
     DEFAULT_MAX_RADIAL_RESULTS, FilterExecutionMode, FilteredPlanStrategy, FilteredSearchParams,
     FilteredSearchStats, HnswBuildLimiter, HnswBuildPermit, HnswConfig, HnswGraph, HnswIndex,
-    HnswPreparedQuery, HnswQuantization, HnswSearchParams, HnswVectorStore, RadialConstraint,
-    RescoreStats, inflate_ef_search_for_deletes,
+    HnswPreparedQuery, HnswQuantization, HnswSearchParams, HnswThreadBudget, HnswThreadPermit,
+    HnswVectorStore, RESCORE_DIM_THRESHOLD_768, RESCORE_DIM_THRESHOLD_1000,
+    RESCORE_MAX_FIRST_PASS_RESULTS, RESCORE_MIN_FIRST_PASS_RESULTS, RESCORE_OVERSAMPLE_768_TO_999,
+    RESCORE_OVERSAMPLE_1000_PLUS, RESCORE_OVERSAMPLE_BELOW_768, RadialConstraint, RescoreStats,
+    inflate_ef_search_for_deletes, rescore_first_pass_k,
 };
 pub use ivf_fastscan::IvfFastScanIndex;
 pub use nested::{ParentDiversifiedCollector, ParentDiversifiedHit, resolve_parent_doc};
@@ -156,6 +160,8 @@ pub enum VectorError {
         /// Maximum simultaneous builds permitted by the limiter.
         max_concurrent: usize,
     },
+    /// HNSW graph build was cancelled (for example during shutdown or merge abort).
+    Cancelled,
 }
 
 impl fmt::Display for VectorError {
@@ -195,6 +201,7 @@ impl fmt::Display for VectorError {
                 f,
                 "HNSW concurrent build limit reached (max={max_concurrent})"
             ),
+            Self::Cancelled => write!(f, "HNSW graph build cancelled"),
         }
     }
 }

@@ -498,6 +498,60 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                 }
             }
         }
+        Query::Knn(knn) => {
+            if let Some(f) = meta.mapping.get_field_path(&knn.field)
+                && let Some(cfg) = f.knn.as_ref()
+            {
+                let dim = cfg.dimension as usize;
+                match cfg.data_type {
+                    quorix_common::KnnDataType::Byte => {
+                        if dim > 0 && knn.vector.len() != dim {
+                            return Err(query_shard(format!(
+                                "failed to create query: Query vector has invalid dimension: {}. Dimension should be: {dim}",
+                                knn.vector.len()
+                            )));
+                        }
+                        for &v in &knn.vector {
+                            if !v.is_finite() || v.fract() != 0.0_f32 {
+                                return Err(query_shard(
+                                    "failed to create query: [data_type] field was set as [byte] in index mapping. But, KNN vector values are floats instead of byte integers",
+                                ));
+                            }
+                            if !(-128.0_f32..=127.0_f32).contains(&v) {
+                                return Err(query_shard(
+                                    "failed to create query: [data_type] field was set as [byte] in index mapping. But, KNN vector values are not within in the byte range [-128, 127]",
+                                ));
+                            }
+                        }
+                    }
+                    quorix_common::KnnDataType::Binary => {
+                        let expected_bytes = dim / 8;
+                        if expected_bytes > 0 && knn.vector.len() != expected_bytes {
+                            return Err(query_shard(format!(
+                                "failed to create query: Query vector has invalid dimension: {}. Dimension should be: {dim}",
+                                knn.vector.len().saturating_mul(8)
+                            )));
+                        }
+                        for &v in &knn.vector {
+                            if !v.is_finite() || v.fract() != 0.0_f32 {
+                                return Err(query_shard(
+                                    "failed to create query: [data_type] field was set as [binary] in index mapping. But, KNN vector values are floats instead of byte integers",
+                                ));
+                            }
+                            if !(-128.0_f32..=127.0_f32).contains(&v) {
+                                return Err(query_shard(
+                                    "failed to create query: [data_type] field was set as [binary] in index mapping. But, KNN vector values are not within in the byte range [-128, 127]",
+                                ));
+                            }
+                        }
+                    }
+                    quorix_common::KnnDataType::Float => {}
+                }
+            }
+            if let Some(filter) = knn.filter.as_deref() {
+                check_field_queries(meta, filter)?;
+            }
+        }
         Query::DistanceFeature(q) => {
             if let Some(f) = meta.mapping.get_field_path(&q.field)
                 && !matches!(

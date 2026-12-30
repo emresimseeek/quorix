@@ -97,6 +97,7 @@ pub(crate) fn with_joins_resolved<'q>(
                 cancel: eff_cancel,
                 breakers,
                 keep_explain_meta: false,
+                index_ef_search: None,
             },
         )?;
     }

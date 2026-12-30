@@ -12,10 +12,11 @@ use quorix_common::{
 use quorix_storage::{AlignedBufPool, RandomReadWrite};
 use quorix_vector::{
     AsyncFp32Rescorer, BeamSearchHit, BinaryHammingStore, DiskAnnSegment, DistanceMetric,
-    FastScanBackend, FilterExecutionMode, FilteredDiskAnnParams, FilteredDiskAnnStats,
-    FilteredPlanStrategy, FilteredSearchParams, FilteredSearchStats, KnnSpaceType,
-    ParentDiversifiedHit, RadialConstraint, RescoreStats, ScoreTransform, resolve_parent_doc,
-    search_on_disk_filtered, validate_non_zero_f32,
+    ExactSimdBackend, FastScanBackend, FilterExecutionMode, FilteredDiskAnnParams,
+    FilteredDiskAnnStats, FilteredPlanStrategy, FilteredSearchParams, FilteredSearchStats,
+    HnswQuantization, KnnDataType, KnnSpaceType, ParentDiversifiedHit, RadialConstraint,
+    RescoreStats, ScoreTransform, cosine_similarity_f32_simd, dot_f32_simd, l2_squared_f32_simd,
+    resolve_parent_doc, search_on_disk_filtered, validate_non_zero_f32,
 };
 use roaring::RoaringBitmap;
 
@@ -48,6 +49,32 @@ use crate::term_dict::{FieldTermDictReader, FieldTermStats, TermDictIter, TermMe
 use crate::vectors::{
     BinaryHammingFieldReader, FlatFastScanFieldReader, HnswFieldReader, OnDiskQvecFieldRef,
 };
+
+/// Validates a JSON `f32` query vector against a `data_type: byte` field using the exact error
+/// messages of OpenSearch k-NN 3.10.1.
+fn validate_byte_query_vector(query: &[f32], expected_dim: usize) -> QuorixResult<()> {
+    if query.len() != expected_dim {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Query vector has invalid dimension: {}. Dimension should be: {expected_dim}",
+                query.len()
+            ),
+        });
+    }
+    for &v in query {
+        if !v.is_finite() || v.fract() != 0.0_f32 {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[data_type] field was set as [byte] in index mapping. But, KNN vector values are floats instead of byte integers".to_owned(),
+            });
+        }
+        if !(-128.0_f32..=127.0_f32).contains(&v) {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[data_type] field was set as [byte] in index mapping. But, KNN vector values are not within in the byte range [-128, 127]".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Computes `caller_mask & live_docs` for the 1024-doc window starting at `base_doc`.
 #[inline]
@@ -3496,6 +3523,7 @@ pub struct ScopedVectorReader<'a> {
     live_docs: EffectiveLiveDocs<'a>,
     source: ScopedVectorSource<'a>,
     section_file_offset: Option<u64>,
+    section_bytes: Option<&'a [u8]>,
 }
 
 impl<'a> ScopedVectorReader<'a> {
@@ -3507,6 +3535,7 @@ impl<'a> ScopedVectorReader<'a> {
             live_docs,
             source: ScopedVectorSource::Empty,
             section_file_offset: None,
+            section_bytes: None,
         }
     }
 
@@ -3522,6 +3551,7 @@ impl<'a> ScopedVectorReader<'a> {
             live_docs,
             source: ScopedVectorSource::FlatFastScan(field),
             section_file_offset,
+            section_bytes: None,
         }
     }
 
@@ -3537,6 +3567,7 @@ impl<'a> ScopedVectorReader<'a> {
             live_docs,
             source: ScopedVectorSource::InMemoryHnsw(field),
             section_file_offset,
+            section_bytes: None,
         }
     }
 
@@ -3552,6 +3583,7 @@ impl<'a> ScopedVectorReader<'a> {
             live_docs,
             source: ScopedVectorSource::BinaryHamming(field),
             section_file_offset,
+            section_bytes: None,
         }
     }
 
@@ -3567,7 +3599,17 @@ impl<'a> ScopedVectorReader<'a> {
             live_docs,
             source: ScopedVectorSource::OnDiskQvec(field),
             section_file_offset,
+            section_bytes: None,
         }
+    }
+
+    /// Attaches the read-only `.qseg` Section 6 slice (immutable `MmapSlice`) for zero-copy
+    /// synchronous FP32 rescoring of quantized HNSW fields.
+    #[inline]
+    #[must_use]
+    pub const fn with_section_bytes(mut self, section_bytes: Option<&'a [u8]>) -> Self {
+        self.section_bytes = section_bytes;
+        self
     }
 
     /// Returns this vector index's [`FieldId`].
@@ -3594,6 +3636,209 @@ impl<'a> ScopedVectorReader<'a> {
             ScopedVectorSource::OnDiskQvec(q) => q.node_count as usize,
             ScopedVectorSource::Empty => 0,
         }
+    }
+
+    /// Returns the active [`HnswQuantization`] when backed by an `in_memory` HNSW index.
+    #[must_use]
+    pub fn quantization(&self) -> Option<HnswQuantization> {
+        match self.source {
+            ScopedVectorSource::InMemoryHnsw(h) => Some(h.index.config().quantization),
+            _ => None,
+        }
+    }
+
+    /// Returns the vector dimension when backed by an `in_memory` HNSW index.
+    #[must_use]
+    pub fn hnsw_dim(&self) -> Option<usize> {
+        match self.source {
+            ScopedVectorSource::InMemoryHnsw(h) => Some(h.index.dim()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this field carries a cold 4KB-aligned FP32 tail accessible through
+    /// the segment's immutable `MmapSlice`.
+    #[must_use]
+    pub fn has_cold_fp32_mmap(&self) -> bool {
+        match self.source {
+            ScopedVectorSource::InMemoryHnsw(h) => {
+                self.section_bytes.is_some() && h.fp32_section_rel_offset.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Runs Stage-1 search in raw internal score space returning `(vec_idx, raw_score)` for
+    /// shard-level rescore candidate reduction (`NativeEngineKnnVectorQuery.reduceToTopK`).
+    pub fn stage1_vec_space(
+        &self,
+        query: &[f32],
+        user_filter: Option<&RoaringBitmap>,
+        params: &FilteredSearchParams,
+    ) -> QuorixResult<(Vec<(u32, f32)>, FilteredSearchStats)> {
+        self.search_filtered_vec_space(query, user_filter, params)
+    }
+
+    /// Validates query vector dimensions and value ranges for `byte` and `binary` fields using
+    /// the exact error messages of OpenSearch k-NN 3.10.1.
+    pub fn validate_query_vector(&self, query: &[f32]) -> QuorixResult<()> {
+        match self.source {
+            ScopedVectorSource::BinaryHamming(b) => {
+                let _ =
+                    BinaryHammingStore::decode_signed_byte_query(query, b.store.bytes_per_vec())?;
+                Ok(())
+            }
+            ScopedVectorSource::InMemoryHnsw(h) => {
+                if h.score_transform
+                    .is_some_and(|t| t.data_type == KnnDataType::Byte)
+                {
+                    validate_byte_query_vector(query, h.index.dim())?;
+                }
+                Ok(())
+            }
+            ScopedVectorSource::FlatFastScan(f) => {
+                if f.score_transform
+                    .is_some_and(|t| t.data_type == KnnDataType::Byte)
+                {
+                    validate_byte_query_vector(query, f.store.dim())?;
+                }
+                Ok(())
+            }
+            ScopedVectorSource::OnDiskQvec(q) => {
+                if q.score_transform
+                    .is_some_and(|t| t.data_type == KnnDataType::Byte)
+                {
+                    validate_byte_query_vector(query, q.dim as usize)?;
+                }
+                Ok(())
+            }
+            ScopedVectorSource::Empty => Ok(()),
+        }
+    }
+
+    /// Rescores Stage-1 `vec_idx` candidates directly from the segment's cold 4KB-aligned FP32
+    /// tail in its immutable `MmapSlice`, enforcing `live_docs & dls_bitset` and returning
+    /// `(doc_id, final_score)`.
+    pub fn rescore_vec_indices_mmap(
+        &self,
+        query: &[f32],
+        vec_indices: &[u32],
+        params: &FilteredSearchParams,
+    ) -> QuorixResult<Vec<(u32, f32)>> {
+        self.validate_query_vector(query)?;
+        let ScopedVectorSource::InMemoryHnsw(h) = self.source else {
+            return Ok(Vec::new());
+        };
+        let (Some(sec), Some(fp32_rel)) = (self.section_bytes, h.fp32_section_rel_offset) else {
+            return Ok(Vec::new());
+        };
+        let dim = h.index.dim();
+        let row_bytes = dim
+            .checked_mul(4)
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: "vector row byte length overflow".to_owned(),
+            })?;
+        let fp32_base = usize::try_from(fp32_rel).map_err(|_| QuorixError::IllegalArgument {
+            reason: "Section 6 FP32 offset exceeds usize".to_owned(),
+        })?;
+        let fp32_len =
+            usize::try_from(h.fp32_byte_len).map_err(|_| QuorixError::IllegalArgument {
+                reason: "Section 6 FP32 byte length exceeds usize".to_owned(),
+            })?;
+        let fp32_end =
+            fp32_base
+                .checked_add(fp32_len)
+                .ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: "Section 6 FP32 region overflow".to_owned(),
+                })?;
+        let Some(fp32_bytes) = sec.get(fp32_base..fp32_end) else {
+            return Ok(Vec::new());
+        };
+        let effective_transform = params.score_transform.or(h.score_transform);
+        let compiled = match effective_transform {
+            Some(t) => {
+                t.validate()?;
+                if t.internal_metric() != Some(h.metric) {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "score_transform space [{}] does not match metric [{:?}]",
+                            t.space_type.as_str(),
+                            h.metric
+                        ),
+                    });
+                }
+                if t.space_type == KnnSpaceType::CosineSimil {
+                    validate_non_zero_f32(query, "query")?;
+                }
+                match params.radial {
+                    Some(r) => Some(t.compile_radial(r)?),
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        if h.metric == DistanceMetric::Cosine {
+            validate_non_zero_f32(query, "query")?;
+        }
+        let doc_ids = self.doc_ids();
+        let backend = ExactSimdBackend::detect();
+        let mut row_buf = vec![0.0f32; dim];
+        let mut out = Vec::with_capacity(vec_indices.len());
+        for &vec_idx in vec_indices {
+            let Some(&doc_id) = doc_ids.get(vec_idx as usize) else {
+                continue;
+            };
+            if !self.live_docs.is_live(doc_id) {
+                continue;
+            }
+            let off = (vec_idx as usize).saturating_mul(row_bytes);
+            let Some(raw_row) = fp32_bytes.get(off..off + row_bytes) else {
+                continue;
+            };
+            for (dst, chunk) in row_buf.iter_mut().zip(raw_row.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(*chunk);
+            }
+            let raw_score = match h.metric {
+                DistanceMetric::L2 => -l2_squared_f32_simd(query, &row_buf, backend),
+                DistanceMetric::InnerProduct => dot_f32_simd(query, &row_buf, backend),
+                DistanceMetric::Cosine => cosine_similarity_f32_simd(query, &row_buf, backend),
+            };
+            let keep = match (compiled, effective_transform, params.radial) {
+                (Some(c), Some(t), _) => c.matches_internal_score(raw_score, t),
+                (None, _, Some(r)) => r.matches_score(raw_score, h.metric),
+                _ => true,
+            };
+            if keep {
+                let out_score = match effective_transform {
+                    Some(t) => t.score_from_internal(raw_score),
+                    None => raw_score,
+                };
+                out.push((doc_id, out_score));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rescores all live documents in `targets` directly from the segment's cold FP32 mmap tail.
+    pub fn rescore_docs_mmap(
+        &self,
+        query: &[f32],
+        targets: &RoaringBitmap,
+        params: &FilteredSearchParams,
+    ) -> QuorixResult<Vec<(u32, f32)>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut vec_indices = Vec::with_capacity(targets.len() as usize);
+        for (vec_idx, &doc_id) in self.doc_ids().iter().enumerate() {
+            if targets.contains(doc_id) && self.live_docs.is_live(doc_id) {
+                vec_indices.push(vec_idx as u32);
+            }
+        }
+        if vec_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.rescore_vec_indices_mmap(query, &vec_indices, params)
     }
 
     /// Returns the configured [`DistanceMetric`] if backed by a float/byte vector section field.
@@ -3693,6 +3938,7 @@ impl<'a> ScopedVectorReader<'a> {
         if let Some(cancel) = &params.base.cancel {
             cancel.check()?;
         }
+        self.validate_query_vector(query)?;
         match self.source {
             ScopedVectorSource::OnDiskQvec(q) => Err(QuorixError::IllegalArgument {
                 reason: format!(
@@ -3874,6 +4120,7 @@ impl<'a> ScopedVectorReader<'a> {
     /// Computes the raw similarity score for a single `doc_id` without executing a k-NN graph
     /// search. Returns `Ok(None)` when `doc_id` has no vector or is hidden by live/DLS docs.
     pub fn score_single_doc(&self, query: &[f32], doc_id: u32) -> QuorixResult<Option<f32>> {
+        self.validate_query_vector(query)?;
         if !self.live_docs.is_live(doc_id) {
             return Ok(None);
         }
@@ -3890,7 +4137,13 @@ impl<'a> ScopedVectorReader<'a> {
                 ),
             }),
             ScopedVectorSource::InMemoryHnsw(h) => {
-                h.index.score_node(query, vec_idx_u32, h.score_transform)
+                if self.has_cold_fp32_mmap() {
+                    let params = FilteredSearchParams::new(1);
+                    let rescored = self.rescore_vec_indices_mmap(query, &[vec_idx_u32], &params)?;
+                    Ok(rescored.first().map(|&(_, s)| s))
+                } else {
+                    h.index.score_node(query, vec_idx_u32, h.score_transform)
+                }
             }
             ScopedVectorSource::FlatFastScan(_) | ScopedVectorSource::BinaryHamming(_) => {
                 let mut only = RoaringBitmap::new();
@@ -3916,6 +4169,7 @@ impl<'a> ScopedVectorReader<'a> {
         if let Some(cancel) = cancel {
             cancel.check()?;
         }
+        self.validate_query_vector(query)?;
         match self.source {
             ScopedVectorSource::Empty => Ok(Vec::new()),
             ScopedVectorSource::OnDiskQvec(q) => Err(QuorixError::IllegalArgument {
@@ -3925,6 +4179,20 @@ impl<'a> ScopedVectorReader<'a> {
                 ),
             }),
             ScopedVectorSource::InMemoryHnsw(h) => {
+                if self.has_cold_fp32_mmap() {
+                    let mut vec_indices = Vec::new();
+                    for (vec_idx, &doc_id) in h.doc_ids.iter().enumerate() {
+                        if let Some(cancel) = cancel {
+                            cancel.check()?;
+                        }
+                        if !targets.contains(doc_id) || !self.live_docs.is_live(doc_id) {
+                            continue;
+                        }
+                        vec_indices.push(vec_idx as u32);
+                    }
+                    let params = FilteredSearchParams::new(vec_indices.len());
+                    return self.rescore_vec_indices_mmap(query, &vec_indices, &params);
+                }
                 let mut out = Vec::new();
                 for (vec_idx, &doc_id) in h.doc_ids.iter().enumerate() {
                     if let Some(cancel) = cancel {
@@ -3969,6 +4237,34 @@ impl<'a> ScopedVectorReader<'a> {
             .map(|(vec_idx, score)| (doc_ids[vec_idx as usize], score))
             .collect();
         Ok((mapped, stats))
+    }
+
+    /// Runs filtered k-NN search with synchronous exact FP32 rescoring directly from the
+    /// segment's immutable `.qseg` `MmapSlice` when a cold 4KB-aligned FP32 tail is present.
+    ///
+    /// Falls back to [`Self::search_filtered`] when no cold FP32 tail or section slice exists.
+    pub fn search_filtered_mmap_rescored(
+        &self,
+        query: &[f32],
+        user_filter: Option<&RoaringBitmap>,
+        params: &FilteredSearchParams,
+    ) -> QuorixResult<(Vec<(u32, f32)>, FilteredSearchStats)> {
+        if self.has_cold_fp32_mmap() {
+            let mut stage1_params = params.clone();
+            if stage1_params.is_radial_only() {
+                stage1_params.base.k = params.max_radial_results;
+            }
+            stage1_params.score_transform = None;
+            stage1_params.radial = None;
+            let (stage1, stats) =
+                self.search_filtered_vec_space(query, user_filter, &stage1_params)?;
+            let vec_indices: Vec<u32> = stage1.into_iter().map(|(vec_idx, _)| vec_idx).collect();
+            let mut rescored = self.rescore_vec_indices_mmap(query, &vec_indices, params)?;
+            rescored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            rescored.truncate(params.final_limit());
+            return Ok((rescored, stats));
+        }
+        self.search_filtered(query, user_filter, params)
     }
 
     /// Runs filtered Stage-1 k-NN search followed by single-`read_batch` exact FP32 rescoring
@@ -4045,6 +4341,7 @@ impl<'a> ScopedVectorReader<'a> {
         if let Some(cancel) = &params.base.cancel {
             cancel.check()?;
         }
+        self.validate_query_vector(query)?;
         let doc_ids = self.doc_ids();
         let mut effective = RoaringBitmap::new();
         for (vec_idx, &child_doc_id) in doc_ids.iter().enumerate() {

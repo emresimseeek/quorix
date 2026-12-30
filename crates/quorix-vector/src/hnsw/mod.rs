@@ -11,6 +11,9 @@ pub mod store;
 
 pub use config::{
     HnswBuildLimiter, HnswBuildPermit, HnswConfig, HnswQuantization, HnswSearchParams,
+    HnswThreadBudget, HnswThreadPermit, RESCORE_DIM_THRESHOLD_768, RESCORE_DIM_THRESHOLD_1000,
+    RESCORE_MAX_FIRST_PASS_RESULTS, RESCORE_MIN_FIRST_PASS_RESULTS, RESCORE_OVERSAMPLE_768_TO_999,
+    RESCORE_OVERSAMPLE_1000_PLUS, RESCORE_OVERSAMPLE_BELOW_768, rescore_first_pass_k,
 };
 pub use filtered::{
     DEFAULT_EXACT_BRUTE_FORCE_THRESHOLD, DEFAULT_MAX_EF_INFLATION, DEFAULT_MAX_RADIAL_RESULTS,

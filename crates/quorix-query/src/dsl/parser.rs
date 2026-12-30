@@ -2018,6 +2018,7 @@ impl<'de> QueryParser<'de> {
             let mut max_distance: Option<f32> = None;
             let mut filter: Option<Box<Query>> = None;
             let mut ef_search: Option<usize> = None;
+            let mut rescore: Option<bool> = None;
             let mut oversample_factor: Option<f32> = None;
             let mut expand_nested_docs = false;
             let mut boost = 1.0_f32;
@@ -2086,6 +2087,7 @@ impl<'de> QueryParser<'de> {
                 "rescore" => match inner.peek_ws() {
                     Some(b't') | Some(b'f') => {
                         let enabled = inner.parse_bool_literal("knn.rescore")?;
+                        rescore = Some(enabled);
                         if !enabled {
                             oversample_factor = Some(1.0);
                         }
@@ -2099,6 +2101,7 @@ impl<'de> QueryParser<'de> {
                                     rs.error_at_prev("rescore.oversample_factor must be >= 1.0")
                                 );
                             }
+                            rescore = Some(true);
                             oversample_factor = Some(f);
                             Ok(())
                         }
@@ -2148,6 +2151,7 @@ impl<'de> QueryParser<'de> {
                 max_distance,
                 filter,
                 ef_search,
+                rescore,
                 oversample_factor,
                 expand_nested_docs,
                 boost,

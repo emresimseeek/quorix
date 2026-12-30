@@ -2810,10 +2810,13 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         field: &FieldMapping,
         node_idx: u32,
     ) -> QuorixResult<()> {
-        let expected = field
-            .knn
-            .as_ref()
-            .map_or(0usize, |cfg| cfg.dimension as usize);
+        let knn_cfg = field.knn.as_ref();
+        let dim = knn_cfg.map_or(0usize, |cfg| cfg.dimension as usize);
+        let data_type = knn_cfg.map_or(quorix_common::KnnDataType::Float, |cfg| cfg.data_type);
+        let expected = match data_type {
+            quorix_common::KnnDataType::Binary => dim / 8,
+            quorix_common::KnnDataType::Float | quorix_common::KnnDataType::Byte => dim,
+        };
         let node = self.scratch.nodes[node_idx as usize];
         let SaxNode::Array { head, .. } = node else {
             return Err(mapper_err(
@@ -2838,20 +2841,40 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 ));
             };
             let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
-            match raw.parse::<f32>() {
-                Ok(v) if v.is_finite() => {}
-                _ => {
-                    return Err(mapper_err(
-                        self.index_name,
-                        format!(
-                            "failed to parse field [{full_path}] of type [knn_vector]: non-finite vector value [{raw}]"
-                        ),
-                    ));
+            match data_type {
+                quorix_common::KnnDataType::Float => match raw.parse::<f32>() {
+                    Ok(v) if v.is_finite() => {}
+                    _ => {
+                        return Err(mapper_err(
+                            self.index_name,
+                            format!(
+                                "failed to parse field [{full_path}] of type [knn_vector]: non-finite vector value [{raw}]"
+                            ),
+                        ));
+                    }
+                },
+                quorix_common::KnnDataType::Byte | quorix_common::KnnDataType::Binary => {
+                    if raw.parse::<i8>().is_err() {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "failed to parse field [{full_path}] of type [knn_vector]: [data_type] field was set as [{}] in index mapping. But, KNN vector values are not within in the byte range [-128, 127]",
+                                data_type.as_str()
+                            ),
+                        });
+                    }
                 }
             }
             len += 1;
         }
         if expected > 0 && len != expected {
+            if data_type == quorix_common::KnnDataType::Binary {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "failed to parse field [{full_path}] of type [knn_vector]: The dimension of the binary vector must be 8 times the length of the provided vector. Expected: {dim}, Given: {}",
+                        len.saturating_mul(8)
+                    ),
+                });
+            }
             return Err(mapper_err(
                 self.index_name,
                 format!(

@@ -902,6 +902,63 @@ pub struct BinaryHammingFieldReader {
     pub score_transform: ScoreTransform,
 }
 
+impl HnswFieldReader {
+    /// Iterates `(doc_id, exact_fp32_row)` directly from Section 6 when exact coordinates are
+    /// present (cold 4KB-aligned FP32 tail or `HnswVectorStore::Fp32`).
+    ///
+    /// Returns `false` without calling `f` when the field is quantized without an FP32 tail so
+    /// merges fall back to `_source` instead of compounding quantization error.
+    pub fn for_each_exact_f32_vector(
+        &self,
+        section_bytes: Option<&[u8]>,
+        mut f: impl FnMut(u32, &[f32]),
+    ) -> bool {
+        let dim = self.index.dim();
+        if let (Some(sec), Some(rel)) = (section_bytes, self.fp32_section_rel_offset)
+            && let Some(row_bytes) = dim.checked_mul(4)
+            && let (Ok(base), Ok(len)) = (usize::try_from(rel), usize::try_from(self.fp32_byte_len))
+            && let Some(end) = base.checked_add(len)
+            && let Some(fp32_bytes) = sec.get(base..end)
+            && fp32_bytes.len() == self.doc_ids.len().saturating_mul(row_bytes)
+        {
+            let mut row = vec![0.0f32; dim];
+            for (i, &doc_id) in self.doc_ids.iter().enumerate() {
+                let off = i * row_bytes;
+                for (dst, chunk) in row
+                    .iter_mut()
+                    .zip(fp32_bytes[off..off + row_bytes].as_chunks::<4>().0)
+                {
+                    *dst = f32::from_le_bytes(*chunk);
+                }
+                f(doc_id, &row);
+            }
+            return true;
+        }
+        if let quorix_vector::HnswVectorStore::Fp32 { dim: sdim, vectors } = self.index.store()
+            && *sdim == dim
+            && vectors.len() == self.doc_ids.len().saturating_mul(dim)
+        {
+            for (i, &doc_id) in self.doc_ids.iter().enumerate() {
+                let off = i * dim;
+                f(doc_id, &vectors[off..off + dim]);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+impl BinaryHammingFieldReader {
+    /// Iterates `(doc_id, packed_bytes)` directly from Section 6.
+    pub fn for_each_vector(&self, mut f: impl FnMut(u32, &[u8])) {
+        for (i, &doc_id) in self.doc_ids.iter().enumerate() {
+            if let Some(vec) = self.store.vector(i) {
+                f(doc_id, vec);
+            }
+        }
+    }
+}
+
 /// Decoded `.qseg` Section 6 (`VECTORS`) reader enforcing fail-closed FLS & DLS filtering.
 #[derive(Debug, Clone)]
 pub struct VectorSectionReader {
@@ -985,9 +1042,33 @@ impl VectorSectionReader {
 
     /// Decodes Section 6, reserving its vector-scaled heap footprint against [`BreakerKind::Knn`]
     /// (and [`BreakerKind::Parent`]) before allocating any per-vector arrays.
+    ///
+    /// Verifies both the header CRC32C and the full trailing `XXH3-64` checksum.
     pub fn decode_with_breakers(
         bytes: &[u8],
         breakers: Option<&CircuitBreakerRegistry>,
+    ) -> Result<Self, VectorSectionError> {
+        Self::decode_with_breakers_mode(bytes, breakers, true)
+    }
+
+    /// Decodes Section 6 for segment open without paging in cold FP32 tails solely for the
+    /// trailing `XXH3-64` checksum.
+    ///
+    /// Always verifies the header CRC32C, directory bounds, alignment, `doc_ids`, and in-memory
+    /// graph/code payloads. When no field carries a cold FP32 tail, the trailing `XXH3-64`
+    /// checksum is also verified immediately. Cold tails are verified when read completely
+    /// (merge, recovery, or full-file scrub).
+    pub fn decode_open_with_breakers(
+        bytes: &[u8],
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> Result<Self, VectorSectionError> {
+        Self::decode_with_breakers_mode(bytes, breakers, false)
+    }
+
+    fn decode_with_breakers_mode(
+        bytes: &[u8],
+        breakers: Option<&CircuitBreakerRegistry>,
+        always_verify_trailer: bool,
     ) -> Result<Self, VectorSectionError> {
         let min_len = VECTOR_SECTION_HEADER_LEN + VECTOR_SECTION_TRAILER_LEN;
         if bytes.len() < min_len {
@@ -1016,14 +1097,6 @@ impl VectorSectionReader {
         }
 
         let payload_end = bytes.len() - VECTOR_SECTION_TRAILER_LEN;
-        let expected_xxh = read_u64_le(bytes, payload_end)?;
-        let actual_xxh = xxh3_64(&bytes[..payload_end]);
-        if expected_xxh != actual_xxh {
-            return Err(VectorSectionError::ChecksumMismatch(format!(
-                "trailer xxh3_64 mismatch: expected {expected_xxh:#x}, got {actual_xxh:#x}"
-            )));
-        }
-
         let field_count = read_u32_le(bytes, 8)? as usize;
         let dir_end = VECTOR_SECTION_HEADER_LEN + field_count * VECTOR_FIELD_ENTRY_LEN;
         if dir_end > payload_end {
@@ -1033,6 +1106,34 @@ impl VectorSectionReader {
         }
 
         let payload = &bytes[..payload_end];
+        let mut has_cold_fp32_tail = false;
+        if !always_verify_trailer {
+            for i in 0..field_count {
+                let entry_off = VECTOR_SECTION_HEADER_LEN + i * VECTOR_FIELD_ENTRY_LEN;
+                let layout = VectorLayoutKind::from_u32(read_u32_le(payload, entry_off)?)?;
+                if layout == VectorLayoutKind::InMemoryHnsw {
+                    let blocks_offset = read_u32_le(payload, entry_off + 44)? as usize;
+                    let blocks_len = read_u32_le(payload, entry_off + 48)? as usize;
+                    if blocks_len >= HNSW_FIELD_META_LEN
+                        && let Some(meta_slice) =
+                            payload.get(blocks_offset..blocks_offset.saturating_add(blocks_len))
+                        && read_u64_le(meta_slice, 16)? > 0
+                    {
+                        has_cold_fp32_tail = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if always_verify_trailer || !has_cold_fp32_tail {
+            let expected_xxh = read_u64_le(bytes, payload_end)?;
+            let actual_xxh = xxh3_64(&bytes[..payload_end]);
+            if expected_xxh != actual_xxh {
+                return Err(VectorSectionError::ChecksumMismatch(format!(
+                    "trailer xxh3_64 mismatch: expected {expected_xxh:#x}, got {actual_xxh:#x}"
+                )));
+            }
+        }
         let heap_bytes = estimate_section_heap_bytes(payload, field_count)?;
         let reservation = match breakers {
             Some(reg) if heap_bytes > 0 => Some(Arc::new(
@@ -1343,7 +1444,8 @@ impl VectorSectionReader {
         Self::from_qseg_with_breakers(reader, None)
     }
 
-    /// Reads Section 6 (`VECTORS`) from `reader`, accounting its heap allocation in `breakers`.
+    /// Reads Section 6 (`VECTORS`) from `reader`, accounting its heap allocation in `breakers`
+    /// and verifying the full trailing `XXH3-64` checksum.
     pub fn from_qseg_with_breakers(
         reader: &QsegReader,
         breakers: Option<&CircuitBreakerRegistry>,
@@ -1352,6 +1454,18 @@ impl VectorSectionReader {
             return Ok(None);
         };
         Self::decode_with_breakers(bytes, breakers).map(Some)
+    }
+
+    /// Reads Section 6 (`VECTORS`) for segment open, skipping full-section `XXH3-64` hashing
+    /// when a cold FP32 tail is present (header CRC32C and all in-memory data are still checked).
+    pub fn from_qseg_open_with_breakers(
+        reader: &QsegReader,
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> Result<Option<Self>, VectorSectionError> {
+        let Some(bytes) = reader.section_bytes(SectionKind::Vectors) else {
+            return Ok(None);
+        };
+        Self::decode_open_with_breakers(bytes, breakers).map(Some)
     }
 
     /// Looks up a decoded flat FastScan field reader by name.

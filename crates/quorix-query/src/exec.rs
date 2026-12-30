@@ -1158,6 +1158,7 @@ pub fn execute_query_on_shard(
                 cancel: &cancel,
                 breakers: None,
                 keep_explain_meta: false,
+                index_ef_search: None,
             },
         )?
     };
@@ -11690,6 +11691,7 @@ impl PreparedShardPlan {
                     cancel: &cancel,
                     breakers: None,
                     keep_explain_meta: false,
+                    index_ef_search: None,
                 },
             )?
         };
@@ -11801,6 +11803,7 @@ impl PreparedShardPlan {
                     cancel: &cancel,
                     breakers: None,
                     keep_explain_meta: true,
+                    index_ef_search: None,
                 },
             )?)
         } else {
@@ -12061,6 +12064,7 @@ impl PreparedShardPlan {
                         cancel,
                         breakers: None,
                         keep_explain_meta: false,
+                        index_ef_search: None,
                     },
                 )?;
                 let plan = PreparedShardPlan::prepare(
@@ -14254,6 +14258,7 @@ pub fn execute_top_k_on_shard(
                 cancel: rewrite_cancel,
                 breakers: options.breakers,
                 keep_explain_meta: false,
+                index_ef_search: None,
             },
         )?
     };

@@ -405,6 +405,7 @@ fn nested_knn_parent_diversification_inner_hits_and_dls_fls() {
             cancel: &cancel,
             breakers: None,
             keep_explain_meta: true,
+            index_ef_search: None,
         },
     )
     .expect("rewrite nested knn");
@@ -709,6 +710,7 @@ fn root_knn_skips_child_vectors_in_legacy_segment() {
             cancel: &cancel,
             breakers: None,
             keep_explain_meta: false,
+            index_ef_search: None,
         },
     )
     .expect("rewrite");
@@ -725,4 +727,146 @@ fn root_knn_skips_child_vectors_in_legacy_segment() {
         res.hits[0].doc_id, 1,
         "root knn must ignore child doc 0 even when child vector is closer"
     );
+}
+
+#[test]
+fn mixed_fp32_and_quantized_segments_share_shard_first_pass_k() {
+    let dim = 64usize;
+    let mut query = vec![0.0_f32; dim];
+    query[0] = 1.0;
+
+    let make_seg = |ulid_byte: u8, n: usize, hnsw: HnswIndex, raw_fp32: Option<&[f32]>| {
+        let mut qseg =
+            QsegWriter::new(SegmentUlid::from_bytes([ulid_byte; 16]), n as u32).expect("qseg");
+        qseg.add_field_infos(&FieldInfosProto {
+            schema_version: 1,
+            fields: vec![FieldInfoEntry {
+                field_id: 1,
+                name: "v".to_owned(),
+                field_type: "knn_vector".to_owned(),
+                multi_valued: false,
+                indexed: true,
+                doc_values: false,
+                stored: false,
+                norms: false,
+                has_positions: false,
+                has_offsets: false,
+                analyzer: None,
+                similarity: None,
+            }],
+        })
+        .expect("field infos");
+        let mut vec_w = VectorSectionWriter::new();
+        vec_w
+            .add_hnsw_field("v", (0..n as u32).collect(), hnsw, raw_fp32)
+            .expect("add hnsw");
+        vec_w.write_to_qseg(&mut qseg).expect("write vectors");
+        let (bytes, _) = qseg.into_bytes().expect("bytes");
+        QsegSegmentReader::from_qseg(
+            Arc::new(QsegReader::open_bytes(bytes).expect("open qseg")),
+            None,
+            None,
+        )
+        .expect("reader")
+    };
+
+    // Segment 1 (old FP32, no cold tail): 100 docs very close to query (distance^2 = 0.01 -> score = 1/1.01).
+    let fp32_count = 100usize;
+    let mut fp32_vecs = vec![0.0_f32; fp32_count * dim];
+    for i in 0..fp32_count {
+        fp32_vecs[i * dim] = 1.0;
+        fp32_vecs[i * dim + 1] = 0.1;
+    }
+    let fp32_hnsw = HnswIndex::build_from_flat(
+        &fp32_vecs,
+        dim,
+        HnswConfig {
+            m: 8,
+            ef_construction: 32,
+            metric: DistanceMetric::L2,
+            quantization: HnswQuantization::Fp32,
+            block_size: 64,
+            seed: 1,
+            num_threads: 1,
+        },
+    )
+    .expect("build fp32 hnsw");
+    let seg_fp32 = make_seg(0x11, fp32_count, fp32_hnsw, None);
+
+    // Segment 2 (RaBitQ1 with cold FP32 tail): all indexed vectors are far from query (dist^2 = 100)
+    // so Stage-1 quantized scores lose to all 100 FP32 docs, while cold tail doc 0 holds exact query
+    // (score = 1.0). With a single shard-level first_pass_k=100 cap, doc 0 must be pruned before
+    // Stage-2 rescoring; without the cap, Segment 2 rescores doc 0 and wrongly wins.
+    let q_count = 120usize;
+    let mut q_indexed = vec![0.0_f32; q_count * dim];
+    for i in 0..q_count {
+        q_indexed[i * dim] = -9.0;
+        q_indexed[i * dim + 2] = (i as f32) * 0.01;
+    }
+    let mut q_cold = q_indexed.clone();
+    q_cold[0..dim].copy_from_slice(&query);
+    let q_hnsw = HnswIndex::build_from_flat(
+        &q_indexed,
+        dim,
+        HnswConfig {
+            m: 8,
+            ef_construction: 32,
+            metric: DistanceMetric::L2,
+            quantization: HnswQuantization::RaBitQ1,
+            block_size: 64,
+            seed: 2,
+            num_threads: 1,
+        },
+    )
+    .expect("build rabitq1 hnsw");
+    let seg_q = make_seg(0x22, q_count, q_hnsw, Some(&q_cold));
+
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let cancel = quorix_common::CancellationToken::new();
+    let q_json = format!(
+        r#"{{"knn":{{"v":{{"vector":[{}],"k":1,"rescore":{{"oversample_factor":1.0}}}}}}}}"#,
+        query
+            .iter()
+            .map(|v| format!("{v:.1}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let q = parse_query_dsl(&q_json).expect("parse");
+    let rewritten = quorix_query::rewrite_knn_on_shard(
+        q,
+        &quorix_query::KnnRewriteContext {
+            segments: &[&seg_fp32, &seg_q],
+            sec: &sec,
+            analyzers: &analyzers,
+            cancel: &cancel,
+            breakers: None,
+            keep_explain_meta: false,
+            index_ef_search: None,
+        },
+    )
+    .expect("rewrite");
+
+    let q_res = execute_query_on_segment(
+        &rewritten,
+        &seg_q,
+        &sec,
+        &analyzers,
+        QueryExecOptions::default(),
+    )
+    .expect("exec q");
+    assert!(
+        q_res.hits.is_empty(),
+        "quantized segment must be pruned by shard-level first_pass_k=100 cap across mixed FP32+quantized segments, got {:?}",
+        q_res.hits
+    );
+    let fp32_res = execute_query_on_segment(
+        &rewritten,
+        &seg_fp32,
+        &sec,
+        &analyzers,
+        QueryExecOptions::default(),
+    )
+    .expect("exec fp32");
+    assert_eq!(fp32_res.hits.len(), 1);
 }

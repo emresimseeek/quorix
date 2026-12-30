@@ -21,7 +21,7 @@ Quorix is a from-scratch Rust implementation of the OpenSearch 3.10.1 REST API. 
 without a JVM, stores data in its own segment format, and aims to work with existing OpenSearch clients.
 
 - Query DSL with BM25 scoring, aggregations, highlighting, data streams, templates and aliases
-- k-NN vector search (HNSW, on-disk DiskANN) and hybrid BM25 + vector fusion
+- k-NN vector search (HNSW, quantized compression levels with disk rescoring) and hybrid BM25 + vector fusion
 - Painless scripting, plus SQL and PPL on Apache DataFusion
 - Direct-I/O write-ahead log, immutable segments and low memory use
 - Clusters of three or more nodes: every index has replicas on other nodes, a failed node is replaced by a

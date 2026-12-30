@@ -89,6 +89,17 @@ pub struct KnnCircuitBreakerConfig {
     pub index_thread_qty: u32,
 }
 
+/// OpenSearch k-NN 3.10.1.0 `KNNSettings.INDEX_THREAD_QTY_MAX`.
+pub const MAX_KNN_INDEX_THREAD_QTY: u32 = 32;
+
+/// Default HNSW build thread count: half of available processors (cgroup-aware via
+/// `std::thread::available_parallelism`), clamped to `1..=4`.
+#[must_use]
+pub fn default_knn_index_thread_qty() -> u32 {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    (cpus / 2).clamp(1, 4) as u32
+}
+
 impl KnnCircuitBreakerConfig {
     /// Derives default k-NN circuit breaker config from a [`MemoryBudget`].
     ///
@@ -96,12 +107,12 @@ impl KnnCircuitBreakerConfig {
     /// - `VectorHeavy`: 45% of total memory ceiling
     /// - `LogsIngest`: 5% of total memory ceiling
     #[must_use]
-    pub const fn from_budget(budget: &MemoryBudget) -> Self {
+    pub fn from_budget(budget: &MemoryBudget) -> Self {
         Self {
             enabled: true,
             limit_bytes: budget.knn_bytes,
             item_expiry_enabled: false,
-            index_thread_qty: 1,
+            index_thread_qty: default_knn_index_thread_qty(),
         }
     }
 
@@ -114,12 +125,12 @@ impl KnnCircuitBreakerConfig {
 
     /// Creates a config with an explicit byte limit and default flags.
     #[must_use]
-    pub const fn with_limit_bytes(limit_bytes: u64) -> Self {
+    pub fn with_limit_bytes(limit_bytes: u64) -> Self {
         Self {
             enabled: true,
             limit_bytes,
             item_expiry_enabled: false,
-            index_thread_qty: 1,
+            index_thread_qty: default_knn_index_thread_qty(),
         }
     }
 }
@@ -599,7 +610,7 @@ impl KnnGraphCache {
             state.config.item_expiry_enabled = v;
         }
         if let Some(v) = index_thread_qty {
-            state.config.index_thread_qty = v.max(1);
+            state.config.index_thread_qty = v.clamp(1, MAX_KNN_INDEX_THREAD_QTY);
         }
         let (evicted, _) = state.ensure_capacity(0);
         if evicted > 0 {

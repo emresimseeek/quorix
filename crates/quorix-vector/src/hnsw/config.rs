@@ -1,6 +1,8 @@
 //! HNSW configuration, search parameters, quantization selector, and build concurrency limiter.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use quorix_common::CancellationToken;
 
@@ -106,6 +108,54 @@ impl HnswConfig {
     }
 }
 
+/// OpenSearch k-NN 3.10.1.0 `RescoreContext.MIN_FIRST_PASS_RESULTS`.
+pub const RESCORE_MIN_FIRST_PASS_RESULTS: usize = 100;
+/// OpenSearch k-NN 3.10.1.0 `RescoreContext.MAX_FIRST_PASS_RESULTS`.
+pub const RESCORE_MAX_FIRST_PASS_RESULTS: usize = 10_000;
+/// OpenSearch k-NN 3.10.1.0 `RescoreContext.DIMENSION_THRESHOLD_768`.
+pub const RESCORE_DIM_THRESHOLD_768: usize = 768;
+/// OpenSearch k-NN 3.10.1.0 `RescoreContext.DIMENSION_THRESHOLD_1000`.
+pub const RESCORE_DIM_THRESHOLD_1000: usize = 1_000;
+/// OpenSearch k-NN 3.10.1.0 `RescoreContext.OVERSAMPLE_FACTOR_BELOW_768`.
+pub const RESCORE_OVERSAMPLE_BELOW_768: f32 = 3.0;
+/// OpenSearch k-NN 3.10.1.0 `RescoreContext.OVERSAMPLE_FACTOR_768`.
+pub const RESCORE_OVERSAMPLE_768_TO_999: f32 = 2.0;
+/// OpenSearch k-NN 3.10.1.0 `RescoreContext.OVERSAMPLE_FACTOR_1000`.
+pub const RESCORE_OVERSAMPLE_1000_PLUS: f32 = 1.0;
+
+/// Exact port of OpenSearch k-NN 3.10.1.0 `RescoreContext.getFirstPassK(finalK, dimension)`.
+///
+/// When `!user_provided && allow_override`, selects the dimension-based oversample factor
+/// (`< 768 -> 3.0`, `768..1000 -> 2.0`, `>= 1000 -> 1.0`). Clamps the Stage-1 candidate count to
+/// `[RESCORE_MIN_FIRST_PASS_RESULTS, RESCORE_MAX_FIRST_PASS_RESULTS]`.
+#[must_use]
+pub fn rescore_first_pass_k(
+    final_k: usize,
+    dimension: usize,
+    oversample_factor: f32,
+    user_provided: bool,
+    allow_override: bool,
+) -> usize {
+    let eff_factor = if !user_provided && allow_override {
+        if dimension >= RESCORE_DIM_THRESHOLD_1000 {
+            RESCORE_OVERSAMPLE_1000_PLUS
+        } else if dimension >= RESCORE_DIM_THRESHOLD_768 {
+            RESCORE_OVERSAMPLE_768_TO_999
+        } else {
+            RESCORE_OVERSAMPLE_BELOW_768
+        }
+    } else if oversample_factor.is_finite() && oversample_factor >= 1.0 {
+        oversample_factor
+    } else {
+        1.0
+    };
+    let raw = (final_k as f32 * eff_factor).ceil() as usize;
+    raw.clamp(
+        RESCORE_MIN_FIRST_PASS_RESULTS,
+        RESCORE_MAX_FIRST_PASS_RESULTS,
+    )
+}
+
 /// Query-time parameters for lock-free HNSW best-first search and oversampled rescoring.
 #[derive(Debug, Clone)]
 pub struct HnswSearchParams {
@@ -115,6 +165,8 @@ pub struct HnswSearchParams {
     pub ef_search: usize,
     /// Oversample multiplier for Stage-2 exact FP32 rescoring (`candidate_limit = ceil(k * f)`).
     pub oversample_factor: f32,
+    /// Minimum Stage-1 candidate count when rescoring (`RESCORE_MIN_FIRST_PASS_RESULTS` = 100).
+    pub min_first_pass_results: usize,
     /// Optional cooperative cancellation token checked every 64 popped candidates.
     pub cancel: Option<CancellationToken>,
 }
@@ -127,6 +179,7 @@ impl HnswSearchParams {
             k,
             ef_search: 100.max(k),
             oversample_factor: 3.0,
+            min_first_pass_results: 0,
             cancel: None,
         }
     }
@@ -142,6 +195,13 @@ impl HnswSearchParams {
     #[must_use]
     pub fn with_oversample_factor(mut self, oversample_factor: f32) -> Self {
         self.oversample_factor = oversample_factor;
+        self
+    }
+
+    /// Sets the lower bound on Stage-1 candidates (`RescoreContext.MIN_FIRST_PASS_RESULTS`).
+    #[must_use]
+    pub fn with_min_first_pass_results(mut self, min_first_pass_results: usize) -> Self {
+        self.min_first_pass_results = min_first_pass_results;
         self
     }
 
@@ -163,7 +223,13 @@ impl HnswSearchParams {
         } else {
             1.0
         };
-        ((self.k as f32 * factor).ceil() as usize).max(self.k)
+        let raw = (self.k as f32 * factor).ceil() as usize;
+        if self.min_first_pass_results > 0 {
+            raw.clamp(self.min_first_pass_results, RESCORE_MAX_FIRST_PASS_RESULTS)
+                .max(self.k)
+        } else {
+            raw.max(self.k)
+        }
     }
 
     /// Effective beam width used during layer-0 traversal.
@@ -236,5 +302,114 @@ pub struct HnswBuildPermit<'a> {
 impl Drop for HnswBuildPermit<'_> {
     fn drop(&mut self) {
         self.limiter.active.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Node-wide shared thread budget ensuring concurrent HNSW flushes and merges never multiply
+/// `knn.algo_param.index_thread_qty`.
+#[derive(Debug, Default)]
+pub struct HnswThreadBudget {
+    in_flight: Mutex<usize>,
+    available: Condvar,
+}
+
+impl HnswThreadBudget {
+    /// Creates an empty thread budget with zero in-flight workers.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            available: Condvar::new(),
+        }
+    }
+
+    /// Acquires `1..=max_total` worker threads so total concurrent HNSW build threads stay within
+    /// `max_total`. Waits cleanly while at capacity and returns [`VectorError::Cancelled`] if
+    /// `cancel` becomes `true`.
+    pub fn acquire(
+        &self,
+        max_total: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<HnswThreadPermit<'_>, VectorError> {
+        let cap = max_total.max(1);
+        let mut guard = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(VectorError::Cancelled);
+            }
+            if *guard < cap {
+                let granted = cap - *guard;
+                *guard += granted;
+                return Ok(HnswThreadPermit {
+                    budget: self,
+                    threads: granted,
+                });
+            }
+            let (g, _) = self
+                .available
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(|p| p.into_inner());
+            guard = g;
+        }
+    }
+}
+
+/// RAII thread-budget reservation releasing its granted worker count on drop.
+#[derive(Debug)]
+pub struct HnswThreadPermit<'a> {
+    budget: &'a HnswThreadBudget,
+    threads: usize,
+}
+
+impl HnswThreadPermit<'_> {
+    /// Number of worker threads granted for this HNSW build.
+    #[must_use]
+    pub const fn threads(&self) -> usize {
+        self.threads
+    }
+}
+
+impl Drop for HnswThreadPermit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .budget
+            .in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = guard.saturating_sub(self.threads);
+        self.budget.available.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn thread_budget_caps_total_and_honors_cancel() {
+        let default_qty = crate::default_knn_index_thread_qty();
+        assert!(
+            (1..=4).contains(&default_qty),
+            "default qty {default_qty} out of 1..=4"
+        );
+
+        let budget = Arc::new(HnswThreadBudget::new());
+        let p1 = budget.acquire(2, None).expect("first permit");
+        assert_eq!(p1.threads(), 2);
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = budget.acquire(2, Some(&cancel)).unwrap_err();
+        assert!(matches!(err, VectorError::Cancelled));
+
+        let b2 = Arc::clone(&budget);
+        let waiter = thread::spawn(move || {
+            let p2 = b2.acquire(2, None).expect("second permit after release");
+            assert_eq!(p2.threads(), 2);
+        });
+        thread::sleep(Duration::from_millis(20));
+        drop(p1);
+        waiter.join().expect("waiter finished");
     }
 }

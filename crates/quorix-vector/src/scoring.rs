@@ -627,18 +627,22 @@ impl BinaryHammingStore {
         if query.len() != bytes_per_vec {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "binary query length mismatch: expected {bytes_per_vec} bytes, got {}",
-                    query.len()
+                    "Query vector has invalid dimension: {}. Dimension should be: {}",
+                    query.len().saturating_mul(8),
+                    bytes_per_vec.saturating_mul(8)
                 ),
             });
         }
         let mut out = Vec::with_capacity(bytes_per_vec);
-        for (idx, &v) in query.iter().enumerate() {
-            if !v.is_finite() || v.fract() != 0.0_f32 || !(-128.0_f32..=127.0_f32).contains(&v) {
+        for &v in query {
+            if !v.is_finite() || v.fract() != 0.0_f32 {
                 return Err(QuorixError::IllegalArgument {
-                    reason: format!(
-                        "binary query element [{idx}] must be an integer in [-128, 127], got {v}"
-                    ),
+                    reason: "[data_type] field was set as [binary] in index mapping. But, KNN vector values are floats instead of byte integers".to_owned(),
+                });
+            }
+            if !(-128.0_f32..=127.0_f32).contains(&v) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "[data_type] field was set as [binary] in index mapping. But, KNN vector values are not within in the byte range [-128, 127]".to_owned(),
                 });
             }
             out.push((v as i8) as u8);

@@ -2394,7 +2394,7 @@ enum MergeStep {
 struct MergeSnapshot {
     inputs: Vec<MergeSegmentInput>,
     retired_ulids: Vec<SegmentUlid>,
-    knn_configs: BTreeMap<String, (usize, String)>,
+    knn_configs: BTreeMap<String, quorix_common::KnnVectorConfig>,
     nested_knn_parents: BTreeMap<String, (String, String)>,
     index_sort: Option<Arc<quorix_index::IndexSortPlan>>,
     file_store: Option<Arc<dyn SegmentFileStore>>,
@@ -4614,11 +4614,20 @@ type SegmentFilterEval = (quorix_query::SegmentFilterMatch, Option<usize>);
 
 /// Runs the query of every index over all segments of that index, so that the scores use the
 /// statistics of the whole shard. Returns the matches and the scores of each segment.
+fn knn_ef_search_setting(extra: &BTreeMap<String, String>) -> Option<usize> {
+    extra
+        .get("knn.algo_param.ef_search")
+        .or_else(|| extra.get("index.knn.algo_param.ef_search"))
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 2)
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn scored_matches_per_segment(
     segments: &[Arc<dyn SegmentReader>],
     owners: &[usize],
     per_target_queries: &[Query],
+    target_ef_search: &[Option<usize>],
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
     breakers: &CircuitBreakerRegistry,
@@ -4649,6 +4658,7 @@ fn scored_matches_per_segment(
                 cancel,
                 breakers: Some(breakers),
                 keep_explain_meta: false,
+                index_ef_search: target_ef_search.get(target).copied().flatten(),
             },
         )?;
         let effective = rewritten_opt.as_ref().unwrap_or(query);
@@ -5199,6 +5209,7 @@ pub struct SingleNodeEngine {
     pub(crate) analyzers: Arc<AnalyzerRegistry>,
     pub(crate) index_analyzers: RwLock<BTreeMap<String, Arc<AnalyzerRegistry>>>,
     pub(crate) knn_cache: Arc<quorix_index::KnnGraphCache>,
+    pub(crate) hnsw_thread_budget: Arc<quorix_index::HnswThreadBudget>,
     pub(crate) knn_models: RwLock<BTreeMap<String, crate::knn_handler::KnnModelRecord>>,
     pub(crate) unreadable_knn_models: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) search_pipelines:
@@ -5951,6 +5962,7 @@ impl SingleNodeEngine {
             knn_cache: Arc::new(quorix_index::KnnGraphCache::from_profile(
                 quorix_common::MemoryProfile::Balanced,
             )),
+            hnsw_thread_budget: Arc::new(quorix_index::HnswThreadBudget::new()),
             knn_models: RwLock::new(BTreeMap::new()),
             unreadable_knn_models: RwLock::new(BTreeMap::new()),
             search_pipelines: RwLock::new(BTreeMap::new()),
@@ -7169,6 +7181,13 @@ impl SingleNodeEngine {
             None => SearchSegmentSink::with_capture(self.persistence.is_some()),
         });
         sink.sync_mapping(&metadata.mapping);
+        let merges_stopped = Arc::new(AtomicBool::new(false));
+        let knn_cache = Arc::clone(&self.knn_cache);
+        sink.set_hnsw_build_controls(
+            Arc::clone(&self.hnsw_thread_budget),
+            Arc::new(move || knn_cache.config().index_thread_qty as usize),
+            Arc::clone(&merges_stopped),
+        );
         sink.set_index_sort(
             crate::index_settings::index_sort_plan(&metadata.settings.extra, None)
                 .ok()
@@ -7385,7 +7404,7 @@ impl SingleNodeEngine {
             compaction_in_progress: AtomicBool::new(false),
             running_merge_cancel: Mutex::new(None),
             force_merges_waiting: AtomicUsize::new(0),
-            merges_stopped: Arc::new(AtomicBool::new(false)),
+            merges_stopped,
             detached: AtomicBool::new(false),
             translog_async: AtomicBool::new(translog_async),
             repl: ShardReplication::new(),
@@ -10588,13 +10607,26 @@ impl SingleNodeEngine {
                     return Ok(MergeStep::Stopped);
                 }
                 if !knn_configs.is_empty() {
-                    crate::segment_sink::add_merged_vectors_section(
+                    let cancel_flag = options
+                        .cancel
+                        .as_deref()
+                        .unwrap_or(shard.merges_stopped.as_ref());
+                    let (hnsw_budget, max_threads, _) =
+                        Self::lock(shard).sink.hnsw_build_controls();
+                    match crate::segment_sink::add_merged_vectors_section(
                         &mut writer,
                         &inputs,
                         &remap,
                         &knn_configs,
                         &nested_knn_parents,
-                    )?;
+                        hnsw_budget.as_deref(),
+                        max_threads,
+                        Some(cancel_flag),
+                    ) {
+                        Ok(()) => {}
+                        Err(QuorixError::TaskCancelled { .. }) => return Ok(MergeStep::Stopped),
+                        Err(e) => return Err(e),
+                    }
                 }
                 let built = match Self::build_merged_segment(
                     writer,
@@ -16214,6 +16246,7 @@ impl SingleNodeEngine {
                 segments,
                 owners,
                 per_target_queries,
+                &[],
                 analyzers,
                 sec,
                 &self.breaker_registry(),
@@ -16264,6 +16297,7 @@ impl SingleNodeEngine {
                         cancel,
                         breakers: Some(&breakers),
                         keep_explain_meta: false,
+                        index_ef_search: None,
                     },
                 )? {
                     next = rewritten;
@@ -16818,6 +16852,12 @@ impl SingleNodeEngine {
                     .iter()
                     .map(Arc::as_ref)
                     .collect();
+                let target_index = scope.resolved.indices.get(target);
+                let index_ef_search = target_index.and_then(|name| {
+                    self.index_metadata_from_state(name)
+                        .ok()
+                        .and_then(|meta| knn_ef_search_setting(&meta.settings.extra))
+                });
                 let ctx = quorix_query::KnnRewriteContext {
                     segments: &readers,
                     sec,
@@ -16825,6 +16865,7 @@ impl SingleNodeEngine {
                     cancel: &cancel,
                     breakers: Some(&breakers),
                     keep_explain_meta: request.explain,
+                    index_ef_search,
                 };
                 if any_main_knn && main_has_knn_per_target[target] {
                     let resolved =
@@ -17077,6 +17118,11 @@ impl SingleNodeEngine {
                 .map(AsRef::as_ref)
                 .collect();
             let breakers = self.breaker_registry();
+            let index_ef_search = scope.resolved.indices.get(target).and_then(|name| {
+                self.index_metadata_from_state(name)
+                    .ok()
+                    .and_then(|meta| knn_ef_search_setting(&meta.settings.extra))
+            });
             let rewritten_query = quorix_query::rewrite_knn_on_shard(
                 req.query,
                 &quorix_query::KnnRewriteContext {
@@ -17086,6 +17132,7 @@ impl SingleNodeEngine {
                     cancel: &cancel,
                     breakers: Some(&breakers),
                     keep_explain_meta: true,
+                    index_ef_search,
                 },
             )?;
             let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
@@ -19997,6 +20044,86 @@ impl SingleNodeEngine {
             }
         }
         Ok((total, successful, 0))
+    }
+
+    /// Merges live open Section 6 vector memory bytes across all local shards into `stats`
+    /// without double-counting entries already tracked in `knn_cache`.
+    pub(crate) fn merge_live_vector_stats(&self, stats: &mut quorix_index::KnnCacheStats) {
+        let sec = SecurityContext::unrestricted();
+        let names: Vec<String> = self
+            .indices
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let mut live_graph = 0u64;
+        let mut live_code = 0u64;
+        let mut live_soa = 0u64;
+        let mut live_count = 0u64;
+        let mut by_index: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for name in names {
+            let Ok(units) = self.shard_units(&name) else {
+                continue;
+            };
+            for shard in units {
+                let segments: Vec<Arc<QsegSegmentReader>> = {
+                    let state = Self::lock(&shard);
+                    state
+                        .segments
+                        .iter()
+                        .map(|s| Arc::clone(&s.reader))
+                        .collect()
+                };
+                for reader in segments {
+                    for (_field, b) in reader.vector_cache_entries(&sec) {
+                        let total = b.total_bytes();
+                        live_graph = live_graph.saturating_add(b.graph_bytes);
+                        live_code = live_code.saturating_add(b.rabitq_code_bytes);
+                        live_soa = live_soa.saturating_add(b.soa_factor_bytes);
+                        live_count = live_count.saturating_add(1);
+                        let entry = by_index.entry(name.clone()).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(total);
+                        entry.1 = entry.1.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let live_total = live_graph
+            .saturating_add(live_code)
+            .saturating_add(live_soa);
+        if live_total > stats.graph_memory_usage_bytes {
+            stats.graph_memory_usage_bytes = live_total;
+            stats.hnsw_graph_bytes = live_graph;
+            stats.rabitq_code_bytes = live_code;
+            stats.soa_factor_bytes = live_soa;
+            stats.entry_count = stats.entry_count.max(live_count);
+            if stats.graph_memory_limit_bytes > 0 {
+                stats.graph_memory_usage_percentage = (stats.graph_memory_usage_bytes as f64
+                    / stats.graph_memory_limit_bytes as f64
+                    * 100.0)
+                    .min(100.0);
+            }
+        }
+        for (idx, (bytes, count)) in by_index {
+            let entry =
+                stats
+                    .indices_in_cache
+                    .entry(idx)
+                    .or_insert(quorix_index::KnnIndexCacheStats {
+                        graph_memory_usage_bytes: 0,
+                        graph_memory_usage_percentage: 0.0,
+                        graph_count: 0,
+                    });
+            if bytes > entry.graph_memory_usage_bytes {
+                entry.graph_memory_usage_bytes = bytes;
+                entry.graph_count = count;
+                if stats.graph_memory_limit_bytes > 0 {
+                    entry.graph_memory_usage_percentage =
+                        (bytes as f64 / stats.graph_memory_limit_bytes as f64 * 100.0).min(100.0);
+                }
+            }
+        }
     }
 
     /// Evicts unpinned cached k-NN graph entries for matching index(es).

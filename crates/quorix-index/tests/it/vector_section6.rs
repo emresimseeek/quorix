@@ -952,3 +952,142 @@ fn vector_section_decode_accounts_and_enforces_knn_breaker() {
     ));
     assert_eq!(tight.estimated_bytes(BreakerKind::Knn), 0);
 }
+
+#[test]
+fn rescore_vec_indices_mmap_enforces_live_docs_and_bounds() {
+    use quorix_vector::{FilteredSearchParams, HnswConfig, HnswIndex, HnswQuantization};
+
+    let dim = 64;
+    let count = 16usize;
+    let flat = make_dataset(count, dim, 42);
+    let doc_ids: Vec<u32> = (0..count as u32).collect();
+    let hnsw = HnswIndex::build_from_flat(
+        &flat,
+        dim,
+        HnswConfig {
+            m: 8,
+            ef_construction: 32,
+            metric: DistanceMetric::L2,
+            quantization: HnswQuantization::RaBitQ1,
+            block_size: 64,
+            seed: 7,
+            num_threads: 1,
+        },
+    )
+    .expect("build hnsw");
+    let mut writer = VectorSectionWriter::new();
+    writer
+        .add_hnsw_field("v", doc_ids, hnsw, Some(&flat))
+        .expect("add hnsw with cold tail");
+    let encoded = writer.encode().expect("encode section 6");
+    let reader = VectorSectionReader::decode(&encoded).expect("decode section 6");
+
+    // Mask out doc 0 via live-docs bitmap; rescore_vec_indices_mmap must exclude doc 0 and
+    // safely ignore out-of-bounds vector ordinal 999.
+    let mut del_live = FixedBitset::new_all_set(count as u32);
+    del_live.clear(0);
+    let live = EffectiveLiveDocs::from_parts(count as u32, Some(del_live.as_view()), None);
+    let scoped = reader
+        .scoped_vector_reader(
+            &SecurityContext::unrestricted(),
+            live,
+            quorix_common::FieldId::new(1),
+            "v",
+            Some(0),
+        )
+        .expect("scoped reader")
+        .with_section_bytes(Some(&encoded));
+    let query = &flat[0..dim];
+    let params = FilteredSearchParams::new(5);
+    let rescored = scoped
+        .rescore_vec_indices_mmap(query, &[0, 1, 2, 999], &params)
+        .expect("rescore");
+    let returned_ids: Vec<u32> = rescored.iter().map(|&(d, _)| d).collect();
+    assert!(
+        !returned_ids.contains(&0),
+        "deleted doc 0 must not be returned by rescore"
+    );
+    assert_eq!(returned_ids, vec![1, 2]);
+}
+
+#[test]
+fn decode_open_skips_cold_fp32_tail_checksum_while_full_decode_rejects() {
+    use quorix_vector::{HnswConfig, HnswIndex, HnswQuantization};
+    let dim = 64;
+    let count = 16usize;
+    let flat = make_dataset(count, dim, 19);
+    let doc_ids: Vec<u32> = (0..count as u32).collect();
+    let hnsw = HnswIndex::build_from_flat(
+        &flat,
+        dim,
+        HnswConfig {
+            m: 8,
+            ef_construction: 32,
+            metric: DistanceMetric::L2,
+            quantization: HnswQuantization::RaBitQ1,
+            block_size: 64,
+            seed: 11,
+            num_threads: 1,
+        },
+    )
+    .expect("build hnsw");
+    let mut writer = VectorSectionWriter::new();
+    writer
+        .add_hnsw_field("v", doc_ids, hnsw, Some(&flat))
+        .expect("add hnsw with cold tail");
+    let encoded = writer.encode().expect("encode section 6");
+
+    let decoded = VectorSectionReader::decode(&encoded).expect("clean decode");
+    let fp32_off = decoded
+        .hnsw_field("v")
+        .expect("field")
+        .fp32_section_rel_offset
+        .expect("cold tail offset") as usize;
+
+    // 1. Flip a byte inside the cold FP32 tail: open succeeds without touching the tail,
+    //    while full decode (used by merge/scrub) rejects the checksum mismatch.
+    let mut bad_tail = encoded.clone();
+    bad_tail[fp32_off + 16] ^= 0xff;
+    assert!(
+        VectorSectionReader::decode_open_with_breakers(&bad_tail, None).is_ok(),
+        "segment open must skip full-section XXH3-64 when a cold FP32 tail is present"
+    );
+    assert!(matches!(
+        VectorSectionReader::decode(&bad_tail),
+        Err(VectorSectionError::ChecksumMismatch(_))
+    ));
+
+    // 2. Flip a byte in the header CRC region: open MUST still reject.
+    let mut bad_header = encoded.clone();
+    bad_header[12] ^= 0xff;
+    assert!(matches!(
+        VectorSectionReader::decode_open_with_breakers(&bad_header, None),
+        Err(VectorSectionError::ChecksumMismatch(_))
+    ));
+
+    // 3. No cold tail: open MUST still verify the trailing XXH3-64 checksum.
+    let hnsw_no_tail = HnswIndex::build_from_flat(
+        &flat,
+        dim,
+        HnswConfig {
+            m: 8,
+            ef_construction: 32,
+            metric: DistanceMetric::L2,
+            quantization: HnswQuantization::Fp32,
+            block_size: 64,
+            seed: 11,
+            num_threads: 1,
+        },
+    )
+    .expect("build fp32 hnsw");
+    let mut w2 = VectorSectionWriter::new();
+    w2.add_hnsw_field("v", (0..count as u32).collect(), hnsw_no_tail, None)
+        .expect("add fp32 hnsw");
+    let mut no_tail = w2.encode().expect("encode");
+    let last = no_tail.len() - 1;
+    no_tail[last] ^= 0x01;
+    assert!(matches!(
+        VectorSectionReader::decode_open_with_breakers(&no_tail, None),
+        Err(VectorSectionError::ChecksumMismatch(_))
+    ));
+}

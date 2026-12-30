@@ -2501,6 +2501,7 @@ impl SingleNodeEngine {
                 cancel: &cancel,
                 breakers: Some(&breakers),
                 keep_explain_meta: true,
+                index_ef_search: None,
             },
         )?;
         let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
