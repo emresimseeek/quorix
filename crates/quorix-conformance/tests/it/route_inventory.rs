@@ -76,9 +76,10 @@ async fn start_live_node() -> LiveNode {
 }
 
 /// Operations that a node refuses with 501 on purpose: they need models, algorithms or tools that
-/// run on the node itself. The known differences in `README.md` name them. `security.cache` stands
-/// for `POST` and `PUT` on its two paths, which OpenSearch refuses in the same way.
-const REFUSED_OPERATIONS: [&str; 8] = [
+/// run on the node itself, or Security Analytics (not implemented in Quorix). The known differences
+/// in `CHANGELOG.md` and `README.md` name them. `security.cache` stands for `POST` and `PUT` on its
+/// two paths, which OpenSearch refuses in the same way.
+const REFUSED_OPERATIONS: [&str; 11] = [
     "ml.execute_algorithm",
     "ml.execute_tool",
     "ml.train",
@@ -87,6 +88,9 @@ const REFUSED_OPERATIONS: [&str; 8] = [
     "security.cache",
     "security.cache",
     "security.cache",
+    "security_analytics.get_alerts",
+    "security_analytics.get_findings",
+    "security_analytics.search_finding_correlations",
 ];
 
 #[tokio::test]

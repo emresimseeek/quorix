@@ -758,6 +758,7 @@ fn validate_resize_request_settings(
         })
     });
     for (key, value) in settings {
+        crate::index_settings::reject_unsupported_setting(key)?;
         if !crate::index_settings::is_known(key) {
             return Err(crate::index_settings::unknown_setting(key));
         }

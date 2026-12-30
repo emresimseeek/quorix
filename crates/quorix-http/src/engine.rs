@@ -19145,7 +19145,14 @@ impl SingleNodeEngine {
                                         | FieldType::SearchAsYouType
                                 )
                             {
-                                shard.stats.note_fielddata(name);
+                                drop(state);
+                                if let Ok(units) = self.shard_units(idx) {
+                                    for unit in units {
+                                        unit.stats.note_fielddata(name);
+                                    }
+                                } else {
+                                    shard.stats.note_fielddata(name);
+                                }
                             }
                             break;
                         }
@@ -19516,16 +19523,22 @@ impl SingleNodeEngine {
                 let state = Self::lock(&shard);
                 if let Some(fm) = state.metadata.mapping.get_field_path(&field) {
                     // Global ordinals of a keyword field are kept in field data.
-                    if fm.field_type == FieldType::Keyword && global_ordinal_fields.contains(&field)
-                    {
-                        shard.stats.note_fielddata(&field);
-                    }
-                    if matches!(
-                        fm.field_type,
-                        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
-                    ) && quorix_index::field_params(fm).fielddata
-                    {
-                        shard.stats.note_fielddata(&field);
+                    let note_field = (fm.field_type == FieldType::Keyword
+                        && global_ordinal_fields.contains(&field))
+                        || (matches!(
+                            fm.field_type,
+                            FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+                        ) && quorix_index::field_params(fm).fielddata);
+                    if note_field {
+                        drop(state);
+                        if let Ok(units) = self.shard_units(idx) {
+                            for unit in units {
+                                unit.stats.note_fielddata(&field);
+                            }
+                        } else {
+                            shard.stats.note_fielddata(&field);
+                        }
+                        continue;
                     }
                     if matches!(
                         fm.field_type,
@@ -20592,6 +20605,7 @@ fn validate_create_settings_keys(body: &[u8]) -> QuorixResult<()> {
     let mut keys = Vec::new();
     collect_keys("", settings, &mut keys);
     for raw in keys {
+        crate::index_settings::reject_unsupported_setting(&raw)?;
         let short = raw.strip_prefix("index.").unwrap_or(&raw);
         if !is_known_create_setting(short) {
             return Err(crate::index_settings::unknown_setting(&raw));

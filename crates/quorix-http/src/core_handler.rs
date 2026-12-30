@@ -60,12 +60,18 @@ pub struct NotImplementedHandler;
 impl HttpHandler for NotImplementedHandler {
     fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Response<FullBytesBody>> {
         Box::pin(async move {
-            let reason = format!(
-                "no implementation for [{}] {} (operation [{}])",
-                ctx.method,
-                ctx.uri.path(),
-                ctx.matched.route.operation_id
-            );
+            let path = ctx.uri.path();
+            let reason = if path.starts_with("/_plugins/_security_analytics") {
+                format!(
+                    "Security Analytics ([{}] {path}) is not implemented in Quorix",
+                    ctx.method
+                )
+            } else {
+                format!(
+                    "no implementation for [{}] {path} (operation [{}])",
+                    ctx.method, ctx.matched.route.operation_id
+                )
+            };
             let envelope = OpenSearchErrorEnvelope {
                 error: OpenSearchErrorBody::from_root_cause(
                     RootCause::new("not_implemented_exception", reason),

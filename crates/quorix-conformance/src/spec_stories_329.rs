@@ -1274,7 +1274,7 @@ async fn run_story_probe(
                 None,
             )
             .await?;
-            expect_status_routed(&r, "security_analytics.alerts")?;
+            expect_status(&r, &[501], "security_analytics.alerts")?;
             Ok(())
         }
         StoryProbeKind::Snapshot => {
