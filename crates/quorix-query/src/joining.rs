@@ -7,9 +7,14 @@
 //! DLS, and FLS are enforced fail-closed at the storage boundary for both parent and child docs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use quorix_analysis::AnalyzerRegistry;
-use quorix_common::{BitsetView, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{
+    BitsetView, CancellationToken, CircuitBreakerRegistry, FixedBitset, MemoryReservation,
+    QuorixError, QuorixResult, SecurityContext, words_for_bits,
+};
 use quorix_index::{ColumnKind, NO_MORE_DOCS, ScopedIdIndex, SegmentReader};
 use sonic_rs::{
     Read,
@@ -17,13 +22,46 @@ use sonic_rs::{
     reader::Reader as _,
 };
 
-use crate::batch::{MICRO_BATCH_DOCS, ScoreBuffer, SelectionMask};
+use crate::automaton::{DICT_CANCEL_CHECK_INTERVAL, RequestBytesGuard};
+use crate::batch::{MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, ScoreBuffer, SelectionMask};
 use crate::bm25::Bm25Params;
 use crate::dsl::{
     HasChildQuery, HasParentQuery, InnerHitsSpec, NestedQuery, NestedScoreMode, ParentIdQuery,
     Query,
 };
-use crate::exec::{QueryExecOptions, QueryExecutionStats};
+use crate::exec::{
+    NestedChildEvalState, PreparedShardPlan, QueryExecOptions, QueryExecutionStats,
+    ResolvedSegmentPlan, WindowScratch, eval_nested_child_window, new_window_scratch,
+};
+
+#[cfg(test)]
+static TEST_NESTED_PLAN_RESOLVES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_NESTED_CHILD_WINDOWS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_JOIN_RESOLVES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_test_join_counters() {
+    TEST_NESTED_PLAN_RESOLVES.store(0, Ordering::Relaxed);
+    TEST_NESTED_CHILD_WINDOWS.store(0, Ordering::Relaxed);
+    TEST_JOIN_RESOLVES.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn test_nested_plan_resolves() -> usize {
+    TEST_NESTED_PLAN_RESOLVES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn test_nested_child_windows() -> usize {
+    TEST_NESTED_CHILD_WINDOWS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn test_join_resolves() -> usize {
+    TEST_JOIN_RESOLVES.load(Ordering::Relaxed)
+}
 
 mod resolve;
 pub use resolve::JoinInnerHits;
@@ -510,6 +548,7 @@ fn read_keyword_column(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     fid: quorix_common::FieldId,
+    cancel: Option<&CancellationToken>,
 ) -> QuorixResult<HashMap<u32, String>> {
     let live = segment.effective_live_docs(sec);
     let max_doc = live.max_doc();
@@ -518,7 +557,14 @@ fn read_keyword_column(
         && dv.raw_column_kind() == ColumnKind::SortedKeyword
     {
         let mut doc = 0_u32;
+        let mut seen = 0_usize;
         while doc < max_doc {
+            if let Some(tok) = cancel
+                && seen & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+            {
+                tok.check()?;
+            }
+            seen += 1;
             if live.is_live(doc) {
                 let terms = dv
                     .doc_terms(doc)
@@ -544,7 +590,13 @@ fn read_keyword_column(
     if let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
     {
         let mut iter = dict.iter_all();
+        let mut seen = 0_usize;
         while let Some((term, meta)) = iter.next_ref()? {
+            if let Some(tok) = cancel
+                && seen & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+            {
+                tok.check()?;
+            }
             let Ok(text) = std::str::from_utf8(term) else {
                 continue;
             };
@@ -555,6 +607,12 @@ fn read_keyword_column(
                 }
             })?;
             loop {
+                if let Some(tok) = cancel
+                    && seen & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+                {
+                    tok.check()?;
+                }
+                seen += 1;
                 let doc = cursor.next_doc();
                 if doc == NO_MORE_DOCS {
                     break;
@@ -571,6 +629,7 @@ fn read_keyword_column(
 fn load_join_state(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
+    cancel: Option<&CancellationToken>,
 ) -> QuorixResult<SegmentJoinState> {
     let Some((name, fid)) = resolve_join_field(segment, sec) else {
         return Ok(SegmentJoinState {
@@ -579,7 +638,7 @@ fn load_join_state(
             parent_relation: HashMap::new(),
         });
     };
-    let relations = read_keyword_column(segment, sec, fid)?;
+    let relations = read_keyword_column(segment, sec, fid, cancel)?;
     let mut values = HashMap::with_capacity(relations.len());
     let mut parent_relation = HashMap::new();
 
@@ -597,7 +656,7 @@ fn load_join_state(
             continue;
         };
         let owner = &link[prefix.len()..];
-        for (doc, id) in read_keyword_column(segment, sec, link_fid)? {
+        for (doc, id) in read_keyword_column(segment, sec, link_fid, cancel)? {
             if relations.get(&doc).is_some_and(|r| r != owner) {
                 parent_link.insert(doc, (owner.to_owned(), id));
             }
@@ -702,6 +761,81 @@ fn aggregate_child_scores(mode: NestedScoreMode, children: &[(u32, f32)]) -> f32
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn eval_inner_query_with(
+    segment: &dyn SegmentReader,
+    query: &Query,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    bm25: Bm25Params,
+    cancel: Option<&CancellationToken>,
+    breakers: Option<&CircuitBreakerRegistry>,
+    stats: Option<&mut QueryExecutionStats>,
+    mut on_match: impl FnMut(u32, f32) -> QuorixResult<()>,
+) -> QuorixResult<()> {
+    let plan = PreparedShardPlan::prepare_with_stats(
+        query,
+        &[segment],
+        &[segment],
+        sec,
+        analyzers,
+        QueryExecOptions {
+            bm25,
+            enable_cbo: true,
+            knn_checked: true,
+        },
+    )?
+    .with_breakers(breakers.cloned());
+    let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
+        "quorix-query::join_inner",
+    );
+    let win_count = (segment.doc_count_internal(&priv_token) as usize).div_ceil(MICRO_BATCH_DOCS);
+    let exec_stats = plan.eval_segment_window_range(
+        segment,
+        sec,
+        analyzers,
+        true,
+        cancel,
+        0,
+        win_count,
+        None,
+        None,
+        None,
+        None,
+        |base_doc, mask, scores| {
+            let mut err: Option<QuorixError> = None;
+            mask.for_each_active(|rel| {
+                if err.is_some() {
+                    return;
+                }
+                let doc = base_doc + u32::from(rel);
+                if let Err(e) = on_match(doc, scores.0[usize::from(rel)]) {
+                    err = Some(e);
+                }
+            });
+            match err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        },
+    )?;
+    if let Some(stats) = stats {
+        stats.visited_postings = stats
+            .visited_postings
+            .saturating_add(exec_stats.visited_postings);
+        stats.windows_evaluated = stats
+            .windows_evaluated
+            .saturating_add(exec_stats.windows_evaluated);
+        stats.bkd_cells_visited = stats
+            .bkd_cells_visited
+            .saturating_add(exec_stats.bkd_cells_visited);
+        stats.positions_decoded_docs = stats
+            .positions_decoded_docs
+            .saturating_add(exec_stats.positions_decoded_docs);
+    }
+    Ok(())
+}
+
 fn eval_inner_query(
     segment: &dyn SegmentReader,
     query: &Query,
@@ -710,32 +844,22 @@ fn eval_inner_query(
     bm25: Bm25Params,
     stats: Option<&mut QueryExecutionStats>,
 ) -> QuorixResult<Vec<(u32, f32)>> {
-    let res = crate::exec::execute_query_on_segment(
-        query,
+    let mut out = Vec::new();
+    eval_inner_query_with(
         segment,
+        query,
         sec,
         analyzers,
-        QueryExecOptions {
-            bm25,
-            enable_cbo: true,
-            knn_checked: true,
+        bm25,
+        None,
+        None,
+        stats,
+        |doc, score| {
+            out.push((doc, score));
+            Ok(())
         },
     )?;
-    if let Some(stats) = stats {
-        stats.visited_postings = stats
-            .visited_postings
-            .saturating_add(res.stats.visited_postings);
-        stats.windows_evaluated = stats
-            .windows_evaluated
-            .saturating_add(res.stats.windows_evaluated);
-        stats.bkd_cells_visited = stats
-            .bkd_cells_visited
-            .saturating_add(res.stats.bkd_cells_visited);
-        stats.positions_decoded_docs = stats
-            .positions_decoded_docs
-            .saturating_add(res.stats.positions_decoded_docs);
-    }
-    Ok(res.hits.into_iter().map(|h| (h.doc_id, h.score)).collect())
+    Ok(out)
 }
 
 type ParentChildGroups = Vec<(u32, Vec<(u32, f32)>)>;
@@ -767,6 +891,37 @@ pub fn nested_path_bitset(
     }))
 }
 
+/// Like [`nested_path_bitset`], reserving breaker memory against `guard` BEFORE allocating the
+/// bitset.
+fn nested_path_bitset_reserved(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    path: &str,
+    guard: &mut RequestBytesGuard<'_>,
+) -> QuorixResult<Option<FixedBitset>> {
+    let Some(fid) = segment.field_id_by_name(NESTED_PATH_FIELD, sec) else {
+        return Ok(None);
+    };
+    let max_doc = segment.effective_live_docs(sec).max_doc();
+    let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
+    else {
+        return Ok(None);
+    };
+    let bytes = (words_for_bits(max_doc) * std::mem::size_of::<u64>()) as u64;
+    match dict.seek_exact(path.as_bytes())? {
+        Some(meta) => {
+            guard.grow(bytes)?;
+            Ok(Some(
+                postings.term_bitset(meta.to_term_posting_meta(), max_doc)?,
+            ))
+        }
+        None => {
+            guard.grow(bytes)?;
+            Ok(Some(FixedBitset::new_empty(max_doc)))
+        }
+    }
+}
+
 fn nested_level_for_path(path: &str) -> usize {
     path.split('.').count().saturating_sub(1)
 }
@@ -777,10 +932,10 @@ fn eval_nested_query_scores(
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
     bm25: Bm25Params,
-    climb_to_root: bool,
+    target_level: usize,
     stats: Option<&mut QueryExecutionStats>,
 ) -> QuorixResult<Vec<(u32, f32)>> {
-    let groups = nested_match_groups_mode(q, segment, sec, analyzers, bm25, climb_to_root, stats)?;
+    let groups = nested_match_groups_target(q, segment, sec, analyzers, bm25, target_level, stats)?;
     let mut out: Vec<(u32, f32)> = groups
         .into_iter()
         .map(|(parent, children)| {
@@ -798,15 +953,23 @@ fn eval_inner_query_contextual(
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
     bm25: Bm25Params,
+    target_level: usize,
     stats: Option<&mut QueryExecutionStats>,
 ) -> QuorixResult<Vec<(u32, f32)>> {
     match query {
         Query::Nested(q) => {
-            eval_nested_query_scores(q, segment, sec, analyzers, bm25, false, stats)
+            eval_nested_query_scores(q, segment, sec, analyzers, bm25, target_level, stats)
         }
         Query::ConstantScore(cs) => {
-            let inner =
-                eval_inner_query_contextual(&cs.filter, segment, sec, analyzers, bm25, stats)?;
+            let inner = eval_inner_query_contextual(
+                &cs.filter,
+                segment,
+                sec,
+                analyzers,
+                bm25,
+                target_level,
+                stats,
+            )?;
             Ok(inner.into_iter().map(|(doc, _)| (doc, cs.boost)).collect())
         }
         Query::Bool(b) => {
@@ -817,7 +980,7 @@ fn eval_inner_query_contextual(
             let mut stats = stats;
             let eval_clause = |clause: &Query, stats: &mut Option<&mut QueryExecutionStats>| {
                 let s = stats.as_deref_mut();
-                eval_inner_query_contextual(clause, segment, sec, analyzers, bm25, s)
+                eval_inner_query_contextual(clause, segment, sec, analyzers, bm25, target_level, s)
             };
             let mut scores: HashMap<u32, f32> = HashMap::new();
             let mut alive: HashSet<u32> = HashSet::new();
@@ -895,6 +1058,46 @@ fn eval_inner_query_contextual(
     }
 }
 
+fn nested_depth_for_segment(
+    path: &str,
+    bj: &quorix_index::ScopedBlockJoin<'_>,
+    on_path: Option<&FixedBitset>,
+) -> usize {
+    let live = bj.effective_live_docs();
+    on_path
+        .and_then(|bits| {
+            let mut doc = bits.next_set_bit(0);
+            while let Some(d) = doc {
+                if live.is_live(d) {
+                    let mut actual = 0_usize;
+                    for level in 0..bj.level_count() {
+                        if let Some(pb) = bj.parent_bitset(level)
+                            && !pb.is_parent(d)
+                        {
+                            actual = level;
+                        }
+                    }
+                    return Some(actual);
+                }
+                doc = d.checked_add(1).and_then(|n| bits.next_set_bit(n));
+            }
+            None
+        })
+        .unwrap_or_else(|| nested_level_for_path(path))
+}
+
+#[cfg(test)]
+pub(crate) fn nested_match_groups_mode_for_test(
+    q: &NestedQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    bm25: Bm25Params,
+    target_level: usize,
+) -> QuorixResult<ParentChildGroups> {
+    nested_match_groups_target(q, segment, sec, analyzers, bm25, target_level, None)
+}
+
 fn nested_match_groups_mode(
     q: &NestedQuery,
     segment: &dyn SegmentReader,
@@ -902,6 +1105,49 @@ fn nested_match_groups_mode(
     analyzers: &AnalyzerRegistry,
     bm25: Bm25Params,
     climb_to_root: bool,
+    stats: Option<&mut QueryExecutionStats>,
+) -> QuorixResult<ParentChildGroups> {
+    let target_level = if climb_to_root { 0 } else { usize::MAX };
+    nested_match_groups_target(q, segment, sec, analyzers, bm25, target_level, stats)
+}
+
+fn climb_to_target(
+    bj: &quorix_index::ScopedBlockJoin<'_>,
+    live: &quorix_common::EffectiveLiveDocs<'_>,
+    parent_bits: &quorix_common::ParentBitset<'_>,
+    child_doc: u32,
+    depth: usize,
+    target_level: usize,
+) -> Option<u32> {
+    let mut cur = parent_bits.next_set_bit(child_doc)?;
+    if cur == child_doc || !live.is_live(cur) {
+        return None;
+    }
+    let effective_target = if target_level == usize::MAX {
+        depth
+    } else {
+        target_level
+    };
+    if effective_target < depth {
+        for lvl in (effective_target..depth).rev() {
+            let pb = bj.parent_bitset(lvl)?;
+            let next_p = pb.next_set_bit(cur)?;
+            if !live.is_live(next_p) {
+                return None;
+            }
+            cur = next_p;
+        }
+    }
+    Some(cur)
+}
+
+fn nested_match_groups_target(
+    q: &NestedQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    bm25: Bm25Params,
+    target_level: usize,
     stats: Option<&mut QueryExecutionStats>,
 ) -> QuorixResult<ParentChildGroups> {
     // The mapping has been checked before the search runs: a segment without nested documents,
@@ -944,11 +1190,6 @@ fn nested_match_groups_mode(
     if let Query::KnnResolved(resolved) = &*q.query {
         let seg_hits = resolved.hits_for_segment(segment.segment_ulid())?;
         let deeper = bj.parent_bitset(depth + 1);
-        let root_bits = if climb_to_root {
-            bj.parent_bitset(0)
-        } else {
-            None
-        };
         let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
         for (&child_doc, &raw_score) in seg_hits.doc_ids.iter().zip(seg_hits.scores.iter()) {
             if !live.is_live(child_doc)
@@ -957,24 +1198,11 @@ fn nested_match_groups_mode(
             {
                 continue;
             }
-            let Some(mut parent_doc) = parent_bits.next_set_bit(child_doc) else {
+            let Some(parent_doc) =
+                climb_to_target(&bj, &live, &parent_bits, child_doc, depth, target_level)
+            else {
                 continue;
             };
-            if parent_doc == child_doc || !live.is_live(parent_doc) {
-                continue;
-            }
-            if climb_to_root && depth > 0 {
-                let Some(root_bits) = &root_bits else {
-                    continue;
-                };
-                let Some(root) = root_bits.next_set_bit(parent_doc) else {
-                    continue;
-                };
-                if !live.is_live(root) {
-                    continue;
-                }
-                parent_doc = root;
-            }
             groups
                 .entry(parent_doc)
                 .or_default()
@@ -982,14 +1210,10 @@ fn nested_match_groups_mode(
         }
         return Ok(groups.into_iter().collect());
     }
-    let inner = eval_inner_query_contextual(&q.query, segment, sec, analyzers, bm25, stats)?;
+    let inner =
+        eval_inner_query_contextual(&q.query, segment, sec, analyzers, bm25, depth + 1, stats)?;
     // Documents one level deeper than `path` sit in the same block and are not its children.
     let deeper = bj.parent_bitset(depth + 1);
-    let root_bits = if climb_to_root {
-        bj.parent_bitset(0)
-    } else {
-        None
-    };
     let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
     for (child_doc, score) in inner {
         if !live.is_live(child_doc)
@@ -998,24 +1222,11 @@ fn nested_match_groups_mode(
         {
             continue;
         }
-        let Some(mut parent_doc) = parent_bits.next_set_bit(child_doc) else {
+        let Some(parent_doc) =
+            climb_to_target(&bj, &live, &parent_bits, child_doc, depth, target_level)
+        else {
             continue;
         };
-        if parent_doc == child_doc || !live.is_live(parent_doc) {
-            continue;
-        }
-        if climb_to_root && depth > 0 {
-            let Some(root_bits) = &root_bits else {
-                continue;
-            };
-            let Some(root) = root_bits.next_set_bit(parent_doc) else {
-                continue;
-            };
-            if !live.is_live(root) {
-                continue;
-            }
-            parent_doc = root;
-        }
         groups
             .entry(parent_doc)
             .or_default()
@@ -1062,7 +1273,7 @@ pub(crate) fn parts_of(
     doc_id: u32,
     child_type: &str,
 ) -> QuorixResult<crate::explain_parts::JoinParts> {
-    let state = load_join_state(segment, sec)?;
+    let state = load_join_state(segment, sec, None)?;
     let raw = state.values.get(&doc_id);
     let parent_of_type = state
         .values
@@ -1088,9 +1299,10 @@ fn has_child_match_groups(
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
     bm25: Bm25Params,
+    cancel: Option<&CancellationToken>,
     stats: Option<&mut QueryExecutionStats>,
 ) -> QuorixResult<ParentChildGroups> {
-    let join_state = load_join_state(segment, sec)?;
+    let join_state = load_join_state(segment, sec, cancel)?;
     let bj = segment.block_join(sec);
     // The mapping has been checked before the search runs: a segment without a visible join field
     // has no match. Its blocks, if any, hold nested documents.
@@ -1101,7 +1313,12 @@ fn has_child_match_groups(
     let inner = eval_inner_query(segment, &q.query, sec, analyzers, bm25, stats)?;
     let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
 
-    for (child_doc, score) in inner {
+    for (idx, (child_doc, score)) in inner.into_iter().enumerate() {
+        if let Some(tok) = cancel
+            && idx & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+        {
+            tok.check()?;
+        }
         if !live.is_live(child_doc) {
             continue;
         }
@@ -1170,9 +1387,10 @@ fn has_parent_matches(
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
     bm25: Bm25Params,
+    cancel: Option<&CancellationToken>,
     stats: Option<&mut QueryExecutionStats>,
 ) -> QuorixResult<Vec<(u32, u32, f32)>> {
-    let join_state = load_join_state(segment, sec)?;
+    let join_state = load_join_state(segment, sec, cancel)?;
     let bj = segment.block_join(sec);
     // The mapping has been checked before the search runs: a segment without a visible join field
     // has no match. Its blocks, if any, hold nested documents.
@@ -1184,7 +1402,12 @@ fn has_parent_matches(
 
     // 1. Identify matching parents.
     let mut matched_parents: HashMap<u32, f32> = HashMap::new();
-    for (doc, score) in inner {
+    for (idx, (doc, score)) in inner.into_iter().enumerate() {
+        if let Some(tok) = cancel
+            && idx & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+        {
+            tok.check()?;
+        }
         if !live.is_live(doc) {
             continue;
         }
@@ -1201,7 +1424,12 @@ fn has_parent_matches(
 
     // 2. Map matching parents to their visible children.
     let mut out = Vec::new();
-    for (&child_doc, raw) in &join_state.values {
+    for (idx, (&child_doc, raw)) in join_state.values.iter().enumerate() {
+        if let Some(tok) = cancel
+            && idx & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+        {
+            tok.check()?;
+        }
         if !live.is_live(child_doc) {
             continue;
         }
@@ -1239,8 +1467,9 @@ fn parent_id_matches(
     q: &ParentIdQuery,
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
+    cancel: Option<&CancellationToken>,
 ) -> QuorixResult<Vec<(u32, f32)>> {
-    let join_state = load_join_state(segment, sec)?;
+    let join_state = load_join_state(segment, sec, cancel)?;
     let live = segment.effective_live_docs(sec);
     // The mapping has been checked before the search runs: a segment without a visible join field
     // has no match. Its blocks, if any, hold nested documents.
@@ -1248,7 +1477,12 @@ fn parent_id_matches(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for (&doc, raw) in &join_state.values {
+    for (idx, (&doc, raw)) in join_state.values.iter().enumerate() {
+        if let Some(tok) = cancel
+            && idx & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+        {
+            tok.check()?;
+        }
         if !live.is_live(doc) {
             continue;
         }
@@ -1273,6 +1507,11 @@ fn parent_id_matches(
     {
         let mut doc = 0_u32;
         while doc < live.max_doc() {
+            if let Some(tok) = cancel
+                && (doc as usize) & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+            {
+                tok.check()?;
+            }
             if live.is_live(doc)
                 && doc != parent_doc
                 && owning_parent_doc(segment, sec, &join_state, doc) == Some(parent_doc)
@@ -1291,8 +1530,894 @@ fn parent_id_matches(
 }
 
 // ============================================================================
-// Window evaluators called from `exec.rs`
+// Lazy per-segment plans and window evaluators called from `exec.rs`
 // ============================================================================
+
+/// Cached inner child window for a `nested` query so consecutive parent windows that share a
+/// boundary child window evaluate that child window at most once.
+pub(crate) struct NestedChildWindowCache {
+    nested_addr: usize,
+    child_win: usize,
+    has_scores: bool,
+    mask: SelectionMask,
+    scores: Option<Box<ScoreBuffer>>,
+    /// Per-worker scratch kept across child windows so compiled scripts and interval script
+    /// filters are reused without requiring `Send` on `ResolvedNestedPlan`.
+    scratch: Box<WindowScratch>,
+}
+
+/// Lazily initialized per-segment state for a `nested` query driven with Lucene-style
+/// `ToParentBlockJoin` windowed evaluation.
+pub(crate) enum ResolvedNestedPlan<'seg> {
+    Empty,
+    Active {
+        depth: usize,
+        on_path: Option<FixedBitset>,
+        _on_path_reservation: Option<MemoryReservation>,
+        /// Boxed so node addresses inside `inner_plan.plan` stay stable after moving into
+        /// `LazyCell`.
+        inner_plan: Box<PreparedShardPlan>,
+        inner_resolved: Box<ResolvedSegmentPlan<'seg>>,
+        /// Per-segment reusable child evaluation caches (range, term, geo_shape bitsets, phrase
+        /// and match cursors, window scratch) so a parent with many child windows computes each
+        /// segment-level child filter/bitset at most once.
+        child_state: Box<std::sync::Mutex<NestedChildEvalState<'seg>>>,
+    },
+}
+
+impl<'seg> ResolvedNestedPlan<'seg> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve(
+        q: &NestedQuery,
+        target_level: usize,
+        segment: &'seg dyn SegmentReader,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        bm25: Bm25Params,
+        child_needs_score: bool,
+        cancel: Option<&CancellationToken>,
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> QuorixResult<Self> {
+        #[cfg(test)]
+        TEST_NESTED_PLAN_RESOLVES.fetch_add(1, Ordering::Relaxed);
+
+        let Some(bj) = segment.block_join(sec) else {
+            return Ok(Self::Empty);
+        };
+        let mut guard = RequestBytesGuard::new(breakers);
+        let on_path = nested_path_bitset_reserved(segment, sec, &q.path, &mut guard)?;
+        let depth = nested_depth_for_segment(&q.path, &bj, on_path.as_ref());
+        if depth >= bj.level_count() || depth < target_level || bj.parent_bitset(depth).is_none() {
+            return Ok(Self::Empty);
+        }
+        // Children of this `nested` node at `depth` are parents in `parent_bitset(depth + 1)`.
+        // Any deeper `nested` inside `q.query` (even skipping intermediate levels) must climb up
+        // to `depth + 1` so its matches land in this node's active child mask.
+        let inner_plan = Box::new(
+            PreparedShardPlan::prepare_with_stats(
+                &q.query,
+                &[segment],
+                &[segment],
+                sec,
+                analyzers,
+                QueryExecOptions {
+                    bm25,
+                    enable_cbo: true,
+                    knn_checked: true,
+                },
+            )?
+            .with_breakers(breakers.cloned())
+            .with_nested_target_level(depth + 1),
+        );
+        let inner_resolved = Box::new(inner_plan.resolve_segment(
+            segment,
+            sec,
+            analyzers,
+            child_needs_score,
+            cancel,
+        )?);
+        let child_state = Box::new(std::sync::Mutex::new(NestedChildEvalState::new(
+            &inner_resolved,
+        )));
+        Ok(Self::Active {
+            depth,
+            on_path,
+            _on_path_reservation: guard.into_reservation(),
+            inner_plan,
+            inner_resolved,
+            child_state,
+        })
+    }
+}
+
+/// Computes `active_mask & drive_bits` for `[base_doc, base_doc + 1024)` using word ops.
+fn mask_with_parent_bits(
+    active_mask: &SelectionMask,
+    parent_bits: &quorix_common::ParentBitset<'_>,
+    base_doc: u32,
+) -> SelectionMask {
+    let words = parent_bits.as_view().as_raw_words();
+    let start_word = (base_doc as usize) >> 6;
+    let mut out = SelectionMask::new_empty();
+    for i in 0..MICRO_BATCH_WORDS {
+        let w = words.get(start_word + i).copied().unwrap_or(0);
+        out.0[i] = active_mask.0[i] & w;
+    }
+    out
+}
+
+/// Returns the highest active relative bit index (`0..1024`), if any.
+fn last_set_bit(mask: &SelectionMask) -> Option<u16> {
+    for (word_idx, &word) in mask.0.iter().enumerate().rev() {
+        if word != 0 {
+            return Some(((word_idx << 6) as u16) + (63 - word.leading_zeros() as u16));
+        }
+    }
+    None
+}
+
+/// Builds the mask of live child docs in `[c_base, c_base + 1024)` that belong to `depth` and
+/// `on_path` (and are not parents at `depth`).
+fn child_window_active_mask(
+    c_base: u32,
+    max_doc: u32,
+    live: &quorix_common::EffectiveLiveDocs<'_>,
+    parent_bits: &quorix_common::ParentBitset<'_>,
+    deeper: Option<&quorix_common::ParentBitset<'_>>,
+    on_path: Option<&FixedBitset>,
+) -> SelectionMask {
+    let mut mask = SelectionMask::new_empty();
+    let active = mask.fill_from_effective_live_docs(live, c_base);
+    if active == 0 {
+        return mask;
+    }
+    let valid = usize::try_from(max_doc.saturating_sub(c_base).min(MICRO_BATCH_DOCS as u32))
+        .unwrap_or(MICRO_BATCH_DOCS);
+    mask.mask_tail(valid);
+    let start_word = (c_base as usize) >> 6;
+    let p_words = parent_bits.as_view().as_raw_words();
+    let d_words = deeper.map(|d| d.as_view().as_raw_words());
+    let path_words = on_path.map(FixedBitset::as_words);
+    for (i, slot) in mask.0.iter_mut().enumerate().take(MICRO_BATCH_WORDS) {
+        let mut w = *slot;
+        if w == 0 {
+            continue;
+        }
+        w &= !p_words.get(start_word + i).copied().unwrap_or(0);
+        if let Some(dw) = d_words {
+            w &= dw.get(start_word + i).copied().unwrap_or(0);
+        }
+        if let Some(pw) = path_words {
+            w &= pw.get(start_word + i).copied().unwrap_or(0);
+        }
+        *slot = w;
+    }
+    mask
+}
+
+/// Evaluates a `nested` query in `[base_doc, base_doc + 1024)` by driving its inner query over
+/// only the child windows belonging to active parents in this window (Lucene `ToParentBlockJoin`
+/// style). Keeps O(1) memory per segment and caches the last child window for shared boundaries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_nested_window_block_join<'seg>(
+    q: &NestedQuery,
+    nested_addr: usize,
+    resolved: &ResolvedNestedPlan<'seg>,
+    target_level: usize,
+    segment: &'seg dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    cancel: Option<&CancellationToken>,
+    max_doc: u32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    child_cache: &mut Vec<NestedChildWindowCache>,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    let ResolvedNestedPlan::Active {
+        depth,
+        on_path,
+        inner_plan,
+        inner_resolved,
+        child_state,
+        ..
+    } = resolved
+    else {
+        return Ok(());
+    };
+    if active_mask.is_empty() || *depth < target_level {
+        return Ok(());
+    }
+    let Some(bj) = segment.block_join(sec) else {
+        return Ok(());
+    };
+    let Some(parent_bits) = bj.parent_bitset(*depth) else {
+        return Ok(());
+    };
+    let drive_bits = if target_level < *depth {
+        let Some(target_bits) = bj.parent_bitset(target_level) else {
+            return Ok(());
+        };
+        target_bits
+    } else {
+        parent_bits
+    };
+    let active_parents = mask_with_parent_bits(active_mask, &drive_bits, base_doc);
+    let (Some(first_rel), Some(last_rel)) = (
+        active_parents.first_set_bit(),
+        last_set_bit(&active_parents),
+    ) else {
+        return Ok(());
+    };
+    let first_parent = base_doc + u32::from(first_rel);
+    let last_parent = base_doc + u32::from(last_rel);
+    let child_start = first_parent
+        .checked_sub(1)
+        .and_then(|d| drive_bits.prev_set_bit(d))
+        .map_or(0, |prev| prev + 1);
+    let child_end = last_parent;
+    if child_start >= child_end {
+        return Ok(());
+    }
+
+    let live = bj.effective_live_docs();
+    let deeper = bj.parent_bitset(*depth + 1);
+    let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+    let child_needs_score = needs_score && !matches!(q.score_mode, NestedScoreMode::None);
+    let first_c_win = (child_start as usize) / MICRO_BATCH_DOCS;
+    let last_c_win = ((child_end - 1) as usize) / MICRO_BATCH_DOCS;
+
+    let mut matched = SelectionMask::new_empty();
+    let mut sums = (child_needs_score
+        && matches!(q.score_mode, NestedScoreMode::Sum | NestedScoreMode::Avg))
+    .then(|| Box::new([0.0_f64; MICRO_BATCH_DOCS]));
+    let mut counts = (child_needs_score && matches!(q.score_mode, NestedScoreMode::Avg))
+        .then(|| Box::new([0_u32; MICRO_BATCH_DOCS]));
+    let mut extrema = (child_needs_score
+        && matches!(q.score_mode, NestedScoreMode::Min | NestedScoreMode::Max))
+    .then(|| Box::new([0.0_f32; MICRO_BATCH_DOCS]));
+
+    for c_win in first_c_win..=last_c_win {
+        if let Some(tok) = cancel {
+            tok.check()?;
+        }
+        let c_base = (c_win * MICRO_BATCH_DOCS) as u32;
+        let cache_pos = child_cache
+            .iter()
+            .position(|e| e.nested_addr == nested_addr);
+        let cache_hit = cache_pos.is_some_and(|pos| {
+            let e = &child_cache[pos];
+            e.child_win == c_win && (!child_needs_score || e.has_scores)
+        });
+        let entry_idx = if cache_hit {
+            cache_pos.unwrap_or(0)
+        } else {
+            let entry_pos = match cache_pos {
+                Some(pos) => pos,
+                None => {
+                    child_cache.push(NestedChildWindowCache {
+                        nested_addr,
+                        child_win: c_win,
+                        has_scores: child_needs_score,
+                        mask: SelectionMask::new_empty(),
+                        scores: None,
+                        scratch: new_window_scratch(),
+                    });
+                    child_cache.len() - 1
+                }
+            };
+            let child_active = child_window_active_mask(
+                c_base,
+                max_doc,
+                &live,
+                &parent_bits,
+                deeper.as_ref(),
+                on_path.as_ref(),
+            );
+            let mut c_mask = SelectionMask::new_empty();
+            let mut c_scores = child_needs_score.then(|| Box::new(ScoreBuffer::new()));
+            if !child_active.is_empty() {
+                #[cfg(test)]
+                TEST_NESTED_CHILD_WINDOWS.fetch_add(1, Ordering::Relaxed);
+                let mut dummy_scores;
+                let scores_ref = match c_scores.as_deref_mut() {
+                    Some(buf) => buf,
+                    None => {
+                        dummy_scores = ScoreBuffer::new();
+                        &mut dummy_scores
+                    }
+                };
+                let mut state_guard = child_state.lock().unwrap_or_else(|e| e.into_inner());
+                eval_nested_child_window(
+                    inner_plan,
+                    inner_resolved,
+                    &mut state_guard,
+                    &mut child_cache[entry_pos].scratch,
+                    segment,
+                    sec,
+                    analyzers,
+                    child_needs_score,
+                    cancel,
+                    max_doc,
+                    c_base,
+                    &child_active,
+                    &mut c_mask,
+                    scores_ref,
+                    stats,
+                )?;
+                drop(state_guard);
+            }
+            let e = &mut child_cache[entry_pos];
+            e.child_win = c_win;
+            e.has_scores = child_needs_score;
+            e.mask = c_mask;
+            e.scores = c_scores;
+            entry_pos
+        };
+
+        let entry = &child_cache[entry_idx];
+        if entry.mask.is_empty() {
+            continue;
+        }
+        let mut cur_parent: Option<u32> = None;
+        let climb_levels = depth.saturating_sub(target_level);
+        let mut cur_climb: Vec<Option<u32>> = vec![None; climb_levels];
+        entry.mask.for_each_active(|rel_c| {
+            let child_doc = c_base + u32::from(rel_c);
+            if child_doc < child_start || child_doc >= child_end {
+                return;
+            }
+            if cur_parent.is_none_or(|p| child_doc >= p) {
+                cur_parent = parent_bits.next_set_bit(child_doc);
+            }
+            let Some(mut parent_doc) = cur_parent else {
+                return;
+            };
+            if parent_doc == child_doc || !live.is_live(parent_doc) {
+                return;
+            }
+            for (step, lvl) in (target_level..*depth).rev().enumerate() {
+                if cur_climb[step].is_none_or(|p| parent_doc >= p) {
+                    cur_climb[step] = bj
+                        .parent_bitset(lvl)
+                        .and_then(|pb| pb.next_set_bit(parent_doc));
+                }
+                let Some(next_p) = cur_climb[step] else {
+                    return;
+                };
+                if !live.is_live(next_p) {
+                    return;
+                }
+                parent_doc = next_p;
+            }
+            if parent_doc < base_doc || parent_doc >= win_end {
+                return;
+            }
+            let rel_p = (parent_doc - base_doc) as usize;
+            if !active_parents.is_set(rel_p) {
+                return;
+            }
+            let first = !matched.is_set(rel_p);
+            matched.set(rel_p);
+            if child_needs_score && let Some(ref c_scores) = entry.scores {
+                let s = c_scores.0[usize::from(rel_c)];
+                match q.score_mode {
+                    NestedScoreMode::Sum => {
+                        if let Some(ref mut acc) = sums {
+                            acc[rel_p] += f64::from(s);
+                        }
+                    }
+                    NestedScoreMode::Avg => {
+                        if let (Some(acc), Some(cnt)) = (sums.as_deref_mut(), counts.as_deref_mut())
+                        {
+                            acc[rel_p] += f64::from(s);
+                            cnt[rel_p] += 1;
+                        }
+                    }
+                    NestedScoreMode::Min => {
+                        if let Some(ref mut acc) = extrema {
+                            acc[rel_p] = if first { s } else { acc[rel_p].min(s) };
+                        }
+                    }
+                    NestedScoreMode::Max => {
+                        if let Some(ref mut acc) = extrema {
+                            acc[rel_p] = if first { s } else { acc[rel_p].max(s) };
+                        }
+                    }
+                    NestedScoreMode::None => {}
+                }
+            }
+        });
+    }
+
+    out_mask.or_assign(&matched);
+    if child_needs_score && !matched.is_empty() {
+        matched.for_each_active(|rel| {
+            let idx = usize::from(rel);
+            let agg = match q.score_mode {
+                NestedScoreMode::None => 0.0,
+                NestedScoreMode::Sum => sums.as_deref().map_or(0.0, |a| a[idx] as f32),
+                NestedScoreMode::Avg => match (sums.as_deref(), counts.as_deref()) {
+                    (Some(a), Some(c)) if c[idx] > 0 => (a[idx] / f64::from(c[idx])) as f32,
+                    _ => 0.0,
+                },
+                NestedScoreMode::Min | NestedScoreMode::Max => {
+                    extrema.as_deref().map_or(0.0, |a| a[idx])
+                }
+            };
+            out_scores.0[idx] += agg * q.boost;
+        });
+    }
+    Ok(())
+}
+
+/// Lazily resolved per-segment match set for `has_child`, `has_parent`, and `parent_id`.
+pub(crate) enum ResolvedJoinMatch {
+    Empty,
+    Bitset {
+        bits: FixedBitset,
+        _reservation: Option<MemoryReservation>,
+    },
+    Scored {
+        /// Sorted ascending by `doc_id`.
+        docs: Vec<(u32, f32)>,
+        _reservation: Option<MemoryReservation>,
+    },
+}
+
+impl ResolvedJoinMatch {
+    fn from_docs_as_bitset(
+        docs: impl IntoIterator<Item = u32>,
+        max_doc: u32,
+        breakers: Option<&CircuitBreakerRegistry>,
+    ) -> QuorixResult<Self> {
+        let words = words_for_bits(max_doc);
+        let bytes = (words * std::mem::size_of::<u64>()) as u64;
+        let mut guard = RequestBytesGuard::new(breakers);
+        guard.grow(bytes)?;
+        let mut bits = FixedBitset::new_empty(max_doc);
+        let mut any = false;
+        for doc in docs {
+            if doc < max_doc {
+                bits.set(doc);
+                any = true;
+            }
+        }
+        if !any {
+            return Ok(Self::Empty);
+        }
+        Ok(Self::Bitset {
+            bits,
+            _reservation: guard.into_reservation(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_window(
+        &self,
+        base_doc: u32,
+        active_mask: &SelectionMask,
+        needs_score: bool,
+        const_score: f32,
+        boost: f32,
+        out_mask: &mut SelectionMask,
+        out_scores: &mut ScoreBuffer,
+    ) {
+        if active_mask.is_empty() {
+            return;
+        }
+        match self {
+            Self::Empty => {}
+            Self::Bitset { bits, .. } => {
+                let words = bits.as_words();
+                let start_word = (base_doc as usize) >> 6;
+                let mut hit = SelectionMask::new_empty();
+                for i in 0..MICRO_BATCH_WORDS {
+                    let w = words.get(start_word + i).copied().unwrap_or(0);
+                    hit.0[i] = active_mask.0[i] & w;
+                }
+                if !hit.is_empty() {
+                    out_mask.or_assign(&hit);
+                    if needs_score && const_score != 0.0 {
+                        let s = const_score * boost;
+                        hit.for_each_active(|rel| {
+                            out_scores.0[usize::from(rel)] += s;
+                        });
+                    }
+                }
+            }
+            Self::Scored { docs, .. } => {
+                let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+                let start = docs.partition_point(|&(d, _)| d < base_doc);
+                for &(doc_id, score) in &docs[start..] {
+                    if doc_id >= win_end {
+                        break;
+                    }
+                    let rel = (doc_id - base_doc) as usize;
+                    if active_mask.is_set(rel) {
+                        out_mask.set(rel);
+                        if needs_score {
+                            out_scores.0[rel] += score * boost;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChildAccum {
+    count: usize,
+    sum: f32,
+    min: f32,
+    max: f32,
+}
+
+impl ChildAccum {
+    fn first(score: f32) -> Self {
+        Self {
+            count: 1,
+            sum: score,
+            min: score,
+            max: score,
+        }
+    }
+
+    fn push(&mut self, score: f32) {
+        self.count += 1;
+        self.sum += score;
+        self.min = self.min.min(score);
+        self.max = self.max.max(score);
+    }
+
+    fn finish(self, mode: NestedScoreMode) -> f32 {
+        match mode {
+            NestedScoreMode::None => 0.0,
+            NestedScoreMode::Sum => self.sum,
+            NestedScoreMode::Avg => self.sum / self.count as f32,
+            NestedScoreMode::Min => self.min,
+            NestedScoreMode::Max => self.max,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_has_child_match(
+    q: &HasChildQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    bm25: Bm25Params,
+    needs_score: bool,
+    cancel: Option<&CancellationToken>,
+    breakers: Option<&CircuitBreakerRegistry>,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<ResolvedJoinMatch> {
+    #[cfg(test)]
+    TEST_JOIN_RESOLVES.fetch_add(1, Ordering::Relaxed);
+    let join_state = load_join_state(segment, sec, cancel)?;
+    if join_state.join_field.is_none() {
+        return Ok(ResolvedJoinMatch::Empty);
+    }
+    let bj = segment.block_join(sec);
+    let live = segment.effective_live_docs(sec);
+    let mut accum_guard = RequestBytesGuard::new(breakers);
+    let mut accums: HashMap<u32, ChildAccum> = HashMap::new();
+    let mut seen = 0_usize;
+
+    // Stream inner child matches directly into the parent accumulator, reserving before growing.
+    eval_inner_query_with(
+        segment,
+        &q.query,
+        sec,
+        analyzers,
+        bm25,
+        cancel,
+        breakers,
+        Some(stats),
+        |child_doc, score| {
+            if let Some(tok) = cancel
+                && seen & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+            {
+                tok.check()?;
+            }
+            seen += 1;
+            if !live.is_live(child_doc) {
+                return Ok(());
+            }
+            let Some(raw) = join_state.values.get(&child_doc) else {
+                return Ok(());
+            };
+            let Some(JoinFieldValue::Child {
+                relation,
+                parent_id,
+            }) = parse_join_field_value(raw)
+            else {
+                return Ok(());
+            };
+            if relation != q.type_name {
+                return Ok(());
+            }
+            let parent_doc = if let Some(seg_bj) = &bj
+                && let Some(pb) = seg_bj.parent_bitset(0)
+                && let Some(p) = pb.next_set_bit(child_doc)
+                && p != child_doc
+            {
+                p
+            } else if let Some(p) = id_lookup(segment, sec, parent_id) {
+                p
+            } else {
+                return Ok(());
+            };
+            if parent_doc == child_doc || !live.is_live(parent_doc) {
+                return Ok(());
+            }
+            if !is_relation_of(
+                &join_state,
+                parent_doc,
+                join_state.parent_relation.get(&child_doc),
+            ) {
+                return Ok(());
+            }
+            if let Some(acc) = accums.get_mut(&parent_doc) {
+                acc.push(score);
+            } else {
+                accum_guard.grow(std::mem::size_of::<(u32, ChildAccum)>() as u64)?;
+                accums.insert(parent_doc, ChildAccum::first(score));
+            }
+            Ok(())
+        },
+    )?;
+
+    if accums.is_empty() {
+        return Ok(ResolvedJoinMatch::Empty);
+    }
+    let min_children = q.min_children as usize;
+    let max_children = q.max_children.map(|v| v as usize);
+    if !needs_score || matches!(q.score_mode, NestedScoreMode::None) {
+        let max_doc = live.max_doc();
+        return ResolvedJoinMatch::from_docs_as_bitset(
+            accums
+                .into_iter()
+                .filter(|&(_, acc)| {
+                    acc.count >= min_children && max_children.is_none_or(|m| acc.count <= m)
+                })
+                .map(|(parent, _)| parent),
+            max_doc,
+            breakers,
+        );
+    }
+    let mut out_guard = RequestBytesGuard::new(breakers);
+    let mut docs = Vec::new();
+    for (parent, acc) in accums {
+        if acc.count < min_children || max_children.is_some_and(|m| acc.count > m) {
+            continue;
+        }
+        out_guard.grow(std::mem::size_of::<(u32, f32)>() as u64)?;
+        docs.push((parent, acc.finish(q.score_mode)));
+    }
+    if docs.is_empty() {
+        return Ok(ResolvedJoinMatch::Empty);
+    }
+    docs.sort_unstable_by_key(|&(doc, _)| doc);
+    Ok(ResolvedJoinMatch::Scored {
+        docs,
+        _reservation: out_guard.into_reservation(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_has_parent_match(
+    q: &HasParentQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    bm25: Bm25Params,
+    needs_score: bool,
+    cancel: Option<&CancellationToken>,
+    breakers: Option<&CircuitBreakerRegistry>,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<ResolvedJoinMatch> {
+    #[cfg(test)]
+    TEST_JOIN_RESOLVES.fetch_add(1, Ordering::Relaxed);
+    let join_state = load_join_state(segment, sec, cancel)?;
+    if join_state.join_field.is_none() {
+        return Ok(ResolvedJoinMatch::Empty);
+    }
+    let bj = segment.block_join(sec);
+    let live = segment.effective_live_docs(sec);
+    let mut parent_guard = RequestBytesGuard::new(breakers);
+    let mut matched_parents: HashMap<u32, f32> = HashMap::new();
+    let mut seen = 0_usize;
+
+    eval_inner_query_with(
+        segment,
+        &q.query,
+        sec,
+        analyzers,
+        bm25,
+        cancel,
+        breakers,
+        Some(stats),
+        |doc, score| {
+            if let Some(tok) = cancel
+                && seen & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+            {
+                tok.check()?;
+            }
+            seen += 1;
+            if !live.is_live(doc) {
+                return Ok(());
+            }
+            let Some(raw) = join_state.values.get(&doc) else {
+                return Ok(());
+            };
+            if relation_of(raw) == q.parent_type {
+                if !matched_parents.contains_key(&doc) {
+                    parent_guard.grow(std::mem::size_of::<(u32, f32)>() as u64)?;
+                }
+                matched_parents.insert(doc, score);
+            }
+            Ok(())
+        },
+    )?;
+
+    if matched_parents.is_empty() {
+        return Ok(ResolvedJoinMatch::Empty);
+    }
+
+    let as_bitset = !needs_score || !q.score;
+    let max_doc = live.max_doc();
+    let mut out_guard = RequestBytesGuard::new(breakers);
+    let mut bits = if as_bitset {
+        let bytes = (words_for_bits(max_doc) * std::mem::size_of::<u64>()) as u64;
+        out_guard.grow(bytes)?;
+        Some(FixedBitset::new_empty(max_doc))
+    } else {
+        None
+    };
+    let mut docs = Vec::new();
+    let mut any = false;
+
+    for (idx, (&child_doc, raw)) in join_state.values.iter().enumerate() {
+        if let Some(tok) = cancel
+            && idx & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+        {
+            tok.check()?;
+        }
+        if !live.is_live(child_doc) {
+            continue;
+        }
+        let Some(JoinFieldValue::Child { parent_id, .. }) = parse_join_field_value(raw) else {
+            continue;
+        };
+        let parent_doc = if let Some(seg_bj) = &bj
+            && let Some(pb) = seg_bj.parent_bitset(0)
+            && let Some(p) = pb.next_set_bit(child_doc)
+            && p != child_doc
+        {
+            p
+        } else if let Some(p) = id_lookup(segment, sec, parent_id) {
+            p
+        } else {
+            continue;
+        };
+        if join_state
+            .parent_relation
+            .get(&child_doc)
+            .is_some_and(|r| *r != q.parent_type)
+        {
+            continue;
+        }
+        if let Some(&parent_score) = matched_parents.get(&parent_doc) {
+            if let Some(b) = bits.as_mut() {
+                if child_doc < max_doc {
+                    b.set(child_doc);
+                    any = true;
+                }
+            } else {
+                out_guard.grow(std::mem::size_of::<(u32, f32)>() as u64)?;
+                docs.push((child_doc, parent_score));
+            }
+        }
+    }
+
+    if let Some(b) = bits {
+        if !any {
+            return Ok(ResolvedJoinMatch::Empty);
+        }
+        return Ok(ResolvedJoinMatch::Bitset {
+            bits: b,
+            _reservation: out_guard.into_reservation(),
+        });
+    }
+    if docs.is_empty() {
+        return Ok(ResolvedJoinMatch::Empty);
+    }
+    docs.sort_unstable_by_key(|&(doc, _)| doc);
+    Ok(ResolvedJoinMatch::Scored {
+        docs,
+        _reservation: out_guard.into_reservation(),
+    })
+}
+
+pub(crate) fn resolve_parent_id_match(
+    q: &ParentIdQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    cancel: Option<&CancellationToken>,
+    breakers: Option<&CircuitBreakerRegistry>,
+) -> QuorixResult<ResolvedJoinMatch> {
+    #[cfg(test)]
+    TEST_JOIN_RESOLVES.fetch_add(1, Ordering::Relaxed);
+    let join_state = load_join_state(segment, sec, cancel)?;
+    if join_state.join_field.is_none() {
+        return Ok(ResolvedJoinMatch::Empty);
+    }
+    let live = segment.effective_live_docs(sec);
+    let max_doc = live.max_doc();
+    let mut guard = RequestBytesGuard::new(breakers);
+    let bytes = (words_for_bits(max_doc) * std::mem::size_of::<u64>()) as u64;
+    guard.grow(bytes)?;
+    let mut bits = FixedBitset::new_empty(max_doc);
+    let mut any = false;
+    for (idx, (&doc, raw)) in join_state.values.iter().enumerate() {
+        if let Some(tok) = cancel
+            && idx & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+        {
+            tok.check()?;
+        }
+        if !live.is_live(doc) || doc >= max_doc {
+            continue;
+        }
+        let Some(JoinFieldValue::Child {
+            relation,
+            parent_id,
+        }) = parse_join_field_value(raw)
+        else {
+            continue;
+        };
+        if parent_id == q.id && (q.type_name.is_empty() || relation == q.type_name) {
+            bits.set(doc);
+            any = true;
+        }
+    }
+    if !any
+        && let Some(parent_doc) = id_lookup(segment, sec, &q.id)
+        && live.is_live(parent_doc)
+    {
+        let mut doc = 0_u32;
+        while doc < max_doc {
+            if let Some(tok) = cancel
+                && (doc as usize) & (DICT_CANCEL_CHECK_INTERVAL - 1) == 0
+            {
+                tok.check()?;
+            }
+            if live.is_live(doc)
+                && doc != parent_doc
+                && owning_parent_doc(segment, sec, &join_state, doc) == Some(parent_doc)
+            {
+                bits.set(doc);
+                any = true;
+            }
+            let Some(next) = doc.checked_add(1) else {
+                break;
+            };
+            doc = next;
+        }
+    }
+    if !any {
+        return Ok(ResolvedJoinMatch::Empty);
+    }
+    Ok(ResolvedJoinMatch::Bitset {
+        bits,
+        _reservation: guard.into_reservation(),
+    })
+}
 
 /// Evaluates a `nested` query in the `[base_doc, base_doc + 1024)` window.
 #[allow(clippy::too_many_arguments)]
@@ -1355,7 +2480,7 @@ pub(crate) fn eval_has_child_window(
         }
         return Ok(());
     }
-    let groups = has_child_match_groups(q, segment, sec, analyzers, bm25, Some(stats))?;
+    let groups = has_child_match_groups(q, segment, sec, analyzers, bm25, None, Some(stats))?;
     let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
     for (parent_doc, children) in groups {
         if parent_doc < base_doc || parent_doc >= win_end {
@@ -1406,7 +2531,7 @@ pub(crate) fn eval_has_parent_window(
         }
         return Ok(());
     }
-    let matches = has_parent_matches(q, segment, sec, analyzers, bm25, Some(stats))?;
+    let matches = has_parent_matches(q, segment, sec, analyzers, bm25, None, Some(stats))?;
     let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
     for (child_doc, _parent_doc, parent_score) in matches {
         if child_doc < base_doc || child_doc >= win_end {
@@ -1437,7 +2562,7 @@ pub(crate) fn eval_parent_id_window(
     out_mask: &mut SelectionMask,
     out_scores: &mut ScoreBuffer,
 ) -> QuorixResult<()> {
-    let matches = parent_id_matches(q, segment, sec)?;
+    let matches = parent_id_matches(q, segment, sec, None)?;
     let win_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
     for (child_doc, score) in matches {
         if child_doc < base_doc || child_doc >= win_end {

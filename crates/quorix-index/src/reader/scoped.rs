@@ -118,10 +118,13 @@ fn or_doc_ids_into_words(words: &mut [u64], doc_ids: &[u32]) {
 
 /// Returns `true` if `meta`'s posting list contains at least one document permitted by
 /// `live_docs`. Fails closed (`Ok(false)`) when `postings` is absent under active tombstones/DLS.
+const RAW_ITER_CANCEL_CHECK_INTERVAL: usize = 4_096;
+
 fn has_any_live_posting(
     postings: Option<PostingsSectionReader<'_>>,
     meta: &TermMeta,
     live_docs: &EffectiveLiveDocs<'_>,
+    cancel: Option<&quorix_common::CancellationToken>,
 ) -> QuorixResult<bool> {
     if matches!(live_docs, EffectiveLiveDocs::AllLive { .. }) {
         return Ok(true);
@@ -133,7 +136,14 @@ fn has_any_live_posting(
         return Ok(false);
     };
     let mut cursor = postings.open_term_cursor(meta.to_term_posting_meta())?;
+    let mut steps = 0_usize;
     loop {
+        if let Some(tok) = cancel
+            && steps & (RAW_ITER_CANCEL_CHECK_INTERVAL - 1) == 0
+        {
+            tok.check()?;
+        }
+        steps += 1;
         let doc = cursor.advance(target);
         if let Some(err) = cursor.error() {
             return Err(err.clone().into());
@@ -362,7 +372,7 @@ impl<'a> ScopedTermDict<'a> {
         let Some(meta) = self.reader.seek_exact(term)? else {
             return Ok(None);
         };
-        if has_any_live_posting(self.postings, &meta, &self.live_docs)? {
+        if has_any_live_posting(self.postings, &meta, &self.live_docs, None)? {
             Ok(Some(meta))
         } else {
             Ok(None)
@@ -382,7 +392,7 @@ impl<'a> ScopedTermDict<'a> {
             let Some((found, meta)) = self.reader.seek_ceil(&probe)? else {
                 return Ok(None);
             };
-            if has_any_live_posting(self.postings, &meta, &self.live_docs)? {
+            if has_any_live_posting(self.postings, &meta, &self.live_docs, None)? {
                 return Ok(Some((found, meta)));
             }
             // Exact immediate lexicographical successor in `[u8]`.
@@ -461,8 +471,24 @@ pub struct ScopedTermDictIter<'a> {
 impl ScopedTermDictIter<'_> {
     /// Advances to the next visible `(term, meta)` pair without allocating per term.
     pub fn next_ref(&mut self) -> QuorixResult<Option<(&[u8], TermMeta)>> {
+        self.next_ref_with_cancel(None)
+    }
+
+    /// Like [`Self::next_ref`], checking `cancel` every [`RAW_ITER_CANCEL_CHECK_INTERVAL`] raw
+    /// dictionary terms and postings even when no term has a live posting.
+    pub fn next_ref_with_cancel(
+        &mut self,
+        cancel: Option<&quorix_common::CancellationToken>,
+    ) -> QuorixResult<Option<(&[u8], TermMeta)>> {
+        let mut raw_seen = 0_usize;
         while let Some((term, meta)) = self.inner.next_ref()? {
-            if has_any_live_posting(self.postings, &meta, &self.live_docs)? {
+            if let Some(tok) = cancel
+                && raw_seen & (RAW_ITER_CANCEL_CHECK_INTERVAL - 1) == 0
+            {
+                tok.check()?;
+            }
+            raw_seen += 1;
+            if has_any_live_posting(self.postings, &meta, &self.live_docs, cancel)? {
                 self.cur_term.clear();
                 self.cur_term.extend_from_slice(term);
                 return Ok(Some((self.cur_term.as_slice(), meta)));
@@ -548,6 +574,17 @@ impl<'a> ScopedPostings<'a> {
     /// terms decode whole `BLOCK_LEN` blocks and fold ids sharing a word into one store.
     pub fn term_bitset(&self, meta: TermPostingMeta, max_doc: u32) -> QuorixResult<FixedBitset> {
         let mut words = vec![0u64; (max_doc as usize).div_ceil(64)];
+        self.or_term_into_words(meta, max_doc, &mut words)?;
+        FixedBitset::from_words(words, max_doc)
+    }
+
+    /// ORs every live and DLS-permitted document of `meta` (below `max_doc`) into `words`.
+    pub fn or_term_into_words(
+        &self,
+        meta: TermPostingMeta,
+        max_doc: u32,
+        words: &mut [u64],
+    ) -> QuorixResult<()> {
         if meta.is_dense_bitset() {
             let dense = self.reader.open_dense_bitset(meta)?;
             let header = dense.header();
@@ -583,13 +620,13 @@ impl<'a> ScopedPostings<'a> {
                 if n == 0 {
                     break;
                 }
-                or_doc_ids_into_words(&mut words, &docs[..n]);
+                or_doc_ids_into_words(words, &docs[..n]);
             }
             if let Some(err) = cursor.error() {
                 return Err(err.clone().into());
             }
         }
-        FixedBitset::from_words(words, max_doc)
+        Ok(())
     }
 
     /// Convenience wrapper constructing [`TermPostingMeta`] from a [`TermMeta`] reference.

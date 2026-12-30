@@ -889,12 +889,35 @@ pub(crate) fn expand_prefix_terms(
     prefix: &[u8],
     max_expansions: usize,
 ) -> QuorixResult<Vec<(Vec<u8>, TermMeta)>> {
+    expand_prefix_terms_with_cancel(dict, prefix, max_expansions, None)
+}
+
+/// Like [`expand_prefix_terms`], checking `cancel` every
+/// [`crate::automaton::DICT_CANCEL_CHECK_INTERVAL`] visited terms.
+pub(crate) fn expand_prefix_terms_with_cancel(
+    dict: &ScopedTermDict<'_>,
+    prefix: &[u8],
+    max_expansions: usize,
+    cancel: Option<&quorix_common::CancellationToken>,
+) -> QuorixResult<Vec<(Vec<u8>, TermMeta)>> {
     if max_expansions == 0 {
         return Ok(Vec::new());
     }
+    if let Some(tok) = cancel {
+        tok.check()?;
+    }
+    #[cfg(test)]
+    crate::automaton::note_test_dict_walk();
     let mut out = Vec::new();
     let mut iter = dict.prefix_iter(prefix);
+    let mut visited = 0_usize;
     while let Some((term, meta)) = iter.next_ref()? {
+        visited += 1;
+        if let Some(tok) = cancel
+            && visited.is_multiple_of(crate::automaton::DICT_CANCEL_CHECK_INTERVAL)
+        {
+            tok.check()?;
+        }
         out.push((term.to_vec(), meta));
         if out.len() >= max_expansions {
             break;

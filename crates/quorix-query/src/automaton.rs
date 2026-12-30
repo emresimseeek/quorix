@@ -16,10 +16,257 @@
 //!   fuzziness resolution and `prefix_length` / `max_expansions` bounds.
 //! - OpenSearch 3.10.1 multi-term `rewrite` modes.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
-use quorix_common::{QuorixError, QuorixResult};
+use quorix_common::{
+    BreakerKind, CancellationToken, CircuitBreakerRegistry, MemoryReservation, QuorixError,
+    QuorixResult,
+};
 use quorix_index::{ScopedTermDict, TermMeta, extract_wildcard_trigrams};
+
+/// Default clause cap matching OpenSearch 3.10.1 `indices.query.bool.max_clause_count`.
+pub(crate) const DEFAULT_MAX_CLAUSES: usize = 1_024;
+
+/// Returns the OpenSearch 3.10.1 `too_many_clauses` error (`400`) for boolean multi-term rewrites.
+pub(crate) fn too_many_clauses_error(max_clauses: usize) -> QuorixError {
+    QuorixError::Typed {
+        status: 400,
+        error_type: "too_many_clauses".to_owned(),
+        reason: format!("maxClauseCount is set to {max_clauses}"),
+        caused_by: None,
+    }
+}
+
+/// Incrementally reserves bytes against [`BreakerKind::Request`] and releases them on drop.
+pub(crate) struct RequestBytesGuard<'a> {
+    breakers: Option<&'a CircuitBreakerRegistry>,
+    reservation: Option<MemoryReservation>,
+}
+
+impl<'a> RequestBytesGuard<'a> {
+    pub(crate) const fn new(breakers: Option<&'a CircuitBreakerRegistry>) -> Self {
+        Self {
+            breakers,
+            reservation: None,
+        }
+    }
+
+    pub(crate) fn grow(&mut self, bytes: u64) -> QuorixResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if let Some(res) = self.reservation.as_mut() {
+            res.grow(bytes)?;
+        } else if let Some(reg) = self.breakers {
+            self.reservation = Some(reg.reserve(BreakerKind::Request, bytes)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shrink(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(res) = self.reservation.as_mut() {
+            res.shrink(bytes);
+        }
+    }
+
+    pub(crate) const fn breakers(&self) -> Option<&'a CircuitBreakerRegistry> {
+        self.breakers
+    }
+
+    pub(crate) fn into_reservation(self) -> Option<MemoryReservation> {
+        self.reservation
+    }
+}
+
+struct HeapEntry<T> {
+    boost: f32,
+    term: Vec<u8>,
+    bytes: u64,
+    value: T,
+}
+
+impl<T> HeapEntry<T> {
+    /// Returns `true` when `(boost, term)` outranks `self` (higher boost, or earlier term).
+    fn is_beaten_by(&self, boost: f32, term: &[u8]) -> bool {
+        match boost.total_cmp(&self.boost) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => term < self.term.as_slice(),
+        }
+    }
+}
+
+impl<T> PartialEq for HeapEntry<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.boost.total_cmp(&other.boost) == Ordering::Equal && self.term == other.term
+    }
+}
+
+impl<T> Eq for HeapEntry<T> {}
+
+impl<T> Ord for HeapEntry<T> {
+    // Max-heap holds the WORST retained entry on top so eviction drops lowest boost / largest term.
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .boost
+            .total_cmp(&self.boost)
+            .then_with(|| self.term.cmp(&other.term))
+    }
+}
+
+impl<T> PartialOrd for HeapEntry<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Bounded top-`N` heap keeping the best terms by `(boost DESC, term ASC)` while accounting
+/// retained memory against [`BreakerKind::Request`] on every insertion/eviction.
+pub(crate) struct TopTermsHeap<'a, T> {
+    limit: usize,
+    heap: BinaryHeap<HeapEntry<T>>,
+    guard: RequestBytesGuard<'a>,
+}
+
+impl<'a, T> TopTermsHeap<'a, T> {
+    pub(crate) fn new(limit: usize, breakers: Option<&'a CircuitBreakerRegistry>) -> Self {
+        Self {
+            limit,
+            heap: BinaryHeap::with_capacity(limit.min(1_024)),
+            guard: RequestBytesGuard::new(breakers),
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        boost: f32,
+        term: &[u8],
+        build: impl FnOnce() -> QuorixResult<T>,
+    ) -> QuorixResult<()> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        if self.heap.len() >= self.limit
+            && self
+                .heap
+                .peek()
+                .is_some_and(|worst| !worst.is_beaten_by(boost, term))
+        {
+            return Ok(());
+        }
+        let item_bytes = (std::mem::size_of::<HeapEntry<T>>().saturating_add(term.len())) as u64;
+        if self.heap.len() < self.limit {
+            self.guard.grow(item_bytes)?;
+            let value = build()?;
+            self.heap.push(HeapEntry {
+                boost,
+                term: term.to_vec(),
+                bytes: item_bytes,
+                value,
+            });
+            return Ok(());
+        }
+        // Reserve any extra bytes BEFORE allocating the replacement term or building `value`.
+        let evicted_bytes = self.heap.peek().expect("non-empty heap").bytes;
+        if item_bytes > evicted_bytes {
+            self.guard.grow(item_bytes - evicted_bytes)?;
+        }
+        let value = match build() {
+            Ok(v) => v,
+            Err(err) => {
+                if item_bytes > evicted_bytes {
+                    self.guard.shrink(item_bytes - evicted_bytes);
+                }
+                return Err(err);
+            }
+        };
+        let _evicted = self.heap.pop().expect("non-empty heap");
+        if evicted_bytes > item_bytes {
+            self.guard.shrink(evicted_bytes - item_bytes);
+        }
+        self.heap.push(HeapEntry {
+            boost,
+            term: term.to_vec(),
+            bytes: item_bytes,
+            value,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn into_sorted_entries(self) -> (Vec<(Vec<u8>, T)>, Option<MemoryReservation>) {
+        let mut entries: Vec<HeapEntry<T>> = self.heap.into_vec();
+        entries.sort_by(|a, b| {
+            b.boost
+                .total_cmp(&a.boost)
+                .then_with(|| a.term.cmp(&b.term))
+        });
+        (
+            entries.into_iter().map(|e| (e.term, e.value)).collect(),
+            self.guard.into_reservation(),
+        )
+    }
+
+    pub(crate) fn into_sorted_vec(self) -> (Vec<T>, Option<MemoryReservation>) {
+        let (entries, res) = self.into_sorted_entries();
+        (entries.into_iter().map(|(_, v)| v).collect(), res)
+    }
+}
+
+/// How many dictionary entries are visited between cooperative cancel/deadline checks so long
+/// walks abort promptly without calling `Instant::now` on every term.
+pub(crate) const DICT_CANCEL_CHECK_INTERVAL: usize = 4_096;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DICT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_DICT_TERMS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_DICT_CANCEL_AT: std::cell::RefCell<Option<(usize, CancellationToken)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_dict_walks() {
+    TEST_DICT_WALKS.with(|c| c.set(0));
+    TEST_DICT_TERMS_VISITED.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_dict_walks() -> u64 {
+    TEST_DICT_WALKS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn test_dict_terms_visited() -> usize {
+    TEST_DICT_TERMS_VISITED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_dict_cancel_at(at: Option<(usize, CancellationToken)>) {
+    TEST_DICT_CANCEL_AT.with(|slot| *slot.borrow_mut() = at);
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn note_test_dict_walk() {
+    TEST_DICT_WALKS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn note_test_dict_term(visited: usize) {
+    TEST_DICT_TERMS_VISITED.with(|c| c.set(c.get() + 1));
+    TEST_DICT_CANCEL_AT.with(|slot| {
+        if let Some((target, tok)) = slot.borrow().as_ref()
+            && visited == *target
+        {
+            tok.cancel();
+        }
+    });
+}
 
 /// Default `max_determinized_states` matching Lucene / OpenSearch 3.10.1 (`10_000`).
 pub const DEFAULT_MAX_DETERMINIZED_STATES: usize = 10_000;
@@ -520,18 +767,52 @@ impl Dfa {
         dict: &ScopedTermDict<'_>,
         max_expansions: Option<usize>,
     ) -> QuorixResult<Vec<(Vec<u8>, TermMeta)>> {
-        if max_expansions == Some(0) {
-            return Ok(Vec::new());
-        }
+        self.intersect_term_dict_with_cancel(dict, max_expansions, None)
+    }
+
+    /// Like [`Self::intersect_term_dict`], checking `cancel` every
+    /// [`DICT_CANCEL_CHECK_INTERVAL`] visited terms.
+    pub fn intersect_term_dict_with_cancel(
+        &self,
+        dict: &ScopedTermDict<'_>,
+        max_expansions: Option<usize>,
+        cancel: Option<&CancellationToken>,
+    ) -> QuorixResult<Vec<(Vec<u8>, TermMeta)>> {
         let mut out = Vec::new();
+        self.intersect_term_dict_stream_with_cancel(dict, max_expansions, cancel, |term, meta| {
+            out.push((term.to_vec(), meta));
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Streams matching `(term, meta)` pairs from `dict` without retaining a term list in memory,
+    /// checking `cancel` every [`DICT_CANCEL_CHECK_INTERVAL`] scanned terms.
+    ///
+    /// Returns early when `on_match` returns `Ok(false)` or `max_expansions` matches are emitted.
+    pub fn intersect_term_dict_stream_with_cancel(
+        &self,
+        dict: &ScopedTermDict<'_>,
+        max_expansions: Option<usize>,
+        cancel: Option<&CancellationToken>,
+        mut on_match: impl FnMut(&[u8], TermMeta) -> QuorixResult<bool>,
+    ) -> QuorixResult<()> {
+        if max_expansions == Some(0) {
+            return Ok(());
+        }
+        if let Some(tok) = cancel {
+            tok.check()?;
+        }
+        #[cfg(test)]
+        note_test_dict_walk();
         let prefix = self.leading_literal_prefix();
 
         // Check if this DFA accepts only a single exact literal string (`^foo$`).
         if self.is_single_literal(&prefix) {
             if let Some(meta) = dict.seek_exact(&prefix)? {
-                out.push((prefix, meta));
+                let _ = on_match(&prefix, meta)?;
             }
-            return Ok(out);
+            return Ok(());
         }
 
         // Fast path: prefix_iter scans only the contiguous range sharing `prefix`.
@@ -541,20 +822,33 @@ impl Dfa {
         } else {
             dict.prefix_iter(&prefix)
         };
+        let mut visited = 0_usize;
+        let mut emitted = 0_usize;
         while let Some((term, meta)) = iter.next_ref()? {
+            visited += 1;
+            #[cfg(test)]
+            note_test_dict_term(visited);
+            if let Some(tok) = cancel
+                && visited.is_multiple_of(DICT_CANCEL_CHECK_INTERVAL)
+            {
+                tok.check()?;
+            }
             if self.matches(term) {
-                out.push((term.to_vec(), meta));
+                emitted += 1;
+                if !on_match(term, meta)? {
+                    break;
+                }
                 if let Some(limit) = max_expansions
-                    && out.len() >= limit
+                    && emitted >= limit
                 {
                     break;
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn is_single_literal(&self, prefix: &[u8]) -> bool {
+    pub(crate) fn is_single_literal(&self, prefix: &[u8]) -> bool {
         let mut cur = self.start;
         for &b in prefix {
             let st = &self.states[cur as usize];
@@ -2203,11 +2497,67 @@ pub fn expand_fuzzy_terms(
     max_expansions: usize,
     transpositions: bool,
 ) -> QuorixResult<Vec<FuzzyExpandedTerm>> {
+    expand_fuzzy_terms_with_cancel(
+        dict,
+        value,
+        fuzziness,
+        prefix_length,
+        max_expansions,
+        transpositions,
+        None,
+    )
+}
+
+/// Like [`expand_fuzzy_terms`], checking `cancel` every [`DICT_CANCEL_CHECK_INTERVAL`] scanned
+/// terms.
+pub fn expand_fuzzy_terms_with_cancel(
+    dict: &ScopedTermDict<'_>,
+    value: &str,
+    fuzziness: Fuzziness,
+    prefix_length: usize,
+    max_expansions: usize,
+    transpositions: bool,
+    cancel: Option<&CancellationToken>,
+) -> QuorixResult<Vec<FuzzyExpandedTerm>> {
+    Ok(expand_fuzzy_terms_with_cancel_and_breakers(
+        dict,
+        value,
+        fuzziness,
+        prefix_length,
+        max_expansions,
+        transpositions,
+        cancel,
+        None,
+    )?
+    .0)
+}
+
+/// Like [`expand_fuzzy_terms_with_cancel`], bounding retained terms with a [`TopTermsHeap`] and
+/// charging [`BreakerKind::Request`] while scanning.
+#[allow(clippy::too_many_arguments)]
+pub fn expand_fuzzy_terms_with_cancel_and_breakers(
+    dict: &ScopedTermDict<'_>,
+    value: &str,
+    fuzziness: Fuzziness,
+    prefix_length: usize,
+    max_expansions: usize,
+    transpositions: bool,
+    cancel: Option<&CancellationToken>,
+    breakers: Option<&CircuitBreakerRegistry>,
+) -> QuorixResult<(Vec<FuzzyExpandedTerm>, Option<MemoryReservation>)> {
+    if let Some(tok) = cancel {
+        tok.check()?;
+    }
+    #[cfg(test)]
+    note_test_dict_walk();
     let query_chars: Vec<char> = value.chars().collect();
     let max_edits = fuzziness.resolve_max_edits(query_chars.len());
     if max_edits == 0 {
         let mut out = Vec::new();
+        let mut guard = RequestBytesGuard::new(breakers);
         if let Some(meta) = dict.seek_exact(value.as_bytes())? {
+            let bytes = (std::mem::size_of::<FuzzyExpandedTerm>() + value.len()) as u64;
+            guard.grow(bytes)?;
             out.push(FuzzyExpandedTerm {
                 term: value.as_bytes().to_vec(),
                 meta,
@@ -2215,7 +2565,7 @@ pub fn expand_fuzzy_terms(
                 term_boost: 1.0,
             });
         }
-        return Ok(out);
+        return Ok((out, guard.into_reservation()));
     }
 
     let eff_prefix_len = prefix_length.min(query_chars.len());
@@ -2229,10 +2579,65 @@ pub fn expand_fuzzy_terms(
     };
 
     let q_len = query_chars.len();
-    let mut best: Vec<FuzzyExpandedTerm> = Vec::new();
     let mut cand_chars: Vec<char> = Vec::with_capacity(query_chars.len() + max_edits + 2);
+    let mut visited = 0_usize;
 
+    if max_expansions < usize::MAX {
+        // Store only metadata in the heap value so each term's bytes are kept and reserved once.
+        let mut heap: TopTermsHeap<'_, (TermMeta, usize, f32)> =
+            TopTermsHeap::new(max_expansions, breakers);
+        while let Some((term_bytes, meta)) = iter.next_ref()? {
+            visited += 1;
+            #[cfg(test)]
+            note_test_dict_term(visited);
+            if let Some(tok) = cancel
+                && visited.is_multiple_of(DICT_CANCEL_CHECK_INTERVAL)
+            {
+                tok.check()?;
+            }
+            let Ok(term_str) = std::str::from_utf8(term_bytes) else {
+                continue;
+            };
+            cand_chars.clear();
+            cand_chars.extend(term_str.chars());
+            if cand_chars.len() < eff_prefix_len {
+                continue;
+            }
+            let cand_suffix = &cand_chars[eff_prefix_len..];
+            let Some(dist) =
+                bounded_edit_distance(query_suffix, cand_suffix, max_edits, transpositions)
+            else {
+                continue;
+            };
+            let term_boost = fuzzy_term_boost(dist, q_len, cand_chars.len());
+            heap.push(term_boost, term_bytes, || Ok((meta, dist, term_boost)))?;
+        }
+        let (entries, reservation) = heap.into_sorted_entries();
+        let out = entries
+            .into_iter()
+            .map(
+                |(term, (meta, edit_distance, term_boost))| FuzzyExpandedTerm {
+                    term,
+                    meta,
+                    edit_distance,
+                    term_boost,
+                },
+            )
+            .collect();
+        return Ok((out, reservation));
+    }
+
+    let mut best: Vec<FuzzyExpandedTerm> = Vec::new();
+    let mut guard = RequestBytesGuard::new(breakers);
     while let Some((term_bytes, meta)) = iter.next_ref()? {
+        visited += 1;
+        #[cfg(test)]
+        note_test_dict_term(visited);
+        if let Some(tok) = cancel
+            && visited.is_multiple_of(DICT_CANCEL_CHECK_INTERVAL)
+        {
+            tok.check()?;
+        }
         let Ok(term_str) = std::str::from_utf8(term_bytes) else {
             continue;
         };
@@ -2247,20 +2652,17 @@ pub fn expand_fuzzy_terms(
         else {
             continue;
         };
-
+        let bytes = (std::mem::size_of::<FuzzyExpandedTerm>() + term_bytes.len()) as u64;
+        guard.grow(bytes)?;
         best.push(FuzzyExpandedTerm {
             term: term_bytes.to_vec(),
             meta,
             edit_distance: dist,
             term_boost: fuzzy_term_boost(dist, q_len, cand_chars.len()),
         });
-        // Trim now and then, so that a short text over a large dictionary stays small.
-        if best.len() >= max_expansions.saturating_mul(2).max(4_096) {
-            rank_expanded_terms(&mut best, max_expansions, |t| (t.term_boost, &t.term));
-        }
     }
     rank_expanded_terms(&mut best, max_expansions, |t| (t.term_boost, &t.term));
-    Ok(best)
+    Ok((best, guard.into_reservation()))
 }
 
 /// Sorts terms by boost, then by term, and keeps the first `size`: the terms Lucene chooses for

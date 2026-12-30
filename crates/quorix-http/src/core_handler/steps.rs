@@ -376,10 +376,7 @@ pub(super) fn query(
             }
             // Without hits and a filter for them, the aggregations count the matches; a scroll
             // still needs the query step so its context is opened.
-            let cancel = request.timeout.map_or_else(
-                quorix_common::CancellationToken::new,
-                quorix_common::CancellationToken::with_timeout,
-            );
+            let cancel = crate::engine::current_search_cancel(request.timeout);
             let owned_scope;
             let mut step_request = request.clone();
             step_request.global_stats = global_stats.clone();
@@ -629,10 +626,7 @@ fn scroll_page(
         ..
     } = moment::at(Some(step.now), || {
         engine.run_partial(&scope, true, |scope| {
-            let cancel = request.timeout.map_or_else(
-                quorix_common::CancellationToken::new,
-                quorix_common::CancellationToken::with_timeout,
-            );
+            let cancel = crate::engine::current_search_cancel(request.timeout);
             let owned_scope;
             let mut step_request = request.clone();
             let eff_scope = if !step_request.derived.is_empty() {

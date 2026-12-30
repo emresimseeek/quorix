@@ -65,11 +65,12 @@ pub(crate) fn with_joins_resolved<'q>(
 ) -> QuorixResult<std::borrow::Cow<'q, Query>> {
     let has_join = quorix_query::join_scope::contains_join(query);
     let has_knn = quorix_query::join_scope::contains_knn(query);
-    if !has_join && !has_knn {
-        return Ok(std::borrow::Cow::Borrowed(query));
-    }
     let readers: Vec<&dyn SegmentReader> = segments.iter().map(|s| s.as_ref()).collect();
-    let mut owned = query.clone();
+    let mut owned =
+        quorix_query::rewrite_multi_terms_on_shard(query, &readers, sec, cancel, breakers)?;
+    if !has_join && !has_knn {
+        return Ok(std::borrow::Cow::Owned(owned));
+    }
     if has_join {
         owned = quorix_query::join_scope::resolve_joins(
             owned,

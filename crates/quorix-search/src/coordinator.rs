@@ -1207,32 +1207,35 @@ impl LocalSearchCoordinator {
             }
         } else {
             // Concurrent Multi-Segment Path: prepare once, fan out per segment on PoolKind::Search.
-            let plan = Arc::new(match request.global_stats.as_deref() {
-                Some(global) => PreparedShardPlan::prepare_with_global_stats(
-                    active_query,
-                    &seg_refs,
-                    global,
-                    sec,
-                    analyzers,
-                    QueryExecOptions {
-                        bm25: request.bm25,
-                        enable_cbo: request.enable_cbo,
-                        knn_checked: true,
-                    },
-                )?,
-                None => PreparedShardPlan::prepare_with_stats(
-                    active_query,
-                    &seg_refs,
-                    stats_segments.unwrap_or(&seg_refs),
-                    sec,
-                    analyzers,
-                    QueryExecOptions {
-                        bm25: request.bm25,
-                        enable_cbo: request.enable_cbo,
-                        knn_checked: true,
-                    },
-                )?,
-            });
+            let plan = Arc::new(
+                match request.global_stats.as_deref() {
+                    Some(global) => PreparedShardPlan::prepare_with_global_stats(
+                        active_query,
+                        &seg_refs,
+                        global,
+                        sec,
+                        analyzers,
+                        QueryExecOptions {
+                            bm25: request.bm25,
+                            enable_cbo: request.enable_cbo,
+                            knn_checked: true,
+                        },
+                    )?,
+                    None => PreparedShardPlan::prepare_with_stats(
+                        active_query,
+                        &seg_refs,
+                        stats_segments.unwrap_or(&seg_refs),
+                        sec,
+                        analyzers,
+                        QueryExecOptions {
+                            bm25: request.bm25,
+                            enable_cbo: request.enable_cbo,
+                            knn_checked: true,
+                        },
+                    )?,
+                }
+                .with_breakers(breakers.clone()),
+            );
 
             // An explanation shows the clauses as the request has them.
             let explain_plan = if request.explain {
@@ -1455,6 +1458,19 @@ impl LocalSearchCoordinator {
                 None
             };
 
+            let seg_refs_all: Vec<&dyn SegmentReader> =
+                segments.iter().map(|s| s.as_ref()).collect();
+            let sort_specs_cow = crate::sort::rewrite_sort_nested_filters(
+                &sort_specs,
+                &seg_refs_all,
+                sec,
+                Some(eff_cancel),
+                breakers.as_ref(),
+            )?;
+            let sort_specs = match sort_specs_cow {
+                std::borrow::Cow::Borrowed(_) => Arc::clone(&sort_specs),
+                std::borrow::Cow::Owned(v) => Arc::new(v),
+            };
             let mut timed_out = false;
             let non_largest_docs = total_docs.saturating_sub(max_seg_docs);
             let run_inline_for_cursor = search_after.is_some()
@@ -1817,7 +1833,8 @@ impl LocalSearchCoordinator {
                 knn_checked: true,
                 ..QueryExecOptions::default()
             },
-        )?;
+        )?
+        .with_breakers(breakers.clone());
         let mut windows: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for (pos, &(seg_idx, doc_id)) in docs.iter().enumerate() {
             windows
@@ -1885,17 +1902,20 @@ impl LocalSearchCoordinator {
             },
         )?;
         let effective_query = rewritten_opt.as_ref().unwrap_or(&request.query);
-        let plan = Arc::new(PreparedShardPlan::prepare(
-            effective_query,
-            &seg_refs,
-            sec,
-            analyzers,
-            QueryExecOptions {
-                bm25: quorix_query::Bm25Params::default(),
-                enable_cbo: request.enable_cbo,
-                knn_checked: true,
-            },
-        )?);
+        let plan = Arc::new(
+            PreparedShardPlan::prepare(
+                effective_query,
+                &seg_refs,
+                sec,
+                analyzers,
+                QueryExecOptions {
+                    bm25: quorix_query::Bm25Params::default(),
+                    enable_cbo: request.enable_cbo,
+                    knn_checked: true,
+                },
+            )?
+            .with_breakers(breakers.clone()),
+        );
 
         let active_segments: Vec<&Arc<dyn SegmentReader>> = segments
             .iter()
@@ -2935,6 +2955,9 @@ pub fn rank_inner_docs(
             rescore_trace: None,
         })
         .collect();
+    let mut nested_filter_cache = crate::sort::NestedSortFilterCache::default();
+    let all_seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(|s| s.as_ref()).collect();
+    nested_filter_cache.rewrite_nested_filters(&specs, &all_seg_refs, sec, None)?;
     for ((segment_index, window), positions) in windows {
         let Some(segment) = segments.get(segment_index) else {
             continue;
@@ -2948,7 +2971,7 @@ pub fn rank_inner_docs(
             scores[rel] = docs[pos].score;
         }
         let mut columns = Vec::new();
-        crate::sort::extract_window_sort_keys_with_analyzers(
+        crate::sort::extract_window_sort_keys_with_cache(
             segment.as_ref(),
             offsets[segment_index],
             base_doc,
@@ -2957,6 +2980,7 @@ pub fn rank_inner_docs(
             &scores,
             sec,
             analyzers,
+            Some(&mut nested_filter_cache),
             &mut columns,
         )?;
         for &pos in &positions {
@@ -3205,6 +3229,13 @@ fn count_hybrid_shard_matches_rewritten(
         boost: 1.0,
         name: None,
     });
+    let union_query = quorix_query::rewrite_multi_terms_on_shard(
+        &union_query,
+        &segments.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+        sec,
+        None,
+        None,
+    )?;
     let mut total = 0_u64;
     for seg in segments {
         let (bits, _) = execute_query_to_bitset(
@@ -5660,6 +5691,15 @@ fn eval_monotonic_doc_order(
     let Some(cursor) = resolve_monotonic_cursor(mode, search_after, shard_ordinal, sort_specs)
     else {
         // Unexpected cursor value type: fall back cleanly to the generic path.
+        let seg_refs_all: Vec<&dyn SegmentReader> = segments.iter().map(|s| s.as_ref()).collect();
+        let sort_specs_cow = crate::sort::rewrite_sort_nested_filters(
+            sort_specs,
+            &seg_refs_all,
+            sec,
+            Some(cancel),
+            None,
+        )?;
+        let sort_specs: &[SortSpec] = &sort_specs_cow;
         let mut total_matched = 0_u64;
         let mut max_score: Option<f32> = None;
         let mut global_heap: BinaryHeap<WorstFirst<'_>> =
@@ -6205,6 +6245,7 @@ fn eval_single_segment_sorted<'a>(
         WindowGate::Run
     };
 
+    let mut nested_filter_cache = crate::sort::NestedSortFilterCache::default();
     plan.eval_segment_window_range_gated_pruned(
         segment,
         pruning_seg_idx,
@@ -6282,6 +6323,7 @@ fn eval_single_segment_sorted<'a>(
                 &out_scores.0,
                 sec,
                 analyzers,
+                Some(&mut nested_filter_cache),
                 &mut col_scratch,
             )?;
 
