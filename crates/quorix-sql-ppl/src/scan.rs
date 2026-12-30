@@ -203,6 +203,8 @@ pub struct LocalIndexMember {
     pub base_query: Option<Query>,
     /// Analyzer registry used when running `base_query` / pushed filters on this index.
     pub analyzers: Arc<AnalyzerRegistry>,
+    /// Optional mapping-merged schema so mapped fields with no indexed values remain present.
+    pub schema: Option<SchemaRef>,
 }
 
 /// Pure, commutative, and associative merge of two definitions of the same field from different
@@ -862,7 +864,9 @@ impl QuorixTableProvider {
             .map(|m| {
                 (
                     m.index_name.as_str(),
-                    discover_schema(&m.segments, &m.security, &multi_value_fields),
+                    m.schema.clone().unwrap_or_else(|| {
+                        discover_schema(&m.segments, &m.security, &multi_value_fields)
+                    }),
                 )
             })
             .collect();

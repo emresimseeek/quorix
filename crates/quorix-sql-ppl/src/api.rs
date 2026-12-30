@@ -132,7 +132,9 @@ pub fn arrow_type_to_opensearch_ppl(dt: &DataType) -> &'static str {
         {
             "string"
         }
-        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => "timestamp",
+        DataType::Date32 => "date",
+        DataType::Time32(_) | DataType::Time64(_) => "time",
+        DataType::Date64 | DataType::Timestamp(_, _) => "timestamp",
         DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => "array",
         DataType::Struct(_) | DataType::Map(_, _) => "object",
         DataType::Null => "null",
@@ -536,7 +538,7 @@ fn extract_schema_and_rows_with_mode(
                     };
                 row.push(match narrowed {
                     Some(v) => f32_to_json(v as f32),
-                    None if is_ppl => format_timestamp_utc(col, r)
+                    None if is_ppl => format_ppl_temporal(col, r)
                         .map_or_else(|| arrow_cell_to_json(col, r), Value::String),
                     None => arrow_cell_to_json(col, r),
                 });
@@ -545,6 +547,34 @@ fn extract_schema_and_rows_with_mode(
         }
     }
     (cols, rows)
+}
+
+/// Formats a `Date32`, `Time32(Second)`, or `Timestamp` cell for PPL JSON output.
+fn format_ppl_temporal(col: &ArrayRef, row: usize) -> Option<String> {
+    if col.is_null(row) {
+        return None;
+    }
+    match col.data_type() {
+        DataType::Date32 => {
+            let days = col.as_any().downcast_ref::<Date32Array>()?.value(row);
+            let (y, m, d) = crate::ppl_exec::ops::civil_from_days(i64::from(days));
+            Some(format!("{y:04}-{m:02}-{d:02}"))
+        }
+        DataType::Time32(TimeUnit::Second) => {
+            let secs = col
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Time32SecondArray>()?
+                .value(row)
+                .max(0) as u32;
+            Some(format!(
+                "{:02}:{:02}:{:02}",
+                secs / 3600,
+                (secs % 3600) / 60,
+                secs % 60
+            ))
+        }
+        _ => format_timestamp_utc(col, row),
+    }
 }
 
 /// Renders a timestamp cell as `yyyy-MM-dd HH:mm:ss[.fraction]` (UTC); `None` for other

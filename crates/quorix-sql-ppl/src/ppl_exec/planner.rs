@@ -22,11 +22,12 @@ use quorix_index::SegmentReader;
 use crate::ppl::ast::{PplJoinType, RexMode, SortKey};
 use crate::ppl::ir::{PplIrAggExpr, PplIrExpr, PplIrFillNullMode, PplIrGroupExpr, PplLogicalPlan};
 use crate::ppl::parse_and_lower_ppl;
+use crate::ppl_exec::functions::validate_ppl_expr_functions;
 use crate::ppl_exec::grok::{CompiledGrok, CompiledParse, CompiledRex};
 use crate::ppl_exec::ops::{
     CellValue, EvalExec, FillNullExec, MvExpandExec, ParseGrokRexExec, ParseGrokRexKind, SpathExec,
-    TopRareExec, TopRareMode, build_col_map, collect_rows, eval_ppl_expr,
-    futures_stream_from_async, make_plan_properties, rows_to_batch,
+    TopRareExec, TopRareMode, build_col_map, collect_rows, futures_stream_from_async,
+    make_plan_properties, rows_to_batch, try_eval_ppl_expr,
 };
 use crate::ppl_exec::stateful::{
     DedupExec, EventStatsExec, JoinAppendExec, LookupExec, RunningAgg, StreamStatsExec,
@@ -226,7 +227,9 @@ impl PplExecutor {
                 let mut child_demand = demand.clone();
                 extend_ir_fields(predicate, &mut child_demand.referenced);
                 let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
-                validate_filter_fields(predicate, &child.schema())?;
+                let schema = child.schema();
+                validate_ppl_expr_functions(predicate, &schema)?;
+                validate_filter_fields(predicate, &schema)?;
                 Ok(Arc::new(PplFilterExec::new(child, predicate.clone())))
             }
             PplLogicalPlan::Project {
@@ -281,6 +284,30 @@ impl PplExecutor {
                     extend_ir_fields(&assign.expr, &mut child_demand.referenced);
                 }
                 let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
+                let mut eval_fields: Vec<Field> = child
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| (**f).clone())
+                    .collect();
+                for assign in assignments {
+                    let cur_schema = Schema::new(eval_fields.clone());
+                    validate_ppl_expr_functions(&assign.expr, &cur_schema)?;
+                    let inferred =
+                        crate::ppl_exec::ops::infer_eval_expr_type(&assign.expr, &eval_fields);
+                    let ty = if matches!(inferred, DataType::Null) {
+                        DataType::Utf8
+                    } else {
+                        inferred
+                    };
+                    if let Some(existing) =
+                        eval_fields.iter_mut().find(|f| f.name() == &assign.target)
+                    {
+                        *existing = Field::new(&assign.target, ty, true);
+                    } else {
+                        eval_fields.push(Field::new(&assign.target, ty, true));
+                    }
+                }
                 Ok(Arc::new(EvalExec::new(child, assignments.clone())))
             }
             PplLogicalPlan::Stats {
@@ -300,6 +327,7 @@ impl PplExecutor {
                 let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 let schema = child.schema();
                 for group in by {
+                    validate_ppl_expr_functions(&group.expr, &schema)?;
                     validate_filter_fields(&group.expr, &schema)?;
                 }
                 validate_ppl_aggs(aggs, &schema)?;
@@ -457,6 +485,17 @@ impl PplExecutor {
                     }
                 }
                 let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
+                let schema = child.schema();
+                match mode {
+                    PplIrFillNullMode::WithFields { value, .. } => {
+                        validate_ppl_expr_functions(value, &schema)?;
+                    }
+                    PplIrFillNullMode::UsingMappings(mappings) => {
+                        for (_, expr) in mappings {
+                            validate_ppl_expr_functions(expr, &schema)?;
+                        }
+                    }
+                }
                 Ok(Arc::new(FillNullExec::new(child, mode.clone())))
             }
             PplLogicalPlan::Parse {
@@ -565,6 +604,16 @@ impl PplExecutor {
                 }
                 let l = self.lower_to_plan_with_demand(left, security, &left_demand)?;
                 let r = self.lower_to_plan_with_demand(right, security, &right_demand)?;
+                if let Some(expr) = on {
+                    let mut combined: Vec<Field> =
+                        l.schema().fields().iter().map(|f| (**f).clone()).collect();
+                    for f in r.schema().fields() {
+                        if !combined.iter().any(|ef| ef.name() == f.name()) {
+                            combined.push((**f).clone());
+                        }
+                    }
+                    validate_ppl_expr_functions(expr, &Schema::new(combined))?;
+                }
                 Ok(Arc::new(JoinAppendExec::new_join(
                     l,
                     r,
@@ -897,10 +946,15 @@ impl ExecutionPlan for PplFilterExec {
         Ok(futures_stream_from_async(schema.clone(), async move {
             let (in_schema, rows) = collect_rows(&input, context).await?;
             let col_map = build_col_map(&in_schema);
-            let kept: Vec<Vec<CellValue>> = rows
-                .into_iter()
-                .filter(|r| eval_ppl_expr(&predicate, &col_map, r).as_bool())
-                .collect();
+            let mut kept = Vec::new();
+            for r in rows {
+                if try_eval_ppl_expr(&predicate, &col_map, &r)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .as_bool()
+                {
+                    kept.push(r);
+                }
+            }
             rows_to_batch(&schema, &kept)
         }))
     }
@@ -1419,10 +1473,13 @@ impl ExecutionPlan for PplStatsExec {
             // (group values, per-agg accumulator)
             let mut groups: BTreeMap<String, (Vec<CellValue>, Vec<RunningAgg>)> = BTreeMap::new();
             for row in &rows {
-                let gvals: Vec<CellValue> = by
-                    .iter()
-                    .map(|g| eval_ppl_expr(&g.expr, &col_map, row))
-                    .collect();
+                let mut gvals = Vec::with_capacity(by.len());
+                for g in &by {
+                    gvals.push(
+                        try_eval_ppl_expr(&g.expr, &col_map, row)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                    );
+                }
                 let gkey = gvals
                     .iter()
                     .map(CellValue::key_string)
@@ -1432,14 +1489,16 @@ impl ExecutionPlan for PplStatsExec {
                     .entry(gkey)
                     .or_insert_with(|| (gvals, vec![RunningAgg::default(); specs.len()]));
                 for (i, (kind, arg, order, _)) in specs.iter().enumerate() {
-                    let val = arg
-                        .as_ref()
-                        .map_or(CellValue::Int(1), |e| eval_ppl_expr(e, &col_map, row));
+                    let val = match arg.as_ref() {
+                        Some(e) => try_eval_ppl_expr(e, &col_map, row)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                        None => CellValue::Int(1),
+                    };
                     entry.1[i].push(*kind, &val, *order);
                 }
             }
 
-            let out_rows: Vec<Vec<CellValue>> = groups
+            let mut out_rows: Vec<Vec<CellValue>> = groups
                 .into_values()
                 .map(|(gvals, accs)| {
                     let mut row = Vec::with_capacity(specs.len() + gvals.len());
@@ -1450,6 +1509,14 @@ impl ExecutionPlan for PplStatsExec {
                     row
                 })
                 .collect();
+            if out_rows.is_empty() && by.is_empty() {
+                let empty = RunningAgg::default();
+                let mut row = Vec::with_capacity(specs.len());
+                for (kind, arg, _, out_type) in &specs {
+                    row.push(empty.finalize(*kind, arg.is_some(), out_type, true));
+                }
+                out_rows.push(row);
+            }
 
             rows_to_batch(&schema, &out_rows)
         }))
@@ -1684,8 +1751,12 @@ fn collect_ir_fields(expr: &PplIrExpr, out: &mut Vec<String>) {
             collect_ir_fields(left, out);
             collect_ir_fields(right, out);
         }
-        PplIrExpr::Call { args, .. } => {
-            for arg in args {
+        PplIrExpr::Call { name, args, .. } => {
+            let skip_first = name.eq_ignore_ascii_case("timestampdiff");
+            for (idx, arg) in args.iter().enumerate() {
+                if skip_first && idx == 0 && matches!(arg, PplIrExpr::Field { .. }) {
+                    continue;
+                }
                 collect_ir_fields(arg, out);
             }
         }

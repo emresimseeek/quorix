@@ -1,5 +1,6 @@
 //! Custom DataFusion `ExecutionPlan` operators and executor for OpenSearch 3.10.1 PPL.
 
+pub mod functions;
 pub mod grok;
 pub mod ops;
 pub mod planner;
