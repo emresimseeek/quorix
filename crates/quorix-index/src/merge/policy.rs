@@ -1018,7 +1018,9 @@ mod background_tests {
         let indices: Vec<usize> = (0..10).collect();
         let tot_after: u64 = tiny.iter().map(|s| s.estimated_live_bytes()).sum();
         let tot_before: u64 = tiny.iter().map(|s| s.size_bytes).sum();
-        let c = build_candidate(&tiny, &indices, false, tot_after, 10_000, tot_before, 0, &cfg);
+        let c = build_candidate(
+            &tiny, &indices, false, tot_after, 10_000, tot_before, 0, &cfg,
+        );
         let expected_skew = (floor as f64) / ((10 * floor) as f64);
         let expected = expected_skew * (tot_after.max(1) as f64).powf(0.05);
         assert!(
@@ -1027,7 +1029,9 @@ mod background_tests {
             c.score
         );
 
-        let hit = build_candidate(&tiny, &indices, true, tot_after, 10_000, tot_before, 0, &cfg);
+        let hit = build_candidate(
+            &tiny, &indices, true, tot_after, 10_000, tot_before, 0, &cfg,
+        );
         let expected_hit = (1.0 / cfg.segments_per_tier) * (tot_after.max(1) as f64).powf(0.05);
         assert!(
             (hit.score - expected_hit).abs() <= 1e-12,
