@@ -1,5 +1,4 @@
-//! Deterministic segment-byte parity and memory measurement for `TermDictArena` and flush
-//! encoding across repeated terms, long shared-prefix terms, empty values, multi-valued gaps,
+//! Deterministic segment-byte parity for `TermDictArena` and flush encoding across repeated terms, long shared-prefix terms, empty values, multi-valued gaps,
 //! nested documents, duplicate ids, in-buffer deletes, all four `index_options`, non-ASCII text,
 //! and index sorting.
 
@@ -9,7 +8,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use quorix_analysis::{Analyzer, TokenEmitter, TokenFilter, TokenRef, WhitespaceTokenizer};
 use quorix_common::{
@@ -462,90 +460,4 @@ fn flushed_segment_matches_golden_across_all_index_options_and_edge_cases() {
         .take_captured(flushed[0].segment_ulid)
         .expect("captured pool");
     compare_or_save("pool_dup_delete", &bytes_p);
-}
-
-#[test]
-#[ignore = "micro measurement run explicitly with --ignored --nocapture"]
-fn measure_term_dict_bytes_per_occurrence_and_speed() {
-    let mut rng = Lcg(0xBEEF_CAFE_2026_1227);
-    let vocab_size = 8_000usize;
-    let vocab: Vec<String> = (0..vocab_size)
-        .map(|i| {
-            if i < 20 {
-                format!("sw{i}")
-            } else {
-                format!("term_{i:05}")
-            }
-        })
-        .collect();
-
-    // Sample Zipf-like token stream: 500 docs x 1,500 tokens = 750,000 occurrences.
-    let doc_count = 500u32;
-    let tokens_per_doc = 1_500usize;
-    let mut docs_text = Vec::with_capacity(doc_count as usize);
-    for _ in 0..doc_count {
-        let mut s = String::with_capacity(tokens_per_doc * 10);
-        for t in 0..tokens_per_doc {
-            if t > 0 {
-                s.push(' ');
-            }
-            let r = rng.next_usize(100);
-            let idx = if r < 35 {
-                rng.next_usize(20)
-            } else if r < 70 {
-                20 + rng.next_usize(500)
-            } else {
-                520 + rng.next_usize(vocab_size - 520)
-            };
-            s.push_str(&vocab[idx]);
-        }
-        docs_text.push(s);
-    }
-
-    for (label, offsets) in [("positions_only", false), ("with_offsets", true)] {
-        let mut dwpt = DwptBuffer::new(fixed_ulid(if offsets { 2 } else { 1 }));
-        dwpt.set_field_text_options(
-            FieldId::new(0),
-            TextFieldOptions {
-                offsets,
-                ..TextFieldOptions::default()
-            },
-        );
-        let t0 = Instant::now();
-        for (i, text) in docs_text.iter().enumerate() {
-            let fields = [(FieldId::new(0), "body", DwptFieldValue::Text(text))];
-            let doc = DwptDocument {
-                id: DocumentId::user_provided(format!("t-{i}")).expect("id"),
-                op_type: DocOpType::Index,
-                concurrency: ConcurrencyCheck::None,
-                primary_term: PrimaryTerm::INITIAL,
-                fields: &fields,
-                raw_source: text.as_bytes(),
-            };
-            dwpt.index_document(&doc, SeqNo::new(i as u64).expect("seq"), 1)
-                .expect("index");
-        }
-        let idx_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let f = dwpt.field(FieldId::new(0)).expect("body");
-        let td = f.term_dict();
-        let cap = td.capacity_bytes();
-        let occs = td.position_count();
-        let postings = td.posting_count();
-        let terms = td.term_count();
-        let est = dwpt.estimated_bytes();
-        let docs_per_204m = (204.8 * 1024.0 * 1024.0) / (est as f64 / f64::from(doc_count));
-        let t1 = Instant::now();
-        let sink = SearchSegmentSink::with_capture(false);
-        let _ = sink.flush_dwpt(&dwpt).expect("flush");
-        let flush_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "MEASURE {label}: docs={doc_count} terms={terms} postings={postings} occs={occs} \
-             td_cap_mib={:.2} bytes_per_occ={:.2} est_mib={:.2} proj_docs_per_204mib={:.0} \
-             idx_ms={idx_ms:.1} flush_ms={flush_ms:.1}",
-            cap as f64 / (1024.0 * 1024.0),
-            cap as f64 / occs as f64,
-            est as f64 / (1024.0 * 1024.0),
-            docs_per_204m,
-        );
-    }
 }

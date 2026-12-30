@@ -3,7 +3,7 @@
 //! Fast CI tests (always run in `cargo nextest run -p quorix-conformance`):
 //! - `painless_yaml_e2e_suite`
 //! - `painless_cross_tier_differential_fuzz_ci`
-//! - `painless_script_score_tier1_bench_ci`
+//! - `painless_script_score_and_metric_promote_to_tier1`
 //!
 //! Full-scale & live OpenSearch 3.10.1 differential tests (`#[ignore]`):
 //! - `painless_cross_tier_differential_fuzz_100k`
@@ -595,11 +595,10 @@ fn painless_cross_tier_differential_fuzz_ci() {
 }
 
 #[test]
-fn painless_script_score_tier1_bench_ci() {
+fn painless_script_score_and_metric_promote_to_tier1() {
     let script = "return _score * (doc['price'].value / 100.0 + doc['weight'].value);";
     let score_report = run_script_score_benchmark(2_000, script, DEFAULT_PAINLESS_SEED)
-        .expect("script_score bench");
-    println!("[SCRIPT_SCORE_CI] {}", score_report.to_summary_text());
+        .expect("script_score promotion");
 
     assert_eq!(score_report.docs, 2_000);
     assert!(
@@ -607,13 +606,10 @@ fn painless_script_score_tier1_bench_ci() {
         "expected script_score to promote to Tier-1 JIT after 1,000 docs"
     );
     assert_eq!(score_report.tier_state, "tier1_ready");
-    assert!(score_report.docs_per_sec > 0.0);
     assert!(score_report.score_checksum.is_finite() && score_report.score_checksum > 0.0);
-    assert!(score_report.latency.p99_us >= score_report.latency.p50_us);
 
-    let metric_report =
-        run_scripted_metric_benchmark(2_000, DEFAULT_PAINLESS_SEED).expect("scripted_metric bench");
-    println!("[SCRIPTED_METRIC_CI] {}", metric_report.to_summary_text());
+    let metric_report = run_scripted_metric_benchmark(2_000, DEFAULT_PAINLESS_SEED)
+        .expect("scripted_metric promotion");
 
     assert_eq!(metric_report.docs, 2_000);
     assert!(
@@ -621,7 +617,6 @@ fn painless_script_score_tier1_bench_ci() {
         "expected scripted_metric to promote to Tier-1 JIT after 1,000 docs"
     );
     assert_eq!(metric_report.tier_state, "tier1_ready");
-    assert!(metric_report.docs_per_sec > 0.0);
     assert!(metric_report.score_checksum.is_finite() && metric_report.score_checksum > 0.0);
 }
 

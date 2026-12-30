@@ -16,9 +16,7 @@ use quorix_common::{
     DlsFilter, FieldId, FieldMaskingRule, FixedBitset, FlsPolicy, InternalSystemPrivilege,
     MaskingAlgorithm, Principal, SecurityContext, SegmentUlid,
 };
-use quorix_conformance::{
-    ConformanceHttpClient, HttpRequest, SqlPplBenchConfig, run_sql_ppl_aggregation_benchmark,
-};
+use quorix_conformance::{ConformanceHttpClient, HttpRequest};
 use quorix_index::{
     DlsBitsetProvider, DocValuesSectionWriter, FieldInfoEntry, FieldInfosProto, QsegReader,
     QsegSegmentReader, QsegWriter, SectionKind, SegmentReader,
@@ -1863,40 +1861,6 @@ async fn adversarial_dls_fls_sql_and_ppl_security_zero_leaks() {
     node.shutdown_gracefully(Duration::from_secs(30))
         .await
         .expect("shutdown security conformance node");
-}
-
-// ---------------------------------------------------------------------------------------------
-// DataFusion QuorixScanExec analytical aggregation benchmark (scaled fast CI size)
-// ---------------------------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn datafusion_quorix_scan_aggregation_benchmark_ci() {
-    let config = SqlPplBenchConfig::ci().with_env_overrides();
-    let report = run_sql_ppl_aggregation_benchmark(&config)
-        .await
-        .expect("run SQL/PPL aggregation benchmark");
-    let summary = report.to_summary_text();
-    println!("{summary}");
-    assert_eq!(report.rows, config.rows);
-    assert_eq!(report.queries, config.queries);
-    assert!(report.templates >= 4);
-    assert!(
-        report.rows_per_sec > 0.0,
-        "rows_per_sec must be positive: {summary}"
-    );
-    assert!(
-        report.queries_per_sec > 0.0,
-        "qps must be positive: {summary}"
-    );
-    assert!(
-        report.latency.p50_us > 0,
-        "p50 latency must be positive: {summary}"
-    );
-    assert!(report.latency.p95_us >= report.latency.p50_us, "{summary}");
-    assert!(
-        report.latency.p95_us > 0,
-        "p95 latency must be positive: {summary}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

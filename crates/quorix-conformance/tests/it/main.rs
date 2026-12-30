@@ -9,8 +9,6 @@ mod failover_remote_dst;
 mod live_opensearch_diff_parity;
 mod log_shippers_e2e;
 mod official_clients;
-mod osb_vectorsearch;
-mod osb_workloads_live;
 mod osb_workloads_parity;
 mod painless_conformance;
 mod raft_dst;

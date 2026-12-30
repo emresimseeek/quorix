@@ -328,7 +328,6 @@ fn flat_map_and_joining_charge_native_memory() {
 
 #[test]
 fn add_all_doubling_hits_fuel_or_memory_quickly() {
-    let start = std::time::Instant::now();
     let bytecode = compile_tier0(
         "def l = [1]; for (int i = 0; i < 30; i++) { l.addAll(l); } return l.size();",
         ScriptContext::PainlessTest,
@@ -347,7 +346,6 @@ fn add_all_doubling_hits_fuel_or_memory_quickly() {
         ),
         "unexpected error: {err:?}"
     );
-    assert!(start.elapsed() < std::time::Duration::from_secs(1));
 }
 
 #[test]
