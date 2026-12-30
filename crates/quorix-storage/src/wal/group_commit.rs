@@ -269,6 +269,7 @@ pub struct WalWriter<S: StorageIo> {
     payload_bytes_written: u64,
     aligned_bytes_written: u64,
     continuation_chains: u64,
+    poisoned: bool,
 }
 
 impl<S: StorageIo> fmt::Debug for WalWriter<S> {
@@ -365,7 +366,101 @@ impl<S: StorageIo> WalWriter<S> {
             payload_bytes_written: 0,
             aligned_bytes_written: 0,
             continuation_chains: 0,
+            poisoned: false,
         })
+    }
+
+    /// Returns `true` after a failed append whose partial frames could not be durably zeroed.
+    /// Once poisoned, all further appends fail with `ServiceUnavailable` (`503`) until reopen.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    async fn cleanup_failed_append(
+        &self,
+        touched_spans: &[(u64, u64, u64)],
+        staged_segments: &[(u64, S::File, bool)],
+    ) -> QuorixResult<()> {
+        const ZERO_CHUNK_BYTES: usize = 1024 * 1024;
+        let mut ordered = touched_spans.to_vec();
+        ordered.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (wal_gen, start_off, end_off) in ordered {
+            let file = staged_segments
+                .iter()
+                .find(|(g, _, _)| *g == wal_gen)
+                .map(|(_, f, _)| f)
+                .or_else(|| {
+                    (wal_gen == self.active_wal_gen).then_some(self.active_file.as_ref())?
+                })
+                .ok_or_else(|| QuorixError::Io {
+                    reason: format!(
+                        "missing open file handle while cleaning failed WAL append at gen {wal_gen}"
+                    ),
+                    caused_by: None,
+                })?;
+            let aligned_start = start_off - (start_off % WAL_BLOCK_SIZE as u64);
+            let file_len = file.len().await?;
+            let target_end = end_off
+                .next_multiple_of(WAL_BLOCK_SIZE as u64)
+                .min(file_len);
+            let mut pos = aligned_start;
+            while pos < target_end {
+                let rem = target_end - pos;
+                let chunk = rem.min(ZERO_CHUNK_BYTES as u64) as usize;
+                let aligned = chunk.next_multiple_of(WAL_BLOCK_SIZE);
+                let mut buf = self.pool.buf_pool().acquire(aligned);
+                buf.zero_all();
+                buf.set_len(aligned);
+                let sync = if pos + aligned as u64 >= target_end {
+                    SyncMode::Dsync
+                } else {
+                    SyncMode::None
+                };
+                let (res, returned) = file.write_at(pos, buf, sync).await;
+                drop(returned);
+                let written = res?;
+                if written == 0 || !written.is_multiple_of(WAL_BLOCK_SIZE) {
+                    return Err(QuorixError::Io {
+                        reason: format!(
+                            "short or unaligned write while cleaning failed WAL append at gen {wal_gen} offset {pos}: expected {aligned}, wrote {written}"
+                        ),
+                        caused_by: None,
+                    });
+                }
+                pos = pos.saturating_add(written as u64);
+            }
+            file.fsync().await?;
+        }
+        Ok(())
+    }
+
+    async fn remove_staged_after_cleanup(
+        &self,
+        staged_segments: Vec<(u64, S::File, bool)>,
+    ) -> QuorixResult<()> {
+        let mut to_remove: Vec<u64> = staged_segments
+            .iter()
+            .filter(|(g, _, _)| *g != self.active_wal_gen || self.active_file.is_none())
+            .map(|(g, _, _)| *g)
+            .collect();
+        drop(staged_segments);
+        if to_remove.is_empty() {
+            return Ok(());
+        }
+        to_remove.sort_unstable_by(|a, b| b.cmp(a));
+        for wal_gen in to_remove {
+            let path = self.pool.segment_path(wal_gen);
+            if let Err(err) = self.pool.io().remove_file(&path).await {
+                let low = err.to_string().to_ascii_lowercase();
+                if !low.contains("no such file") && !low.contains("not found") {
+                    return Err(err);
+                }
+            }
+        }
+        self.pool.io().fsync_dir(self.pool.wal_dir()).await?;
+        Ok(())
     }
 
     /// Resumes writing at `(wal_gen, frame_offset)` with the next frame assigned `next_lsn`.
@@ -396,6 +491,13 @@ impl<S: StorageIo> WalWriter<S> {
         record_count: u32,
         payload: &[u8],
     ) -> QuorixResult<WalCommitReceipt> {
+        if self.poisoned {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "WAL writer is poisoned after failed append cleanup; reopen shard"
+                    .to_owned(),
+            });
+        }
+
         let mut planned_cursor = self.cursor;
         let plans = planned_cursor
             .plan_payload_frames(term, record_count, payload.len())
@@ -407,46 +509,74 @@ impl<S: StorageIo> WalWriter<S> {
             });
         };
 
-        let mut staged: Option<(u64, S::File, bool)> = None;
+        let mut staged_segments: Vec<(u64, S::File, bool)> = Vec::new();
+        let mut touched_spans: Vec<(u64, u64, u64)> = Vec::new();
         let mut staged_rotations = 0u64;
         let mut current_seg_unsynced = false;
         let mut total_bytes_written = 0u64;
+        let mut append_err: Option<QuorixError> = None;
 
         for (idx, plan) in plans.iter().enumerate() {
             let is_last = idx + 1 == plans.len();
-            let cur_gen = staged.as_ref().map_or(self.active_wal_gen, |(g, _, _)| *g);
-            let needs_acquire =
-                plan.ctx.wal_gen != cur_gen || (staged.is_none() && self.active_file.is_none());
+            let cur_gen = staged_segments
+                .last()
+                .map_or(self.active_wal_gen, |(g, _, _)| *g);
+            let needs_acquire = plan.ctx.wal_gen != cur_gen
+                || (staged_segments.is_empty() && self.active_file.is_none());
 
             if needs_acquire {
                 if current_seg_unsynced {
-                    let prev_file = staged
-                        .as_ref()
+                    let prev_file = staged_segments
+                        .last()
                         .map(|(_, f, _)| f)
                         .or(self.active_file.as_ref())
                         .expect("unsynced fragment implies an open WAL file");
-                    prev_file.fsync().await?;
+                    if let Err(err) = prev_file.fsync().await {
+                        append_err = Some(err);
+                        break;
+                    }
                 }
-                let acquired = self.pool.acquire_segment(plan.ctx.wal_gen).await?;
-                staged = Some((acquired.wal_gen, acquired.file, acquired.reused));
-                // Materializing the initial lazy segment is not a rotation.
-                if plan.ctx.wal_gen != cur_gen {
-                    staged_rotations += 1;
+                match self.pool.acquire_segment(plan.ctx.wal_gen).await {
+                    Ok(acquired) => {
+                        staged_segments.push((acquired.wal_gen, acquired.file, acquired.reused));
+                        // Materializing the initial lazy segment is not a rotation.
+                        if plan.ctx.wal_gen != cur_gen {
+                            staged_rotations += 1;
+                        }
+                        current_seg_unsynced = false;
+                    }
+                    Err(err) => {
+                        append_err = Some(err);
+                        break;
+                    }
                 }
-                current_seg_unsynced = false;
             }
 
             let mut buf = self.pool.buf_pool().acquire(plan.layout.frame_bytes);
-            plan.encode_into_aligned_buf(&mut buf, payload)
-                .map_err(QuorixError::from)?;
+            if let Err(err) = plan.encode_into_aligned_buf(&mut buf, payload) {
+                append_err = Some(QuorixError::from(err));
+                break;
+            }
             let sync_mode = if is_last {
                 SyncMode::Dsync
             } else {
                 SyncMode::None
             };
 
-            let target_file = staged
-                .as_ref()
+            let end_off = plan
+                .ctx
+                .frame_offset
+                .saturating_add(plan.layout.frame_bytes as u64);
+            if let Some((g, _, prev_end)) = touched_spans.last_mut()
+                && *g == plan.ctx.wal_gen
+            {
+                *prev_end = (*prev_end).max(end_off);
+            } else {
+                touched_spans.push((plan.ctx.wal_gen, plan.ctx.frame_offset, end_off));
+            }
+
+            let target_file = staged_segments
+                .last()
                 .map(|(_, f, _)| f)
                 .or(self.active_file.as_ref())
                 .expect("segment acquired or already open before write");
@@ -455,15 +585,22 @@ impl<S: StorageIo> WalWriter<S> {
                 .await;
             drop(returned_buf);
 
-            let written = res?;
+            let written = match res {
+                Ok(n) => n,
+                Err(err) => {
+                    append_err = Some(err);
+                    break;
+                }
+            };
             if written != plan.layout.frame_bytes {
-                return Err(QuorixError::Io {
+                append_err = Some(QuorixError::Io {
                     reason: format!(
                         "WAL short write at gen {} offset {}: expected {} bytes, wrote {written}",
                         plan.ctx.wal_gen, plan.ctx.frame_offset, plan.layout.frame_bytes
                     ),
                     caused_by: None,
                 });
+                break;
             }
             total_bytes_written += written as u64;
             if !is_last {
@@ -471,7 +608,33 @@ impl<S: StorageIo> WalWriter<S> {
             }
         }
 
-        if let Some((wal_gen, file, reused)) = staged {
+        if let Some(err) = append_err {
+            if !touched_spans.is_empty()
+                && let Err(clean_err) = self
+                    .cleanup_failed_append(&touched_spans, &staged_segments)
+                    .await
+            {
+                self.poisoned = true;
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: format!(
+                        "WAL append failed ({err}) and failed-frame cleanup failed ({clean_err}); shard WAL closed until reopen"
+                    ),
+                });
+            }
+            if !staged_segments.is_empty()
+                && let Err(clean_err) = self.remove_staged_after_cleanup(staged_segments).await
+            {
+                self.poisoned = true;
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: format!(
+                        "WAL append failed ({err}) and staged segment removal failed ({clean_err}); shard WAL closed until reopen"
+                    ),
+                });
+            }
+            return Err(err);
+        }
+
+        if let Some((wal_gen, file, reused)) = staged_segments.pop() {
             self.active_wal_gen = wal_gen;
             self.active_file = Some(file);
             self.active_reused = reused;
@@ -1153,6 +1316,9 @@ async fn run_group_commit_loop<S: StorageIo + 'static>(
             Err(err) => {
                 for waiter in waiters {
                     let _ = waiter.send(Err(err.clone()));
+                }
+                if writer.is_poisoned() {
+                    break;
                 }
             }
         }
@@ -1985,6 +2151,323 @@ mod tests {
 
             wal0.shutdown().await.expect("shutdown wal0");
             wal1.shutdown().await.expect("shutdown wal1");
+        });
+    }
+
+    #[test]
+    fn review3_failed_multi_frame_append_cleans_written_frames_before_smaller_retry() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::aligned_buf::AlignedBuf;
+        use crate::wal::test_io::MemFile;
+
+        struct FailNthWriteFile {
+            inner: MemFile,
+            writes: Arc<AtomicUsize>,
+            fail_on: Option<usize>,
+        }
+
+        impl RandomReadWrite for FailNthWriteFile {
+            async fn read_at(
+                &self,
+                offset: u64,
+                len: usize,
+                buf: AlignedBuf,
+            ) -> (QuorixResult<usize>, AlignedBuf) {
+                self.inner.read_at(offset, len, buf).await
+            }
+            async fn read_batch(
+                &self,
+                ops: Vec<(u64, usize, AlignedBuf)>,
+            ) -> Vec<(QuorixResult<usize>, AlignedBuf)> {
+                self.inner.read_batch(ops).await
+            }
+            async fn write_at(
+                &self,
+                offset: u64,
+                buf: AlignedBuf,
+                sync: SyncMode,
+            ) -> (QuorixResult<usize>, AlignedBuf) {
+                let n = self.writes.fetch_add(1, Ordering::SeqCst);
+                if self.fail_on == Some(n) {
+                    return (
+                        Err(QuorixError::Io {
+                            reason: "simulated ENOSPC on END frame".to_owned(),
+                            caused_by: None,
+                        }),
+                        buf,
+                    );
+                }
+                self.inner.write_at(offset, buf, sync).await
+            }
+            async fn fsync(&self) -> QuorixResult<()> {
+                self.inner.fsync().await
+            }
+            async fn len(&self) -> QuorixResult<u64> {
+                self.inner.len().await
+            }
+        }
+
+        struct FailNthWriteIo {
+            inner: Arc<MemStorageIo>,
+            writes: Arc<AtomicUsize>,
+            fail_on: Option<usize>,
+        }
+
+        impl StorageIo for FailNthWriteIo {
+            type File = FailNthWriteFile;
+            async fn open_direct(&self, path: &Path, flags: OpenFlags) -> QuorixResult<Self::File> {
+                Ok(FailNthWriteFile {
+                    inner: self.inner.open_direct(path, flags).await?,
+                    writes: Arc::clone(&self.writes),
+                    fail_on: self.fail_on,
+                })
+            }
+            async fn open_buffered(
+                &self,
+                path: &Path,
+                flags: OpenFlags,
+            ) -> QuorixResult<Self::File> {
+                Ok(FailNthWriteFile {
+                    inner: self.inner.open_buffered(path, flags).await?,
+                    writes: Arc::clone(&self.writes),
+                    fail_on: self.fail_on,
+                })
+            }
+            async fn mmap_read_only(
+                &self,
+                path: &Path,
+            ) -> QuorixResult<crate::mmap_slice::MmapSlice> {
+                self.inner.mmap_read_only(path).await
+            }
+            async fn preallocate_zeroed(&self, file: &Self::File, len: u64) -> QuorixResult<()> {
+                self.inner.preallocate_zeroed(&file.inner, len).await
+            }
+            async fn fsync_dir(&self, dir: &Path) -> QuorixResult<()> {
+                self.inner.fsync_dir(dir).await
+            }
+            async fn atomic_rename(&self, from: &Path, to: &Path) -> QuorixResult<()> {
+                self.inner.atomic_rename(from, to).await
+            }
+            async fn read_dir(&self, dir: &Path) -> QuorixResult<Vec<PathBuf>> {
+                self.inner.read_dir(dir).await
+            }
+            async fn remove_file(&self, path: &Path) -> QuorixResult<()> {
+                self.inner.remove_file(path).await
+            }
+        }
+
+        run_current_thread(async {
+            let mem = Arc::new(MemStorageIo::new());
+            let writes = Arc::new(AtomicUsize::new(0));
+            // Write 0 = warmup, write 1 = START, write 2 = MID, write 3 = END (fails with ENOSPC).
+            let io = Arc::new(FailNthWriteIo {
+                inner: Arc::clone(&mem),
+                writes,
+                fail_on: Some(3),
+            });
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let wal_dir = PathBuf::from("/wal-fail-mid");
+            let shard = [0x72; 16];
+            let seg_size = (WAL_BLOCK_SIZE * 8) as u64;
+            let pool = Arc::new(
+                WalSegmentPool::new(
+                    io,
+                    Arc::clone(&buf_pool),
+                    wal_dir.clone(),
+                    WalSegmentPoolConfig::default().with_segment_size(seg_size),
+                )
+                .expect("pool"),
+            );
+            let cfg = GroupCommitConfig::new(shard)
+                .with_segment_size(seg_size)
+                .with_max_frame_bytes(WAL_BLOCK_SIZE);
+            let mut writer = WalWriter::open(pool, cfg).await.expect("open");
+
+            let warmup = make_record(0, 1, "warmup", b"w".to_vec());
+            writer
+                .append_records(1, std::slice::from_ref(&warmup))
+                .await
+                .expect("warmup");
+
+            let big = make_record(1, 1, "big-fail", vec![b'x'; 9 * 1024]);
+            assert!(writer.append_records(1, &[big]).await.is_err());
+
+            // Retry with a smaller 1-frame append at the exact same cursor.
+            let small = make_record(1, 1, "small-ok", b"ok".to_vec());
+            writer
+                .append_records(1, std::slice::from_ref(&small))
+                .await
+                .expect("small retry must succeed");
+            drop(writer);
+
+            let replay = replay_wal_dir(
+                mem.as_ref(),
+                &buf_pool,
+                &wal_dir,
+                shard,
+                1,
+                WalReplayOptions::default().with_max_frame_bytes(WAL_BLOCK_SIZE),
+            )
+            .await
+            .expect("replay");
+            assert!(
+                replay.is_clean(),
+                "stale MID behind failed append must be cleaned: {:?}",
+                replay.truncation
+            );
+            assert_eq!(replay.into_records(), vec![warmup, small]);
+        });
+    }
+
+    #[test]
+    fn review3_failed_cleanup_poisons_writer_and_returns_503() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::aligned_buf::AlignedBuf;
+        use crate::wal::test_io::MemFile;
+
+        struct StickyFailFile {
+            inner: MemFile,
+            writes: Arc<AtomicUsize>,
+            fail_from: Arc<AtomicBool>,
+        }
+
+        impl RandomReadWrite for StickyFailFile {
+            async fn read_at(
+                &self,
+                offset: u64,
+                len: usize,
+                buf: AlignedBuf,
+            ) -> (QuorixResult<usize>, AlignedBuf) {
+                self.inner.read_at(offset, len, buf).await
+            }
+            async fn read_batch(
+                &self,
+                ops: Vec<(u64, usize, AlignedBuf)>,
+            ) -> Vec<(QuorixResult<usize>, AlignedBuf)> {
+                self.inner.read_batch(ops).await
+            }
+            async fn write_at(
+                &self,
+                offset: u64,
+                buf: AlignedBuf,
+                sync: SyncMode,
+            ) -> (QuorixResult<usize>, AlignedBuf) {
+                let n = self.writes.fetch_add(1, Ordering::SeqCst);
+                if n >= 2 || self.fail_from.load(Ordering::SeqCst) {
+                    self.fail_from.store(true, Ordering::SeqCst);
+                    return (
+                        Err(QuorixError::Io {
+                            reason: "simulated persistent ENOSPC".to_owned(),
+                            caused_by: None,
+                        }),
+                        buf,
+                    );
+                }
+                self.inner.write_at(offset, buf, sync).await
+            }
+            async fn fsync(&self) -> QuorixResult<()> {
+                self.inner.fsync().await
+            }
+            async fn len(&self) -> QuorixResult<u64> {
+                self.inner.len().await
+            }
+        }
+
+        struct StickyFailIo {
+            inner: Arc<MemStorageIo>,
+            writes: Arc<AtomicUsize>,
+            fail_from: Arc<AtomicBool>,
+        }
+
+        impl StorageIo for StickyFailIo {
+            type File = StickyFailFile;
+            async fn open_direct(&self, path: &Path, flags: OpenFlags) -> QuorixResult<Self::File> {
+                Ok(StickyFailFile {
+                    inner: self.inner.open_direct(path, flags).await?,
+                    writes: Arc::clone(&self.writes),
+                    fail_from: Arc::clone(&self.fail_from),
+                })
+            }
+            async fn open_buffered(
+                &self,
+                path: &Path,
+                flags: OpenFlags,
+            ) -> QuorixResult<Self::File> {
+                Ok(StickyFailFile {
+                    inner: self.inner.open_buffered(path, flags).await?,
+                    writes: Arc::clone(&self.writes),
+                    fail_from: Arc::clone(&self.fail_from),
+                })
+            }
+            async fn mmap_read_only(
+                &self,
+                path: &Path,
+            ) -> QuorixResult<crate::mmap_slice::MmapSlice> {
+                self.inner.mmap_read_only(path).await
+            }
+            async fn preallocate_zeroed(&self, file: &Self::File, len: u64) -> QuorixResult<()> {
+                self.inner.preallocate_zeroed(&file.inner, len).await
+            }
+            async fn fsync_dir(&self, dir: &Path) -> QuorixResult<()> {
+                self.inner.fsync_dir(dir).await
+            }
+            async fn atomic_rename(&self, from: &Path, to: &Path) -> QuorixResult<()> {
+                self.inner.atomic_rename(from, to).await
+            }
+            async fn read_dir(&self, dir: &Path) -> QuorixResult<Vec<PathBuf>> {
+                self.inner.read_dir(dir).await
+            }
+            async fn remove_file(&self, path: &Path) -> QuorixResult<()> {
+                self.inner.remove_file(path).await
+            }
+        }
+
+        run_current_thread(async {
+            let mem = Arc::new(MemStorageIo::new());
+            let io = Arc::new(StickyFailIo {
+                inner: Arc::clone(&mem),
+                writes: Arc::new(AtomicUsize::new(0)),
+                fail_from: Arc::new(AtomicBool::new(false)),
+            });
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let seg_size = (WAL_BLOCK_SIZE * 8) as u64;
+            let pool = Arc::new(
+                WalSegmentPool::new(
+                    io,
+                    buf_pool,
+                    PathBuf::from("/wal-poison"),
+                    WalSegmentPoolConfig::default().with_segment_size(seg_size),
+                )
+                .expect("pool"),
+            );
+            let cfg = GroupCommitConfig::new([0x73; 16])
+                .with_segment_size(seg_size)
+                .with_max_frame_bytes(WAL_BLOCK_SIZE);
+            let wal = GroupCommitWal::open(pool, cfg).await.expect("open");
+
+            wal.append(1, make_record(0, 1, "warmup", b"w".to_vec()))
+                .await
+                .expect("warmup");
+            let err1 = wal
+                .append(1, make_record(1, 1, "big", vec![b'y'; 9 * 1024]))
+                .await
+                .expect_err("append + cleanup must fail");
+            assert!(
+                matches!(err1, QuorixError::ServiceUnavailable { .. }) && err1.status_code() == 503,
+                "expected 503 ServiceUnavailable, got {err1:?}"
+            );
+            let err2 = wal
+                .append(1, make_record(1, 1, "after", b"z".to_vec()))
+                .await
+                .expect_err("poisoned WAL must refuse subsequent writes");
+            assert!(
+                matches!(err2, QuorixError::ServiceUnavailable { .. }) && err2.status_code() == 503,
+                "expected 503 ServiceUnavailable after poison, got {err2:?}"
+            );
         });
     }
 }

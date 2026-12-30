@@ -23,7 +23,7 @@ use quorix_index::{
     parse_del_filename,
 };
 use quorix_storage::{
-    CommitMeta, SegmentFileRef, WalOpType, WalReplayOptions, WalReplayReader, commit_meta_filename,
+    CommitMeta, SegmentFileRef, WalOpType, WalReplayReader, commit_meta_filename,
     decode_commit_meta, encode_commit_meta, is_wal_alloc_temp_filename, parse_commit_meta_filename,
     parse_wal_segment_filename,
 };
@@ -915,7 +915,10 @@ fn verify_source_wal_flushed(source_dir: &Path, commit: &CommitMeta) -> QuorixRe
     if active.is_empty() {
         return Ok(());
     }
-    let mut reader = WalReplayReader::with_options(commit.shard_uuid, WalReplayOptions::default());
+    let mut reader = WalReplayReader::with_options(
+        commit.shard_uuid,
+        quorix_storage::replay_options_for_commit(commit.min_wal_gen),
+    );
     for (wal_gen, path) in active {
         let mut file = File::open(&path)?;
         reader.replay_segment_reader(wal_gen, &mut file)?;

@@ -1012,7 +1012,11 @@ fn power_loss_dst_1000_seeds_crash_consistency() {
                                     );
                                 }
                                 Err(err) => {
-                                    assert!(matches!(err, QuorixError::Io { .. }));
+                                    assert!(matches!(
+                                        err,
+                                        QuorixError::Io { .. }
+                                            | QuorixError::ServiceUnavailable { .. }
+                                    ));
                                     failed_wal = true;
                                     break;
                                 }
@@ -2045,5 +2049,417 @@ fn lazy_wal_retire_before_without_active_file_preserves_recycled_and_replays_cle
         .expect("final replay");
         assert!(final_replay.is_clean());
         assert_eq!(final_replay.into_records(), vec![r3]);
+    });
+}
+
+/// Deterministic `SimStorageIo` test for #226: writes multi-frame continuation chains across 2
+/// and 3 small WAL segments, commits/retires safely without splitting any chain, and verifies
+/// crash recovery plus legacy 1.2.1 `CONT_MID`/`CONT_END` recovery via `recover_shard`.
+#[test]
+fn sim_wal_continuation_chains_across_two_and_three_files_and_legacy_orphan_recovery() {
+    run_current_thread(async {
+        let io = Arc::new(SimStorageIo::new());
+        let buf_pool = AlignedBufPool::with_capacity(4);
+        let shard = [0xC6; 16];
+        let shard_dir = PathBuf::from("/sim/wal-chain");
+        let wal_dir = shard_dir.join("wal");
+        io.create_dir_all(&wal_dir).expect("mkdir wal");
+
+        // 16 KiB segment with 4 KiB frame cap forces multi-frame continuation chains across 3 files.
+        let pool = Arc::new(
+            WalSegmentPool::new(
+                Arc::clone(&io),
+                Arc::clone(&buf_pool),
+                wal_dir.clone(),
+                WalSegmentPoolConfig::default()
+                    .with_segment_size(16 * 1024)
+                    .with_max_recycled_segments(2),
+            )
+            .expect("pool"),
+        );
+        let cfg = GroupCommitConfig::new(shard)
+            .with_initial_wal_gen(1)
+            .with_initial_lsn(1)
+            .with_segment_size(16 * 1024)
+            .with_max_frame_bytes(WAL_BLOCK_SIZE);
+        let mut writer = WalWriter::open(pool, cfg).await.expect("open writer");
+
+        // Record spanning 3 files (~36 KiB payload with 4 KiB frame cap and 16 KiB segments).
+        let big = lazy_wal_record(0, 1, "big-3file", vec![b'x'; 36 * 1024]);
+        let receipt_big = writer
+            .append_records(1, std::slice::from_ref(&big))
+            .await
+            .expect("append big");
+        assert!(
+            receipt_big.end_wal_gen >= receipt_big.start_wal_gen + 2,
+            "expected chain spanning >= 3 files, got {}..={}",
+            receipt_big.start_wal_gen,
+            receipt_big.end_wal_gen
+        );
+        let after = lazy_wal_record(1, 1, "after", b"small".to_vec());
+        writer
+            .append_records(1, std::slice::from_ref(&after))
+            .await
+            .expect("append after");
+
+        // Simulate power loss and recover from start_wal_gen: both records must survive intact.
+        let _ = io.simulate_power_loss(2261);
+        let replay = replay_wal_dir(
+            io.as_ref(),
+            &buf_pool,
+            &wal_dir,
+            shard,
+            receipt_big.start_wal_gen,
+            WalReplayOptions::default(),
+        )
+        .await
+        .expect("replay 3-file chain");
+        assert!(replay.is_clean(), "expected clean replay: {replay:?}");
+        assert_eq!(replay.into_records(), vec![big, after]);
+    });
+}
+
+/// Builds a 1.2.1-layout directory with `min_wal_gen = 50`, where `wal_0000000000000032.qwal`
+/// starts at offset 0 with an orphan `CONT_MID`/`CONT_END` chain left behind by retiring gen 49,
+/// followed by valid confirmed records, and verifies `recover_shard` skips the orphan chain and
+/// replays every record after it. Also tests that corrupting a middle frame is refused rather
+/// than silently truncated.
+#[test]
+fn sim_legacy_121_orphan_chain_recovers_via_recover_shard_and_corrupt_mid_refused() {
+    use quorix_storage::{
+        FLAG_CONT_END, FLAG_CONT_MID, FLAG_NONE, WalFrameContext, WalFrameMeta, encode_frame_to_vec,
+    };
+
+    run_current_thread(async {
+        let io = Arc::new(SimStorageIo::new());
+        let buf_pool = AlignedBufPool::with_capacity(4);
+        let shard = [0xD1; 16];
+        let shard_dir = PathBuf::from("/sim/legacy-121");
+        let wal_dir = shard_dir.join("wal");
+        io.create_dir_all(&wal_dir).expect("mkdir wal");
+
+        // Commit at min_wal_gen = 50 covering seq <= 19263 (gen 49 already retired by 1.2.1).
+        let meta = CommitMeta::new(
+            59,
+            shard,
+            PrimaryTerm::new(12),
+            SeqNo::new(19263).expect("seq"),
+            SeqNo::new(19263).expect("seq"),
+            50,
+            Vec::new(),
+        );
+        let meta_bytes = encode_commit_meta(&meta).expect("encode commit");
+        write_bytes(
+            &io,
+            &buf_pool,
+            &shard_dir.join(commit_meta_filename(59)),
+            &meta_bytes,
+            SyncMode::Dsync,
+        )
+        .await
+        .expect("write commit");
+        io.fsync_dir(&shard_dir).await.expect("fsync shard_dir");
+
+        // Construct gen 50 starting with CONT_MID (263), CONT_END (264), then seq 19264 (265).
+        let mid = encode_frame_to_vec(
+            WalFrameContext {
+                shard_uuid: shard,
+                wal_gen: 50,
+                frame_offset: 0,
+            },
+            WalFrameMeta {
+                flags: FLAG_CONT_MID,
+                record_count: 0,
+                lsn: 263,
+                term: 12,
+            },
+            &[0xAA; 128],
+        )
+        .expect("mid");
+        let end = encode_frame_to_vec(
+            WalFrameContext {
+                shard_uuid: shard,
+                wal_gen: 50,
+                frame_offset: mid.len() as u64,
+            },
+            WalFrameMeta {
+                flags: FLAG_CONT_END,
+                record_count: 0,
+                lsn: 264,
+                term: 12,
+            },
+            &[0xBB; 64],
+        )
+        .expect("end");
+        let rec = WalRecord::index(
+            SeqNo::new(19264).expect("seq"),
+            PrimaryTerm::new(12),
+            1,
+            None,
+            "656",
+            br#"{"v":1}"#.to_vec(),
+        );
+        let payload = encode_records(std::slice::from_ref(&rec)).expect("encode rec");
+        let after = encode_frame_to_vec(
+            WalFrameContext {
+                shard_uuid: shard,
+                wal_gen: 50,
+                frame_offset: (mid.len() + end.len()) as u64,
+            },
+            WalFrameMeta {
+                flags: FLAG_NONE,
+                record_count: 1,
+                lsn: 265,
+                term: 12,
+            },
+            &payload,
+        )
+        .expect("after");
+
+        let mut seg50 = Vec::with_capacity(mid.len() + end.len() + after.len());
+        seg50.extend_from_slice(&mid);
+        seg50.extend_from_slice(&end);
+        seg50.extend_from_slice(&after);
+        let seg50_path = wal_dir.join("wal_0000000000000032.qwal");
+        write_bytes(&io, &buf_pool, &seg50_path, &seg50, SyncMode::Dsync)
+            .await
+            .expect("write seg50");
+        io.fsync_dir(&wal_dir).await.expect("fsync wal_dir");
+
+        let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+        let recovered = recover_shard(
+            io.as_ref(),
+            &buf_pool,
+            &shard_dir,
+            &wal_dir,
+            shard,
+            &verifier,
+            WalReplayOptions::default(),
+        )
+        .await
+        .expect("recover legacy 1.2.1");
+        assert!(
+            recovered.wal_replay.is_clean(),
+            "{:?}",
+            recovered.wal_replay
+        );
+        assert_eq!(recovered.wal_replay.skipped_leading_orphan_frames, 2);
+        assert_eq!(
+            recovered.wal_replay.skipped_leading_orphan_lsn_range,
+            Some((263, 264))
+        );
+        assert_eq!(recovered.wal_replay.into_records(), vec![rec]);
+
+        // Corrupt a byte inside the CONT_END middle frame: recover_shard must flag interior corruption.
+        let mut bad_seg50 = seg50;
+        bad_seg50[mid.len() + 48] ^= 0xFF;
+        write_bytes(&io, &buf_pool, &seg50_path, &bad_seg50, SyncMode::Dsync)
+            .await
+            .expect("write bad seg50");
+        let bad = recover_shard(
+            io.as_ref(),
+            &buf_pool,
+            &shard_dir,
+            &wal_dir,
+            shard,
+            &verifier,
+            WalReplayOptions::default(),
+        )
+        .await
+        .expect("recover returns truncation metadata");
+        let trunc = bad.wal_replay.truncation.expect("must refuse corrupt mid");
+        assert!(
+            trunc.is_interior_corruption,
+            "expected interior corruption: {trunc:?}"
+        );
+        assert_eq!(trunc.next_valid_lsn, Some(265));
+    });
+}
+
+/// Deterministic crash loop around rotation + commit + retire with small 16 KiB WAL segments:
+/// forces frequent 2-file and 3-file continuation chains and verifies that crashing at every
+/// write/sync/rename step preserves every confirmed write without duplicating unconfirmed ones.
+#[test]
+fn sim_wal_chain_rotation_commit_retire_crashes_at_every_step() {
+    run_current_thread(async {
+        let seg_size: u64 = 16 * 1024;
+        let shard = [0xE2; 16];
+        let mut saw_two_file = false;
+        let mut saw_three_file = false;
+        let mut saw_two_file_retire = false;
+        let mut saw_three_file_retire = false;
+        let mut saw_retire = false;
+
+        for step in 0..8u64 {
+            let io = Arc::new(SimStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let shard_dir = PathBuf::from(format!("/sim/chain-step-{step}"));
+            let wal_dir = shard_dir.join("wal");
+            io.create_dir_all(&wal_dir).expect("mkdir wal");
+
+            let pool = Arc::new(
+                WalSegmentPool::new(
+                    Arc::clone(&io),
+                    Arc::clone(&buf_pool),
+                    wal_dir.clone(),
+                    WalSegmentPoolConfig::default()
+                        .with_segment_size(seg_size)
+                        .with_max_recycled_segments(2),
+                )
+                .expect("pool"),
+            );
+            let cfg = GroupCommitConfig::new(shard)
+                .with_initial_wal_gen(1)
+                .with_initial_lsn(1)
+                .with_segment_size(seg_size)
+                .with_max_frame_bytes(WAL_BLOCK_SIZE);
+            let mut writer = WalWriter::open(Arc::clone(&pool), cfg)
+                .await
+                .expect("open writer");
+
+            // Alternate 2-file (~20 KiB) and 3-file (~36 KiB) continuation records so both
+            // chain widths reach commit + retire (`step == 3` -> 3-file, `step == 7` -> 2-file).
+            let is_three_file = matches!(step, 1 | 3 | 5);
+            let payload_len = if is_three_file { 36 * 1024 } else { 20 * 1024 };
+            let first = lazy_wal_record(0, 1, "first", vec![b'a'; payload_len]);
+            let r1 = writer
+                .append_records(1, std::slice::from_ref(&first))
+                .await
+                .expect("append first");
+            if r1.end_wal_gen == r1.start_wal_gen + 1 {
+                saw_two_file = true;
+            }
+            if r1.end_wal_gen >= r1.start_wal_gen + 2 {
+                saw_three_file = true;
+            }
+            let second = lazy_wal_record(1, 1, "second", b"after-chain".to_vec());
+            let r2 = writer
+                .append_records(1, std::slice::from_ref(&second))
+                .await
+                .expect("append second");
+
+            // Compute safe min_wal_gen using the same rule as ShardDiskHandle::wal_floor_gen:
+            // keep the chain's start_wal_gen while any later file in the chain is retained.
+            let req_floor = r2.end_wal_gen;
+            let safe_floor = if r1.start_wal_gen < req_floor && r1.end_wal_gen >= req_floor {
+                r1.start_wal_gen
+            } else {
+                req_floor
+            };
+
+            let mut commit_min_gen = safe_floor;
+            let mut commit_max_seq = 0u64;
+            let mut expected = vec![first, second];
+            let mut retired_before: Option<u64> = None;
+            if step % 4 == 3 && safe_floor == 1 {
+                // Append filler until a new record starts strictly after `r2.end_wal_gen`, then
+                // commit through the filler and retire past the continuation chain cleanly.
+                let mut next_seq = 2u64;
+                let mut last_gen = r2.end_wal_gen;
+                let mut last_rec = None;
+                let mut last_receipt = None;
+                while last_gen <= r2.end_wal_gen {
+                    let rec = lazy_wal_record(next_seq, 1, "fill", vec![b'z'; 16 * 1024]);
+                    let receipt = writer
+                        .append_records(1, std::slice::from_ref(&rec))
+                        .await
+                        .expect("append filler");
+                    last_gen = receipt.start_wal_gen;
+                    expected.push(rec.clone());
+                    last_rec = Some(rec);
+                    last_receipt = Some(receipt);
+                    next_seq += 1;
+                }
+                let final_receipt = last_receipt.expect("filler receipt");
+                let final_rec = last_rec.expect("filler rec");
+                commit_min_gen = final_receipt.start_wal_gen;
+                commit_max_seq = (final_rec.seq_no.as_i64() - 1) as u64;
+                retired_before = Some(commit_min_gen);
+                expected = vec![final_rec];
+            }
+
+            // Stage commit at varying durability steps before power loss.
+            let meta = CommitMeta::new(
+                1,
+                shard,
+                PrimaryTerm::new(1),
+                SeqNo::new(commit_max_seq).expect("seq"),
+                SeqNo::new(commit_max_seq).expect("seq"),
+                commit_min_gen,
+                Vec::new(),
+            );
+            let encoded = encode_commit_meta(&meta).expect("encode");
+            let tmp_path = shard_dir.join(commit_meta_temp_filename(1));
+            let final_path = shard_dir.join(commit_meta_filename(1));
+            match step % 4 {
+                0 => {
+                    write_bytes(&io, &buf_pool, &tmp_path, &encoded, SyncMode::None)
+                        .await
+                        .expect("tmp none");
+                }
+                1 => {
+                    write_bytes(&io, &buf_pool, &tmp_path, &encoded, SyncMode::Dsync)
+                        .await
+                        .expect("tmp dsync");
+                    io.fsync_dir(&shard_dir).await.expect("fsync tmp dir");
+                }
+                2 => {
+                    write_bytes(&io, &buf_pool, &tmp_path, &encoded, SyncMode::Dsync)
+                        .await
+                        .expect("tmp dsync");
+                    io.atomic_rename(&tmp_path, &final_path)
+                        .await
+                        .expect("rename");
+                }
+                _ => {
+                    write_bytes(&io, &buf_pool, &tmp_path, &encoded, SyncMode::Dsync)
+                        .await
+                        .expect("tmp dsync");
+                    io.atomic_rename(&tmp_path, &final_path)
+                        .await
+                        .expect("rename");
+                    io.fsync_dir(&shard_dir).await.expect("fsync final dir");
+                    if let Some(floor) = retired_before
+                        && floor > 1
+                    {
+                        let retired = writer.retire_before(floor).await.expect("retire");
+                        if retired.recycled + retired.deleted > 0 {
+                            saw_retire = true;
+                            if is_three_file {
+                                saw_three_file_retire = true;
+                            } else {
+                                saw_two_file_retire = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = io.simulate_power_loss(2270 + step);
+            let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+            let recovered = recover_shard(
+                io.as_ref(),
+                &buf_pool,
+                &shard_dir,
+                &wal_dir,
+                shard,
+                &verifier,
+                WalReplayOptions::default(),
+            )
+            .await
+            .expect("recover after crash");
+            assert!(
+                recovered.wal_replay.is_clean_or_recycled_eof(),
+                "step {step} unexpected truncation: {:?}",
+                recovered.wal_replay
+            );
+            let recs = recovered.wal_replay.into_records();
+            assert_eq!(recs, expected, "step {step} records mismatch");
+        }
+        assert!(saw_two_file, "expected 2-file continuation chain");
+        assert!(saw_three_file, "expected 3-file continuation chain");
+        assert!(saw_two_file_retire, "expected retire after 2-file chain");
+        assert!(saw_three_file_retire, "expected retire after 3-file chain");
+        assert!(saw_retire, "expected retire_before to retire >= 1 file");
     });
 }

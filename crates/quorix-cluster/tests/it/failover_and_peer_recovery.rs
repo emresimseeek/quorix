@@ -754,3 +754,99 @@ async fn corrupted_local_qseg_is_quarantined_and_rebuilt_via_full_peer_recovery(
         qseg_bytes
     );
 }
+
+#[tokio::test]
+async fn failover_refuses_when_wal_ends_below_expected_min_seq_no() {
+    let io = Arc::new(SimStorageIo::new());
+    let buf_pool = AlignedBufPool::new();
+    let wal_dir = PathBuf::from("/failover-short-wal");
+    let shard_uuid = [0xF1; 16];
+    let wal = open_sim_wal(Arc::clone(&io), &wal_dir, shard_uuid).await;
+    {
+        let mut w = wal.lock().await;
+        for seq in 11..=12u64 {
+            let rec = WalRecord::index(
+                SeqNo::new(seq).expect("seq"),
+                PrimaryTerm::INITIAL,
+                1,
+                None,
+                format!("d-{seq}"),
+                b"{}".to_vec(),
+            );
+            w.append_records(1, &[rec]).await.expect("append");
+        }
+    }
+
+    let net = Arc::new(LoopbackClusterNetwork {
+        receivers: Mutex::new(BTreeMap::new()),
+        segment_server: None,
+    });
+    let short_decision = quorix_cluster::FailoverDecision {
+        old_primary: node_id("n1"),
+        new_primary: node_id("n2"),
+        allocation_id: "alloc-2".to_owned(),
+        old_term: 1,
+        new_term: 2,
+        expected_min_seq_no: 14,
+    };
+    let err = match promote_replica_to_primary(
+        quorix_cluster::PromoteReplicaParams {
+            index_name: "logs".to_owned(),
+            shard_id: 0,
+            shard_uuid,
+            decision: &short_decision,
+            flushed_checkpoint: 10,
+            min_wal_gen: 1,
+            wal_dir: &wal_dir,
+            io: Arc::clone(&io),
+            buf_pool: Arc::clone(&buf_pool),
+            wal: Arc::clone(&wal),
+            network: Arc::clone(&net) as Arc<dyn QuorixNetwork>,
+            write_config: PrimaryWriteConfig::new("logs", 0),
+            in_sync_replicas: Vec::new(),
+        },
+        |_rec| Ok(()),
+    )
+    .await
+    {
+        Ok(_) => panic!("must refuse promotion when WAL ends below expected_min_seq_no"),
+        Err(err) => err,
+    };
+    match err {
+        QuorixError::StorageCorruption { reason, .. } => {
+            assert!(
+                reason.contains("12") && reason.contains("14") && reason.contains("13..=14"),
+                "expected missing range in error, got: {reason}"
+            );
+        }
+        other => panic!("expected StorageCorruption, got: {other:?}"),
+    }
+
+    // Matching expected_min_seq_no succeeds cleanly.
+    let ok_decision = quorix_cluster::FailoverDecision {
+        expected_min_seq_no: 12,
+        ..short_decision
+    };
+    let (_coord, report) = promote_replica_to_primary(
+        quorix_cluster::PromoteReplicaParams {
+            index_name: "logs".to_owned(),
+            shard_id: 0,
+            shard_uuid,
+            decision: &ok_decision,
+            flushed_checkpoint: 10,
+            min_wal_gen: 1,
+            wal_dir: &wal_dir,
+            io,
+            buf_pool,
+            wal,
+            network: net,
+            write_config: PrimaryWriteConfig::new("logs", 0),
+            in_sync_replicas: Vec::new(),
+        },
+        |_rec| Ok(()),
+    )
+    .await
+    .expect("promotion succeeds when WAL reaches expected_min_seq_no");
+    assert_eq!(report.end_seq_no, 12);
+    assert_eq!(report.local_checkpoint, 12);
+}

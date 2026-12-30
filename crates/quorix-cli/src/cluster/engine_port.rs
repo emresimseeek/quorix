@@ -312,7 +312,7 @@ pub fn restore_local_index(
     key: ShardKey,
     complete_holes: bool,
 ) -> QuorixResult<(usize, usize)> {
-    restore_local_index_checked(engine, persistence, name, key, complete_holes, false)
+    restore_local_index_checked(engine, persistence, name, key, complete_holes, false, false)
 }
 
 fn restore_local_index_checked(
@@ -322,9 +322,10 @@ fn restore_local_index_checked(
     key: ShardKey,
     complete_holes: bool,
     require_existing: bool,
+    accept_data_loss: bool,
 ) -> QuorixResult<(usize, usize)> {
     let rec = if require_existing {
-        persistence.recover_existing_index(name, key)?
+        persistence.recover_existing_index_with_data_loss(name, key, accept_data_loss)?
     } else {
         persistence.recover_index(name, key)?
     };
@@ -445,6 +446,20 @@ impl RealEngine {
                         is_sole_stale_primary(state, alloc, &me),
                     )
                 });
+            // One-shot permission: `accept_data_loss` is granted only until `stamp_stale_primary_history`
+            // durably writes the new `history_id`. Subsequent restarts see the matching stamp and
+            // refuse any new WAL damage instead of silently cutting it.
+            let accept_data_loss = require_existing
+                && state
+                    .index_by_uuid(&key.uuid)
+                    .and_then(|meta| meta.unit_allocation(key.shard))
+                    .is_some_and(
+                        |alloc| match self.persistence.local_history_id(&name, key) {
+                            Ok(Some(h)) => h != alloc.history_id,
+                            Ok(None) => true,
+                            Err(_) => false,
+                        },
+                    );
             wait_shard_open_hold(key);
             if let Err(err) = restore_local_index_checked(
                 &self.engine,
@@ -453,6 +468,7 @@ impl RealEngine {
                 key,
                 complete_holes,
                 require_existing,
+                accept_data_loss,
             ) {
                 first_error.get_or_insert(err);
                 continue;
@@ -895,7 +911,7 @@ mod tests {
         assert!(!live.exists());
 
         let state = store.current_state();
-        let err = restore_local_index_checked(&engine, &persistence, "logs", key, true, true)
+        let err = restore_local_index_checked(&engine, &persistence, "logs", key, true, true, true)
             .expect_err("vanished stale primary must fail opening");
         assert!(matches!(err, QuorixError::StorageCorruption { .. }));
         assert!(!live.exists(), "must not recreate empty shard directory");
@@ -912,6 +928,248 @@ mod tests {
         assert!(!live.exists());
 
         persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_primary_accept_data_loss_is_one_shot_across_restarts() {
+        use quorix_common::{
+            ClusterNode, ClusterStateDelta, IndexSettings, LocalWalMetadataStore, MetadataStore,
+            QuorixError, ThreadPoolRegistry,
+        };
+        use quorix_http::SyncMetadataStore;
+        use quorix_http::cluster_service::StandaloneCluster;
+        use quorix_http::engine::{DEFAULT_INDEXING_BUFFER_BYTES, EngineMetadataStore};
+        use quorix_storage::{AlignedBufPool, NativeStorageIo, ReactorConfig};
+
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-stale-one-shot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let make_persistence = || {
+            let io = Arc::new(
+                NativeStorageIo::new_with_blocking_workers(ReactorConfig::default(), 2)
+                    .expect("native io"),
+            );
+            Arc::new(DiskNodePersistence::new(
+                io,
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.clone()],
+                1024 * 1024,
+            ))
+        };
+
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            IndexUuid::from_bytes([0x02; 16]),
+            "c",
+        ));
+        let node_a = NodeId::new("a").expect("node");
+        let node_b = NodeId::new("b").expect("node");
+        let mk = |id: &NodeId, raft_id: u64| ClusterNode {
+            id: id.clone(),
+            raft_id,
+            name: id.to_string(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+            version: "1.2.1".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+            process_id: String::new(),
+        };
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_a, 1),
+            })
+            .expect("join a");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_b, 2),
+            })
+            .expect("join b");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: vec![node_a.clone(), node_b.clone()],
+            })
+            .expect("v1");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_a, 1),
+            })
+            .expect("rejoin a");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_b, 2),
+            })
+            .expect("rejoin b");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                nodes: vec![node_a.clone(), node_b.clone()],
+            })
+            .expect("vh");
+        let uuid = IndexUuid::from_bytes([0xA7; 16]);
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "logs".to_owned(),
+                settings: IndexSettings::new(1, 0),
+                mapping: Default::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create");
+        let primary = store
+            .current_state()
+            .index_by_uuid(&uuid)
+            .and_then(|m| m.unit_allocation(0))
+            .and_then(|a| a.primary.clone())
+            .expect("primary");
+        let target = if primary == node_a {
+            node_b.clone()
+        } else {
+            node_a.clone()
+        };
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeLeft {
+                node_id: primary.clone(),
+            })
+            .expect("leave");
+        store
+            .apply_delta_sync(ClusterStateDelta::AllocatePrimary {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: target.clone(),
+                empty: false,
+                accept_data_loss: true,
+                defer_replicas: false,
+            })
+            .expect("allocate stale primary");
+
+        let key = ShardKey::whole(uuid);
+        let p0 = make_persistence();
+        p0.on_index_created("logs", key).expect("create shard");
+        for seq in 0..3u64 {
+            p0.on_wal_records_batch(
+                "logs",
+                key,
+                1,
+                vec![quorix_http::WalBatchEntry {
+                    kind: quorix_http::WalOpKind::Index,
+                    seq_no: seq,
+                    primary_term: 1,
+                    version: 1,
+                    doc_id: format!("d{seq}"),
+                    routing: None,
+                    canonical_source: br#"{"v":1}"#.to_vec().into(),
+                }],
+            )
+            .expect("append");
+        }
+        let wal_path = p0
+            .shard_dir_for("logs", key)
+            .join("wal")
+            .join(quorix_storage::wal_segment_filename(1));
+        p0.shutdown_all_wals().expect("shutdown p0");
+        drop(p0);
+
+        // Corrupt confirmed doc d1 (offset 4096) while d2 (offset 8192) remains intact.
+        let mut raw = std::fs::read(&wal_path).expect("read wal");
+        raw[quorix_storage::WAL_BLOCK_SIZE + 64] ^= 0xFF;
+        std::fs::write(&wal_path, &raw).expect("corrupt wal");
+
+        let make_engine = |persistence: &Arc<DiskNodePersistence>| {
+            let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+            let engine = SingleNodeEngine::with_engine_store_and_persistence(
+                EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
+                pools,
+                DEFAULT_INDEXING_BUFFER_BYTES,
+                Some(Arc::clone(persistence) as Arc<dyn NodePersistence>),
+            )
+            .expect("engine");
+            engine.set_cluster(Arc::new(StandaloneCluster::new(target.clone())));
+            engine
+        };
+
+        // First restart: `accept_data_loss` is granted once, cuts at d1, and stamps `history_id`.
+        let state = store.current_state();
+        let alloc_history = state
+            .index_by_uuid(&uuid)
+            .and_then(|m| m.unit_allocation(0))
+            .expect("alloc")
+            .history_id;
+        let p1 = make_persistence();
+        let e1 = make_engine(&p1);
+        let r1 = RealEngine::new(Arc::clone(&e1), Arc::clone(&p1));
+        r1.open_listed_copies(&state)
+            .expect("first stale-primary open consumes accept_data_loss");
+        assert_eq!(
+            p1.local_history_id("logs", key).expect("history"),
+            Some(alloc_history),
+            "history_id must be stamped durably on first open"
+        );
+        // Write 3 new records after recovery (d1_new, d2_new, d3_new).
+        for seq in 1..4u64 {
+            p1.on_wal_records_batch(
+                "logs",
+                key,
+                1,
+                vec![quorix_http::WalBatchEntry {
+                    kind: quorix_http::WalOpKind::Index,
+                    seq_no: seq,
+                    primary_term: 1,
+                    version: 2,
+                    doc_id: format!("n{seq}"),
+                    routing: None,
+                    canonical_source: br#"{"v":2}"#.to_vec().into(),
+                }],
+            )
+            .expect("append new");
+        }
+        p1.shutdown_all_wals().expect("shutdown p1");
+        drop((r1, e1, p1));
+
+        // Corrupt the middle new record in the newest WAL segment.
+        let wal_dir = make_persistence().shard_dir_for("logs", key).join("wal");
+        let newest = std::fs::read_dir(&wal_dir)
+            .expect("read wal dir")
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                quorix_storage::parse_wal_segment_filename(&name).map(|g| (g, e.path()))
+            })
+            .max_by_key(|(g, _)| *g)
+            .expect("newest wal")
+            .1;
+        let mut raw2 = std::fs::read(&newest).expect("read newest wal");
+        let tail_off = quorix_storage::WAL_BLOCK_SIZE;
+        raw2[tail_off + 64] ^= 0xFF;
+        std::fs::write(&newest, &raw2).expect("corrupt new wal");
+        let expected_after = raw2.clone();
+
+        // Second restart under the SAME `history_id`: permission is already consumed, so open
+        // MUST refuse and MUST NOT zero the new confirmed bytes behind the damage.
+        let p2 = make_persistence();
+        let e2 = make_engine(&p2);
+        let r2 = RealEngine::new(Arc::clone(&e2), Arc::clone(&p2));
+        let err = r2
+            .open_listed_copies(&state)
+            .expect_err("second restart must not reuse accept_data_loss");
+        assert!(matches!(err, QuorixError::StorageCorruption { .. }));
+        assert_eq!(
+            std::fs::read(&newest).expect("read untouched wal"),
+            expected_after,
+            "second restart must not silently zero confirmed writes behind new damage"
+        );
+        p2.shutdown_all_wals().expect("shutdown p2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
