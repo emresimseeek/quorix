@@ -272,7 +272,6 @@ const FAMILIES: &[(&str, bool)] = &[
     ("index.routing.allocation.exclude.", true),
     ("index.routing.allocation.require.", true),
     ("index.routing.allocation.initial_recovery.", false),
-    ("index.ingestion_source.", false),
     ("index.resize.source.", false),
     ("index.shrink.source.", false),
     ("index.version.", false),
@@ -549,6 +548,88 @@ pub(crate) fn flatten_settings(
     out
 }
 
+/// `Warning` header sent when a request enables `index.derived_source.enabled` (or disables
+/// `index.derived_source.translog.enabled`), which Quorix accepts without changing `_source`
+/// storage so answers stay exact.
+pub(crate) const DERIVED_SOURCE_WARNING: &str = r#"299 OpenSearch-3.10.1 "index.derived_source is accepted but has no effect in Quorix: _source is stored normally and disk usage is unchanged""#;
+
+/// Refuses settings for features that Quorix does not implement.
+pub(crate) fn reject_unsupported_setting(key: &str) -> QuorixResult<()> {
+    let full = full_key(key);
+    if full == "index.ingestion_source" || full.starts_with("index.ingestion_source.") {
+        return Err(QuorixError::Typed {
+            status: 501,
+            error_type: "not_implemented_exception".to_owned(),
+            reason: format!(
+                "setting [{full}] is not supported: pull-based Kafka ingestion (ingestion_source) is not implemented in Quorix"
+            ),
+            caused_by: None,
+        });
+    }
+    Ok(())
+}
+
+fn value_is_bool(value: &serde_json::Value, expected: bool) -> bool {
+    match value {
+        serde_json::Value::Bool(b) => *b == expected,
+        serde_json::Value::String(s) => {
+            s.eq_ignore_ascii_case(if expected { "true" } else { "false" })
+        }
+        _ => false,
+    }
+}
+
+fn flat_has_derived_source_override(flat: &[(String, serde_json::Value)]) -> bool {
+    flat.iter().any(|(key, value)| {
+        let full = full_key(key);
+        (full == "index.derived_source.enabled" && value_is_bool(value, true))
+            || (full == "index.derived_source.translog.enabled" && value_is_bool(value, false))
+    })
+}
+
+/// Returns `true` when a `PUT /{index}` request body configures `derived_source` to a non-default
+/// value that has no effect in Quorix.
+pub(crate) fn create_body_has_derived_source_warning(body: &[u8]) -> bool {
+    if !body
+        .windows(b"derived_source".len())
+        .any(|w| w == b"derived_source")
+    {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("settings")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+        })
+        .is_some_and(|settings| flat_has_derived_source_override(&flatten_settings(&settings)))
+}
+
+/// Returns `true` when a `PUT /{index}/_settings` request body configures `derived_source` to a
+/// non-default value that has no effect in Quorix.
+pub(crate) fn settings_body_has_derived_source_warning(body: &[u8]) -> bool {
+    if !body
+        .windows(b"derived_source".len())
+        .any(|w| w == b"derived_source")
+    {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .is_some_and(|obj| {
+            let mut flat = flatten_settings(&obj);
+            if !flat.is_empty() && flat.iter().all(|(k, _)| k.starts_with("index.settings.")) {
+                for (k, _) in &mut flat {
+                    let rest = k["index.settings.".len()..].to_owned();
+                    *k = full_key(&rest);
+                }
+            }
+            flat_has_derived_source_override(&flat)
+        })
+}
+
 /// Checks the `settings` of a template: every key must be an index setting and every value
 /// must parse.
 pub(crate) fn validate_template_settings(settings: Option<&serde_json::Value>) -> QuorixResult<()> {
@@ -561,6 +642,7 @@ pub(crate) fn validate_template_settings(settings: Option<&serde_json::Value>) -
         .find(|(k, v)| k == "index.codec" && !v.is_null())
         .map(|(_, v)| json_text(v));
     for (key, value) in flat {
+        reject_unsupported_setting(&key)?;
         if !is_known(&key) {
             return Err(unknown_setting(&key));
         }
@@ -614,6 +696,7 @@ pub(crate) fn store_create_settings(
         .find(|(k, v)| k == "index.codec" && !v.is_null())
         .map(|(_, v)| json_text(v));
     for (key, value) in flat {
+        reject_unsupported_setting(&key)?;
         let text = json_text(&value);
         if !value.is_null() {
             if let Some(rest) = key.strip_prefix("index.analysis.normalizer.")

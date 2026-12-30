@@ -28,6 +28,9 @@ Before you update:
   random-token texts, updates with frequent refreshes dropped from 7.94 to 5.20 CPU s/1k documents on one node (median of 5 runs;
   23–32 segments vs 33) and from 15.42 to 11.12 CPU s/1k on three nodes with one replica (median of 5 runs; 48 vs 60 segments);
   mixed updates dropped from 0.49 to 0.33 CPU s/1k (98 vs 106 segments).
+- Security Analytics (`plugin-secana`) is no longer enabled by `all-plugins`: `_cat/plugins` and `_nodes/plugins` omit it, and all
+  `/_plugins/_security_analytics/*` routes answer `501 not_implemented_exception` naming Security Analytics
+  ([#216](https://github.com/emresimseeek/quorix/issues/216)).
 - Shard placement and rebalancing now weight both total copies per node and per-index copies per node using OpenSearch 3.10.1's
   `BalancedShardsAllocator.WeightFunction` (`theta0 * (node_copies - avg_copies) + theta1 * (index_copies - avg_index_copies)`)
   and honor `cluster.routing.allocation.balance.shard` (`0.45`), `.index` (`0.55`), `.threshold` (`1.0`), and `.prefer_primary`
@@ -43,6 +46,18 @@ Before you update:
   nodes cannot join and existing clusters move at most `cluster_concurrent_rebalance` copies at a time.
 
 ### Fixed
+
+- Metadata field names (`_id`, `_source`) are now accepted inside `object` and `nested` mappings (reserved only at the document
+  root), and `strict_date_optional_time` accepts trailing `T` (`2026-12-22T`) and comma fractional separators with matching range
+  rounding and dynamic date detection, allowing OpenSearch Dashboards 3.10.0 sample eCommerce and Flights datasets to load
+  ([#217](https://github.com/emresimseeek/quorix/issues/217)).
+- `index.ingestion_source.*` settings (Kafka pull ingestion) are now refused with `501 not_implemented_exception` instead of being
+  accepted with stopped shards, and `index.derived_source.enabled: true` / `index.derived_source.translog.enabled: false` return a
+  `Warning: 299` header noting `_source` is stored normally ([#216](https://github.com/emresimseeek/quorix/issues/216)).
+- `prefix`, `match_phrase_prefix`, `wildcard`, `regexp`, and `fuzzy` queries are now accepted on `search_as_you_type` fields as in
+  OpenSearch 3.10.1.
+- `indices.stats` now tracks loaded `fielddata` fields across all local shard units instead of only shard 0, fixing zero
+  `fielddata.memory_size_in_bytes` on multi-shard indices.
 
 - Basic authentication now caches verified logins in a bounded ephemeral HMAC-SHA256 cache tied to `(security_epoch, cache_gen)`,
   resolves user records, roles, and epochs under a single generation, coalesces concurrent logins with retries instead of false `401`s,
@@ -1007,6 +1022,11 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - A `knn` query with `k` returns at most `k` hits per shard for every vector engine; OpenSearch 3.10.1 with the `faiss` engine and without memory-optimized search can return up to `k` hits per segment.
 - `icu_tokenizer` and `thai` use the ICU4X dictionaries instead of OpenSearch's ICU4J and JDK dictionaries, so word splits can still differ inside Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text (for example halfwidth voiced katakana `ｶﾞｷﾞ`, Thai words with `ๆ` or `ฯ`, and unknown Thai consonant runs such as `ฟฟฟฟฟ`). Token types, offsets, positions, and non-dictionary boundaries match OpenSearch 3.10.1.
 - `index.codec` (including `best_compression`) is accepted and returned, but stored fields use the same compression for every codec.
+- Pull-based Kafka ingestion (`index.ingestion_source.*`) is not implemented and is refused with HTTP `501`.
+- `index.derived_source.enabled: true` and `index.derived_source.translog.enabled: false` are accepted with a `Warning: 299` header;
+  `_source` is stored normally so answers stay exact, without disk savings.
+- Security Analytics (`/_plugins/_security_analytics/*`) is excluded from default builds (`all-plugins`) and `_cat/plugins`, and
+  answers HTTP `501`.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.1...HEAD
 [1.2.1]: https://github.com/emresimseeek/quorix/compare/v1.2.0...v1.2.1

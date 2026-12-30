@@ -772,7 +772,7 @@ pub(crate) fn compiled_registry_with_ism(
         quorix_plugins::ObservabilityPluginRouter::default(),
     ));
 
-    #[cfg(any(feature = "all-plugins", feature = "plugin-secana"))]
+    #[cfg(feature = "plugin-secana")]
     registry.register(Arc::new(
         quorix_plugins::SecurityAnalyticsPluginRouter::default(),
     ));

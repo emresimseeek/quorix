@@ -22,7 +22,6 @@ all-plugins = [
     "plugin-flow",
     "plugin-geo",
     "plugin-obs",
-    "plugin-secana",
     "plugin-wasm",
 ]
 plugin-ism = []

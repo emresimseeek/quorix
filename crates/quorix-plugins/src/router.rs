@@ -213,8 +213,8 @@ pub const OPENSEARCH_COMPAT_VERSION: &str = "3.10.1";
 /// Quorix crate version used for plugin metadata defaults.
 pub const QUORIX_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Total number of official optional plugins gated by Cargo feature flags.
-pub const OFFICIAL_PLUGIN_COUNT: usize = 12;
+/// Total number of official plugins enabled by default (`all-plugins`).
+pub const OFFICIAL_PLUGIN_COUNT: usize = 11;
 
 /// Execution/packaging kind for a registered plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

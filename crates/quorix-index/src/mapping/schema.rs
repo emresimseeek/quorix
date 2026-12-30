@@ -2848,7 +2848,10 @@ fn insert_raw_properties(
                 ))),
             });
         }
-        if mode.is_strict() && matches!(raw_key.as_str(), "_id" | "_source") {
+        if mode.is_strict()
+            && parent_path.is_empty()
+            && matches!(raw_key.as_str(), "_id" | "_source")
+        {
             return Err(mapper_err(
                 index_name,
                 format!(

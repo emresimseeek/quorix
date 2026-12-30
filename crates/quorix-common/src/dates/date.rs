@@ -82,6 +82,7 @@ pub const fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[must_use]
 pub fn parse_strict_date_optional_time(input: &str) -> Option<i64> {
     parse_date_with_sep(input.as_bytes(), b'-', true, false)
+        .or_else(|| parse_strict_iso_date(input))
 }
 
 /// Parses OpenSearch default slash-formatted dynamic dates (`yyyy/MM/dd` and
@@ -99,8 +100,15 @@ pub fn parse_slash_date(input: &str) -> Option<i64> {
 #[must_use]
 pub fn is_default_dynamic_date(input: &str) -> Option<i64> {
     let bytes = input.as_bytes();
-    if bytes.len() < 10 {
+    if bytes.len() < 7 {
         return None;
+    }
+    if bytes[0] == b'-'
+        && bytes.len() >= 8
+        && bytes[1..5].iter().all(u8::is_ascii_digit)
+        && bytes[5] == b'-'
+    {
+        return parse_strict_iso_date(input);
     }
     if !bytes[0].is_ascii_digit()
         || !bytes[1].is_ascii_digit()
@@ -112,8 +120,8 @@ pub fn is_default_dynamic_date(input: &str) -> Option<i64> {
     match bytes[4] {
         // `strict_date_optional_time` needs a `T` between the date and the time.
         b'-' if bytes.get(10) == Some(&b' ') => None,
-        b'-' => parse_strict_date_optional_time(input),
-        b'/' => parse_slash_date(input),
+        b'-' => parse_strict_iso_date(input),
+        b'/' if bytes.len() >= 10 => parse_slash_date(input),
         _ => None,
     }
 }
@@ -198,11 +206,14 @@ pub fn parse_strict_iso_date(input: &str) -> Option<i64> {
     if pos == bytes.len() {
         return base_days.checked_mul(MS_PER_DAY);
     }
-    // Strict date_optional_time requires 'T' (space is rejected).
+    // Strict date_optional_time requires 'T' (space is rejected); a trailing 'T' is valid.
     if bytes[pos] != b'T' {
         return None;
     }
     pos += 1;
+    if pos == bytes.len() {
+        return base_days.checked_mul(MS_PER_DAY);
+    }
     let (time_ms, mut pos) = parse_time_part_flexible(bytes, pos)?;
     let mut tz_offset_ms = 0i64;
     if pos < bytes.len() {
@@ -249,7 +260,7 @@ fn parse_time_part_flexible(bytes: &[u8], start: usize) -> Option<(i64, usize)> 
                 return None;
             }
             pos += 3;
-            if pos < bytes.len() && bytes[pos] == b'.' {
+            if pos < bytes.len() && (bytes[pos] == b'.' || bytes[pos] == b',') {
                 pos += 1;
                 let frac_start = pos;
                 while pos < bytes.len() && bytes[pos].is_ascii_digit() {
@@ -662,44 +673,47 @@ pub fn parse_date_literal_bounds(input: &str) -> Option<(i128, i128)> {
         }
     }
     if day.is_some() && pos < bytes.len() && bytes[pos] == b'T' {
-        let h = parse_fixed_digits(bytes, pos + 1, 2)?;
-        if h > 23 {
-            return None;
-        }
-        hour = (h, h);
-        pos += 3;
-        if pos < bytes.len() && bytes[pos] == b':' {
-            let mi = parse_fixed_digits(bytes, pos + 1, 2)?;
-            if mi > 59 {
+        pos += 1;
+        if pos < bytes.len() {
+            let h = parse_fixed_digits(bytes, pos, 2)?;
+            if h > 23 {
                 return None;
             }
-            minute = (mi, mi);
-            pos += 3;
+            hour = (h, h);
+            pos += 2;
             if pos < bytes.len() && bytes[pos] == b':' {
-                let sec = parse_fixed_digits(bytes, pos + 1, 2)?;
-                if sec > 59 {
+                let mi = parse_fixed_digits(bytes, pos + 1, 2)?;
+                if mi > 59 {
                     return None;
                 }
-                second = (sec, sec);
+                minute = (mi, mi);
                 pos += 3;
-                if pos < bytes.len() && (bytes[pos] == b'.' || bytes[pos] == b',') {
-                    let start = pos + 1;
-                    let mut end = start;
-                    while end < bytes.len() && bytes[end].is_ascii_digit() {
-                        end += 1;
-                    }
-                    if end == start || end - start > 9 {
+                if pos < bytes.len() && bytes[pos] == b':' {
+                    let sec = parse_fixed_digits(bytes, pos + 1, 2)?;
+                    if sec > 59 {
                         return None;
                     }
-                    let mut frac = 0u32;
-                    for &b in &bytes[start..end] {
-                        frac = frac * 10 + u32::from(b - b'0');
+                    second = (sec, sec);
+                    pos += 3;
+                    if pos < bytes.len() && (bytes[pos] == b'.' || bytes[pos] == b',') {
+                        let start = pos + 1;
+                        let mut end = start;
+                        while end < bytes.len() && bytes[end].is_ascii_digit() {
+                            end += 1;
+                        }
+                        if end == start || end - start > 9 {
+                            return None;
+                        }
+                        let mut frac = 0u32;
+                        for &b in &bytes[start..end] {
+                            frac = frac * 10 + u32::from(b - b'0');
+                        }
+                        for _ in end - start..9 {
+                            frac *= 10;
+                        }
+                        nanos = (frac, frac);
+                        pos = end;
                     }
-                    for _ in end - start..9 {
-                        frac *= 10;
-                    }
-                    nanos = (frac, frac);
-                    pos = end;
                 }
             }
         }
