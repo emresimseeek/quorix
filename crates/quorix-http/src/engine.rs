@@ -4554,6 +4554,7 @@ fn scored_matches_per_segment(
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
     breakers: &CircuitBreakerRegistry,
+    min_score: Option<f32>,
 ) -> QuorixResult<(
     Vec<quorix_agg::SegmentMatches>,
     Vec<hashbrown::HashMap<u32, f32>>,
@@ -4578,6 +4579,14 @@ fn scored_matches_per_segment(
             quorix_query::QueryExecOptions::default(),
         )?;
         for hit in result.hits {
+            if min_score.is_some_and(|threshold| {
+                !matches!(
+                    hit.score.partial_cmp(&threshold),
+                    Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater)
+                )
+            }) {
+                continue;
+            }
             hits[ordinals[hit.segment_index]].push(hit);
         }
     }
@@ -16021,6 +16030,7 @@ impl SingleNodeEngine {
         analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
         needs_scores: bool,
+        min_score: Option<f32>,
     ) -> QuorixResult<(
         Vec<quorix_agg::SegmentMatches>,
         Vec<hashbrown::HashMap<u32, f32>>,
@@ -16044,6 +16054,7 @@ impl SingleNodeEngine {
                 analyzers,
                 sec,
                 needs_scores,
+                min_score,
             );
         }
         self.evaluate_filter_docs_per_segment(
@@ -16054,6 +16065,7 @@ impl SingleNodeEngine {
             analyzers,
             sec,
             needs_scores,
+            min_score,
         )
     }
 
@@ -16068,6 +16080,7 @@ impl SingleNodeEngine {
         analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
         needs_scores: bool,
+        min_score: Option<f32>,
     ) -> QuorixResult<(
         Vec<quorix_agg::SegmentMatches>,
         Vec<hashbrown::HashMap<u32, f32>>,
@@ -16080,6 +16093,7 @@ impl SingleNodeEngine {
                 analyzers,
                 sec,
                 &self.breaker_registry(),
+                min_score,
             );
         }
         // The relatives of a document sit in any segment of its index, and a new segment changes
@@ -17372,7 +17386,7 @@ impl SingleNodeEngine {
             let started = Instant::now();
             let breakers = self.breaker_registry();
             let tree = &self.agg_tree_of_scope(scope, tree, &request.derived, sec)?;
-            let needs_scores = agg_tree_needs_scores(tree);
+            let needs_scores = request.min_score.is_some() || agg_tree_needs_scores(tree);
 
             let (per_target_queries, all_match_all) =
                 self.queries_of_scope(scope, &request.query, needs_scores, sec)?;
@@ -17386,7 +17400,7 @@ impl SingleNodeEngine {
                     &resolved.indices,
                     &declared_fields(shards, sec),
                 )?
-            } else if all_match_all && !resolved.has_any_filter() {
+            } else if all_match_all && !resolved.has_any_filter() && request.min_score.is_none() {
                 for segment in segments {
                     total_matched = total_matched.saturating_add(u64::from(
                         quorix_common::BitsetView::count_ones(&segment.effective_live_docs(sec)),
@@ -17407,6 +17421,7 @@ impl SingleNodeEngine {
                     &analyzers,
                     sec,
                     needs_scores,
+                    request.min_score,
                 )?;
                 for (matches, segment) in per_seg_docs.iter().zip(segments.iter()) {
                     total_matched = total_matched
@@ -17494,7 +17509,7 @@ impl SingleNodeEngine {
         {
             let breakers = self.breaker_registry();
             let tree = &self.agg_tree_of_scope(scope, tree, &request.derived, sec)?;
-            let needs_scores = agg_tree_needs_scores(tree);
+            let needs_scores = request.min_score.is_some() || agg_tree_needs_scores(tree);
 
             // Merge request-level and mapped `derived` fields for aggregation evaluation.
             let merged_derived = request.derived.clone();
@@ -17572,7 +17587,11 @@ impl SingleNodeEngine {
                     &resolved.indices,
                     &declared_fields(shards, sec),
                 )?
-            } else if all_match_all && !resolved.has_any_filter() && !has_derived_agg {
+            } else if all_match_all
+                && !resolved.has_any_filter()
+                && !has_derived_agg
+                && request.min_score.is_none()
+            {
                 let results =
                     self.execute_scope_aggs(scope, tree, sec, &breakers, None, |_, _| 1.0)?;
                 enforce_returned_bucket_limit(&results, max_buckets)?;
@@ -17588,6 +17607,7 @@ impl SingleNodeEngine {
                     &analyzers,
                     sec,
                     needs_scores,
+                    request.min_score,
                 )?;
                 if has_derived_agg {
                     derived_per_seg_docs = Some(
@@ -17817,6 +17837,7 @@ impl SingleNodeEngine {
             &analyzers,
             sec,
             false,
+            None,
         )?;
         let mut out = Vec::with_capacity(limit);
         for (seg_idx, docs) in per_seg_docs.into_iter().enumerate() {
@@ -17899,6 +17920,7 @@ impl SingleNodeEngine {
             &analyzers,
             sec,
             false,
+            None,
         )?;
         let mut allowed_per_seg: Vec<Option<Arc<quorix_common::FixedBitset>>> =
             vec![None; segments.len()];
