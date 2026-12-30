@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use quorix_common::{NodeId, QuorixClock, QuorixError, QuorixResult, SystemClock};
 use quorix_storage::{
-    AlignedBufPool, CommitMeta, OpenFlags, RandomReadWrite, StorageIo, WalRecord, WalReplayOptions,
-    decode_commit_meta, parse_commit_meta_filename, replay_wal_dir,
+    AlignedBufPool, CommitMeta, OpenFlags, RandomReadWrite, StorageIo, WalRecord,
+    decode_commit_meta, find_seq_hole, parse_commit_meta_filename, replay_options_for_commit,
+    replay_wal_dir,
 };
 use serde::{Deserialize, Serialize};
 
@@ -515,9 +516,24 @@ impl<S: StorageIo> PeerRecoveryCoordinator<S> {
                 wal_dir,
                 params.shard_uuid,
                 params.min_wal_gen,
-                WalReplayOptions::default(),
+                replay_options_for_commit(params.min_wal_gen),
             )
             .await?;
+            if let Some(ref trunc) = replay.truncation
+                && trunc.is_interior_corruption
+            {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "WAL corruption during peer recovery file [wal_{:016x}.qwal] offset [{}] lsn_range [{:?}..{:?}]: {}",
+                        trunc.wal_gen,
+                        trunc.offset,
+                        trunc.last_valid_lsn,
+                        trunc.next_valid_lsn,
+                        trunc.reason
+                    ),
+                    caused_by: None,
+                });
+            }
 
             let mut by_seq: BTreeMap<i64, &WalRecord> = BTreeMap::new();
             for rec in replay.records() {
@@ -538,6 +554,17 @@ impl<S: StorageIo> PeerRecoveryCoordinator<S> {
                         by_seq.insert(seq, rec);
                     }
                 }
+            }
+
+            if let Some((missing_lo, missing_hi)) =
+                find_seq_hole(checkpoint_seq_no, by_seq.keys().copied())
+            {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "peer recovery WAL gap after checkpoint {checkpoint_seq_no}: missing seq_no [{missing_lo}..={missing_hi}]"
+                    ),
+                    caused_by: None,
+                });
             }
 
             for (seq, rec) in by_seq {

@@ -79,12 +79,12 @@ pub use wal::{
     WAL_TRAILER_LEN, WalCodecError, WalCommitReceipt, WalCommitWaiter, WalFrameContext,
     WalFrameHeader, WalFrameLayout, WalFrameMeta, WalOpType, WalPoolStats, WalRecord,
     WalReplayError, WalReplayOptions, WalReplayReader, WalReplayResult, WalSegmentPool,
-    WalSegmentPoolConfig, WalSource, WalTruncation, WalWriteCursor, WalWriter, crc32c,
+    WalSegmentPoolConfig, WalSource, WalTornTail, WalTruncation, WalWriteCursor, WalWriter, crc32c,
     crc32c_update, decode_frame, decode_records, encode_frame_into_aligned_buf,
-    encode_frame_into_slice, encode_frame_to_vec, encode_records, frame_xxh3_64,
+    encode_frame_into_slice, encode_frame_to_vec, encode_records, find_seq_hole, frame_xxh3_64,
     is_wal_alloc_temp_filename, parse_wal_recycle_filename, parse_wal_segment_filename,
-    replay_slices, replay_wal_dir, wal_alloc_temp_filename, wal_recycle_filename,
-    wal_segment_filename,
+    replay_options_for_commit, replay_slices, replay_wal_dir, wal_alloc_temp_filename,
+    wal_recycle_filename, wal_segment_filename, zero_torn_tails,
 };
 
 /// Canonical crate identifier for diagnostics and workspace checks.

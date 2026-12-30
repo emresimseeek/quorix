@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use quorix_common::{BoxFuture, MetadataStore, NodeId, QuorixError, QuorixResult, ShardId};
 use quorix_raft::NodeFailureAction;
 use quorix_storage::{
-    AlignedBufPool, StorageIo, WalRecord, WalReplayOptions, WalWriter, replay_wal_dir,
+    AlignedBufPool, StorageIo, WalRecord, WalWriter, find_seq_hole, replay_options_for_commit,
+    replay_wal_dir,
 };
 use quorix_transport::QuorixNetwork;
 use serde::{Deserialize, Serialize};
@@ -366,9 +367,24 @@ where
         params.wal_dir,
         params.shard_uuid,
         params.min_wal_gen,
-        WalReplayOptions::default(),
+        replay_options_for_commit(params.min_wal_gen),
     )
     .await?;
+    if let Some(ref trunc) = replay_result.truncation
+        && trunc.is_interior_corruption
+    {
+        return Err(QuorixError::StorageCorruption {
+            reason: format!(
+                "WAL corruption during failover replay file [wal_{:016x}.qwal] offset [{}] lsn_range [{:?}..{:?}]: {}",
+                trunc.wal_gen,
+                trunc.offset,
+                trunc.last_valid_lsn,
+                trunc.next_valid_lsn,
+                trunc.reason
+            ),
+            caused_by: None,
+        });
+    }
 
     // Deduplicate idempotently by seq_no, keeping the highest valid term <= decision.old_term.
     // Records from divergent future terms (> decision.old_term) are skipped.
@@ -390,6 +406,18 @@ where
         }
     }
 
+    if let Some((missing_lo, missing_hi)) =
+        find_seq_hole(params.flushed_checkpoint, by_seq_no.keys().copied())
+    {
+        return Err(QuorixError::StorageCorruption {
+            reason: format!(
+                "failover WAL gap after flushed checkpoint {}: missing seq_no [{missing_lo}..={missing_hi}]",
+                params.flushed_checkpoint
+            ),
+            caused_by: None,
+        });
+    }
+
     let mut replayed_ops = 0usize;
     let mut start_seq_no = -1i64;
     let mut end_seq_no = params.flushed_checkpoint;
@@ -403,7 +431,19 @@ where
         replayed_ops = replayed_ops.saturating_add(1);
     }
 
-    let max_seq_no = end_seq_no.max(params.decision.expected_min_seq_no);
+    if end_seq_no < params.decision.expected_min_seq_no {
+        return Err(QuorixError::StorageCorruption {
+            reason: format!(
+                "failover WAL ended at seq_no {end_seq_no}, below expected_min_seq_no {}: missing seq_no [{}..={}]",
+                params.decision.expected_min_seq_no,
+                end_seq_no.saturating_add(1),
+                params.decision.expected_min_seq_no
+            ),
+            caused_by: None,
+        });
+    }
+
+    let max_seq_no = end_seq_no;
     let local_checkpoint = max_seq_no;
     let global_checkpoint = max_seq_no;
 

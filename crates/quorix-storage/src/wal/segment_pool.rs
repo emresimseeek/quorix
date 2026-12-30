@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex};
 use quorix_common::{QuorixError, QuorixResult};
 
 use crate::aligned_buf::AlignedBufPool;
-use crate::traits::{OpenFlags, RandomReadWrite, StorageIo};
+use crate::traits::{OpenFlags, RandomReadWrite, StorageIo, SyncMode};
 use crate::wal::codec::{DEFAULT_WAL_SEGMENT_SIZE, WAL_BLOCK_SIZE};
-use crate::wal::reader::{WalReplayOptions, WalReplayReader, WalReplayResult};
+use crate::wal::reader::{WalReplayOptions, WalReplayReader, WalReplayResult, WalTornTail};
 
 /// Canonical prefix for active WAL segment filenames (`wal_<gen:016x>.qwal`).
 pub const WAL_SEGMENT_PREFIX: &str = "wal_";
@@ -498,6 +498,72 @@ pub async fn replay_wal_dir<S: StorageIo>(
     Ok(reader.finish())
 }
 
+/// Durably zeroes every accepted torn tail range from `tail.offset` to the segment's end and
+/// calls `fsync()` on each modified file, preserving preallocated segment sizes while ensuring
+/// the same torn tail is never re-judged across later crashes.
+pub async fn zero_torn_tails<S: StorageIo>(
+    io: &S,
+    buf_pool: &Arc<AlignedBufPool>,
+    wal_dir: &Path,
+    torn_tails: &[WalTornTail],
+) -> QuorixResult<()> {
+    const ZERO_CHUNK_BYTES: usize = 1024 * 1024;
+    // Zero highest generation first so a crash between files never leaves a later segment
+    // starting with an orphan CONT_MID/CONT_END behind a zeroed earlier CONT_START.
+    let mut ordered: Vec<&WalTornTail> = torn_tails.iter().collect();
+    ordered.sort_unstable_by(|a, b| {
+        b.wal_gen
+            .cmp(&a.wal_gen)
+            .then_with(|| a.offset.cmp(&b.offset))
+    });
+    for tail in ordered {
+        let path = wal_dir.join(wal_segment_filename(tail.wal_gen));
+        let file = match io.open_direct(&path, OpenFlags::read_write()).await {
+            Ok(f) => f,
+            Err(QuorixError::Io { reason, .. })
+                if reason.to_ascii_lowercase().contains("no such file")
+                    || reason.to_ascii_lowercase().contains("not found") =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let file_len = file.len().await?;
+        if file_len <= tail.offset {
+            continue;
+        }
+        let mut pos = tail.offset - (tail.offset % WAL_BLOCK_SIZE as u64);
+        while pos < file_len {
+            let rem = file_len - pos;
+            let chunk = rem.min(ZERO_CHUNK_BYTES as u64) as usize;
+            let aligned = chunk.next_multiple_of(WAL_BLOCK_SIZE);
+            let mut buf = buf_pool.acquire(aligned);
+            buf.zero_all();
+            buf.set_len(aligned);
+            let sync = if pos + aligned as u64 >= file_len {
+                SyncMode::Dsync
+            } else {
+                SyncMode::None
+            };
+            let (res, returned) = file.write_at(pos, buf, sync).await;
+            drop(returned);
+            let written = res?;
+            if written == 0 || !written.is_multiple_of(WAL_BLOCK_SIZE) {
+                return Err(QuorixError::Io {
+                    reason: format!(
+                        "short or unaligned write in zero_torn_tails at gen {} offset {pos}: expected {aligned}, wrote {written}",
+                        tail.wal_gen
+                    ),
+                    caused_by: None,
+                });
+            }
+            pos = pos.saturating_add(written as u64);
+        }
+        file.fsync().await?;
+    }
+    Ok(())
+}
+
 async fn list_active_segments_in_dir<S: StorageIo>(
     io: &S,
     wal_dir: &Path,
@@ -882,6 +948,199 @@ mod tests {
             .expect("replay from 2");
             assert!(replay_from_2.is_clean());
             assert_eq!(replay_from_2.into_records(), vec![rec2]);
+        });
+    }
+
+    #[test]
+    fn zero_torn_tails_retries_aligned_short_writes_and_rejects_zero_or_unaligned() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::aligned_buf::AlignedBuf;
+        use crate::wal::reader::TruncationReason;
+        use crate::wal::test_io::MemFile;
+
+        #[derive(Clone)]
+        enum WriteMode {
+            ShortAligned(usize),
+            Zero,
+            Unaligned(usize),
+        }
+
+        struct ShortWriteFile {
+            inner: MemFile,
+            buf_pool: Arc<AlignedBufPool>,
+            mode: WriteMode,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl RandomReadWrite for ShortWriteFile {
+            async fn read_at(
+                &self,
+                offset: u64,
+                len: usize,
+                buf: AlignedBuf,
+            ) -> (QuorixResult<usize>, AlignedBuf) {
+                self.inner.read_at(offset, len, buf).await
+            }
+
+            async fn read_batch(
+                &self,
+                ops: Vec<(u64, usize, AlignedBuf)>,
+            ) -> Vec<(QuorixResult<usize>, AlignedBuf)> {
+                self.inner.read_batch(ops).await
+            }
+
+            async fn write_at(
+                &self,
+                offset: u64,
+                mut buf: AlignedBuf,
+                sync: SyncMode,
+            ) -> (QuorixResult<usize>, AlignedBuf) {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                match self.mode {
+                    WriteMode::ShortAligned(limit) => {
+                        let take = buf.len().min(limit);
+                        let mut partial = self.buf_pool.acquire(take);
+                        partial.copy_from_slice(&buf.as_slice()[..take]);
+                        let (res, _) = self.inner.write_at(offset, partial, sync).await;
+                        buf.clear();
+                        (res, buf)
+                    }
+                    WriteMode::Zero => (Ok(0), buf),
+                    WriteMode::Unaligned(limit) => {
+                        let want = if n == 0 { limit } else { buf.len() };
+                        (Ok(want), buf)
+                    }
+                }
+            }
+
+            async fn fsync(&self) -> QuorixResult<()> {
+                self.inner.fsync().await
+            }
+
+            async fn len(&self) -> QuorixResult<u64> {
+                self.inner.len().await
+            }
+        }
+
+        struct ShortWriteIo {
+            inner: Arc<MemStorageIo>,
+            buf_pool: Arc<AlignedBufPool>,
+            mode: WriteMode,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl StorageIo for ShortWriteIo {
+            type File = ShortWriteFile;
+
+            async fn open_direct(&self, path: &Path, flags: OpenFlags) -> QuorixResult<Self::File> {
+                let inner = self.inner.open_direct(path, flags).await?;
+                Ok(ShortWriteFile {
+                    inner,
+                    buf_pool: Arc::clone(&self.buf_pool),
+                    mode: self.mode.clone(),
+                    calls: Arc::clone(&self.calls),
+                })
+            }
+
+            async fn open_buffered(
+                &self,
+                path: &Path,
+                flags: OpenFlags,
+            ) -> QuorixResult<Self::File> {
+                let inner = self.inner.open_buffered(path, flags).await?;
+                Ok(ShortWriteFile {
+                    inner,
+                    buf_pool: Arc::clone(&self.buf_pool),
+                    mode: self.mode.clone(),
+                    calls: Arc::clone(&self.calls),
+                })
+            }
+
+            async fn mmap_read_only(
+                &self,
+                path: &Path,
+            ) -> QuorixResult<crate::mmap_slice::MmapSlice> {
+                self.inner.mmap_read_only(path).await
+            }
+
+            async fn preallocate_zeroed(&self, file: &Self::File, len: u64) -> QuorixResult<()> {
+                self.inner.preallocate_zeroed(&file.inner, len).await
+            }
+
+            async fn atomic_rename(&self, from: &Path, to: &Path) -> QuorixResult<()> {
+                self.inner.atomic_rename(from, to).await
+            }
+
+            async fn fsync_dir(&self, dir: &Path) -> QuorixResult<()> {
+                self.inner.fsync_dir(dir).await
+            }
+
+            async fn remove_file(&self, path: &Path) -> QuorixResult<()> {
+                self.inner.remove_file(path).await
+            }
+
+            async fn read_dir(&self, dir: &Path) -> QuorixResult<Vec<PathBuf>> {
+                self.inner.read_dir(dir).await
+            }
+        }
+
+        run_current_thread(async {
+            let wal_dir = PathBuf::from("/wal");
+            let seg_path = wal_dir.join(wal_segment_filename(1));
+            let buf_pool = AlignedBufPool::with_capacity(2);
+            let tails = [WalTornTail {
+                wal_gen: 1,
+                offset: WAL_BLOCK_SIZE as u64,
+                dropped_bytes: (WAL_BLOCK_SIZE * 2) as u64,
+                reason: TruncationReason::BadMagic { found: [0; 4] },
+            }];
+
+            // 1. Aligned short write (4 KB at a time for an 8 KB tail) retries to completion.
+            let mem = Arc::new(MemStorageIo::new());
+            mem.seed_file(seg_path.clone(), vec![0xAB; WAL_BLOCK_SIZE * 3]);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let short_io = ShortWriteIo {
+                inner: Arc::clone(&mem),
+                buf_pool: Arc::clone(&buf_pool),
+                mode: WriteMode::ShortAligned(WAL_BLOCK_SIZE),
+                calls: Arc::clone(&calls),
+            };
+            zero_torn_tails(&short_io, &buf_pool, &wal_dir, &tails)
+                .await
+                .expect("aligned short writes must retry to completion");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            let bytes = mem.file_bytes(&seg_path).expect("bytes");
+            assert!(bytes[..WAL_BLOCK_SIZE].iter().all(|&b| b == 0xAB));
+            assert!(bytes[WAL_BLOCK_SIZE..].iter().all(|&b| b == 0));
+
+            // 2. Zero-byte write fails loudly instead of looping forever.
+            let mem_zero = Arc::new(MemStorageIo::new());
+            mem_zero.seed_file(seg_path.clone(), vec![0xCD; WAL_BLOCK_SIZE * 2]);
+            let zero_io = ShortWriteIo {
+                inner: Arc::clone(&mem_zero),
+                buf_pool: Arc::clone(&buf_pool),
+                mode: WriteMode::Zero,
+                calls: Arc::new(AtomicUsize::new(0)),
+            };
+            let err = zero_torn_tails(&zero_io, &buf_pool, &wal_dir, &tails)
+                .await
+                .expect_err("0-byte write must fail");
+            assert!(matches!(err, QuorixError::Io { .. }));
+
+            // 3. Unaligned short write fails loudly.
+            let mem_unaligned = Arc::new(MemStorageIo::new());
+            mem_unaligned.seed_file(seg_path.clone(), vec![0xEF; WAL_BLOCK_SIZE * 2]);
+            let unaligned_io = ShortWriteIo {
+                inner: Arc::clone(&mem_unaligned),
+                buf_pool: Arc::clone(&buf_pool),
+                mode: WriteMode::Unaligned(512),
+                calls: Arc::new(AtomicUsize::new(0)),
+            };
+            let err = zero_torn_tails(&unaligned_io, &buf_pool, &wal_dir, &tails)
+                .await
+                .expect_err("unaligned short write must fail");
+            assert!(matches!(err, QuorixError::Io { .. }));
         });
     }
 }

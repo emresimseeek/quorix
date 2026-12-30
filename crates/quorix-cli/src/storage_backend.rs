@@ -52,10 +52,14 @@ struct ShardDiskHandle {
     covered_max_seq_no: i64,
     /// `min_wal_gen` that goes with `covered_max_seq_no`.
     covered_min_wal_gen: u64,
-    /// Highest sequence number of the records appended to each WAL generation (keyed by the
-    /// generation that holds the first frame of the append). A commit that covers less than
-    /// everything appended keeps the generations that still hold records above its coverage.
+    /// Highest sequence number of the records appended to each WAL generation (recorded across
+    /// every generation `start_gen..=end_gen` spanned by an append). A commit that covers less
+    /// than everything appended keeps the generations that still hold records above its coverage.
     wal_gen_max_seq: BTreeMap<u64, i64>,
+    /// Multi-generation continuation spans (`start_gen -> max end_gen`) so a generation where a
+    /// continuation chain begins is never retired while a later file containing the rest of that
+    /// chain is still retained.
+    wal_chain_end: BTreeMap<u64, u64>,
     /// Newest durable `.del` file of each segment referenced by a committed manifest.
     del_refs: HashMap<SegmentUlid, DelRef>,
     /// `.del` files written by [`NodePersistence::persist_live_docs`] waiting for the commit that
@@ -83,8 +87,14 @@ impl ShardDiskHandle {
     /// Records one WAL append of records up to `max_seq_no` spanning `start_gen..=end_gen`.
     fn note_wal_append(&mut self, start_gen: u64, end_gen: u64, max_seq_no: i64) {
         self.active_wal_gen = self.active_wal_gen.max(end_gen);
-        let slot = self.wal_gen_max_seq.entry(start_gen).or_insert(i64::MIN);
-        *slot = (*slot).max(max_seq_no);
+        for gen_no in start_gen..=end_gen {
+            let slot = self.wal_gen_max_seq.entry(gen_no).or_insert(i64::MIN);
+            *slot = (*slot).max(max_seq_no);
+        }
+        if end_gen > start_gen {
+            let span_end = self.wal_chain_end.entry(start_gen).or_insert(end_gen);
+            *span_end = (*span_end).max(end_gen);
+        }
     }
 
     /// Records, before an append starts, that records up to `max_seq_no` are about to land in the
@@ -175,16 +185,30 @@ fn encode_wal_batch_entries(
 
 /// Oldest WAL generation that has to be kept for a commit that covers every sequence number up to
 /// `covered_max_seq_no`: the first one holding a record above it, or the active generation when
-/// every appended record is covered.
+/// every appended record is covered, pulled back across any continuation chain spanning into a
+/// retained file so `min_wal_gen` always points to a file starting with a whole record.
 fn wal_floor_gen(
     wal_gen_max_seq: &BTreeMap<u64, i64>,
+    wal_chain_end: &BTreeMap<u64, u64>,
     covered_max_seq_no: i64,
     active_wal_gen: u64,
 ) -> u64 {
-    wal_gen_max_seq
+    let mut floor = wal_gen_max_seq
         .iter()
         .find(|(_, max_seq_no)| **max_seq_no > covered_max_seq_no)
-        .map_or(active_wal_gen, |(gen_no, _)| (*gen_no).min(active_wal_gen))
+        .map_or(active_wal_gen, |(gen_no, _)| (*gen_no).min(active_wal_gen));
+    loop {
+        let pull_back = wal_chain_end
+            .iter()
+            .filter(|&(&start, &end)| start < floor && end >= floor)
+            .map(|(&start, _)| start)
+            .min();
+        match pull_back {
+            Some(start) => floor = start,
+            None => break,
+        }
+    }
+    floor
 }
 
 /// Next WAL generation after recovery: strictly above both surviving active WAL files and the
@@ -578,7 +602,7 @@ impl DiskNodePersistence {
         index_name: &str,
         key: ShardKey,
     ) -> QuorixResult<RecoveredIndexData> {
-        self.recover_index_inner(index_name, key, false)
+        self.recover_index_inner(index_name, key, false, false)
     }
 
     /// Like [`Self::recover_index`], but refuses missing, bare, or unreadable directories without
@@ -588,7 +612,20 @@ impl DiskNodePersistence {
         index_name: &str,
         key: ShardKey,
     ) -> QuorixResult<RecoveredIndexData> {
-        self.recover_index_inner(index_name, key, true)
+        self.recover_index_inner(index_name, key, true, false)
+    }
+
+    /// Like [`Self::recover_existing_index`], and when `accept_data_loss` is `true` (explicit
+    /// `POST /_cluster/reroute` `allocate_stale_primary`), opens a shard with interior WAL
+    /// corruption or a leading-orphan `seq_no` hole by durably cutting at the damage and logging
+    /// what was dropped at `error` level.
+    pub fn recover_existing_index_with_data_loss(
+        &self,
+        index_name: &str,
+        key: ShardKey,
+        accept_data_loss: bool,
+    ) -> QuorixResult<RecoveredIndexData> {
+        self.recover_index_inner(index_name, key, true, accept_data_loss)
     }
 
     fn recover_index_inner(
@@ -596,6 +633,7 @@ impl DiskNodePersistence {
         index_name: &str,
         key: ShardKey,
         require_existing: bool,
+        accept_data_loss: bool,
     ) -> QuorixResult<RecoveredIndexData> {
         let shard_dir = self.shard_dir_for(index_name, key);
         // A swap of directories that a crash interrupted is completed first.
@@ -730,6 +768,117 @@ impl DiskNodePersistence {
                     (None, 1, -1, 1)
                 };
 
+            let mut cut_tails = state.wal_replay.torn_tails.clone();
+            if state.wal_replay.skipped_leading_orphan_frames > 0 {
+                let first_gen = state.wal_replay.segments.first().map(|s| s.wal_gen);
+                if first_gen != Some(covered_min_wal_gen) {
+                    if !accept_data_loss {
+                        return Err(QuorixError::StorageCorruption {
+                            reason: format!(
+                                "WAL leading orphan chain in shard [{index_name}][{}] at gen [{first_gen:?}] does not match commit min_wal_gen [{covered_min_wal_gen}]",
+                                key.shard
+                            ),
+                            caused_by: None,
+                        });
+                    }
+                    eprintln!(
+                        "level=error component=wal event=leading_orphan_accepted_data_loss index={index_name} shard={} first_gen={first_gen:?} commit_min_wal_gen={covered_min_wal_gen}",
+                        key.shard
+                    );
+                }
+                let mut seqs_above_commit: Vec<i64> = state
+                    .wal_replay
+                    .records()
+                    .filter(|r| r.op_type != quorix_storage::WalOpType::Mapping)
+                    .map(|r| r.seq_no.as_i64())
+                    .filter(|&s| s > committed_max_seq)
+                    .collect();
+                seqs_above_commit.sort_unstable();
+                if let Some((missing_lo, missing_hi)) =
+                    quorix_storage::find_seq_hole(committed_max_seq, seqs_above_commit)
+                {
+                    if !accept_data_loss {
+                        return Err(QuorixError::StorageCorruption {
+                            reason: format!(
+                                "WAL gap after leading orphan chain in shard [{index_name}][{}] file [wal_{:016x}.qwal]: missing seq_no [{missing_lo}..={missing_hi}] above commit max_seq_no [{committed_max_seq}]",
+                                key.shard, covered_min_wal_gen
+                            ),
+                            caused_by: None,
+                        });
+                    }
+                    eprintln!(
+                        "level=error component=wal event=wal_seq_hole_accepted_data_loss index={index_name} shard={} file=wal_{:016x}.qwal missing_seq_range={missing_lo}..={missing_hi} commit_max_seq_no={committed_max_seq}",
+                        key.shard, covered_min_wal_gen
+                    );
+                }
+                eprintln!(
+                    "level=warn component=wal event=leading_orphan_chain_skipped index={index_name} shard={} frames={} lsn_range={:?}",
+                    key.shard,
+                    state.wal_replay.skipped_leading_orphan_frames,
+                    state.wal_replay.skipped_leading_orphan_lsn_range
+                );
+            }
+            if let Some(ref trunc) = state.wal_replay.truncation {
+                if trunc.is_interior_corruption {
+                    if !accept_data_loss {
+                        return Err(QuorixError::StorageCorruption {
+                            reason: format!(
+                                "WAL corruption in shard [{index_name}][{}] file [wal_{:016x}.qwal] offset [{}] lsn_range [{:?}..{:?}]: {}",
+                                key.shard,
+                                trunc.wal_gen,
+                                trunc.offset,
+                                trunc.last_valid_lsn,
+                                trunc.next_valid_lsn,
+                                trunc.reason
+                            ),
+                            caused_by: None,
+                        });
+                    }
+                    eprintln!(
+                        "level=error component=wal event=wal_corruption_cut_accepted_data_loss index={index_name} shard={} file=wal_{:016x}.qwal offset={} last_valid_lsn={:?} next_valid_lsn={:?} dropped_bytes={} reason=\"{}\"",
+                        key.shard,
+                        trunc.wal_gen,
+                        trunc.offset,
+                        trunc.last_valid_lsn,
+                        trunc.next_valid_lsn,
+                        trunc.dropped_bytes,
+                        trunc.reason
+                    );
+                    cut_tails.push(quorix_storage::WalTornTail {
+                        wal_gen: trunc.wal_gen,
+                        offset: trunc.offset,
+                        dropped_bytes: trunc.dropped_bytes,
+                        reason: trunc.reason.clone(),
+                    });
+                    for seg in &state.wal_replay.segments {
+                        if seg.wal_gen > trunc.wal_gen {
+                            cut_tails.push(quorix_storage::WalTornTail {
+                                wal_gen: seg.wal_gen,
+                                offset: 0,
+                                dropped_bytes: 0,
+                                reason: trunc.reason.clone(),
+                            });
+                        }
+                    }
+                } else if !state.wal_replay.recycled_stale_tail_at_eof {
+                    eprintln!(
+                        "level=warn component=wal event=torn_tail_dropped index={index_name} shard={} file=wal_{:016x}.qwal offset={} last_lsn={:?} dropped_bytes={} reason=\"{}\"",
+                        key.shard,
+                        trunc.wal_gen,
+                        trunc.offset,
+                        trunc.last_valid_lsn,
+                        trunc.dropped_bytes,
+                        trunc.reason
+                    );
+                }
+            }
+            // Durably zero every accepted torn tail (or explicit `accept_data_loss` cut) in
+            // descending generation order before opening the new writer / accepting any write.
+            if !cut_tails.is_empty() {
+                quorix_storage::zero_torn_tails(io.as_ref(), &buf_pool, &wal_dir, &cut_tails)
+                    .await?;
+            }
+
             let primary_term = state
                 .commit_meta
                 .as_ref()
@@ -783,17 +932,37 @@ impl DiskNodePersistence {
                 .unwrap_or(0)
                 .saturating_add(1)
                 .max(1);
+            let max_frame_bytes = wal_seg_size
+                .min(quorix_storage::DEFAULT_MAX_FRAME_BYTES as u64)
+                .max(PAGE_SIZE as u64) as usize;
             let wal_cfg = GroupCommitConfig::new(shard_uuid)
                 .with_initial_wal_gen(initial_wal_gen)
                 .with_initial_lsn(initial_lsn)
                 .with_initial_offset(0)
-                .with_segment_size(wal_seg_size);
+                .with_segment_size(wal_seg_size)
+                .with_max_frame_bytes(max_frame_bytes);
             let wal = Arc::new(GroupCommitWal::open(wal_pool, wal_cfg).await?);
 
             let _ = initial_commit_gen;
-            // Every record of the replayed generations is re-applied from memory, but its WAL
-            // generation stays until a commit covers the highest of those sequence numbers.
-            let mut wal_gen_max_seq = BTreeMap::new();
+            // Every record of the replayed generations is re-applied from memory, but every
+            // generation it spans (and any continuation chain starting in an earlier file) stays
+            // until a commit covers the highest sequence number.
+            let mut wal_gen_max_seq: BTreeMap<u64, i64> = BTreeMap::new();
+            let mut wal_chain_end: BTreeMap<u64, u64> = BTreeMap::new();
+            for entry in &state.wal_replay.entries {
+                if let Some(max_seq) = entry.records.iter().map(|rec| rec.seq_no.as_i64()).max() {
+                    for gen_no in entry.start_wal_gen..=entry.end_wal_gen {
+                        let slot = wal_gen_max_seq.entry(gen_no).or_insert(i64::MIN);
+                        *slot = (*slot).max(max_seq);
+                    }
+                }
+                if entry.end_wal_gen > entry.start_wal_gen {
+                    let span_end = wal_chain_end
+                        .entry(entry.start_wal_gen)
+                        .or_insert(entry.end_wal_gen);
+                    *span_end = (*span_end).max(entry.end_wal_gen);
+                }
+            }
             if let Some(max_replayed) = state
                 .wal_replay
                 .entries
@@ -802,7 +971,10 @@ impl DiskNodePersistence {
                 .map(|rec| rec.seq_no.as_i64())
                 .max()
             {
-                wal_gen_max_seq.insert(covered_min_wal_gen, max_replayed);
+                let slot = wal_gen_max_seq
+                    .entry(covered_min_wal_gen)
+                    .or_insert(i64::MIN);
+                *slot = (*slot).max(max_replayed);
             }
             let data = RecoveredIndexData {
                 name: index_name.to_owned(),
@@ -826,6 +998,7 @@ impl DiskNodePersistence {
                 covered_max_seq_no: committed_max_seq,
                 covered_min_wal_gen,
                 wal_gen_max_seq,
+                wal_chain_end,
                 del_refs,
                 staged_del_refs: HashMap::new(),
                 primary_term,
@@ -912,11 +1085,15 @@ impl DiskNodePersistence {
                     .with_segment_size(wal_seg_size)
                     .with_max_recycled_segments(DEFAULT_MAX_RECYCLED_WAL_SEGMENTS),
             )?);
+            let max_frame_bytes = wal_seg_size
+                .min(quorix_storage::DEFAULT_MAX_FRAME_BYTES as u64)
+                .max(PAGE_SIZE as u64) as usize;
             let wal_cfg = GroupCommitConfig::new(shard_uuid)
                 .with_initial_wal_gen(1)
                 .with_initial_lsn(1)
                 .with_initial_offset(0)
-                .with_segment_size(wal_seg_size);
+                .with_segment_size(wal_seg_size)
+                .with_max_frame_bytes(max_frame_bytes);
             let wal = Arc::new(GroupCommitWal::open(wal_pool, wal_cfg).await?);
             Ok::<_, QuorixError>(ShardDiskHandle {
                 shard_dir,
@@ -928,6 +1105,7 @@ impl DiskNodePersistence {
                 covered_max_seq_no: SeqNo::NO_OPS_PERFORMED.as_i64(),
                 covered_min_wal_gen: 1,
                 wal_gen_max_seq: BTreeMap::new(),
+                wal_chain_end: BTreeMap::new(),
                 del_refs: HashMap::new(),
                 staged_del_refs: HashMap::new(),
                 primary_term: 1,
@@ -1026,7 +1204,8 @@ impl DiskNodePersistence {
                         None if keep_untracked => claimed.min(-1),
                         None => claimed,
                     };
-                    let floor = wal_floor_gen(&h.wal_gen_max_seq, kept, h.active_wal_gen);
+                    let floor =
+                        wal_floor_gen(&h.wal_gen_max_seq, &h.wal_chain_end, kept, h.active_wal_gen);
                     (claimed, floor.max(h.covered_min_wal_gen))
                 }
                 None => (h.covered_max_seq_no, h.covered_min_wal_gen),
@@ -1152,6 +1331,7 @@ impl DiskNodePersistence {
                     }
                     // Retired generations need no more bookkeeping.
                     h.wal_gen_max_seq.retain(|gen_no, _| *gen_no >= min_wal_gen);
+                    h.wal_chain_end.retain(|gen_no, _| *gen_no >= min_wal_gen);
                 }
             }
         }
@@ -2618,17 +2798,27 @@ mod tests {
     #[test]
     fn wal_floor_gen_keeps_the_first_generation_with_a_record_above_the_coverage() {
         let marks = BTreeMap::from([(3u64, 10i64), (4, 20), (6, 35)]);
-        assert_eq!(wal_floor_gen(&marks, 35, 7), 7, "everything is covered");
-        assert_eq!(wal_floor_gen(&marks, 20, 7), 6);
-        assert_eq!(wal_floor_gen(&marks, 19, 7), 4);
-        assert_eq!(wal_floor_gen(&marks, 9, 7), 3);
-        assert_eq!(wal_floor_gen(&marks, -1, 7), 3);
-        assert_eq!(wal_floor_gen(&BTreeMap::new(), 5, 2), 2);
+        let no_chains = BTreeMap::new();
         assert_eq!(
-            wal_floor_gen(&marks, 0, 2),
+            wal_floor_gen(&marks, &no_chains, 35, 7),
+            7,
+            "everything is covered"
+        );
+        assert_eq!(wal_floor_gen(&marks, &no_chains, 20, 7), 6);
+        assert_eq!(wal_floor_gen(&marks, &no_chains, 19, 7), 4);
+        assert_eq!(wal_floor_gen(&marks, &no_chains, 9, 7), 3);
+        assert_eq!(wal_floor_gen(&marks, &no_chains, -1, 7), 3);
+        assert_eq!(wal_floor_gen(&BTreeMap::new(), &no_chains, 5, 2), 2);
+        assert_eq!(
+            wal_floor_gen(&marks, &no_chains, 0, 2),
             2,
             "never above the active generation"
         );
+        // Continuation chains spanning 48 -> 49 -> 50 keep gen 48 while gen 50 is still needed.
+        let marks_chain = BTreeMap::from([(48u64, 10i64), (49, 10), (50, 20)]);
+        let chains = BTreeMap::from([(48u64, 49u64), (49u64, 50u64)]);
+        assert_eq!(wal_floor_gen(&marks_chain, &chains, 15, 50), 48);
+        assert_eq!(wal_floor_gen(&marks_chain, &chains, 20, 51), 51);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2699,7 +2889,7 @@ mod tests {
             let shards = persistence.shards.lock().expect("shards");
             let h = shards.get(&uuid).expect("handle");
             (
-                wal_floor_gen(&h.wal_gen_max_seq, 5, h.active_wal_gen),
+                wal_floor_gen(&h.wal_gen_max_seq, &h.wal_chain_end, 5, h.active_wal_gen),
                 h.active_wal_gen,
             )
         };
@@ -3174,13 +3364,16 @@ mod tests {
             h.note_wal_append(4, 4, 20);
             assert_eq!(h.active_wal_gen, 4);
             assert_eq!(
-                wal_floor_gen(&h.wal_gen_max_seq, 9, h.active_wal_gen),
+                wal_floor_gen(&h.wal_gen_max_seq, &h.wal_chain_end, 9, h.active_wal_gen,),
                 3,
                 "a commit that covers less than seq 10 must keep generation 3"
             );
             // Once batch A is noted under its real generation and covered, it no longer pins.
             h.note_wal_append(3, 3, 10);
-            assert_eq!(wal_floor_gen(&h.wal_gen_max_seq, 10, h.active_wal_gen), 4);
+            assert_eq!(
+                wal_floor_gen(&h.wal_gen_max_seq, &h.wal_chain_end, 10, h.active_wal_gen,),
+                4
+            );
         }
         persistence.shutdown_all_wals().expect("shutdown wals");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4761,5 +4954,1934 @@ mod tests {
             "pin must clear once files are gone or NotFound"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Generated multi-crash test through the REAL `DiskNodePersistence` / `ShardDiskHandle` /
+    /// `wal_floor_gen` / commit / retire / `zero_torn_tails` path with 16 KiB WAL segments and
+    /// 4 KiB frames. Exercises 1-, 2-, and 3-file appends, retires after chains, up to 4 crashes
+    /// in a row (including two crashes without a commit, torn tails with trailing orphan fragments,
+    /// and partial recovery cleanup), and asserts every confirmed write survives intact in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_persistence_multi_crash_chains_retire_and_corruption_oracle() {
+        let wal_seg_size = 16 * 1024u64;
+        let mut cross_file_chains = 0usize;
+        let mut retires_after_chain = 0usize;
+        let mut two_crashes_no_commit = 0usize;
+        let mut tail_with_orphan_frag = 0usize;
+        let mut recovery_crashes = 0usize;
+
+        let make_persistence = |dir: &Path| {
+            let io = Arc::new(NativeStorageIo::default_new().expect("native io"));
+            DiskNodePersistence::new(
+                io,
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.to_path_buf()],
+                wal_seg_size,
+            )
+        };
+        let append_doc = |p: &DiskNodePersistence, key: ShardKey, seq: u64, payload_len: usize| {
+            let src = Bytes::from(vec![b'a' + (seq % 26) as u8; payload_len]);
+            let entry = WalBatchEntry {
+                kind: WalOpKind::Index,
+                seq_no: seq,
+                primary_term: 1,
+                version: 1,
+                doc_id: format!("doc-{seq}"),
+                routing: None,
+                canonical_source: src.clone(),
+            };
+            p.on_wal_records_batch("waltest", key, 1, vec![entry])
+                .expect("append wal batch");
+            (format!("doc-{seq}"), src)
+        };
+        let flush_commit =
+            |p: &DiskNodePersistence, key: ShardKey, ulid_seed: u8, covered_seq: u64| {
+                let ulid = SegmentUlid::from_bytes([ulid_seed; 16]);
+                let mut writer = QsegWriter::new(ulid, 1).expect("qseg writer");
+                writer
+                    .add_section(
+                        quorix_index::qseg::SectionKind::Postings,
+                        vec![ulid_seed; 4096],
+                    )
+                    .expect("section");
+                let (bytes, summary) = writer.into_bytes().expect("qseg bytes");
+                let len = bytes.len() as u64;
+                p.on_segment_flushed(
+                    "waltest",
+                    key,
+                    ulid,
+                    1,
+                    &bytes,
+                    summary.file_xxh3_128,
+                    &[(ulid, 1, len, summary.file_xxh3_128)],
+                    covered_seq,
+                    1,
+                )
+                .expect("flush commit");
+            };
+        let active_wal_files = |p: &DiskNodePersistence, key: ShardKey| {
+            let wal_dir = p.shard_dir_for("waltest", key).join("wal");
+            let mut out = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&wal_dir) {
+                for e in rd.flatten() {
+                    if let Some(name) = e.file_name().to_str()
+                        && let Some(g) = quorix_storage::parse_wal_segment_filename(name)
+                    {
+                        out.push((g, e.path()));
+                    }
+                }
+            }
+            out.sort_by_key(|(g, _)| *g);
+            out
+        };
+
+        // --- Generator 1: honest multi-crash sequences (up to 4 crashes in a row) ---
+        for seed in 0..8u64 {
+            let dir = temp_test_dir(&format!("wal-real-gen-{seed}"));
+            let key = ShardKey::whole(IndexUuid::from_bytes([0x30 + seed as u8; 16]));
+            let mut oracle: BTreeMap<u64, (String, Bytes)> = BTreeMap::new();
+            let mut next_seq = 0u64;
+            let mut committed_max: i64 = -1;
+            let p = make_persistence(&dir);
+            p.on_index_created("waltest", key).expect("create");
+            let shard_uuid = *key.uuid.as_bytes();
+
+            // Round 0: write 1-, 2-, and 3-file appends through real ShardDiskHandle.
+            let sizes = match seed % 3 {
+                0 => [64usize, 20 * 1024, 36 * 1024],
+                1 => [20 * 1024, 64, 36 * 1024],
+                _ => [36 * 1024, 20 * 1024, 64],
+            };
+            let before_gens = active_wal_files(&p, key).len();
+            for sz in sizes {
+                let (id, src) = append_doc(&p, key, next_seq, sz);
+                oracle.insert(next_seq, (id, src));
+                next_seq += 1;
+            }
+            let after_files = active_wal_files(&p, key);
+            if after_files.len() > before_gens + 1 {
+                cross_file_chains += 1;
+            }
+            let first_gen_before_commit = after_files.first().map(|(g, _)| *g).unwrap_or(1);
+
+            // Commit covering first doc only (forces wal_floor_gen to keep chain start files).
+            let commit_target = if seed % 2 == 0 { 0 } else { next_seq - 1 };
+            flush_commit(&p, key, 10 + seed as u8, commit_target);
+            committed_max = committed_max.max(commit_target as i64);
+
+            // If we committed all, write a filler doc in a newer gen and commit again to retire past the chain.
+            if seed % 2 == 1 {
+                let (id, src) = append_doc(&p, key, next_seq, 20 * 1024);
+                oracle.insert(next_seq, (id, src));
+                next_seq += 1;
+                flush_commit(&p, key, 40 + seed as u8, next_seq - 1);
+                committed_max = (next_seq - 1) as i64;
+                let (id2, src2) = append_doc(&p, key, next_seq, 64);
+                oracle.insert(next_seq, (id2, src2));
+                next_seq += 1;
+                let first_gen_after = active_wal_files(&p, key)
+                    .first()
+                    .map(|(g, _)| *g)
+                    .unwrap_or(1);
+                if first_gen_after > first_gen_before_commit {
+                    retires_after_chain += 1;
+                }
+            }
+
+            // Crash #1: inject torn tail (or torn CONT_START + trailing orphan CONT_END) in active gen.
+            let files_c1 = active_wal_files(&p, key);
+            let (active_gen, active_path) = files_c1.last().expect("active wal").clone();
+            p.shutdown_all_wals().expect("stop wals 1");
+            drop(p);
+
+            let mut raw = std::fs::read(&active_path).expect("read active");
+            // Find first zero block (tail offset) where we can place an unconfirmed torn write.
+            let tail_off = raw
+                .chunks(quorix_storage::WAL_BLOCK_SIZE)
+                .position(|c| c.iter().all(|&b| b == 0))
+                .map(|i| i * quorix_storage::WAL_BLOCK_SIZE);
+            if let Some(off) = tail_off
+                && off + quorix_storage::WAL_BLOCK_SIZE <= raw.len()
+            {
+                if seed % 2 == 0 && off + 2 * quorix_storage::WAL_BLOCK_SIZE <= raw.len() {
+                    // Simulate torn CONT_START (zeroed) + intact orphan CONT_END right after it.
+                    let orphan = quorix_storage::encode_frame_to_vec(
+                        quorix_storage::WalFrameContext {
+                            shard_uuid,
+                            wal_gen: active_gen,
+                            frame_offset: (off + quorix_storage::WAL_BLOCK_SIZE) as u64,
+                        },
+                        quorix_storage::WalFrameMeta {
+                            flags: quorix_storage::FLAG_CONT_END,
+                            record_count: 0,
+                            lsn: 9999,
+                            term: 1,
+                        },
+                        &[0xEE; 32],
+                    )
+                    .expect("orphan end");
+                    raw[off + quorix_storage::WAL_BLOCK_SIZE
+                        ..off + quorix_storage::WAL_BLOCK_SIZE + orphan.len()]
+                        .copy_from_slice(&orphan);
+                    std::fs::write(&active_path, &raw).expect("write orphan tail");
+                    tail_with_orphan_frag += 1;
+                } else {
+                    // Simulate torn standalone frame (bad trailer).
+                    let mut torn = quorix_storage::encode_frame_to_vec(
+                        quorix_storage::WalFrameContext {
+                            shard_uuid,
+                            wal_gen: active_gen,
+                            frame_offset: off as u64,
+                        },
+                        quorix_storage::WalFrameMeta {
+                            flags: quorix_storage::FLAG_NONE,
+                            record_count: 1,
+                            lsn: 9998,
+                            term: 1,
+                        },
+                        &[0xAA; 16],
+                    )
+                    .expect("torn frame");
+                    let last = torn.len() - 1;
+                    torn[last] ^= 0xFF;
+                    raw[off..off + torn.len()].copy_from_slice(&torn);
+                    std::fs::write(&active_path, &raw).expect("write torn tail");
+                }
+            }
+
+            // Simulate crash inside recovery: zero only the first half of the file's tail before reopening.
+            if seed == 0
+                && let Some(off) = tail_off
+            {
+                let mut partial = std::fs::read(&active_path).expect("read");
+                let end = (off + quorix_storage::WAL_BLOCK_SIZE).min(partial.len());
+                partial[off..end].fill(0);
+                std::fs::write(&active_path, &partial).expect("partial zero");
+                recovery_crashes += 1;
+            }
+
+            // Recover #1 (must clean torn tail durably), write in gen N+1 WITHOUT committing.
+            let p2 = make_persistence(&dir);
+            let rec1 = p2.recover_index("waltest", key).expect("recover 1");
+            for (seq, (id, _)) in &oracle {
+                if (*seq as i64) > committed_max {
+                    assert!(
+                        rec1.wal_records
+                            .iter()
+                            .any(|op| op.seq_no == *seq && op.id == *id),
+                        "seed {seed} recover1 lost confirmed seq {seq}"
+                    );
+                }
+            }
+            let (id_g2, src_g2) = append_doc(&p2, key, next_seq, 128);
+            oracle.insert(next_seq, (id_g2, src_g2));
+            next_seq += 1;
+
+            // Crash #2 (NO commit since Crash #1!).
+            p2.shutdown_all_wals().expect("stop wals 2");
+            drop(p2);
+            two_crashes_no_commit += 1;
+
+            // Recover #2, write a 2-file chain, Crash #3.
+            let p3 = make_persistence(&dir);
+            let rec2 = p3.recover_index("waltest", key).expect("recover 2");
+            for (seq, (id, _)) in &oracle {
+                if (*seq as i64) > committed_max {
+                    assert!(
+                        rec2.wal_records
+                            .iter()
+                            .any(|op| op.seq_no == *seq && op.id == *id),
+                        "seed {seed} recover2 lost confirmed seq {seq}"
+                    );
+                }
+            }
+            let (id_g3, src_g3) = append_doc(&p3, key, next_seq, 20 * 1024);
+            oracle.insert(next_seq, (id_g3, src_g3));
+            p3.shutdown_all_wals().expect("stop wals 3");
+            drop(p3);
+
+            // Recover #3, verify every uncheckpointed confirmed write in strict order, Crash #4.
+            let p4 = make_persistence(&dir);
+            let rec3 = p4.recover_index("waltest", key).expect("recover 3");
+            let expected: Vec<u64> = oracle
+                .keys()
+                .copied()
+                .filter(|&s| (s as i64) > committed_max)
+                .collect();
+            let got: Vec<u64> = rec3.wal_records.iter().map(|op| op.seq_no).collect();
+            assert_eq!(got, expected, "seed {seed} recover3 seq mismatch");
+            p4.shutdown_all_wals().expect("stop wals 4");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // --- Generator 2: corrupt/zero one sector of confirmed data -> MUST refuse to open ---
+        for mode in 0..2 {
+            let dir = temp_test_dir(&format!("wal-real-corrupt-{mode}"));
+            let key = ShardKey::whole(IndexUuid::from_bytes([0x60 + mode as u8; 16]));
+            let p = make_persistence(&dir);
+            p.on_index_created("waltest", key).expect("create");
+            append_doc(&p, key, 0, 64);
+            append_doc(&p, key, 1, 64);
+            append_doc(&p, key, 2, 64);
+            let files = active_wal_files(&p, key);
+            let path = files[0].1.clone();
+            p.shutdown_all_wals().expect("stop");
+            drop(p);
+
+            let mut bytes = std::fs::read(&path).expect("read wal");
+            let off = quorix_storage::WAL_BLOCK_SIZE; // confirmed doc-1 followed by doc-2
+            if mode == 0 {
+                bytes[off + 128] ^= 0xFF;
+            } else {
+                bytes[off..off + 512].fill(0);
+            }
+            std::fs::write(&path, &bytes).expect("corrupt wal");
+
+            let p2 = make_persistence(&dir);
+            let err = p2
+                .recover_index("waltest", key)
+                .expect_err("corrupted confirmed data must refuse to open");
+            assert!(
+                matches!(err, QuorixError::StorageCorruption { .. }),
+                "mode {mode}: expected StorageCorruption, got {err:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        eprintln!(
+            "REAL_WAL_COUNTS cross_file_chains={cross_file_chains} retires_after_chain={retires_after_chain} two_crashes_no_commit={two_crashes_no_commit} tail_with_orphan_frag={tail_with_orphan_frag} recovery_crashes={recovery_crashes}"
+        );
+        assert!(cross_file_chains > 0);
+        assert!(retires_after_chain > 0);
+        assert!(two_crashes_no_commit > 0);
+        assert!(tail_with_orphan_frag > 0);
+        assert!(recovery_crashes > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recover_index_refuses_leading_orphan_with_seq_hole() {
+        let dir = temp_test_dir("orphan-seq-hole");
+        let key = ShardKey::whole(IndexUuid::from_bytes([0x77; 16]));
+        let shard_uuid = *key.uuid.as_bytes();
+        let io = Arc::new(NativeStorageIo::default_new().expect("native io"));
+        let p = DiskNodePersistence::new(
+            Arc::clone(&io),
+            AlignedBufPool::new(),
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            16 * 1024,
+        );
+        let shard_dir = p.shard_dir_for("hole", key);
+        let wal_dir = shard_dir.join("wal");
+        std::fs::create_dir_all(&wal_dir).expect("mkdir wal");
+
+        // Commit covering seq 10 at min_wal_gen = 50.
+        let meta = CommitMeta::new(
+            5,
+            shard_uuid,
+            PrimaryTerm::new(1),
+            SeqNo::new(10).expect("s10"),
+            SeqNo::new(10).expect("s10"),
+            50,
+            Vec::new(),
+        );
+        let meta_bytes = quorix_storage::encode_commit_meta(&meta).expect("enc meta");
+        std::fs::write(
+            shard_dir.join(quorix_storage::commit_meta_filename(5)),
+            meta_bytes,
+        )
+        .expect("write commit");
+
+        // gen 50 begins with orphan CONT_END (covering missing seq 11!), followed by seq 12.
+        let end = quorix_storage::encode_frame_to_vec(
+            quorix_storage::WalFrameContext {
+                shard_uuid,
+                wal_gen: 50,
+                frame_offset: 0,
+            },
+            quorix_storage::WalFrameMeta {
+                flags: quorix_storage::FLAG_CONT_END,
+                record_count: 0,
+                lsn: 20,
+                term: 1,
+            },
+            &[0xBB; 32],
+        )
+        .expect("end");
+        let rec12 = WalRecord::index(
+            SeqNo::new(12).expect("s12"),
+            PrimaryTerm::new(1),
+            1,
+            None,
+            "doc-12",
+            br#"{"v":1}"#.to_vec(),
+        );
+        let payload = quorix_storage::encode_records(&[rec12]).expect("enc rec");
+        let f12 = quorix_storage::encode_frame_to_vec(
+            quorix_storage::WalFrameContext {
+                shard_uuid,
+                wal_gen: 50,
+                frame_offset: end.len() as u64,
+            },
+            quorix_storage::WalFrameMeta {
+                flags: quorix_storage::FLAG_NONE,
+                record_count: 1,
+                lsn: 21,
+                term: 1,
+            },
+            &payload,
+        )
+        .expect("f12");
+        let mut seg = Vec::new();
+        seg.extend_from_slice(&end);
+        seg.extend_from_slice(&f12);
+        std::fs::write(wal_dir.join(quorix_storage::wal_segment_filename(50)), seg)
+            .expect("write seg");
+
+        let err = p
+            .recover_index("hole", key)
+            .expect_err("seq hole after leading orphan must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("11..=11"),
+            "expected missing range 11..=11: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recover_existing_with_data_loss_cuts_at_damage_and_reopens_cleanly() {
+        let dir = temp_test_dir("accept-data-loss-cut");
+        let key = ShardKey::whole(IndexUuid::from_bytes([0x83; 16]));
+        let make = || {
+            let io = Arc::new(NativeStorageIo::default_new().expect("native io"));
+            DiskNodePersistence::new(
+                io,
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.clone()],
+                16 * 1024,
+            )
+        };
+        let p = make();
+        p.on_index_created("cut", key).expect("create");
+        for seq in 0..3u64 {
+            p.on_wal_records_batch(
+                "cut",
+                key,
+                1,
+                vec![WalBatchEntry {
+                    kind: WalOpKind::Index,
+                    seq_no: seq,
+                    primary_term: 1,
+                    version: 1,
+                    doc_id: format!("d{seq}"),
+                    routing: None,
+                    canonical_source: Bytes::from_static(b"{\"v\":1}"),
+                }],
+            )
+            .expect("append");
+        }
+        let wal_dir = p.shard_dir_for("cut", key).join("wal");
+        let wal_path = wal_dir.join(quorix_storage::wal_segment_filename(1));
+        p.shutdown_all_wals().expect("stop");
+        drop(p);
+
+        // Corrupt confirmed doc d1 (offset 4096) while d2 (offset 8192) remains intact.
+        let mut raw = std::fs::read(&wal_path).expect("read wal");
+        raw[quorix_storage::WAL_BLOCK_SIZE + 64] ^= 0xFF;
+        std::fs::write(&wal_path, &raw).expect("write corrupt");
+
+        // Normal recovery MUST refuse.
+        let p_refuse = make();
+        let err = p_refuse
+            .recover_existing_index("cut", key)
+            .expect_err("normal recovery must refuse interior corruption");
+        assert!(matches!(err, QuorixError::StorageCorruption { .. }));
+        drop(p_refuse);
+
+        // Explicit `accept_data_loss` (allocate_stale_primary) MUST open cut at damage, keeping d0.
+        let p_cut = make();
+        let rec = p_cut
+            .recover_existing_index_with_data_loss("cut", key, true)
+            .expect("accept_data_loss must open cut copy");
+        assert_eq!(
+            rec.wal_records
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["d0"]
+        );
+        p_cut.shutdown_all_wals().expect("stop cut");
+        drop(p_cut);
+
+        // Verify the cut durably zeroed the file from offset 4096 to EOF.
+        let cleaned = std::fs::read(&wal_path).expect("read cleaned wal");
+        assert!(
+            cleaned[quorix_storage::WAL_BLOCK_SIZE..]
+                .iter()
+                .all(|&b| b == 0),
+            "expected wal tail from 4096..EOF to be zeroed"
+        );
+
+        // Subsequent normal recovery must now open cleanly without data-loss flags.
+        let p_after = make();
+        let rec2 = p_after
+            .recover_existing_index("cut", key)
+            .expect("clean reopen after durable cut");
+        assert_eq!(
+            rec2.wal_records
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["d0"]
+        );
+        p_after.shutdown_all_wals().expect("stop after");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_torn_tails_descending_order_survives_mid_cleanup_crash() {
+        use quorix_storage::{
+            FLAG_CONT_START, FLAG_NONE, OpenFlags, RandomReadWrite, SimStorageIo, StorageIo,
+            SyncMode, WAL_BLOCK_SIZE, WalFrameContext, WalFrameMeta, WalReplayOptions, WalTornTail,
+            encode_frame_to_vec, replay_wal_dir, zero_torn_tails,
+        };
+        let io = Arc::new(SimStorageIo::new());
+        let buf_pool = AlignedBufPool::with_capacity(4);
+        let wal_dir = PathBuf::from("/sim/zero-order/wal");
+        io.create_dir_all(&wal_dir).expect("mkdir");
+        let shard = [0xC3; 16];
+
+        let r0 = WalRecord::index(
+            SeqNo::new(0).expect("s0"),
+            PrimaryTerm::new(1),
+            1,
+            None,
+            "ok0",
+            b"v0".to_vec(),
+        );
+        let f0 = encode_frame_to_vec(
+            WalFrameContext {
+                shard_uuid: shard,
+                wal_gen: 1,
+                frame_offset: 0,
+            },
+            WalFrameMeta {
+                flags: FLAG_NONE,
+                record_count: 1,
+                lsn: 1,
+                term: 1,
+            },
+            &quorix_storage::encode_records(&[r0]).expect("enc"),
+        )
+        .expect("f0");
+        let f_start = encode_frame_to_vec(
+            WalFrameContext {
+                shard_uuid: shard,
+                wal_gen: 1,
+                frame_offset: WAL_BLOCK_SIZE as u64,
+            },
+            WalFrameMeta {
+                flags: FLAG_CONT_START,
+                record_count: 1,
+                lsn: 2,
+                term: 1,
+            },
+            &[0xAA; 64],
+        )
+        .expect("start");
+        let mut g1 = vec![0u8; 4 * WAL_BLOCK_SIZE];
+        g1[..f0.len()].copy_from_slice(&f0);
+        g1[WAL_BLOCK_SIZE..WAL_BLOCK_SIZE + f_start.len()].copy_from_slice(&f_start);
+
+        let f_end = encode_frame_to_vec(
+            WalFrameContext {
+                shard_uuid: shard,
+                wal_gen: 2,
+                frame_offset: 0,
+            },
+            WalFrameMeta {
+                flags: quorix_storage::FLAG_CONT_MID,
+                record_count: 0,
+                lsn: 3,
+                term: 1,
+            },
+            &[0xBB; 32],
+        )
+        .expect("mid");
+        let mut g2 = vec![0u8; 4 * WAL_BLOCK_SIZE];
+        g2[..f_end.len()].copy_from_slice(&f_end);
+
+        for (g, data) in [(1u64, g1), (2u64, g2)] {
+            let p = wal_dir.join(quorix_storage::wal_segment_filename(g));
+            let f = io
+                .open_direct(&p, OpenFlags::create_truncate())
+                .await
+                .expect("open");
+            let mut b = buf_pool.acquire(data.len());
+            b.copy_from_slice(&data);
+            let (res, _) = f.write_at(0, b, SyncMode::Dsync).await;
+            res.expect("write");
+        }
+        io.fsync_dir(&wal_dir).await.expect("fsync");
+
+        let first_replay = replay_wal_dir(
+            io.as_ref(),
+            &buf_pool,
+            &wal_dir,
+            shard,
+            1,
+            WalReplayOptions::default(),
+        )
+        .await
+        .expect("replay 1");
+        assert!(first_replay.truncation.is_some());
+        assert!(!first_replay.torn_tails.is_empty());
+
+        // Zeroing in descending generation order clears gen 2 FIRST; even if we crash before
+        // gen 1 is zeroed, gen 2 is clean and gen 1 still holds its unclosed CONT_START.
+        let mut highest_first = first_replay.torn_tails.clone();
+        highest_first.sort_unstable_by_key(|a| std::cmp::Reverse(a.wal_gen));
+        let first_cleaned = WalTornTail {
+            wal_gen: highest_first[0].wal_gen,
+            offset: highest_first[0].offset,
+            dropped_bytes: 0,
+            reason: highest_first[0].reason.clone(),
+        };
+        assert_eq!(first_cleaned.wal_gen, 2);
+        zero_torn_tails(io.as_ref(), &buf_pool, &wal_dir, &[first_cleaned])
+            .await
+            .expect("zero gen 2");
+        let _ = io.simulate_power_loss(501);
+
+        let second_replay = replay_wal_dir(
+            io.as_ref(),
+            &buf_pool,
+            &wal_dir,
+            shard,
+            1,
+            WalReplayOptions::default(),
+        )
+        .await
+        .expect("replay 2 after mid-cleanup crash");
+        let trunc = second_replay
+            .truncation
+            .as_ref()
+            .expect("gen 1 unclosed chain");
+        assert!(
+            !trunc.is_interior_corruption,
+            "mid-cleanup crash must never turn into interior corruption: {trunc:?}"
+        );
+        assert_eq!(
+            second_replay
+                .records()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ok0"]
+        );
+    }
+
+    /// Deterministic `SimStorageIo` DST generator running the REAL `wal_floor_gen`,
+    /// `WalSegmentPool`, `GroupCommitWal` (including concurrent coalesced groups),
+    /// `ShardCommitManager`, `recover_shard`, `zero_torn_tails`, `replay_options_for_commit`,
+    /// and `find_seq_hole`. Default: 2,000 seeds (~1-3s); override with `WAL_DST_SEEDS`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sim_wal_dst_real_logic_multi_crash_and_corruption_oracle() {
+        use quorix_common::{QuorixRng, SimRng};
+        use quorix_storage::{
+            NoPinnedSegments, OpenFlags, QsegHeaderTrailerVerifier, RandomReadWrite,
+            ShardCommitManager, SimStorageIo, StorageIo, SyncMode, WAL_BLOCK_SIZE, recover_shard,
+            replay_options_for_commit, zero_torn_tails,
+        };
+
+        let seed_count: u64 = std::env::var("WAL_DST_SEEDS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(2_000);
+        let corrupt_seeds: u64 = std::env::var("WAL_DST_CORRUPT_SEEDS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(200);
+        let seg_size: u64 = 16 * 1024;
+        let max_frame: usize = WAL_BLOCK_SIZE;
+
+        let mut cross_file_chains = 0usize;
+        let mut retires_after_chain = 0usize;
+        let mut two_crashes_no_commit = 0usize;
+        let mut concurrent_coalesced_groups = 0usize;
+        let mut tail_with_orphan_frag = 0usize;
+        let mut recovery_zero_crashes = 0usize;
+        let mut kills = 0usize;
+        let mut power_losses = 0usize;
+        let mut higher_version_overwrites = 0usize;
+        let mut deletes = 0usize;
+        let mut three_file_unfinished_chains = 0usize;
+        let mut recycled_rotated_empty_crashes = 0usize;
+        let mut io_error_retries = 0usize;
+        let mut failover_gap_checks = 0usize;
+        let mut peer_recovery_checks = 0usize;
+        let mut corrupt_start_mid_end_refused = 0usize;
+        let mut failed_append_retries = 0usize;
+        let mut recycled_plus_torn_same_run = 0usize;
+        let mut mid_file_cleanup_crashes = 0usize;
+
+        struct NoopNet;
+        impl quorix_transport::QuorixNetwork for NoopNet {
+            fn peer_capabilities(
+                &self,
+                peer: quorix_common::NodeId,
+            ) -> quorix_common::BoxFuture<'_, QuorixResult<quorix_transport::PeerCapabilities>>
+            {
+                Box::pin(async move {
+                    Ok(quorix_transport::PeerCapabilities {
+                        node_id: peer,
+                        cluster_name: "dst".to_owned(),
+                        version: "1.2.1".to_owned(),
+                        capabilities: Vec::new(),
+                        min_wire_version: 1,
+                        max_wire_version: 2,
+                        min_schema_version: 1,
+                        max_schema_version: 1,
+                        negotiated_wire_version: 1,
+                        feature_bits: 0,
+                        negotiated_features: 0,
+                        node_version: 1,
+                        min_cluster_version: 1,
+                        max_cluster_version: 1,
+                        node_roles: vec!["data".to_owned()],
+                    })
+                })
+            }
+            fn send_control(
+                &self,
+                _peer: quorix_common::NodeId,
+                _frame: quorix_transport::TransportFrame,
+            ) -> quorix_common::BoxFuture<'_, QuorixResult<quorix_transport::TransportFrame>>
+            {
+                Box::pin(async {
+                    Err(QuorixError::ServiceUnavailable {
+                        reason: "unused".to_owned(),
+                    })
+                })
+            }
+            fn send_bulk_wal(
+                &self,
+                _peer: quorix_common::NodeId,
+                _batch: quorix_transport::BulkWalBatch,
+            ) -> quorix_common::BoxFuture<'_, QuorixResult<quorix_transport::TransportFrame>>
+            {
+                Box::pin(async {
+                    Err(QuorixError::ServiceUnavailable {
+                        reason: "unused".to_owned(),
+                    })
+                })
+            }
+            fn open_search_stream(
+                &self,
+                _peer: quorix_common::NodeId,
+                _request: quorix_transport::TransportSearchRequest,
+            ) -> quorix_common::BoxFuture<'_, QuorixResult<quorix_transport::SearchStreamReceiver>>
+            {
+                Box::pin(async {
+                    Err(QuorixError::ServiceUnavailable {
+                        reason: "unused".to_owned(),
+                    })
+                })
+            }
+            fn fetch_segment_chunks(
+                &self,
+                _peer: quorix_common::NodeId,
+                _request: quorix_transport::SegmentFetchRequest,
+            ) -> quorix_common::BoxFuture<'_, QuorixResult<quorix_transport::SegmentChunkStream>>
+            {
+                Box::pin(async {
+                    Err(QuorixError::ServiceUnavailable {
+                        reason: "unused".to_owned(),
+                    })
+                })
+            }
+        }
+        let noop_net: Arc<dyn quorix_transport::QuorixNetwork> = Arc::new(NoopNet);
+
+        let make_rec = |seq: u64, term: u64, ver: u64, id: String, len: usize| -> WalRecord {
+            WalRecord::index(
+                SeqNo::new(seq).expect("seq"),
+                PrimaryTerm::new(term),
+                ver,
+                None,
+                id,
+                vec![b'a' + (seq % 26) as u8; len],
+            )
+        };
+        let open_wal = |io: Arc<SimStorageIo>,
+                        buf_pool: Arc<AlignedBufPool>,
+                        wal_dir: PathBuf,
+                        shard_uuid: [u8; 16],
+                        init_gen: u64,
+                        init_lsn: u64| async move {
+            let pool = Arc::new(
+                WalSegmentPool::new(
+                    io,
+                    buf_pool,
+                    wal_dir,
+                    WalSegmentPoolConfig::default()
+                        .with_segment_size(seg_size)
+                        .with_max_recycled_segments(2),
+                )
+                .expect("pool"),
+            );
+            let cfg = GroupCommitConfig::new(shard_uuid)
+                .with_initial_wal_gen(init_gen)
+                .with_initial_lsn(init_lsn)
+                .with_initial_offset(0)
+                .with_segment_size(seg_size)
+                .with_max_frame_bytes(max_frame);
+            GroupCommitWal::open(pool, cfg).await.expect("open wal")
+        };
+
+        for seed in 0..seed_count {
+            let mut rng = SimRng::from_seed(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x2260);
+            let io = Arc::new(SimStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let shard_dir = PathBuf::from(format!("/dst/{seed}"));
+            let wal_dir = shard_dir.join("wal");
+            io.create_dir_all(&wal_dir).expect("mkdir");
+            let mut shard_uuid = [0u8; 16];
+            shard_uuid[0..8].copy_from_slice(&seed.to_le_bytes());
+            shard_uuid[8..16].copy_from_slice(&0x226u64.to_le_bytes());
+
+            let mut oracle: BTreeMap<u64, WalRecord> = BTreeMap::new();
+            let mut doc_versions: BTreeMap<String, u64> = BTreeMap::new();
+            let mut wal_gen_max_seq: BTreeMap<u64, i64> = BTreeMap::new();
+            let mut wal_chain_end: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut next_seq = 0u64;
+            let mut current_term = 1u64;
+            let mut next_commit_gen = 1u64;
+            let mut covered_max_seq: i64 = -1;
+            let mut covered_min_wal_gen: u64 = 1;
+            let mut active_wal_gen: u64 = 1;
+            let mut crashes = 0usize;
+            let mut committed_since_last_crash = false;
+            let mut saw_chain_this_seed = false;
+            let mut wal = open_wal(
+                Arc::clone(&io),
+                Arc::clone(&buf_pool),
+                wal_dir.clone(),
+                shard_uuid,
+                1,
+                1,
+            )
+            .await;
+
+            for _step in 0..12 {
+                let op = rng.gen_range_u64(10);
+                match op {
+                    0..=3 => {
+                        // Occasionally bump term and overwrite an existing id with a higher version,
+                        // or issue a delete record.
+                        let next_doc_rec = |rng: &mut SimRng,
+                                            seq: u64,
+                                            term: &mut u64,
+                                            doc_versions: &mut BTreeMap<String, u64>,
+                                            len: usize,
+                                            overwrites: &mut usize,
+                                            dels: &mut usize|
+                         -> WalRecord {
+                            let mode = rng.gen_range_u64(8);
+                            if mode == 0 && !doc_versions.is_empty() {
+                                let key = doc_versions.keys().next().cloned().expect("doc");
+                                let ver = doc_versions.get(&key).copied().unwrap_or(1) + 1;
+                                doc_versions.insert(key.clone(), ver);
+                                *term = (*term).saturating_add(1);
+                                *overwrites += 1;
+                                make_rec(seq, *term, ver, key, len)
+                            } else if mode == 1 && !doc_versions.is_empty() {
+                                let key = doc_versions.keys().next_back().cloned().expect("doc");
+                                let ver = doc_versions.get(&key).copied().unwrap_or(1) + 1;
+                                doc_versions.insert(key.clone(), ver);
+                                *dels += 1;
+                                WalRecord::delete(
+                                    SeqNo::new(seq).expect("seq"),
+                                    PrimaryTerm::new(*term),
+                                    ver,
+                                    None,
+                                    key,
+                                )
+                            } else {
+                                let key = format!("d{seq}");
+                                doc_versions.insert(key.clone(), 1);
+                                make_rec(seq, *term, 1, key, len)
+                            }
+                        };
+
+                        // Append: single or 2-3 concurrent coalesced appenders spanning 1-3 files.
+                        if rng.gen_range_u64(3) == 0 {
+                            let n = 2 + (rng.gen_range_u64(2) as usize);
+                            let mut waiters = Vec::with_capacity(n);
+                            let mut recs = Vec::with_capacity(n);
+                            for _ in 0..n {
+                                let len = 64 + (rng.gen_range_u64(512) as usize);
+                                let rec = next_doc_rec(
+                                    &mut rng,
+                                    next_seq,
+                                    &mut current_term,
+                                    &mut doc_versions,
+                                    len,
+                                    &mut higher_version_overwrites,
+                                    &mut deletes,
+                                );
+                                next_seq += 1;
+                                recs.push(rec.clone());
+                                if let Ok(w) = wal.submit_batch(current_term, vec![rec]).await {
+                                    waiters.push(w);
+                                }
+                            }
+                            let mut all_ok = waiters.len() == n;
+                            let mut min_start = u64::MAX;
+                            let mut max_end = 0u64;
+                            let mut max_s = i64::MIN;
+                            for (w, rec) in waiters.into_iter().zip(recs.into_iter()) {
+                                match w.wait().await {
+                                    Ok(r) => {
+                                        min_start = min_start.min(r.start_wal_gen);
+                                        max_end = max_end.max(r.end_wal_gen);
+                                        max_s = max_s.max(rec.seq_no.as_i64());
+                                        oracle.insert(rec.seq_no.as_i64() as u64, rec);
+                                    }
+                                    Err(_) => all_ok = false,
+                                }
+                            }
+                            if all_ok && max_s >= 0 {
+                                concurrent_coalesced_groups += 1;
+                                active_wal_gen = active_wal_gen.max(max_end);
+                                for g in min_start..=max_end {
+                                    let slot = wal_gen_max_seq.entry(g).or_insert(i64::MIN);
+                                    *slot = (*slot).max(max_s);
+                                }
+                                if max_end > min_start {
+                                    let span = wal_chain_end.entry(min_start).or_insert(max_end);
+                                    *span = (*span).max(max_end);
+                                    cross_file_chains += 1;
+                                    saw_chain_this_seed = true;
+                                }
+                            }
+                        } else {
+                            let len = match rng.gen_range_u64(3) {
+                                0 => 64 + (rng.gen_range_u64(1024) as usize), // 1 file
+                                1 => 18 * 1024,                               // 2 files
+                                _ => 35 * 1024,                               // 3 files
+                            };
+                            let rec = next_doc_rec(
+                                &mut rng,
+                                next_seq,
+                                &mut current_term,
+                                &mut doc_versions,
+                                len,
+                                &mut higher_version_overwrites,
+                                &mut deletes,
+                            );
+                            let seq = next_seq;
+                            next_seq += 1;
+                            // Occasionally inject an EIO or ENOSPC mid-append and retry with a
+                            // smaller record at the exact same sequence number/cursor.
+                            let do_fail_append =
+                                len >= 18 * 1024 && !oracle.is_empty() && rng.gen_range_u64(8) == 0;
+                            if do_fail_append {
+                                let kind = if rng.gen_range_u64(2) == 0 {
+                                    quorix_storage::SimFaultKind::Io
+                                } else {
+                                    quorix_storage::SimFaultKind::NoSpace
+                                };
+                                io.inject_fault(quorix_storage::SimFaultRule::one_shot(
+                                    quorix_storage::SimFaultOp::WriteAt,
+                                    kind,
+                                ));
+                                let fail_res = wal.append(current_term, rec.clone()).await;
+                                if fail_res.is_err() {
+                                    // Retry with a different (smaller) payload at the same seq.
+                                    let small_rec = make_rec(
+                                        seq,
+                                        current_term,
+                                        rec.version,
+                                        rec.id.clone(),
+                                        64,
+                                    );
+                                    if let Ok(r2) =
+                                        wal.append(current_term, small_rec.clone()).await
+                                    {
+                                        failed_append_retries += 1;
+                                        active_wal_gen = active_wal_gen.max(r2.end_wal_gen);
+                                        for g in r2.start_wal_gen..=r2.end_wal_gen {
+                                            let slot = wal_gen_max_seq.entry(g).or_insert(i64::MIN);
+                                            *slot = (*slot).max(seq as i64);
+                                        }
+                                        oracle.insert(seq, small_rec);
+                                    } else {
+                                        // Poisoned writer (cleanup failed): reopen cleanly.
+                                        let _ = wal.shutdown().await;
+                                        let v_re =
+                                            QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+                                        let st_re = recover_shard(
+                                            io.as_ref(),
+                                            &buf_pool,
+                                            &shard_dir,
+                                            &wal_dir,
+                                            shard_uuid,
+                                            &v_re,
+                                            replay_options_for_commit(covered_min_wal_gen),
+                                        )
+                                        .await
+                                        .expect("reopen after poison");
+                                        if !st_re.wal_replay.torn_tails.is_empty() {
+                                            zero_torn_tails(
+                                                io.as_ref(),
+                                                &buf_pool,
+                                                &wal_dir,
+                                                &st_re.wal_replay.torn_tails,
+                                            )
+                                            .await
+                                            .expect("clean after poison");
+                                        }
+                                        let g_re = next_wal_gen(
+                                            st_re.wal_replay.segments.last().map(|s| s.wal_gen),
+                                            st_re.commit_meta.as_ref().map(|m| m.min_wal_gen),
+                                        );
+                                        let lsn_re = st_re
+                                            .wal_replay
+                                            .last_lsn
+                                            .unwrap_or(0)
+                                            .saturating_add(1)
+                                            .max(1);
+                                        active_wal_gen = g_re;
+                                        wal = open_wal(
+                                            Arc::clone(&io),
+                                            Arc::clone(&buf_pool),
+                                            wal_dir.clone(),
+                                            shard_uuid,
+                                            g_re,
+                                            lsn_re,
+                                        )
+                                        .await;
+                                        let r2 = wal
+                                            .append(current_term, small_rec.clone())
+                                            .await
+                                            .expect("retry after reopen");
+                                        failed_append_retries += 1;
+                                        active_wal_gen = active_wal_gen.max(r2.end_wal_gen);
+                                        for g in r2.start_wal_gen..=r2.end_wal_gen {
+                                            let slot = wal_gen_max_seq.entry(g).or_insert(i64::MIN);
+                                            *slot = (*slot).max(seq as i64);
+                                        }
+                                        oracle.insert(seq, small_rec);
+                                    }
+                                    continue;
+                                } else if let Ok(receipt) = fail_res {
+                                    active_wal_gen = active_wal_gen.max(receipt.end_wal_gen);
+                                    for g in receipt.start_wal_gen..=receipt.end_wal_gen {
+                                        let slot = wal_gen_max_seq.entry(g).or_insert(i64::MIN);
+                                        *slot = (*slot).max(seq as i64);
+                                    }
+                                    if receipt.end_wal_gen > receipt.start_wal_gen {
+                                        let span = wal_chain_end
+                                            .entry(receipt.start_wal_gen)
+                                            .or_insert(receipt.end_wal_gen);
+                                        *span = (*span).max(receipt.end_wal_gen);
+                                        cross_file_chains += 1;
+                                        saw_chain_this_seed = true;
+                                    }
+                                    oracle.insert(seq, rec);
+                                    continue;
+                                }
+                            }
+                            if let Ok(receipt) = wal.append(current_term, rec.clone()).await {
+                                active_wal_gen = active_wal_gen.max(receipt.end_wal_gen);
+                                for g in receipt.start_wal_gen..=receipt.end_wal_gen {
+                                    let slot = wal_gen_max_seq.entry(g).or_insert(i64::MIN);
+                                    *slot = (*slot).max(seq as i64);
+                                }
+                                if receipt.end_wal_gen > receipt.start_wal_gen {
+                                    let span = wal_chain_end
+                                        .entry(receipt.start_wal_gen)
+                                        .or_insert(receipt.end_wal_gen);
+                                    *span = (*span).max(receipt.end_wal_gen);
+                                    cross_file_chains += 1;
+                                    saw_chain_this_seed = true;
+                                }
+                                oracle.insert(seq, rec);
+                            }
+                        }
+                    }
+                    4..=5 if !oracle.is_empty() => {
+                        // Commit & retire using the REAL `wal_floor_gen`.
+                        let max_acked = *oracle.keys().next_back().expect("non-empty") as i64;
+                        let target = if rng.gen_range_u64(2) == 0 {
+                            max_acked
+                        } else {
+                            covered_max_seq.max(0).min(max_acked)
+                        };
+                        let floor =
+                            wal_floor_gen(&wal_gen_max_seq, &wal_chain_end, target, active_wal_gen)
+                                .max(covered_min_wal_gen);
+                        let meta = CommitMeta::new(
+                            next_commit_gen,
+                            shard_uuid,
+                            PrimaryTerm::new(1),
+                            SeqNo::from_raw(target).expect("seq"),
+                            SeqNo::from_raw(target).expect("seq"),
+                            floor,
+                            Vec::new(),
+                        );
+                        let mgr = ShardCommitManager::new(
+                            Arc::clone(&io),
+                            Arc::clone(&buf_pool),
+                            shard_dir.clone(),
+                            shard_uuid,
+                            (next_commit_gen > 1).then_some(next_commit_gen - 1),
+                        );
+                        if mgr
+                            .commit_next_detailed(&meta, &[], None, &NoPinnedSegments)
+                            .await
+                            .is_ok()
+                        {
+                            next_commit_gen += 1;
+                            if target >= covered_max_seq {
+                                covered_max_seq = target;
+                                covered_min_wal_gen = covered_min_wal_gen.max(floor);
+                            }
+                            let prev_min = *wal_gen_max_seq.keys().next().unwrap_or(&1);
+                            wal_gen_max_seq.retain(|g, _| *g >= floor);
+                            wal_chain_end.retain(|g, _| *g >= floor);
+                            if floor > 1
+                                && let Ok(stats) = wal.retire_before(floor).await
+                                && stats.total() > 0
+                                && saw_chain_this_seed
+                                && floor > prev_min
+                            {
+                                retires_after_chain += 1;
+                            }
+                            committed_since_last_crash = true;
+                        }
+                    }
+                    6 => {
+                        // Clean close and reopen.
+                        let _ = wal.shutdown().await;
+                        let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+                        let st = recover_shard(
+                            io.as_ref(),
+                            &buf_pool,
+                            &shard_dir,
+                            &wal_dir,
+                            shard_uuid,
+                            &verifier,
+                            replay_options_for_commit(covered_min_wal_gen),
+                        )
+                        .await
+                        .unwrap_or_else(|e| panic!("seed {seed}: clean reopen failed: {e}"));
+                        assert!(
+                            st.wal_replay
+                                .truncation
+                                .as_ref()
+                                .is_none_or(|t| !t.is_interior_corruption),
+                            "seed {seed}: clean reopen saw corruption: {:?}",
+                            st.wal_replay.truncation
+                        );
+                        if !st.wal_replay.torn_tails.is_empty() {
+                            zero_torn_tails(
+                                io.as_ref(),
+                                &buf_pool,
+                                &wal_dir,
+                                &st.wal_replay.torn_tails,
+                            )
+                            .await
+                            .expect("zero");
+                        }
+                        let init_gen = next_wal_gen(
+                            st.wal_replay.segments.last().map(|s| s.wal_gen),
+                            st.commit_meta.as_ref().map(|m| m.min_wal_gen),
+                        );
+                        let init_lsn = st.wal_replay.last_lsn.unwrap_or(0).saturating_add(1).max(1);
+                        active_wal_gen = init_gen;
+                        wal = open_wal(
+                            Arc::clone(&io),
+                            Arc::clone(&buf_pool),
+                            wal_dir.clone(),
+                            shard_uuid,
+                            init_gen,
+                            init_lsn,
+                        )
+                        .await;
+                    }
+                    _ if crashes < 5 => {
+                        crashes += 1;
+                        let is_power_loss = rng.gen_range_u64(2) == 0;
+                        let inject_tail = rng.gen_range_u64(3) == 0;
+                        let inject_3file_unfinished = rng.gen_range_u64(8) == 0;
+                        let inject_recycled_empty = rng.gen_range_u64(7) == 0;
+                        let inject_io_err_zero = rng.gen_range_u64(8) == 0;
+                        let crash_in_zero = rng.gen_range_u64(4) == 0;
+                        if crashes >= 2 && !committed_since_last_crash {
+                            two_crashes_no_commit += 1;
+                        }
+                        committed_since_last_crash = false;
+                        // Drop writer handle without graceful shutdown (kill or power loss).
+                        drop(wal);
+
+                        if is_power_loss {
+                            power_losses += 1;
+                            let _ = io.simulate_power_loss(seed * 31 + crashes as u64);
+                        } else {
+                            kills += 1;
+                        }
+
+                        if inject_3file_unfinished {
+                            // Inject an unfinished 3-file chain: START in active_gen, MID in +1, torn END in +2.
+                            // Must keep all prior confirmed writes intact and queue ALL 3 gens for zeroing.
+                            let pre_chk = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+                            let pre_st = recover_shard(
+                                io.as_ref(),
+                                &buf_pool,
+                                &shard_dir,
+                                &wal_dir,
+                                shard_uuid,
+                                &pre_chk,
+                                replay_options_for_commit(covered_min_wal_gen),
+                            )
+                            .await
+                            .expect("pre 3-file recover");
+                            let base_lsn =
+                                pre_st.wal_replay.last_lsn.unwrap_or(0).saturating_add(1);
+                            let base_term = pre_st
+                                .wal_replay
+                                .last_term
+                                .unwrap_or(current_term)
+                                .max(current_term);
+                            let g1 = active_wal_gen;
+                            let g2 = g1 + 1;
+                            let g3 = g1 + 2;
+                            let p1 = wal_dir.join(quorix_storage::wal_segment_filename(g1));
+                            if pre_st.wal_replay.torn_tails.is_empty()
+                                && pre_st.wal_replay.truncation.is_none()
+                                && let Ok(f1) = io.open_direct(&p1, OpenFlags::read_write()).await
+                                && let Ok(len1) = f1.len().await
+                            {
+                                let buf = buf_pool.acquire(len1.min(64 * 1024) as usize);
+                                let (rr, buf) =
+                                    f1.read_at(0, len1.min(64 * 1024) as usize, buf).await;
+                                if rr.is_ok()
+                                    && let Some(off1) = buf
+                                        .chunks(WAL_BLOCK_SIZE)
+                                        .position(|c| c.iter().all(|&b| b == 0))
+                                        .map(|i| (i * WAL_BLOCK_SIZE) as u64)
+                                {
+                                    let f_start = quorix_storage::encode_frame_to_vec(
+                                        quorix_storage::WalFrameContext {
+                                            shard_uuid,
+                                            wal_gen: g1,
+                                            frame_offset: off1,
+                                        },
+                                        quorix_storage::WalFrameMeta {
+                                            flags: quorix_storage::FLAG_CONT_START,
+                                            record_count: 1,
+                                            lsn: base_lsn,
+                                            term: base_term,
+                                        },
+                                        &[0x11; 32],
+                                    )
+                                    .expect("start");
+                                    // Fill remainder of g1 (f_start + any trailing CONT_MID slots)
+                                    // and all of g2 with 4 KB CONT_MID frames (matching real
+                                    // GroupCommitWal with max_frame_bytes = WAL_BLOCK_SIZE) so
+                                    // neither g1 nor g2 has a premature zero tail before g3.
+                                    let mut next_chain_lsn = base_lsn + 1;
+                                    let mut g1_bytes = f_start;
+                                    let mut g1_off = off1 + WAL_BLOCK_SIZE as u64;
+                                    while g1_off < seg_size {
+                                        let m = quorix_storage::encode_frame_to_vec(
+                                            quorix_storage::WalFrameContext {
+                                                shard_uuid,
+                                                wal_gen: g1,
+                                                frame_offset: g1_off,
+                                            },
+                                            quorix_storage::WalFrameMeta {
+                                                flags: quorix_storage::FLAG_CONT_MID,
+                                                record_count: 0,
+                                                lsn: next_chain_lsn,
+                                                term: base_term,
+                                            },
+                                            &[0x12; 32],
+                                        )
+                                        .expect("g1 mid");
+                                        g1_bytes.extend_from_slice(&m);
+                                        next_chain_lsn += 1;
+                                        g1_off += WAL_BLOCK_SIZE as u64;
+                                    }
+                                    let mid_frames_per_seg = (seg_size as usize) / WAL_BLOCK_SIZE;
+                                    let mut g2_bytes = Vec::with_capacity(seg_size as usize);
+                                    for i in 0..mid_frames_per_seg {
+                                        let m = quorix_storage::encode_frame_to_vec(
+                                            quorix_storage::WalFrameContext {
+                                                shard_uuid,
+                                                wal_gen: g2,
+                                                frame_offset: (i * WAL_BLOCK_SIZE) as u64,
+                                            },
+                                            quorix_storage::WalFrameMeta {
+                                                flags: quorix_storage::FLAG_CONT_MID,
+                                                record_count: 0,
+                                                lsn: next_chain_lsn,
+                                                term: base_term,
+                                            },
+                                            &[0x22; 32],
+                                        )
+                                        .expect("mid");
+                                        g2_bytes.extend_from_slice(&m);
+                                        next_chain_lsn += 1;
+                                    }
+                                    let mut f_end = quorix_storage::encode_frame_to_vec(
+                                        quorix_storage::WalFrameContext {
+                                            shard_uuid,
+                                            wal_gen: g3,
+                                            frame_offset: 0,
+                                        },
+                                        quorix_storage::WalFrameMeta {
+                                            flags: quorix_storage::FLAG_CONT_END,
+                                            record_count: 0,
+                                            lsn: next_chain_lsn,
+                                            term: base_term,
+                                        },
+                                        &[0x33; 32],
+                                    )
+                                    .expect("end");
+                                    let last = f_end.len() - 1;
+                                    f_end[last] ^= 0xFF;
+
+                                    let mut wb1 = buf_pool.acquire(g1_bytes.len());
+                                    wb1.copy_from_slice(&g1_bytes);
+                                    let (w1, _) = f1.write_at(off1, wb1, SyncMode::Dsync).await;
+                                    drop(f1);
+
+                                    let p2 = wal_dir.join(quorix_storage::wal_segment_filename(g2));
+                                    let p3 = wal_dir.join(quorix_storage::wal_segment_filename(g3));
+                                    let f2_opt = match io
+                                        .open_direct(&p2, OpenFlags::create_truncate())
+                                        .await
+                                    {
+                                        Ok(f)
+                                            if io
+                                                .preallocate_zeroed(&f, seg_size)
+                                                .await
+                                                .is_ok() =>
+                                        {
+                                            Some(f)
+                                        }
+                                        _ => None,
+                                    };
+                                    let f3_opt = match io
+                                        .open_direct(&p3, OpenFlags::create_truncate())
+                                        .await
+                                    {
+                                        Ok(f)
+                                            if io
+                                                .preallocate_zeroed(&f, seg_size)
+                                                .await
+                                                .is_ok() =>
+                                        {
+                                            Some(f)
+                                        }
+                                        _ => None,
+                                    };
+                                    if w1.is_ok()
+                                        && let Some(f2) = f2_opt
+                                        && let Some(f3) = f3_opt
+                                    {
+                                        let mut wb2 = buf_pool.acquire(g2_bytes.len());
+                                        wb2.copy_from_slice(&g2_bytes);
+                                        let (r2, _) = f2.write_at(0, wb2, SyncMode::Dsync).await;
+                                        let _ = r2;
+                                        drop(f2);
+
+                                        let mut wb3 = buf_pool.acquire(f_end.len());
+                                        wb3.copy_from_slice(&f_end);
+                                        let (r3, _) = f3.write_at(0, wb3, SyncMode::Dsync).await;
+                                        let _ = r3;
+                                        drop(f3);
+                                        let _ = io.fsync_dir(&wal_dir).await;
+                                        let ver_chk =
+                                            QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+                                        let st_3f = recover_shard(
+                                            io.as_ref(),
+                                            &buf_pool,
+                                            &shard_dir,
+                                            &wal_dir,
+                                            shard_uuid,
+                                            &ver_chk,
+                                            replay_options_for_commit(covered_min_wal_gen),
+                                        )
+                                        .await
+                                        .expect("3-file unfinished recover");
+                                        let tail_gens: Vec<u64> = st_3f
+                                            .wal_replay
+                                            .torn_tails
+                                            .iter()
+                                            .map(|t| t.wal_gen)
+                                            .collect();
+                                        if tail_gens.contains(&g1)
+                                            && tail_gens.contains(&g2)
+                                            && tail_gens.contains(&g3)
+                                        {
+                                            three_file_unfinished_chains += 1;
+                                        }
+                                        assert!(
+                                            st_3f
+                                                .wal_replay
+                                                .truncation
+                                                .as_ref()
+                                                .is_none_or(|t| !t.is_interior_corruption),
+                                            "seed {seed}: 3-file unfinished chain falsely refused: {:?}",
+                                            st_3f.wal_replay.truncation
+                                        );
+                                        zero_torn_tails(
+                                            io.as_ref(),
+                                            &buf_pool,
+                                            &wal_dir,
+                                            &st_3f.wal_replay.torn_tails,
+                                        )
+                                        .await
+                                        .expect("zero 3-file unfinished");
+                                        let _ = io.remove_file(&p3).await;
+                                        let _ = io.remove_file(&p2).await;
+                                        let _ = io.fsync_dir(&wal_dir).await;
+                                    }
+                                }
+                            }
+                        } else if inject_recycled_empty {
+                            // Simulate rotated recycled segment(s) containing stale frames from an
+                            // older wal_gen, renamed and synced before any frame of the new gen.
+                            let g_next = active_wal_gen + 1;
+                            let p_next = wal_dir.join(quorix_storage::wal_segment_filename(g_next));
+                            if let Ok(f) =
+                                io.open_direct(&p_next, OpenFlags::create_truncate()).await
+                                && io.preallocate_zeroed(&f, seg_size).await.is_ok()
+                            {
+                                let stale = quorix_storage::encode_frame_to_vec(
+                                    quorix_storage::WalFrameContext {
+                                        shard_uuid,
+                                        wal_gen: 0,
+                                        frame_offset: 0,
+                                    },
+                                    quorix_storage::WalFrameMeta {
+                                        flags: quorix_storage::FLAG_NONE,
+                                        record_count: 1,
+                                        lsn: 1,
+                                        term: 1,
+                                    },
+                                    &[0xAA; 16],
+                                )
+                                .expect("stale recycled frame");
+                                let mut wb = buf_pool.acquire(stale.len());
+                                wb.copy_from_slice(&stale);
+                                let (wr, _) = f.write_at(0, wb, SyncMode::Dsync).await;
+                                let _ = wr;
+                                // Half the time also put a torn first write (intact header, bad
+                                // trailer) in G+2 with nothing intact behind (Review 3 point 1).
+                                if rng.gen_range_u64(2) == 0 {
+                                    let g_torn = g_next + 1;
+                                    let p_torn =
+                                        wal_dir.join(quorix_storage::wal_segment_filename(g_torn));
+                                    if let Ok(ft) =
+                                        io.open_direct(&p_torn, OpenFlags::create_truncate()).await
+                                        && io.preallocate_zeroed(&ft, seg_size).await.is_ok()
+                                    {
+                                        let mut torn = quorix_storage::encode_frame_to_vec(
+                                            quorix_storage::WalFrameContext {
+                                                shard_uuid,
+                                                wal_gen: g_torn,
+                                                frame_offset: 0,
+                                            },
+                                            quorix_storage::WalFrameMeta {
+                                                flags: quorix_storage::FLAG_NONE,
+                                                record_count: 1,
+                                                lsn: 1,
+                                                term: current_term,
+                                            },
+                                            &[0xBB; 32],
+                                        )
+                                        .expect("torn frame");
+                                        let last = torn.len() - 1;
+                                        torn[last] ^= 0xFF;
+                                        let mut tb = buf_pool.acquire(torn.len());
+                                        tb.copy_from_slice(&torn);
+                                        let (tw, _) = ft.write_at(0, tb, SyncMode::Dsync).await;
+                                        let _ = tw;
+                                        recycled_plus_torn_same_run += 1;
+                                    }
+                                }
+                                let _ = io.fsync_dir(&wal_dir).await;
+                                recycled_rotated_empty_crashes += 1;
+                            }
+                        } else if inject_tail {
+                            let cur_path =
+                                wal_dir.join(quorix_storage::wal_segment_filename(active_wal_gen));
+                            if let Ok(f) = io.open_direct(&cur_path, OpenFlags::read_write()).await
+                                && let Ok(len) = f.len().await
+                            {
+                                // Find first zero block and inject either torn trailer or orphan CONT_END.
+                                let buf = buf_pool.acquire(len.min(64 * 1024) as usize);
+                                let (res, buf) =
+                                    f.read_at(0, len.min(64 * 1024) as usize, buf).await;
+                                if res.is_ok() {
+                                    let tail_off = buf
+                                        .chunks(WAL_BLOCK_SIZE)
+                                        .position(|c| c.iter().all(|&b| b == 0))
+                                        .map(|i| (i * WAL_BLOCK_SIZE) as u64);
+                                    if let Some(off) = tail_off
+                                        && off + 2 * WAL_BLOCK_SIZE as u64 <= len
+                                    {
+                                        let orphan = quorix_storage::encode_frame_to_vec(
+                                            quorix_storage::WalFrameContext {
+                                                shard_uuid,
+                                                wal_gen: active_wal_gen,
+                                                frame_offset: off + WAL_BLOCK_SIZE as u64,
+                                            },
+                                            quorix_storage::WalFrameMeta {
+                                                flags: quorix_storage::FLAG_CONT_END,
+                                                record_count: 0,
+                                                lsn: 99_999,
+                                                term: current_term,
+                                            },
+                                            &[0xCC; 32],
+                                        )
+                                        .expect("orphan");
+                                        let mut wb = buf_pool.acquire(orphan.len());
+                                        wb.copy_from_slice(&orphan);
+                                        let (wr, _) = f
+                                            .write_at(
+                                                off + WAL_BLOCK_SIZE as u64,
+                                                wb,
+                                                SyncMode::Dsync,
+                                            )
+                                            .await;
+                                        let _ = wr;
+                                        tail_with_orphan_frag += 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Recover (and optionally crash mid-`zero_torn_tails` or hit transient I/O error + retry).
+                        let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+                        let mut st = recover_shard(
+                            io.as_ref(),
+                            &buf_pool,
+                            &shard_dir,
+                            &wal_dir,
+                            shard_uuid,
+                            &verifier,
+                            replay_options_for_commit(covered_min_wal_gen),
+                        )
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("seed {seed} crash {crashes}: recover failed: {e}")
+                        });
+                        assert!(
+                            st.wal_replay
+                                .truncation
+                                .as_ref()
+                                .is_none_or(|t| !t.is_interior_corruption),
+                            "seed {seed} crash {crashes}: honest crash falsely refused: {:?}",
+                            st.wal_replay.truncation
+                        );
+                        if crash_in_zero && !st.wal_replay.torn_tails.is_empty() {
+                            recovery_zero_crashes += 1;
+                            let mut ordered = st.wal_replay.torn_tails.clone();
+                            ordered.sort_unstable_by_key(|a| std::cmp::Reverse(a.wal_gen));
+                            let _ = zero_torn_tails(
+                                io.as_ref(),
+                                &buf_pool,
+                                &wal_dir,
+                                &[ordered[0].clone()],
+                            )
+                            .await;
+                            let _ = io.simulate_power_loss(seed * 97 + crashes as u64);
+                            st = recover_shard(
+                                io.as_ref(),
+                                &buf_pool,
+                                &shard_dir,
+                                &wal_dir,
+                                shard_uuid,
+                                &verifier,
+                                replay_options_for_commit(covered_min_wal_gen),
+                            )
+                            .await
+                            .unwrap_or_else(|e| {
+                                panic!("seed {seed} crash {crashes}: re-recover after zero crash failed: {e}")
+                            });
+                            assert!(
+                                st.wal_replay
+                                    .truncation
+                                    .as_ref()
+                                    .is_none_or(|t| !t.is_interior_corruption),
+                                "seed {seed} crash {crashes}: re-recover after zero crash falsely refused: {:?}",
+                                st.wal_replay.truncation
+                            );
+                        }
+                        if !st.wal_replay.torn_tails.is_empty() {
+                            if inject_io_err_zero {
+                                let fault_op = if rng.gen_range_u64(2) == 0 {
+                                    quorix_storage::SimFaultOp::WriteAt
+                                } else {
+                                    quorix_storage::SimFaultOp::Fsync
+                                };
+                                io.inject_fault(quorix_storage::SimFaultRule::one_shot(
+                                    fault_op,
+                                    quorix_storage::SimFaultKind::Io,
+                                ));
+                                let err = zero_torn_tails(
+                                    io.as_ref(),
+                                    &buf_pool,
+                                    &wal_dir,
+                                    &st.wal_replay.torn_tails,
+                                )
+                                .await;
+                                if err.is_err() {
+                                    io_error_retries += 1;
+                                    if fault_op == quorix_storage::SimFaultOp::WriteAt {
+                                        let _ = io.simulate_power_loss(seed * 131 + crashes as u64);
+                                        mid_file_cleanup_crashes += 1;
+                                    }
+                                }
+                            }
+                            zero_torn_tails(
+                                io.as_ref(),
+                                &buf_pool,
+                                &wal_dir,
+                                &st.wal_replay.torn_tails,
+                            )
+                            .await
+                            .expect("zero torn tails");
+                        }
+
+                        // Oracle check: every confirmed uncheckpointed write appears exactly once in order.
+                        let got_seqs: Vec<u64> = st
+                            .wal_replay
+                            .records()
+                            .filter(|r| r.seq_no.as_i64() > covered_max_seq)
+                            .map(|r| {
+                                let s = r.seq_no.as_i64() as u64;
+                                if let Some(exp) = oracle.get(&s) {
+                                    assert_eq!(
+                                        r, exp,
+                                        "seed {seed} crash {crashes}: seq {s} content mismatch"
+                                    );
+                                }
+                                s
+                            })
+                            .collect();
+                        let exp_seqs: Vec<u64> = oracle
+                            .keys()
+                            .copied()
+                            .filter(|&s| s as i64 > covered_max_seq)
+                            .collect();
+                        assert_eq!(
+                            got_seqs, exp_seqs,
+                            "seed {seed} crash {crashes}: confirmed seq mismatch (covered={covered_max_seq})"
+                        );
+                        // Feed generated replay logs into the REAL `promote_replica_to_primary`
+                        // and `PeerRecoveryCoordinator::recover` (every 10th seed to keep 50k fast).
+                        if let Some(&last_s) = got_seqs.last()
+                            && seed % 10 == 0
+                        {
+                            let n1 = quorix_common::NodeId::new("n1").expect("n1");
+                            let n2 = quorix_common::NodeId::new("n2").expect("n2");
+                            let tmp_pool = Arc::new(
+                                WalSegmentPool::new(
+                                    Arc::clone(&io),
+                                    Arc::clone(&buf_pool),
+                                    wal_dir.clone(),
+                                    WalSegmentPoolConfig::default()
+                                        .with_segment_size(seg_size)
+                                        .with_max_recycled_segments(2),
+                                )
+                                .expect("pool"),
+                            );
+                            let tmp_wal = Arc::new(tokio::sync::Mutex::new(
+                                quorix_storage::WalWriter::open(
+                                    tmp_pool,
+                                    GroupCommitConfig::new(shard_uuid)
+                                        .with_initial_wal_gen(covered_min_wal_gen.max(1))
+                                        .with_initial_lsn(1)
+                                        .with_segment_size(seg_size)
+                                        .with_max_frame_bytes(max_frame),
+                                )
+                                .await
+                                .expect("tmp wal"),
+                            ));
+                            let ok_dec = quorix_cluster::FailoverDecision {
+                                old_primary: n1.clone(),
+                                new_primary: n2.clone(),
+                                allocation_id: "dst-alloc".to_owned(),
+                                old_term: current_term,
+                                new_term: current_term + 1,
+                                expected_min_seq_no: last_s as i64,
+                            };
+                            let (_c, rep) = quorix_cluster::promote_replica_to_primary(
+                                quorix_cluster::PromoteReplicaParams {
+                                    index_name: "dst".to_owned(),
+                                    shard_id: 0,
+                                    shard_uuid,
+                                    decision: &ok_dec,
+                                    flushed_checkpoint: covered_max_seq,
+                                    min_wal_gen: covered_min_wal_gen,
+                                    wal_dir: &wal_dir,
+                                    io: Arc::clone(&io),
+                                    buf_pool: AlignedBufPool::with_capacity(2),
+                                    wal: Arc::clone(&tmp_wal),
+                                    network: Arc::clone(&noop_net),
+                                    write_config: quorix_cluster::PrimaryWriteConfig::new("dst", 0),
+                                    in_sync_replicas: Vec::new(),
+                                },
+                                |_rec| Ok(()),
+                            )
+                            .await
+                            .unwrap_or_else(|e| {
+                                panic!("seed {seed}: real promote_replica_to_primary failed: {e}")
+                            });
+                            assert_eq!(rep.end_seq_no, last_s as i64);
+                            let short_dec = quorix_cluster::FailoverDecision {
+                                expected_min_seq_no: last_s as i64 + 2,
+                                ..ok_dec
+                            };
+                            let short_err = quorix_cluster::promote_replica_to_primary(
+                                quorix_cluster::PromoteReplicaParams {
+                                    index_name: "dst".to_owned(),
+                                    shard_id: 0,
+                                    shard_uuid,
+                                    decision: &short_dec,
+                                    flushed_checkpoint: covered_max_seq,
+                                    min_wal_gen: covered_min_wal_gen,
+                                    wal_dir: &wal_dir,
+                                    io: Arc::clone(&io),
+                                    buf_pool: AlignedBufPool::with_capacity(2),
+                                    wal: tmp_wal,
+                                    network: Arc::clone(&noop_net),
+                                    write_config: quorix_cluster::PrimaryWriteConfig::new("dst", 0),
+                                    in_sync_replicas: Vec::new(),
+                                },
+                                |_rec| Ok(()),
+                            )
+                            .await;
+                            assert!(
+                                matches!(short_err, Err(QuorixError::StorageCorruption { .. })),
+                                "seed {seed}: expected StorageCorruption on missing end"
+                            );
+                            failover_gap_checks += 1;
+
+                            // Real PeerRecoveryCoordinator::recover over generated tail WAL.
+                            if covered_max_seq >= 0 {
+                                let pr_dir = PathBuf::from(format!("/dst-pr/{seed}-{crashes}"));
+                                io.create_dir_all(&pr_dir).expect("pr dir");
+                                let lease_mgr =
+                                    Arc::new(quorix_cluster::SegmentPinningLeaseManager::new(
+                                        30_000,
+                                        quorix_cluster::DiskWatermarkConfig::default(),
+                                    ));
+                                let barrier = quorix_raft::MappingVersionBarrier::new();
+                                let pr_pool = AlignedBufPool::with_capacity(2);
+                                let pull = Arc::new(quorix_cluster::ReplicaPullCoordinator::new(
+                                    Arc::clone(&io),
+                                    Arc::clone(&pr_pool),
+                                    pr_dir.clone(),
+                                    "dst",
+                                    0,
+                                    shard_uuid,
+                                    n1,
+                                    Arc::clone(&noop_net),
+                                    barrier,
+                                    quorix_cluster::ReplicaPullConfig::default(),
+                                ));
+                                let pr = quorix_cluster::PeerRecoveryCoordinator::new(
+                                    Arc::clone(&io),
+                                    pr_pool,
+                                    pr_dir,
+                                    quorix_cluster::ShardIntegrityVerifier::new(),
+                                    lease_mgr,
+                                    pull,
+                                );
+                                let cp = quorix_cluster::ReplicationCheckpoint {
+                                    index_name: "dst".to_owned(),
+                                    shard_id: 0,
+                                    primary_term: current_term,
+                                    segment_gen: 1,
+                                    max_seq_no: covered_max_seq as u64,
+                                    global_checkpoint: covered_max_seq as u64,
+                                    mapping_version: 0,
+                                    files: Vec::new(),
+                                    published_at_ms: 0,
+                                };
+                                let pr_rep = pr
+                                    .recover(
+                                        quorix_cluster::PeerRecoveryParams {
+                                            replica_node_id: n2,
+                                            shard_uuid,
+                                            local_term: current_term,
+                                            stale_term_files: Vec::new(),
+                                            primary_checkpoint: cp,
+                                            primary_max_seq_no: last_s as i64,
+                                            tail_wal_dir: Some(&wal_dir),
+                                            min_wal_gen: covered_min_wal_gen,
+                                        },
+                                        |_rec| Ok(()),
+                                        |_n, _t, _s| Ok(()),
+                                    )
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        panic!(
+                                            "seed {seed}: real PeerRecoveryCoordinator failed: {e}"
+                                        )
+                                    });
+                                assert_eq!(pr_rep.final_seq_no, last_s as i64);
+                                peer_recovery_checks += 1;
+                            }
+                        }
+                        if let Some(meta) = &st.commit_meta {
+                            covered_max_seq = covered_max_seq.max(meta.max_seq_no.as_i64());
+                            covered_min_wal_gen = covered_min_wal_gen.max(meta.min_wal_gen);
+                        }
+                        wal_gen_max_seq.clear();
+                        wal_chain_end.clear();
+                        for entry in &st.wal_replay.entries {
+                            if let Some(ms) = entry.records.iter().map(|r| r.seq_no.as_i64()).max()
+                            {
+                                for g in entry.start_wal_gen..=entry.end_wal_gen {
+                                    let slot = wal_gen_max_seq.entry(g).or_insert(i64::MIN);
+                                    *slot = (*slot).max(ms);
+                                }
+                            }
+                            if entry.end_wal_gen > entry.start_wal_gen {
+                                let span = wal_chain_end
+                                    .entry(entry.start_wal_gen)
+                                    .or_insert(entry.end_wal_gen);
+                                *span = (*span).max(entry.end_wal_gen);
+                            }
+                        }
+                        let init_gen = next_wal_gen(
+                            st.wal_replay.segments.last().map(|s| s.wal_gen),
+                            st.commit_meta.as_ref().map(|m| m.min_wal_gen),
+                        );
+                        let init_lsn = st.wal_replay.last_lsn.unwrap_or(0).saturating_add(1).max(1);
+                        active_wal_gen = init_gen;
+                        wal = open_wal(
+                            Arc::clone(&io),
+                            Arc::clone(&buf_pool),
+                            wal_dir.clone(),
+                            shard_uuid,
+                            init_gen,
+                            init_lsn,
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = wal.shutdown().await;
+        }
+
+        // --- Generator 2: destroy one confirmed 4 KB block at start/middle/end -> MUST refuse ---
+        for cseed in 0..corrupt_seeds {
+            let io = Arc::new(SimStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let shard_dir = PathBuf::from(format!("/corrupt/{cseed}"));
+            let wal_dir = shard_dir.join("wal");
+            io.create_dir_all(&wal_dir).expect("mkdir");
+            let shard_uuid = [0xD0; 16];
+            let wal = open_wal(
+                Arc::clone(&io),
+                Arc::clone(&buf_pool),
+                wal_dir.clone(),
+                shard_uuid,
+                1,
+                1,
+            )
+            .await;
+            // Write 4 records (offset 0, 4096, 8192, 12288 in gen 1) plus 1 record in gen 2.
+            for s in 0..4u64 {
+                wal.append(1, make_rec(s, 1, 1, format!("d{s}"), 64))
+                    .await
+                    .expect("append g1");
+            }
+            wal.append(1, make_rec(4, 1, 1, "d4".to_owned(), 64))
+                .await
+                .expect("append g2");
+            let _ = wal.shutdown().await;
+
+            // Rotate target block across start (0), middle (4096), and end (12288) of gen 1.
+            let target_off = match cseed % 3 {
+                0 => 0u64,
+                1 => WAL_BLOCK_SIZE as u64,
+                _ => (WAL_BLOCK_SIZE * 3) as u64,
+            };
+            let seg_path = wal_dir.join(quorix_storage::wal_segment_filename(1));
+            let f = io
+                .open_direct(&seg_path, OpenFlags::read_write())
+                .await
+                .expect("open seg");
+            let b = buf_pool.acquire(WAL_BLOCK_SIZE);
+            let (rr, mut b) = f.read_at(target_off, WAL_BLOCK_SIZE, b).await;
+            rr.expect("read");
+            if cseed % 2 == 0 {
+                b.as_mut_slice()[64 + (cseed as usize % 64)] ^= 0xFF;
+            } else {
+                b.as_mut_slice().fill(0);
+            }
+            let (wr, _) = f.write_at(target_off, b, SyncMode::Dsync).await;
+            wr.expect("write");
+
+            let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+            let st = recover_shard(
+                io.as_ref(),
+                &buf_pool,
+                &shard_dir,
+                &wal_dir,
+                shard_uuid,
+                &verifier,
+                replay_options_for_commit(1),
+            )
+            .await
+            .expect("recover returns truncation");
+            let trunc = st
+                .wal_replay
+                .truncation
+                .expect("destroyed confirmed block must be flagged");
+            assert!(
+                trunc.is_interior_corruption,
+                "cseed {cseed} target_off={target_off}: destroyed confirmed block must refuse: {trunc:?}"
+            );
+            corrupt_start_mid_end_refused += 1;
+        }
+
+        eprintln!(
+            "SIM_WAL_DST seeds={seed_count} corrupt_seeds={corrupt_seeds} cross_file_chains={cross_file_chains} retires_after_chain={retires_after_chain} two_crashes_no_commit={two_crashes_no_commit} concurrent_coalesced_groups={concurrent_coalesced_groups} tail_with_orphan_frag={tail_with_orphan_frag} recovery_zero_crashes={recovery_zero_crashes} kills={kills} power_losses={power_losses} higher_version_overwrites={higher_version_overwrites} deletes={deletes} three_file_unfinished_chains={three_file_unfinished_chains} recycled_rotated_empty_crashes={recycled_rotated_empty_crashes} recycled_plus_torn_same_run={recycled_plus_torn_same_run} failed_append_retries={failed_append_retries} mid_file_cleanup_crashes={mid_file_cleanup_crashes} io_error_retries={io_error_retries} failover_gap_checks={failover_gap_checks} peer_recovery_checks={peer_recovery_checks} corrupt_start_mid_end_refused={corrupt_start_mid_end_refused}"
+        );
+        if seed_count >= 2_000 {
+            assert!(cross_file_chains >= 100);
+            assert!(retires_after_chain >= 100);
+            assert!(two_crashes_no_commit >= 100);
+            assert!(concurrent_coalesced_groups >= 100);
+            assert!(tail_with_orphan_frag >= 100);
+            assert!(recovery_zero_crashes >= 100);
+            assert!(kills >= 100);
+            assert!(power_losses >= 100);
+            assert!(higher_version_overwrites >= 100);
+            assert!(deletes >= 100);
+            assert!(three_file_unfinished_chains >= 100);
+            assert!(recycled_rotated_empty_crashes >= 100);
+            assert!(recycled_plus_torn_same_run >= 100);
+            assert!(failed_append_retries >= 50);
+            assert!(mid_file_cleanup_crashes >= 50);
+            assert!(io_error_retries >= 100);
+            assert!(failover_gap_checks >= 100);
+            assert!(peer_recovery_checks >= 100);
+        }
     }
 }
