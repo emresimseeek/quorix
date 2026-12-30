@@ -1654,7 +1654,7 @@ fn validate_fields_exist(fields: &[String], schema: &Schema) -> QuorixResult<()>
 ///
 /// OpenSearch evaluates those on the indexed values of a field, while a plain projection shows
 /// the stored `_source` number (see [`QuorixTableProvider::set_doc_value_fields`]).
-fn collect_ppl_doc_value_fields(plan: &PplLogicalPlan) -> BTreeSet<String> {
+pub fn collect_ppl_doc_value_fields(plan: &PplLogicalPlan) -> BTreeSet<String> {
     let mut out = Vec::new();
     doc_value_walk(plan, &mut out);
     out.into_iter().collect()

@@ -12642,6 +12642,45 @@ fn range_filter_bitset(
             max_doc,
             dv_window_bounds,
         )?);
+    } else if cached_bitset.is_none()
+        && segment
+            .field_info(fid, sec)
+            .is_some_and(|fi| fi.field_type == "ip")
+        && let Some(dv) = segment.doc_values(fid, sec)
+        && dv.raw_column_kind() == ColumnKind::SortedKeyword
+    {
+        let lo = parse_ip_range_bound(&q.lower)?;
+        let hi = parse_ip_range_bound(&q.upper)?;
+        let mut bitset = FixedBitset::new_empty(max_doc);
+        let mut base_doc = 0u32;
+        while base_doc < max_doc {
+            let valid = (max_doc - base_doc).min(MICRO_BATCH_DOCS as u32);
+            let mut active = SelectionMask::new_all();
+            active.mask_tail(valid as usize);
+            dv.for_each_batch_1024_ordinals(base_doc, active.as_words(), |doc_id, ord| {
+                if let Ok(Some(bytes)) = dv.get_term_owned(ord)
+                    && let Ok(s) = std::str::from_utf8(&bytes)
+                    && let Ok(addr) = s.parse::<std::net::IpAddr>()
+                {
+                    let key = quorix_index::encode_ip_key(addr);
+                    let above = match lo {
+                        None => true,
+                        Some((bound, true)) => key >= bound,
+                        Some((bound, false)) => key > bound,
+                    };
+                    let below = match hi {
+                        None => true,
+                        Some((bound, true)) => key <= bound,
+                        Some((bound, false)) => key < bound,
+                    };
+                    if above && below {
+                        bitset.set(doc_id);
+                    }
+                }
+            })?;
+            base_doc += valid;
+        }
+        cached_bitset = Some(bitset);
     }
     Ok((cached_bitset, leaves_visited))
 }

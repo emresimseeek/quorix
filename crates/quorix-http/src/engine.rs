@@ -13272,8 +13272,9 @@ impl SingleNodeEngine {
                         ingest_doc = docs.into_iter().next().expect("single semantic doc");
                     }
                     let new_bytes = ingest_doc.source_to_json_bytes();
+                    let resolved_index = crate::index_date_math::resolve_text(&ingest_doc.index)?;
                     let patched = ingest_doc.write_options(opts);
-                    (ingest_doc.index, ingest_doc.id, new_bytes, patched)
+                    (resolved_index, ingest_doc.id, new_bytes, patched)
                 } else {
                     (name.clone(), id.map(str::to_owned), Vec::new(), None)
                 };
@@ -17806,8 +17807,18 @@ impl SingleNodeEngine {
             return Ok(result);
         }
 
-        let mut result =
-            self.search_scope_with_prepared(scope, request, &prepared, sec, force_shard_doc)?;
+        let started = std::time::Instant::now();
+        let res = self.search_scope_with_prepared(scope, request, &prepared, sec, force_shard_doc);
+        let took = started.elapsed();
+        let fetched = res.as_ref().is_ok_and(|r| !r.response.hits.is_empty());
+        let search_pool = self.pools().pool(PoolKind::Search);
+        scope.for_each_shard(|shard| {
+            shard
+                .stats
+                .on_search(took, res.is_err(), fetched, &scope.stats_groups);
+            search_pool.note_inline();
+        });
+        let mut result = res?;
 
         if let Some(tree) = aggs
             && !tree.is_empty()
@@ -22282,6 +22293,28 @@ fn check_agg_field_type(
         "geo_bounds" => !geo && !matches!(kind, T::Text | T::MatchOnlyText | T::Binary),
         "geohash_grid" | "geotile_grid" | "geohex_grid" => !geo,
         "histogram" => geo,
+        "percentiles"
+            if matches!(
+                &spec.kind,
+                AggKind::Metric(MetricAggSpec::Percentiles(p))
+                    if matches!(p.method, quorix_agg::PercentileMethod::Hdr { .. })
+            ) && !matches!(
+                kind,
+                T::Byte
+                    | T::Short
+                    | T::Integer
+                    | T::Long
+                    | T::UnsignedLong
+                    | T::HalfFloat
+                    | T::Float
+                    | T::Double
+                    | T::ScaledFloat
+                    | T::Date
+                    | T::DateNanos
+            ) =>
+        {
+            true
+        }
         _ => geo || range,
     };
     if refused {

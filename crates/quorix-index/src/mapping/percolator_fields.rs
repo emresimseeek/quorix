@@ -142,6 +142,7 @@ fn query_string_fields(text: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let mut expect_exists_field = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -157,18 +158,33 @@ fn query_string_fields(text: &str) -> Vec<String> {
             }
             ':' if !in_quotes => {
                 let name = current.trim_start_matches(['(', '+', '-', '!']);
-                if !name.is_empty() {
+                if name == "_exists_" {
+                    expect_exists_field = true;
+                } else if !name.is_empty() {
                     fields.push(name.to_owned());
                 }
                 current.clear();
             }
             _ if in_quotes => {}
             c if c.is_whitespace() || matches!(c, ')' | '[' | ']' | '{' | '}' | '^' | '~') => {
+                if expect_exists_field && !current.is_empty() {
+                    let name = current.trim_start_matches(['(', '+', '-', '!']);
+                    if !name.is_empty() {
+                        fields.push(name.to_owned());
+                    }
+                    expect_exists_field = false;
+                }
                 current.clear();
             }
             c => current.push(c),
         }
         i += 1;
+    }
+    if expect_exists_field && !current.is_empty() {
+        let name = current.trim_start_matches(['(', '+', '-', '!']);
+        if !name.is_empty() {
+            fields.push(name.to_owned());
+        }
     }
     fields
 }

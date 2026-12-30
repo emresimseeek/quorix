@@ -711,13 +711,22 @@ fn derive_unit_source_fields(
 ) -> BTreeSet<String> {
     let mut out = coordinator_source_fields.clone();
     for field in projected_schema.fields() {
-        if matches!(field.data_type(), DataType::Float64)
+        if doc_value_fields.contains(field.name()) {
+            continue;
+        }
+        let is_source_float = matches!(field.data_type(), DataType::Float64)
             && field
                 .metadata()
                 .get("quorix.field_type")
-                .is_some_and(|t| t == "scaled_float" || t == "half_float")
-            && !doc_value_fields.contains(field.name())
-        {
+                .is_some_and(|t| t == "scaled_float" || t == "half_float");
+        let is_multi_valued_dict = matches!(
+            field.data_type(),
+            DataType::List(item)
+                if matches!(item.data_type(), DataType::Dictionary(k, v)
+                    if matches!(k.as_ref(), DataType::UInt32)
+                        && matches!(v.as_ref(), DataType::Utf8))
+        );
+        if is_source_float || is_multi_valued_dict {
             out.insert(field.name().clone());
         }
     }

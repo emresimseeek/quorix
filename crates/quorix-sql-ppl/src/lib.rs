@@ -16,7 +16,9 @@ pub use api::{
     serialize_batches_ppl, substitute_sql_parameters,
 };
 pub use datafusion::arrow;
-pub use executor::{QuorixSqlExecutor, collect_sql_multi_value_fields};
+pub use executor::{
+    QuorixSqlExecutor, collect_sql_doc_value_fields, collect_sql_multi_value_fields,
+};
 pub use ppl::{
     DurationUnit, MultiValueDemand, PplCommand, PplExpr, PplIrExpr, PplJoinType, PplLiteral,
     PplLogicalPlan, PplQuery, analyze_multi_value_demand, lower_ppl, parse_and_lower_ppl,
@@ -25,7 +27,8 @@ pub use ppl::{
 pub use ppl_exec::{
     CompiledGrok, CompiledParse, CompiledRex, DedupExec, EvalExec, EventStatsExec, FillNullExec,
     JoinAppendExec, LookupExec, MvExpandExec, ParseGrokRexExec, ParseGrokRexKind, PplExecutor,
-    SpathExec, StreamStatsExec, TopRareExec, TopRareMode, extract_quorix_error,
+    SpathExec, StreamStatsExec, TopRareExec, TopRareMode, collect_ppl_doc_value_fields,
+    extract_quorix_error,
 };
 pub use remote_scan::{
     DEFAULT_SCAN_PAGE_ROWS, MAX_SCAN_PAGE_BYTES, OpenCursorList, OpenedUnit, RemoteScanExec,

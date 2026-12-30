@@ -1324,7 +1324,7 @@ fn execute_single_processor(
         "fail" => {
             let msg = doc.render_template(require_str(p, "message", "fail")?);
             Err(QuorixError::Typed {
-                status: 400,
+                status: 500,
                 error_type: "fail_processor_exception".to_owned(),
                 reason: msg,
                 caused_by: None,
@@ -2565,7 +2565,15 @@ fn proc_kv(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResu
     let strip_brackets = opt_bool(p, "strip_brackets", false);
 
     let field = doc.render_template(require_str(p, "field", "kv")?);
-    let Some((_, _, raw)) = extra::string_source(p, doc)? else {
+    let Some((_, _, raw)) = extra::string_source(p, doc).map_err(|err| match err {
+        QuorixError::IllegalArgument { reason }
+            if reason.contains("not present as part of path") =>
+        {
+            illegal(format!("field [{field}] doesn't exist"))
+        }
+        other => other,
+    })?
+    else {
         return Ok(());
     };
     let fs_re = Regex::new(field_split).map_err(|e| illegal(format!("[kv] field_split: {e}")))?;

@@ -299,6 +299,14 @@ fn build_http_logs_segment(docs: &[HttpLogDoc]) -> Arc<dyn SegmentReader> {
         .expect("add postings");
     qseg.add_section(SectionKind::DocValues, dv_bytes)
         .expect("add dv");
+    let mut sf = quorix_index::StoredFieldsWriter::new(quorix_index::StoredFieldsConfig::default())
+        .expect("sf writer");
+    for doc in docs {
+        let src = serde_json::json!({ "tags": doc.tags }).to_string();
+        sf.append_raw_utf8(src.as_bytes()).expect("append source");
+    }
+    qseg.add_section(SectionKind::StoredFields, sf.finish().expect("sf finish"))
+        .expect("add sf");
     norms_writer.finish_into_qseg(&mut qseg).expect("add norms");
     qseg.set_field_stats(vec![msg_stats]);
 

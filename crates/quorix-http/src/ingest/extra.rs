@@ -968,7 +968,7 @@ fn parse_csv_line(line: &str, quote: char, sep: char, trim: bool) -> QuorixResul
             }
             value = chars[start..i].iter().collect();
             if trim {
-                value = value.trim_start_matches([' ', '\t']).to_owned();
+                value = value.trim_matches([' ', '\t']).to_owned();
             }
         }
         out.push(value);
@@ -1808,9 +1808,9 @@ mod tests {
         assert!(got.iter().any(|(k, v)| k == "dur" && v == "0.043"));
         assert!(!got.iter().any(|(k, _)| k.is_empty() || k == "skip"));
 
-        // csv trim removes only leading whitespace
+        // csv trim removes leading and trailing whitespace
         let row = parse_csv_line(" Hello World ", '"', ';', true).unwrap();
-        assert_eq!(row, vec!["Hello World ".to_owned()]);
+        assert_eq!(row, vec!["Hello World".to_owned()]);
 
         // date timezone keeps wall-clock time for non-ISO8601 patterns
         let tz = Zone::parse("Europe/Istanbul").unwrap();

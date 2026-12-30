@@ -14,11 +14,11 @@ use hyper::{Response, StatusCode};
 use quorix_common::{CancellationToken, QuorixError, QuorixResult};
 use quorix_plugins::quorix_sql_ppl::{
     DatasourceRecord, LocalIndexMember, LogicalPlan, OutputFormat, PplExecutor, PplLogicalPlan,
-    QuorixSqlExecutor, QuorixTableProvider, annotate_explain_sources, collect_ppl_tables,
-    collect_sql_multi_value_fields, collect_sql_tables, explain_ppl_plan, explain_sql_plan,
-    extract_quorix_error, parse_and_lower, parse_and_lower_ppl, plan_mentions_index_col_ppl,
-    plan_mentions_index_col_sql, serialize_batches, serialize_batches_ppl,
-    substitute_sql_parameters,
+    QuorixSqlExecutor, QuorixTableProvider, annotate_explain_sources, collect_ppl_doc_value_fields,
+    collect_ppl_tables, collect_sql_doc_value_fields, collect_sql_multi_value_fields,
+    collect_sql_tables, explain_ppl_plan, explain_sql_plan, extract_quorix_error, parse_and_lower,
+    parse_and_lower_ppl, plan_mentions_index_col_ppl, plan_mentions_index_col_sql,
+    serialize_batches, serialize_batches_ppl, substitute_sql_parameters,
 };
 use serde_json::{Value, json};
 
@@ -449,6 +449,50 @@ fn resolve_sql_timeout(ctx: &HttpRequestContext) -> std::time::Duration {
         .unwrap_or(crate::sql_remote::DEFAULT_SQL_TIMEOUT)
 }
 
+fn extend_mapping_multi_value_fields(
+    engine: &SingleNodeEngine,
+    tables: &[crate::sql_remote::ResolvedSqlTable],
+    doc_value_fields: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    fn walk(
+        parent: &str,
+        fields: &std::collections::BTreeMap<String, quorix_common::metadata::FieldMapping>,
+        doc_value_fields: &BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        for (name, mapping) in fields {
+            let path = if parent.is_empty() {
+                name.clone()
+            } else {
+                format!("{parent}.{name}")
+            };
+            if !mapping.sub_fields.is_empty() {
+                walk(&path, &mapping.sub_fields, doc_value_fields, out);
+            }
+            if mapping.multi_valued
+                && matches!(
+                    mapping.field_type,
+                    quorix_common::metadata::FieldType::Keyword
+                        | quorix_common::metadata::FieldType::ConstantKeyword
+                        | quorix_common::metadata::FieldType::Ip
+                )
+                && !doc_value_fields.contains(&path)
+            {
+                out.insert(path);
+            }
+        }
+    }
+    let state = engine.store.current_state();
+    for table in tables {
+        for idx in &table.resolved.indices {
+            if let Some(meta) = state.index_by_name(idx) {
+                walk("", &meta.mapping.fields, doc_value_fields, out);
+            }
+        }
+    }
+}
+
 fn collect_ppl_scan_mv(plan: &PplLogicalPlan, out: &mut BTreeSet<String>) {
     match plan {
         PplLogicalPlan::Scan {
@@ -563,7 +607,8 @@ async fn op_sql_query(
             });
         }
     };
-    let mv_fields: BTreeSet<String> = collect_sql_multi_value_fields(&plan);
+    let mut mv_fields: BTreeSet<String> = collect_sql_multi_value_fields(&plan);
+    let sql_dv_fields: BTreeSet<String> = collect_sql_doc_value_fields(&plan);
 
     let (filter_bytes, filter_query) = if let Some(filter_val) = body.get("filter") {
         let bytes = serde_json::to_vec(filter_val).map_err(|e| QuorixError::IllegalArgument {
@@ -615,6 +660,7 @@ async fn op_sql_query(
             )?
         };
         let any_remote = resolved_tables.iter().any(|t| t.remote);
+        extend_mapping_multi_value_fields(engine, &resolved_tables, &sql_dv_fields, &mut mv_fields);
         let cancel = CancellationToken::with_timeout(resolve_sql_timeout(ctx));
         let task_guard = if any_remote {
             let mut spec = quorix_search::TaskSpec::new("indices:data/read/sql")
@@ -872,6 +918,8 @@ async fn op_ppl_query(
     let expose_index_col = plan_mentions_index_col_ppl(&ppl_plan);
     let resolved_tables =
         crate::sql_remote::resolve_sql_tables(engine, &referenced_tables, &ctx.security_context)?;
+    let ppl_dv_fields = collect_ppl_doc_value_fields(&ppl_plan);
+    extend_mapping_multi_value_fields(engine, &resolved_tables, &ppl_dv_fields, &mut mv_fields);
     let any_remote = resolved_tables.iter().any(|t| t.remote);
 
     let breaker = Arc::new(engine.breakers());

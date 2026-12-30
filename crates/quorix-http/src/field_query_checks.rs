@@ -46,6 +46,7 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
                 ft,
                 FieldType::Text
                     | FieldType::Keyword
+                    | FieldType::FlatObject
                     | FieldType::MatchOnlyText
                     | FieldType::SearchAsYouType
             ) =>

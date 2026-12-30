@@ -11,5 +11,5 @@ pub use ops::{
     EvalExec, FillNullExec, MvExpandExec, ParseGrokRexExec, ParseGrokRexKind, SpathExec,
     TopRareExec, TopRareMode,
 };
-pub use planner::{PplExecutor, extract_quorix_error};
+pub use planner::{PplExecutor, collect_ppl_doc_value_fields, extract_quorix_error};
 pub use stateful::{DedupExec, EventStatsExec, JoinAppendExec, LookupExec, StreamStatsExec};

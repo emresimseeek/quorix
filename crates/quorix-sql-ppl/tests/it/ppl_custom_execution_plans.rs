@@ -197,7 +197,22 @@ fn build_observability_logs() -> Arc<dyn SegmentReader> {
         .unwrap();
     dv.add_f64_column(FieldId::new(8), &latencies).unwrap();
     dv.add_i64_column(FieldId::new(9), &bytes).unwrap();
-    finish_dv_segment(140_001, 4, infos, dv)
+    let mut sf = quorix_index::StoredFieldsWriter::new(quorix_index::StoredFieldsConfig::default())
+        .expect("sf writer");
+    for doc_tags in &tags {
+        let src = serde_json::json!({ "tags": doc_tags }).to_string();
+        sf.append_raw_utf8(src.as_bytes()).expect("append source");
+    }
+    let mut qseg = QsegWriter::new(ulid_from_seed(140_001), 4).expect("QsegWriter::new");
+    qseg.add_field_infos(&infos).expect("add_field_infos");
+    let (dv_bytes, _) = dv.finish().expect("dv finish");
+    qseg.add_section(SectionKind::DocValues, dv_bytes)
+        .expect("add dv");
+    qseg.add_section(SectionKind::StoredFields, sf.finish().expect("sf finish"))
+        .expect("add sf");
+    let (qbytes, _) = qseg.into_bytes().expect("into_bytes");
+    let reader = Arc::new(QsegReader::open_bytes(qbytes).expect("open_bytes"));
+    Arc::new(QsegSegmentReader::from_qseg(reader, None, None).expect("from_qseg"))
 }
 
 fn build_services_lookup() -> Arc<dyn SegmentReader> {
