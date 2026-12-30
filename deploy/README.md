@@ -61,7 +61,7 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
 deletes the data. The nodes run the released image
-`ghcr.io/emresimseeek/quorix:1.2.1`; to use another one, set `QUORIX_IMAGE`.
+`ghcr.io/emresimseeek/quorix:1.3.0`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -99,7 +99,7 @@ done
 ### Kubernetes (Helm)
 
 ```bash
-helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.2.1 --set replicaCount=3
+helm install quorix oci://ghcr.io/emresimseeek/charts/quorix --version 1.3.0 --set replicaCount=3
 kubectl rollout status statefulset/quorix
 ```
 
@@ -326,7 +326,7 @@ Measured with 1.1.0, 15 GB of JSON and a container with 4 CPUs and 6 GB:
 2. Check that `values.schema.json` accepts your values file and that immutable StatefulSet fields
    (`serviceName`, `podManagementPolicy`, `selector`, `volumeClaimTemplates`) are unchanged:
    `helm template quorix deploy/helm/quorix -n quorix -f values-prod.yaml`.
-   Because `image.tag` defaults to `Chart.yaml`'s `appVersion` (`1.2.1`) and tags below `1.1.1` do
+   Because `image.tag` defaults to `Chart.yaml`'s `appVersion` (`1.3.0`) and tags below `1.1.1` do
    not serve `/_quorix/live` or `/_quorix/ready`, upgrading from `1.0.8` or `1.1.0` with
    `--reuse-values` refuses the old stored image tag (and for clusters, the old
    `terminationGracePeriodSeconds: 60`). Pass
