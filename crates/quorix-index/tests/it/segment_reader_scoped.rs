@@ -1101,13 +1101,13 @@ fn scoped_multi_section_del_dls_fls_and_masking_exclusions() {
                 .is_some()
         );
         assert!(dv_mkw.doc_terms(1).expect("dls multi").is_empty());
-        assert_eq!(
-            dv_mkw.doc_terms(2).expect("live multi"),
-            fixture.multi_kw[2]
-                .iter()
-                .map(|s| s.as_bytes().to_vec())
-                .collect::<Vec<_>>()
-        );
+        let mut expected_multi: Vec<Vec<u8>> = fixture.multi_kw[2]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        expected_multi.sort();
+        expected_multi.dedup();
+        assert_eq!(dv_mkw.doc_terms(2).expect("live multi"), expected_multi);
 
         // Check BKD reader under .del + DLS.
         let bkd_dls = del_reader.bkd_tree(FieldId::new(9), &dls_sec).expect("bkd");

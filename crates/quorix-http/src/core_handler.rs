@@ -722,9 +722,34 @@ impl<F> CoreHttpHandler<F> {
             Some(f) => f,
             None => source_filter_from_params(&ctx.query.extra, SourceFilter::None),
         };
+        let is_upsert =
+            request.upsert.is_some() || request.doc_as_upsert || request.scripted_upsert;
         let engine = Arc::clone(&self.engine);
         let (outcome, snapshot) =
             blocking(move || engine.update_doc(&index, &id, &request, &opts)).await?;
+        let pipeline_warning = if is_upsert {
+            None
+        } else {
+            let state = self.engine.metadata_store().current_state();
+            state.index_by_name(&outcome.index).and_then(|meta| {
+                let has_default = meta
+                    .settings
+                    .extra
+                    .get("index.default_pipeline")
+                    .is_some_and(|p| !p.is_empty() && p != "_none");
+                let has_final = meta
+                    .settings
+                    .extra
+                    .get("index.final_pipeline")
+                    .is_some_and(|p| !p.is_empty() && p != "_none");
+                (has_default || has_final).then(|| {
+                    format!(
+                        r#"299 OpenSearch-3.10.1 "the index [{}] has a default ingest pipeline or a final ingest pipeline, the support of the ingest pipelines for update operation causes unexpected result and will be removed in 3.0.0""#,
+                        meta.name
+                    )
+                })
+            })
+        };
         let mut out = Vec::with_capacity(256);
         let copies = copies_of(
             &self.engine.metadata_store().current_state(),
@@ -744,7 +769,13 @@ impl<F> CoreHttpHandler<F> {
             out.extend_from_slice(&source);
             out.extend_from_slice(b"}}");
         }
-        Ok(ok_json(status_of(outcome.http_status()), out))
+        let mut resp = ok_json(status_of(outcome.http_status()), out);
+        if let Some(warning) = pipeline_warning
+            && let Ok(val) = hyper::header::HeaderValue::from_str(&warning)
+        {
+            resp.headers_mut().append(hyper::header::WARNING, val);
+        }
+        Ok(resp)
     }
 
     async fn op_bulk(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
@@ -987,7 +1018,13 @@ impl<F> CoreHttpHandler<F> {
         match result {
             Ok(body) => {
                 drop(guard);
-                Ok(ok_json(StatusCode::OK, body))
+                let mut resp = ok_json(StatusCode::OK, body);
+                for warning in source_filter_warnings(&ctx.effective_body) {
+                    if let Ok(val) = hyper::header::HeaderValue::from_str(&warning) {
+                        resp.headers_mut().append(hyper::header::WARNING, val);
+                    }
+                }
+                Ok(resp)
             }
             Err(err) => {
                 if let Some(guard) = guard {
@@ -2201,6 +2238,61 @@ pub(crate) fn hit_request(parsed: &ParsedSearch) -> SearchRequest {
         }
     }
     request
+}
+
+/// OpenSearch `Warning` headers for empty `_source` filters in a search request body.
+fn source_filter_warnings(body: &[u8]) -> Vec<String> {
+    if !body.windows(9).any(|w| w == b"\"_source\"") {
+        return Vec::new();
+    }
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    let push = |out: &mut Vec<String>, msg: &str| {
+        out.push(format!(r#"299 OpenSearch-3.10.1 "{msg}""#));
+    };
+    match root.get("_source") {
+        Some(serde_json::Value::Array(items)) if items.is_empty() => {
+            push(
+                &mut warnings,
+                "An empty array was provided as [_source]. Provide at least one field pattern or use `_source: true` to fetch the entire source.",
+            );
+        }
+        Some(serde_json::Value::Object(obj)) if obj.is_empty() => {
+            push(
+                &mut warnings,
+                "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source.",
+            );
+        }
+        Some(serde_json::Value::Object(obj)) => {
+            for key in ["includes", "include"] {
+                if let Some(serde_json::Value::Array(items)) = obj.get(key)
+                    && items.is_empty()
+                {
+                    push(
+                        &mut warnings,
+                        "Expected at least one value for an array of [includes]",
+                    );
+                    break;
+                }
+            }
+            for key in ["excludes", "exclude"] {
+                if let Some(serde_json::Value::Array(items)) = obj.get(key)
+                    && items.is_empty()
+                {
+                    push(
+                        &mut warnings,
+                        "Expected at least one value for an array of [excludes]",
+                    );
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    warnings
 }
 
 /// Runs `search` and counts its time as the query phase when no part of it did.
@@ -4870,9 +4962,18 @@ fn execute_bulk_items<'a>(
                 // Apply automatic semantic field ingestion grouped by effective target index
                 // (a user pipeline may have rewritten `_index`).
                 let mut by_target: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-                for (pos, doc) in docs.iter().enumerate() {
+                for (pos, doc) in docs.iter_mut().enumerate() {
                     if doc.dropped || errs[pos].is_some() {
                         continue;
+                    }
+                    if doc.index.contains('<') {
+                        match crate::index_date_math::resolve_text(&doc.index) {
+                            Ok(resolved) => doc.index = resolved,
+                            Err(err) => {
+                                errs[pos] = Some(err);
+                                continue;
+                            }
+                        }
                     }
                     let Some(target_idx) =
                         crate::semantic::resolve_semantic_target_index(&state, &doc.index)

@@ -59,6 +59,24 @@ Before you update:
   OpenSearch 3.10.1.
 - `indices.stats` now tracks loaded `fielddata` fields across all local shard units instead of only shard 0, fixing zero
   `fielddata.memory_size_in_bytes` on multi-shard indices.
+- Multi-valued `keyword` and `ip` doc values now deduplicate and sort per-document ordinals at flush and merge time, matching
+  Lucene's `SortedSetDocValues` semantics for `value_count`, `cardinality`, `terms`, sorting, and scripts (`numeric` doc values keep
+  duplicates). Existing 1.2.1 segments retain duplicates until merged (`_forcemerge` or background merge) or reindexed, with no
+  read-time overhead ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- Range queries on `doc_values: true, index: false` `ip` fields now return matching hits instead of zero
+  ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- `fuzzy` queries are now accepted on `flat_object` fields ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- `percentiles` aggregations with `method: "hdr"` now reject non-numeric and non-date fields
+  ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- Ingest `date_index_name` now resolves date-math index names both when creating a new index and when routing to an existing one;
+  `csv` trims trailing spaces and tabs when `trim: true`; `fail` returns HTTP `500`; `kv` reports `field [<name>] doesn't exist`
+  for missing fields; and plain `_update` requests (not upserts) emit the OpenSearch pipeline deprecation warning when a default or
+  final pipeline is configured ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- Percolator indexing now validates fields referenced by `_exists_:<field>` in `query_string` queries
+  ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- Search execution now records `indices.stats` search `groups`; `_cat/indices` accepts the `limit` query parameter; empty `_source`
+  filters emit OpenSearch `Warning: 299` headers; `exists` on `_source` reports `query_shard_exception`; and negative `max_docs`
+  in `_reindex` matches OpenSearch's error text ([#221](https://github.com/emresimseeek/quorix/issues/221)).
 
 - Basic authentication now caches verified logins in a bounded ephemeral HMAC-SHA256 cache tied to `(security_epoch, cache_gen)`,
   resolves user records, roles, and epochs under a single generation, coalesces concurrent logins with retries instead of false `401`s,
@@ -1030,6 +1048,12 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
   `_source` is stored normally so answers stay exact, without disk savings.
 - Security Analytics (`/_plugins/_security_analytics/*`) is excluded from default builds (`all-plugins`) and `_cat/plugins`, and
   answers HTTP `501`.
+- Aggregation profiler debug fields (`profile: true` internal `debug` maps) differ from OpenSearch and are not mirrored.
+- `percentiles` with `hdr` supports negative values via signed octaves instead of throwing `array_index_out_of_bounds_exception`
+  and dropping the shard as OpenSearch 3.10.1 does.
+- Painless `binary` doc values and `BytesRef.utf8ToString()` are not yet implemented.
+- Painless `char` values are erased to 32-bit integers, so ingest scripts assigning a `char` literal serialize it as a number
+  instead of failing with `cannot write xcontent for unknown value of type class java.lang.Character`.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.1...HEAD
 [1.2.1]: https://github.com/emresimseeek/quorix/compare/v1.2.0...v1.2.1

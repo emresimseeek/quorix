@@ -354,15 +354,16 @@ impl SingleNodeEngine {
                 shards: ShardAck::single(),
             }))));
         }
+        let resolved_index = crate::index_date_math::resolve_text(&doc.index)?;
         let target = if doc.index == index {
             index
         } else {
-            &doc.index
+            &resolved_index
         };
         if opts.require_alias {
             self.require_alias_refusal(target)?;
         }
-        if doc.index == index {
+        if resolved_index == index {
             return Ok(None);
         }
         let bytes = doc.source_to_json_bytes();
@@ -370,7 +371,7 @@ impl SingleNodeEngine {
         patched.pipeline = Some("_none".to_owned());
         patched.require_alias = false;
         Ok(Some(Rerouted::To {
-            index: doc.index,
+            index: resolved_index,
             id: doc.id,
             source: bytes,
             opts: Box::new(patched),

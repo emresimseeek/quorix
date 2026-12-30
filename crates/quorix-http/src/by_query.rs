@@ -663,7 +663,7 @@ fn set_max_docs(current: &mut Option<i64>, value: i64) -> QuorixResult<()> {
     }
     if value < 0 {
         return Err(x_content_parse(format!(
-            "[reindex] failed to parse field [max_docs]: cannot be negative, found [{value}]"
+            "[max_docs] parameter cannot be negative, found [{value}]"
         )));
     }
     *current = Some(value);

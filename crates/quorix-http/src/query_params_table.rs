@@ -138,6 +138,7 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "ignore_unavailable",
         "include_unloaded_segments",
         "index",
+        "limit",
         "local",
         "master_timeout",
         "pri",

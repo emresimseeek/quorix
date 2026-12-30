@@ -440,6 +440,16 @@ fn sorted_keyword_500k_mixed_utf8_sparse_and_multi_valued() {
     assert_eq!(active_u, exp_u);
 
     // Full multi-valued verification via for_each_batch_1024_ordinals across all LARGE_DOCS.
+    // SortedKeyword stores sorted unique terms per doc (Lucene SortedSetDocValues semantics).
+    let multi_col_sorted: Vec<Vec<&str>> = multi_col
+        .iter()
+        .map(|doc| {
+            let mut v = doc.clone();
+            v.sort_unstable();
+            v.dedup();
+            v
+        })
+        .collect();
     let mv_dict = r_multi.dict();
     let mut mv_terms: Vec<Vec<u8>> = Vec::with_capacity(mv_dict.term_count() as usize);
     let mut mv_iter = mv_dict.iter();
@@ -456,14 +466,14 @@ fn sorted_keyword_500k_mixed_utf8_sparse_and_multi_valued() {
                     cur_doc = doc_id;
                     cur_pos = 0;
                 }
-                let expected = multi_col[doc_id as usize][cur_pos];
+                let expected = multi_col_sorted[doc_id as usize][cur_pos];
                 assert_eq!(mv_terms[ord as usize].as_slice(), expected.as_bytes());
                 cur_pos += 1;
                 total_mv_pairs += 1;
             })
             .expect("for_each mv");
     }
-    let expected_mv_pairs: usize = multi_col.iter().map(Vec::len).sum();
+    let expected_mv_pairs: usize = multi_col_sorted.iter().map(Vec::len).sum();
     assert_eq!(total_mv_pairs, expected_mv_pairs);
 
     // Spot-check single-doc doc_ordinals API (full check at edges + stride).
@@ -487,8 +497,8 @@ fn sorted_keyword_500k_mixed_utf8_sparse_and_multi_valued() {
             r_multi
                 .doc_ordinals(doc_id as u32, &mut doc_buf)
                 .expect("doc_ordinals mv");
-            assert_eq!(doc_buf.len(), multi_col[doc_id].len());
-            for (&ord, &s) in doc_buf.iter().zip(&multi_col[doc_id]) {
+            assert_eq!(doc_buf.len(), multi_col_sorted[doc_id].len());
+            for (&ord, &s) in doc_buf.iter().zip(&multi_col_sorted[doc_id]) {
                 assert_eq!(mv_terms[ord as usize].as_slice(), s.as_bytes());
             }
         }
@@ -508,7 +518,7 @@ fn sorted_keyword_500k_mixed_utf8_sparse_and_multi_valued() {
             }
             assert_eq!(
                 mv_terms[ord as usize].as_slice(),
-                multi_col[doc_id as usize][mv_pos_map].as_bytes()
+                multi_col_sorted[doc_id as usize][mv_pos_map].as_bytes()
             );
             mv_pos_map += 1;
             unaligned_pairs += 1;
@@ -516,7 +526,7 @@ fn sorted_keyword_500k_mixed_utf8_sparse_and_multi_valued() {
         .expect("unaligned mv for_each");
     let exp_unaligned_pairs: usize = (0..SELECTION_MASK_DOCS as usize)
         .filter(|&i| unaligned_base as usize + i < LARGE_DOCS && mask_contains(&sparse_live, i))
-        .map(|i| multi_col[unaligned_base as usize + i].len())
+        .map(|i| multi_col_sorted[unaligned_base as usize + i].len())
         .sum();
     assert_eq!(unaligned_pairs, exp_unaligned_pairs);
 
@@ -563,10 +573,11 @@ fn sorted_keyword_multi_valued_sub_block_crossing_and_empty_segment() {
     assert_eq!(r_em.doc_count(), 0);
     assert!(r_em.is_multi_valued());
 
-    // Multi-valued doc crossing the 4096-ordinal sub-block boundary.
+    // Multi-valued doc crossing the 4096-ordinal sub-block boundary (distinct terms, since
+    // SortedKeyword deduplicates per doc).
     let mut boundary_docs: Vec<Vec<String>> =
         (0..DOC_VALUES_BLOCK_DOCS).map(|_| Vec::new()).collect();
-    boundary_docs[0] = (0..4090).map(|i| format!("tag/{:02}", i % 64)).collect();
+    boundary_docs[0] = (0..4090).map(|i| format!("tag/{i:04}")).collect();
     boundary_docs[1] = (0..25).map(|i| format!("extra/{i:04}")).collect();
     boundary_docs[2] = vec!["tail/last".to_owned()];
 
@@ -775,6 +786,15 @@ fn sorted_keyword_qseg_v12_bundle_coexistence_with_numeric() {
             }
         }
     }
+    let kw_multi_sorted: Vec<Vec<String>> = kw_multi
+        .iter()
+        .map(|doc| {
+            let mut v = doc.clone();
+            v.sort();
+            v.dedup();
+            v
+        })
+        .collect();
     let mut mv_last_doc = u32::MAX;
     let mut mv_pos = 0usize;
     let mut mv_seen = 0usize;
@@ -785,13 +805,16 @@ fn sorted_keyword_qseg_v12_bundle_coexistence_with_numeric() {
                 mv_pos = 0;
             }
             kw_m.dict().decode_ord_into(ord, &mut buf).expect("dec");
-            assert_eq!(buf.as_slice(), kw_multi[doc_id as usize][mv_pos].as_bytes());
+            assert_eq!(
+                buf.as_slice(),
+                kw_multi_sorted[doc_id as usize][mv_pos].as_bytes()
+            );
             mv_pos += 1;
             mv_seen += 1;
         })
         .expect("for_each kw_m");
     }
-    assert_eq!(mv_seen, kw_multi.iter().map(Vec::len).sum::<usize>());
+    assert_eq!(mv_seen, kw_multi_sorted.iter().map(Vec::len).sum::<usize>());
 
     // Single-doc doc_ordinals verification (all docs outside Miri; edges + stride under Miri).
     let mut ords = Vec::new();
@@ -813,8 +836,8 @@ fn sorted_keyword_qseg_v12_bundle_coexistence_with_numeric() {
             }
             kw_m.doc_ordinals(doc_id as u32, &mut ords)
                 .expect("kw m doc");
-            assert_eq!(ords.len(), kw_multi[doc_id].len());
-            for (&ord, s) in ords.iter().zip(&kw_multi[doc_id]) {
+            assert_eq!(ords.len(), kw_multi_sorted[doc_id].len());
+            for (&ord, s) in ords.iter().zip(&kw_multi_sorted[doc_id]) {
                 kw_m.dict().decode_ord_into(ord, &mut buf).expect("dec");
                 assert_eq!(buf.as_slice(), s.as_bytes());
             }

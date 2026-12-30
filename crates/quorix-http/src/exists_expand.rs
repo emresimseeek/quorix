@@ -92,8 +92,9 @@ pub(crate) fn expand(q: &ExistsQuery, mapping: &IndexMapping) -> QuorixResult<Op
             return Err(error);
         }
         if q.field == "_source" {
-            return Err(QuorixError::IllegalArgument {
+            return Err(QuorixError::QueryShard {
                 reason: "The _source field is not searchable".to_owned(),
+                cause: None,
             });
         }
         let holds_constant = mapping.get_field_path(&q.field).is_some_and(|f| {
@@ -120,8 +121,9 @@ pub(crate) fn expand(q: &ExistsQuery, mapping: &IndexMapping) -> QuorixResult<Op
         }
     }
     if simple_match(&q.field, "_source") {
-        return Err(QuorixError::IllegalArgument {
+        return Err(QuorixError::QueryShard {
             reason: "The _source field is not searchable".to_owned(),
+            cause: None,
         });
     }
     let mut clauses: Vec<Query> = ALWAYS

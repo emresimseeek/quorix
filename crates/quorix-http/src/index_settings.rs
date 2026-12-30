@@ -1295,6 +1295,19 @@ mod tests {
     }
 
     #[test]
+    fn stored_ingestion_source_from_121_opens_leniently() {
+        let raw = serde_json::json!({
+            "index.ingestion_source.type": "kafka",
+            "index.ingestion_source.param.topic": "t",
+            "index.number_of_replicas": 0
+        });
+        let mut extra = BTreeMap::new();
+        store_create_settings_lenient(raw.as_object().unwrap(), &mut extra);
+        assert!(reject_unsupported_setting("index.ingestion_source.type").is_err());
+        assert!(!extra.contains_key("index.ingestion_source.type"));
+    }
+
+    #[test]
     fn sort_on_text_field_includes_caused_by() {
         let mut mapping = IndexMapping::new();
         mapping

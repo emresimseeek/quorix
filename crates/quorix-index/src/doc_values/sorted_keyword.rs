@@ -2042,10 +2042,24 @@ where
     }
 
     let (dict_bytes, remap, term_count, max_term_len) = build_sorted_dict_and_remap(&unique_terms)?;
-    for temp_id in &mut temp_ords {
-        *temp_id = remap[*temp_id as usize];
+    let mut final_ords: Vec<u32> = Vec::with_capacity(temp_ords.len());
+    let mut dedup_counts: Vec<u32> = Vec::with_capacity(doc_counts.len());
+    let mut cursor = 0usize;
+    let mut doc_buf: Vec<u32> = Vec::new();
+    for &cnt in &doc_counts {
+        let end = cursor + cnt as usize;
+        doc_buf.clear();
+        for &temp_id in &temp_ords[cursor..end] {
+            doc_buf.push(remap[temp_id as usize]);
+        }
+        // Match Lucene `SortedSetDocValues`: ordinals within a document are sorted and unique.
+        doc_buf.sort_unstable();
+        doc_buf.dedup();
+        dedup_counts.push(doc_buf.len() as u32);
+        final_ords.extend_from_slice(&doc_buf);
+        cursor = end;
     }
-    let blocks = encode_multi_ordinal_blocks(&doc_counts, &temp_ords, codec)?;
+    let blocks = encode_multi_ordinal_blocks(&dedup_counts, &final_ords, codec)?;
     let ord_blocks_bytes = frame_aligned_blocks(&blocks)?;
     assemble_column_payload(
         true,
@@ -2146,7 +2160,22 @@ pub(crate) fn encode_sorted_keyword_multi_from_ordinals(
         });
     }
     check_ordinals_in_dictionary(dict, flat_ords)?;
-    let blocks = encode_multi_ordinal_blocks(counts_per_doc, flat_ords, codec)?;
+    let mut dedup_ords: Vec<u32> = Vec::with_capacity(flat_ords.len());
+    let mut dedup_counts: Vec<u32> = Vec::with_capacity(counts_per_doc.len());
+    let mut cursor = 0usize;
+    let mut doc_buf: Vec<u32> = Vec::new();
+    for &cnt in counts_per_doc {
+        let end = cursor + cnt as usize;
+        doc_buf.clear();
+        doc_buf.extend_from_slice(&flat_ords[cursor..end]);
+        // Match Lucene `SortedSetDocValues`: deduplicate on merge so older segments converge.
+        doc_buf.sort_unstable();
+        doc_buf.dedup();
+        dedup_counts.push(doc_buf.len() as u32);
+        dedup_ords.extend_from_slice(&doc_buf);
+        cursor = end;
+    }
+    let blocks = encode_multi_ordinal_blocks(&dedup_counts, &dedup_ords, codec)?;
     let ord_blocks_bytes = frame_aligned_blocks(&blocks)?;
     assemble_column_payload(
         true,
@@ -3627,7 +3656,10 @@ mod tests {
             .expect("for_each mv");
         }
         let mut term_buf = Vec::new();
-        for (doc_id, expected) in mv.iter().enumerate() {
+        for (doc_id, raw_expected) in mv.iter().enumerate() {
+            let mut expected = raw_expected.clone();
+            expected.sort_unstable();
+            expected.dedup();
             assert_eq!(collected[doc_id].len(), expected.len());
             for (&ord, &exp_s) in collected[doc_id].iter().zip(expected.iter()) {
                 r_mv.dict()
