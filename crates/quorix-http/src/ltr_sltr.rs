@@ -226,12 +226,26 @@ pub fn populate_ltr_logs(
     let cancel = quorix_common::CancellationToken::new();
     let mut per_hit: Vec<Vec<FieldValue>> = vec![Vec::new(); result.response.hits.len()];
 
-    for (target, group) in scope.hits_by_target(&result.response.hits) {
+    let mut by_group: std::collections::BTreeMap<usize, Vec<(usize, usize, u32)>> =
+        std::collections::BTreeMap::new();
+    let group_count = scope.group_count();
+    for (hit_pos, hit) in result.response.hits.iter().enumerate() {
+        let group = (0..group_count)
+            .find(|&g| scope.group_segment_range(g).contains(&hit.segment_index))
+            .unwrap_or(0);
+        by_group
+            .entry(group)
+            .or_default()
+            .push((hit_pos, hit.segment_index, hit.doc_id));
+    }
+
+    for (group_idx, group) in by_group {
+        let target = scope.group_target(group_idx);
         let Some(shard) = scope.snapshot.shards.get(target) else {
             continue;
         };
         let mapping = shard.mapping_snapshot.load();
-        let range = scope.segment_range(target);
+        let range = scope.group_segment_range(group_idx);
         let seg_refs: Vec<&dyn quorix_index::SegmentReader> = scope.snapshot.segments
             [range.clone()]
         .iter()
@@ -242,15 +256,27 @@ pub fn populate_ltr_logs(
             .map(|&(_, segment, doc_id)| (segment - range.start, doc_id))
             .collect();
         for (logger_name, sltr, missing_as_zero) in &resolved {
+            let breakers = engine.breaker_registry();
             let rewritten = sltr.try_map_queries(|fq| {
                 let fq = engine.resolve_terms_lookups(fq, sec)?;
                 let mut fq = crate::engine::rewrite_query_for_index(&fq, &mapping)?;
                 engine.rewrite_index_field(scope, target, &mut fq, sec)?;
-                engine.rewrite_neural_for_search_with_mapping_and_analyzers(
+                let fq = engine.rewrite_neural_for_search_with_mapping_and_analyzers(
                     &fq,
                     Some(&mapping),
                     Some(&analyzers),
                     false,
+                )?;
+                quorix_query::rewrite_knn_on_shard(
+                    fq,
+                    &quorix_query::KnnRewriteContext {
+                        segments: &seg_refs,
+                        sec,
+                        analyzers: &analyzers,
+                        cancel: &cancel,
+                        breakers: Some(&breakers),
+                        keep_explain_meta: false,
+                    },
                 )
             })?;
             let matrix = quorix_query::exec::PreparedShardPlan::eval_sltr_features(

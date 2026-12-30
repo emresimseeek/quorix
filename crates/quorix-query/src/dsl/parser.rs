@@ -2019,6 +2019,7 @@ impl<'de> QueryParser<'de> {
             let mut filter: Option<Box<Query>> = None;
             let mut ef_search: Option<usize> = None;
             let mut oversample_factor: Option<f32> = None;
+            let mut expand_nested_docs = false;
             let mut boost = 1.0_f32;
 
             this.for_each_object_field(|inner, key| match key {
@@ -2064,9 +2065,18 @@ impl<'de> QueryParser<'de> {
                     filter = Some(Box::new(inner.parse_query_object(depth + 1)?));
                     Ok(())
                 }
+                "expand_nested_docs" => {
+                    expand_nested_docs = inner.parse_bool_literal("knn.expand_nested_docs")?;
+                    Ok(())
+                }
                 "method_parameters" => inner.for_each_object_field(|mp, mkey| match mkey {
                     "ef_search" => {
                         ef_search = Some(mp.parse_usize_value("method_parameters.ef_search")?);
+                        Ok(())
+                    }
+                    "expand_nested_docs" => {
+                        expand_nested_docs =
+                            mp.parse_bool_literal("method_parameters.expand_nested_docs")?;
                         Ok(())
                     }
                     other => Err(mp.error(format!(
@@ -2139,6 +2149,7 @@ impl<'de> QueryParser<'de> {
                 filter,
                 ef_search,
                 oversample_factor,
+                expand_nested_docs,
                 boost,
             });
             Ok(())

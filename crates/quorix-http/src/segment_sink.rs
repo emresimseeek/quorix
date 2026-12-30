@@ -1092,6 +1092,7 @@ fn add_vector_section(
     if doc_count == 0 {
         return Ok(());
     }
+    let root_bits = dwpt.block_join_parent_bitset();
     let mut doc_nested_paths: Vec<Option<String>> = if nested_knn_parents.is_empty() {
         Vec::new()
     } else {
@@ -1138,6 +1139,9 @@ fn add_vector_section(
         let doc_parent = doc_nested_paths
             .get(doc_id as usize)
             .and_then(Option::as_deref);
+        let is_child = root_bits
+            .as_ref()
+            .is_some_and(|bits| !bits.contains(doc_id));
         for (&field_name, batch) in &mut per_field {
             let extracted = if let Some((parent, rel)) = nested_knn_parents.get(field_name) {
                 if doc_parent == Some(parent.as_str()) {
@@ -1145,6 +1149,10 @@ fn add_vector_section(
                 } else {
                     None
                 }
+            } else if is_child {
+                // Nested child sources can share a field name with a root knn_vector regardless
+                // of whether the nested field itself is mapped as knn_vector.
+                None
             } else {
                 extract_f32_vector(&doc.root, field_name)
             };
@@ -1182,22 +1190,32 @@ struct MergeVectorBatch {
     entries: Vec<(u32, Vec<f32>)>,
 }
 
+struct SegmentNestedMasks {
+    by_parent: BTreeMap<String, quorix_common::FixedBitset>,
+    roots: Option<quorix_common::FixedBitset>,
+}
+
 /// Parses `raw` and appends its vector of every configured field to `per_field` under `new_doc`.
 fn push_merged_vectors(
     raw: &[u8],
     old_doc: u32,
     new_doc: u32,
     nested_knn_parents: &BTreeMap<String, (String, String)>,
-    nested_doc_bits: &BTreeMap<String, quorix_common::FixedBitset>,
+    masks: &SegmentNestedMasks,
     pool: &mut crate::sax::DocArenaPool,
     per_field: &mut BTreeMap<String, MergeVectorBatch>,
 ) {
     let Ok(doc) = crate::sax::parse_document_dedup(raw, pool) else {
         return;
     };
+    let is_child = masks
+        .roots
+        .as_ref()
+        .is_some_and(|bits| !bits.contains(old_doc));
     for (field_name, batch) in per_field.iter_mut() {
         let extracted = if let Some((parent, rel)) = nested_knn_parents.get(field_name) {
-            if nested_doc_bits
+            if masks
+                .by_parent
                 .get(parent)
                 .is_some_and(|bits| bits.contains(old_doc))
             {
@@ -1205,6 +1223,8 @@ fn push_merged_vectors(
             } else {
                 None
             }
+        } else if is_child {
+            None
         } else {
             extract_f32_vector(&doc.root, field_name)
         };
@@ -1219,26 +1239,38 @@ fn push_merged_vectors(
 fn nested_bits_for_qseg(
     qseg: &Arc<QsegReader>,
     nested_knn_parents: &BTreeMap<String, (String, String)>,
-) -> BTreeMap<String, quorix_common::FixedBitset> {
-    let mut out = BTreeMap::new();
-    if nested_knn_parents.is_empty() {
-        return out;
-    }
+) -> SegmentNestedMasks {
+    let mut by_parent = BTreeMap::new();
     let Ok(reader) = quorix_index::QsegSegmentReader::from_qseg(Arc::clone(qseg), None, None)
     else {
-        return out;
+        return SegmentNestedMasks {
+            by_parent,
+            roots: None,
+        };
     };
     let sec = quorix_common::SecurityContext::unrestricted();
-    let unique_parents: std::collections::BTreeSet<&str> = nested_knn_parents
-        .values()
-        .map(|(p, _)| p.as_str())
-        .collect();
-    for parent in unique_parents {
-        if let Ok(Some(bits)) = quorix_query::nested_path_bitset(&reader, &sec, parent) {
-            out.insert(parent.to_owned(), bits);
+    let roots = quorix_index::SegmentReader::block_join(&reader, &sec).and_then(|bj| {
+        let pb = bj.parent_bitset(0)?;
+        let mut bits = quorix_common::FixedBitset::new_empty(qseg.doc_count());
+        let mut next = pb.next_set_bit(0);
+        while let Some(doc_id) = next {
+            bits.set(doc_id);
+            next = doc_id.checked_add(1).and_then(|n| pb.next_set_bit(n));
+        }
+        Some(bits)
+    });
+    if !nested_knn_parents.is_empty() {
+        let unique_parents: std::collections::BTreeSet<&str> = nested_knn_parents
+            .values()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        for parent in unique_parents {
+            if let Ok(Some(bits)) = quorix_query::nested_path_bitset(&reader, &sec, parent) {
+                by_parent.insert(parent.to_owned(), bits);
+            }
         }
     }
-    out
+    SegmentNestedMasks { by_parent, roots }
 }
 
 /// Rebuilds Section 6 (`Vectors`) for a compacted `.qseg` writer by reading live source
@@ -1269,7 +1301,7 @@ pub(crate) fn add_merged_vectors_section(
     let mut pool = crate::sax::DocArenaPool::new();
     for input in inputs {
         let qseg = &input.qseg;
-        let nested_doc_bits = nested_bits_for_qseg(qseg, nested_knn_parents);
+        let masks = nested_bits_for_qseg(qseg, nested_knn_parents);
         let Some(stored_bytes) = qseg.section_bytes(SectionKind::StoredFields) else {
             continue;
         };
@@ -1294,7 +1326,7 @@ pub(crate) fn add_merged_vectors_section(
                             old_doc,
                             new_doc,
                             nested_knn_parents,
-                            &nested_doc_bits,
+                            &masks,
                             &mut pool,
                             &mut per_field,
                         );
@@ -1344,7 +1376,7 @@ pub(crate) fn add_merged_vectors_section(
                 old_doc,
                 new_doc,
                 nested_knn_parents,
-                &nested_doc_bits,
+                &masks,
                 &mut pool,
                 &mut per_field,
             );

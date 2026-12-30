@@ -13,21 +13,16 @@ pub(crate) struct PartialAggsRun {
 }
 
 impl SingleNodeEngine {
-    /// The partial results of `tree` over the documents that match the query of `request`, by
-    /// the rules of [`Self::search_scope_with_aggs`].
+    /// The partial results of `tree` over the documents that match the main query of `prepared`
+    /// (never `post_filter`), by the rules of [`Self::search_scope_with_aggs`].
     pub(crate) fn partial_aggs(
         &self,
         scope: &SearchScope,
         request: &SearchRequest,
         tree: &quorix_agg::AggTree,
         sec: &SecurityContext,
+        prepared: &PreparedSearch,
     ) -> QuorixResult<PartialAggsRun> {
-        if !request.derived.is_empty() {
-            let wrapped = self.with_derived_overlays(Arc::new(scope.clone()), &request.derived);
-            let mut inner = request.clone();
-            inner.derived.clear();
-            return self.partial_aggs(&wrapped, &inner, tree, sec);
-        }
         let max_buckets = self.max_buckets();
         let asked = declared_bucket_count(tree);
         if asked > max_buckets {
@@ -43,7 +38,7 @@ impl SingleNodeEngine {
         } = scope.snapshot.as_ref();
         let tree = &self.agg_tree_of_scope(scope, tree, &request.derived, sec)?;
         let needs_scores = request.min_score.is_some() || agg_tree_needs_scores(tree);
-        let (queries, all) = self.queries_of_scope(scope, &request.query, needs_scores, sec)?;
+        let all = prepared.all_match_all(needs_scores);
         let breakers = self.breaker_registry();
         if segments.is_empty() {
             return Ok(PartialAggsRun {
@@ -65,6 +60,7 @@ impl SingleNodeEngine {
                 segments,
                 sec,
                 Some(&breakers),
+                Some(&prepared.cancel),
                 agg_owners,
                 agg_names,
                 None,
@@ -77,14 +73,12 @@ impl SingleNodeEngine {
             };
             (aggs, segments.iter().map(live).sum())
         } else {
-            let analyzers = self.analyzers_for_targets(&resolved.indices);
-            let (docs, scores) = self.eval_scope_filter_docs(
+            let (docs, scores) = self.eval_prepared_filter_docs(
                 scope,
+                prepared,
                 segments,
                 del_gens,
                 owners,
-                &queries,
-                &analyzers,
                 sec,
                 needs_scores,
                 request.min_score,
@@ -100,6 +94,7 @@ impl SingleNodeEngine {
                 segments,
                 sec,
                 Some(&breakers),
+                Some(&prepared.cancel),
                 agg_owners,
                 agg_names,
                 Some(&matches),
@@ -140,48 +135,5 @@ impl SingleNodeEngine {
             check_aggs_against_mapping(&tree, &shard.mapping_snapshot.load(), derived, sec)?;
         }
         Ok(tree)
-    }
-
-    /// `query` as every index of `scope` runs it, with the filters of its aliases, and whether
-    /// all of them match every document.
-    pub(super) fn queries_of_scope(
-        &self,
-        scope: &SearchScope,
-        query: &Query,
-        needs_scores: bool,
-        sec: &SecurityContext,
-    ) -> QuorixResult<(Vec<Query>, bool)> {
-        let resolved = &scope.resolved;
-        let mut queries = Vec::with_capacity(resolved.indices.len());
-        let mut all = true;
-        for (position, index) in resolved.indices.iter().enumerate() {
-            let filters = resolved.filters_for(index);
-            let mut own = if filters.is_empty() {
-                query.clone()
-            } else {
-                wrap_query_with_alias_filters(query, filters)?
-            };
-            if let Some(shard) = scope.snapshot.shards.get(position) {
-                let mapping = shard.mapping_snapshot.load();
-                own = self.resolve_terms_lookups(&own, sec)?;
-                own = rewrite_query_for_index(&own, &mapping)?;
-                self.rewrite_index_field(scope, position, &mut own, sec)?;
-                if scope.segment_range(position).is_empty() {
-                    check_values_against_mapping(&own, &mapping, sec)?;
-                }
-                own = self.rewrite_neural_for_search_with_mapping_and_analyzers(
-                    &own,
-                    Some(&mapping),
-                    Some(&self.analyzers_for_index(&shard.name)),
-                    false,
-                )?;
-            } else {
-                own = self.rewrite_neural_for_search(&own, false)?;
-            }
-            all &= matches!(&own, Query::MatchAll(m)
-                if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits());
-            queries.push(own);
-        }
-        Ok((queries, all))
     }
 }

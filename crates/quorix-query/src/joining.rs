@@ -11,8 +11,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use quorix_analysis::AnalyzerRegistry;
 use quorix_common::{BitsetView, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, NO_MORE_DOCS, ScopedIdIndex, SegmentReader};
-use quorix_vector::FilteredSearchParams;
-use roaring::RoaringBitmap;
 use sonic_rs::{
     Read,
     parser::{Parser, Reference},
@@ -720,6 +718,7 @@ fn eval_inner_query(
         QueryExecOptions {
             bm25,
             enable_cbo: true,
+            knn_checked: true,
         },
     )?;
     if let Some(stats) = stats {
@@ -942,91 +941,46 @@ fn nested_match_groups_mode(
     let Some(parent_bits) = bj.parent_bitset(depth) else {
         return Ok(Vec::new());
     };
-    if let Query::Knn(knn) = &*q.query {
-        let Some(field_id) = segment.field_id_by_name(&knn.field, sec) else {
-            return Ok(Vec::new());
-        };
-        let Some(scoped_vec) = segment.vector_index(field_id, sec) else {
-            return Ok(Vec::new());
-        };
-        let target_parent_bits = if climb_to_root && depth > 0 {
-            let Some(root_bits) = bj.parent_bitset(0) else {
-                return Ok(Vec::new());
-            };
-            root_bits
-        } else {
-            parent_bits
-        };
-        let mut filter_bitmap = if let Some(filter_q) = knn.filter.as_deref() {
-            let matched =
-                eval_inner_query_contextual(filter_q, segment, sec, analyzers, bm25, stats)?;
-            let mut bm = RoaringBitmap::new();
-            for (doc_id, _) in matched {
-                bm.insert(doc_id);
-            }
-            Some(bm)
+    if let Query::KnnResolved(resolved) = &*q.query {
+        let seg_hits = resolved.hits_for_segment(segment.segment_ulid())?;
+        let deeper = bj.parent_bitset(depth + 1);
+        let root_bits = if climb_to_root {
+            bj.parent_bitset(0)
         } else {
             None
         };
-        if let Some(path_bits) = on_path.as_ref() {
-            let mut path_bm = RoaringBitmap::new();
-            path_bits.for_each_set_bit(|doc_id| {
-                path_bm.insert(doc_id);
-            });
-            filter_bitmap = Some(match filter_bitmap {
-                Some(bm) => bm & path_bm,
-                None => path_bm,
-            });
+        let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
+        for (&child_doc, &raw_score) in seg_hits.doc_ids.iter().zip(seg_hits.scores.iter()) {
+            if !live.is_live(child_doc)
+                || deeper.as_ref().is_some_and(|d| !d.is_parent(child_doc))
+                || on_path.as_ref().is_some_and(|p| !p.contains(child_doc))
+            {
+                continue;
+            }
+            let Some(mut parent_doc) = parent_bits.next_set_bit(child_doc) else {
+                continue;
+            };
+            if parent_doc == child_doc || !live.is_live(parent_doc) {
+                continue;
+            }
+            if climb_to_root && depth > 0 {
+                let Some(root_bits) = &root_bits else {
+                    continue;
+                };
+                let Some(root) = root_bits.next_set_bit(parent_doc) else {
+                    continue;
+                };
+                if !live.is_live(root) {
+                    continue;
+                }
+                parent_doc = root;
+            }
+            groups
+                .entry(parent_doc)
+                .or_default()
+                .push((child_doc, raw_score * resolved.boost));
         }
-        let inner_hits_per_parent = if let Some(spec) = &q.inner_hits {
-            spec.from.saturating_add(spec.size).max(1)
-        } else {
-            1
-        };
-        let metric = scoped_vec.metric();
-        let has_score_transform = scoped_vec.score_transform().is_some();
-        let radial = crate::exec::compile_knn_radial(
-            metric,
-            has_score_transform,
-            knn.min_score,
-            knn.max_distance,
-        )?;
-        let mut params = match (knn.k, radial) {
-            (Some(k), Some(r)) => FilteredSearchParams::new(k).with_radial(r),
-            (Some(k), None) => FilteredSearchParams::new(k),
-            (None, Some(r)) => FilteredSearchParams::radial_only(r),
-            (None, None) => FilteredSearchParams::new(0),
-        };
-        if let Some(ef) = knn.ef_search {
-            params = params.with_ef_search(ef);
-        }
-        params = params.with_oversample_factor(knn.oversample_factor.unwrap_or(1.0));
-        let (hits, _vstats) = scoped_vec.search_parent_diversified(
-            &knn.vector,
-            target_parent_bits,
-            filter_bitmap.as_ref(),
-            &params,
-            inner_hits_per_parent,
-        )?;
-        let groups: ParentChildGroups = hits
-            .into_iter()
-            .map(|hit| {
-                let children = hit
-                    .matched_children
-                    .into_iter()
-                    .map(|(_, child_doc, score)| {
-                        let final_score = if has_score_transform {
-                            score
-                        } else {
-                            crate::exec::to_opensearch_knn_score(metric, score)
-                        };
-                        (child_doc, final_score * knn.boost)
-                    })
-                    .collect();
-                (hit.parent_doc_id, children)
-            })
-            .collect();
-        return Ok(groups);
+        return Ok(groups.into_iter().collect());
     }
     let inner = eval_inner_query_contextual(&q.query, segment, sec, analyzers, bm25, stats)?;
     // Documents one level deeper than `path` sit in the same block and are not its children.

@@ -268,9 +268,16 @@ fn eval_query_doc_ids(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
+    breakers: Option<&quorix_common::CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
 ) -> QuorixResult<Vec<Vec<u32>>> {
-    let opts = QueryExecOptions::default();
-    let query = &*crate::wrapper_buckets::with_joins_resolved(query, segments, sec, analyzers)?;
+    let opts = QueryExecOptions {
+        knn_checked: true,
+        ..QueryExecOptions::default()
+    };
+    let query = &*crate::wrapper_buckets::with_joins_resolved(
+        query, segments, sec, analyzers, breakers, cancel,
+    )?;
     let mut per_seg = Vec::with_capacity(segments.len());
     for seg in segments {
         let (bits, exec_stats) =
@@ -1469,7 +1476,14 @@ where
 
     let mut bg_seg_docs: Vec<Vec<u32>> = if let Some(ref bg_query) = spec.background_filter {
         let analyzers = AnalyzerRegistry::with_builtins();
-        eval_query_doc_ids(bg_query, segments, sec, &analyzers)?
+        eval_query_doc_ids(
+            bg_query,
+            segments,
+            sec,
+            &analyzers,
+            ctx.breaker(),
+            ctx.cancel(),
+        )?
     } else {
         collect_masked_doc_ids(segments, sec, &mut |_s, _b, m| m.set_all())
     };
@@ -1898,6 +1912,7 @@ fn prepare_significant_text<F>(
     spec: &SignificantTextSpec,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    ctx: AggContext<'_>,
     analyzers: &AnalyzerRegistry,
     fill_mask: &mut F,
 ) -> QuorixResult<SignificantTextPrep>
@@ -1907,7 +1922,14 @@ where
     let fg_seg_docs = collect_masked_doc_ids(segments, sec, fill_mask);
     let fg_total: u64 = fg_seg_docs.iter().map(|d| d.len() as u64).sum();
     let bg_seg_docs = if let Some(ref bg_query) = spec.background_filter {
-        eval_query_doc_ids(bg_query, segments, sec, analyzers)?
+        eval_query_doc_ids(
+            bg_query,
+            segments,
+            sec,
+            analyzers,
+            ctx.breaker(),
+            ctx.cancel(),
+        )?
     } else {
         collect_masked_doc_ids(segments, sec, &mut |_s, _b, m| m.set_all())
     };
@@ -2088,7 +2110,7 @@ where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
     let analyzers = AnalyzerRegistry::with_builtins();
-    let prep = prepare_significant_text(spec, segments, sec, &analyzers, fill_mask)?;
+    let prep = prepare_significant_text(spec, segments, sec, ctx, &analyzers, fill_mask)?;
 
     let mut fg_sources = Vec::with_capacity(segments.len());
     let mut bg_sources = Vec::with_capacity(segments.len());
@@ -2125,7 +2147,7 @@ where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
     let analyzers = AnalyzerRegistry::with_builtins();
-    let prep = prepare_significant_text(spec, segments, sec, &analyzers, fill_mask)?;
+    let prep = prepare_significant_text(spec, segments, sec, ctx, &analyzers, fill_mask)?;
 
     let mut fg_sources = Vec::with_capacity(segments.len());
     let mut bg_sources = Vec::with_capacity(segments.len());
@@ -2175,14 +2197,26 @@ where
     }
 
     let analyzers = AnalyzerRegistry::with_builtins();
-    let opts = QueryExecOptions::default();
+    let opts = QueryExecOptions {
+        knn_checked: true,
+        ..QueryExecOptions::default()
+    };
 
     // `BTreeMap` guarantees lexicographical filter name order.
     let filter_names: Vec<&str> = spec.filters.keys().map(String::as_str).collect();
     let resolved_filters: Vec<std::borrow::Cow<'_, Query>> = spec
         .filters
         .values()
-        .map(|q| crate::wrapper_buckets::with_joins_resolved(q, segments, sec, &analyzers))
+        .map(|q| {
+            crate::wrapper_buckets::with_joins_resolved(
+                q,
+                segments,
+                sec,
+                &analyzers,
+                ctx.breaker(),
+                ctx.cancel(),
+            )
+        })
         .collect::<QuorixResult<_>>()?;
     let filter_queries: Vec<&Query> = resolved_filters.iter().map(|q| &**q).collect();
     let num_filters = filter_names.len();

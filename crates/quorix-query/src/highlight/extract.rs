@@ -960,6 +960,7 @@ fn extract_clause(
         | Query::NeuralSparse(_)
         | Query::ParentId(_)
         | Query::Knn(_)
+        | Query::KnnResolved(_)
         | Query::TermsLookup(_)
         | Query::Neural(_) => {}
         Query::Span(span) => {

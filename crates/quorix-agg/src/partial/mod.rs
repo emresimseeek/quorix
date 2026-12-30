@@ -450,6 +450,7 @@ pub fn execute_partial<S>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     breaker: Option<&CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
     owners: &[usize],
     index_names: &[String],
     matches: Option<&MatchSource>,
@@ -489,6 +490,9 @@ where
         let mut ctx = AggContext::new(breaker)
             .with_scores(&scores)
             .with_partial(&run);
+        if let Some(cancel) = cancel {
+            ctx = ctx.with_cancel(cancel);
+        }
         if !names.is_empty() {
             ctx = ctx.with_index_names(&names);
         }

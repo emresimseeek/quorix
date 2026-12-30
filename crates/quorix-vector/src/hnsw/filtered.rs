@@ -342,6 +342,40 @@ impl HnswIndex {
         self.search_filtered_with_raw_fp32(query, allowed_vec_indices, None, params)
     }
 
+    /// Scores a single graph node directly against `query` without traversing the HNSW graph.
+    pub fn score_node(
+        &self,
+        query: &[f32],
+        vec_idx: u32,
+        score_transform: Option<ScoreTransform>,
+    ) -> QuorixResult<Option<f32>> {
+        if vec_idx as usize >= self.len() {
+            return Ok(None);
+        }
+        if query.len() != self.dim() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "k-NN query dim mismatch: expected {}, got {}",
+                    self.dim(),
+                    query.len()
+                ),
+            });
+        }
+        let metric = self.config().metric;
+        if let Some(t) = score_transform {
+            t.validate()?;
+            if t.space_type == KnnSpaceType::CosineSimil {
+                validate_non_zero_f32(query, "query")?;
+            }
+        }
+        let internal =
+            self.prepare_query_quorix(query)?
+                .score(self.store(), vec_idx as usize, metric);
+        Ok(Some(
+            score_transform.map_or(internal, |t| t.score_from_internal(internal)),
+        ))
+    }
+
     /// Runs cost-based pre-filtered k-NN search, optionally scoring `raw_fp32` directly in
     /// exact FP32 SIMD for brute-force and Stage-2 rescoring of ACORN-1 / HNSW candidates.
     pub fn search_filtered_with_raw_fp32(

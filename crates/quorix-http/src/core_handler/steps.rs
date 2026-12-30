@@ -366,8 +366,38 @@ pub(super) fn query(
     let aggs = parsed.aggs.as_ref().filter(|tree| !tree.is_empty());
     if !scope.indices.is_empty() {
         let run = engine.run_partial(scope, allow_partial, |scope| {
+            if message.hybrid_fetch_depth.is_none() && parsed.suggest_only {
+                let suggest = parsed
+                    .suggest
+                    .as_ref()
+                    .map(|suggest| engine.suggest_step(scope, suggest, &request.source_filter, sec))
+                    .transpose()?;
+                return Ok((None, None, suggest));
+            }
             // Without hits and a filter for them, the aggregations count the matches; a scroll
             // still needs the query step so its context is opened.
+            let cancel = request.timeout.map_or_else(
+                quorix_common::CancellationToken::new,
+                quorix_common::CancellationToken::with_timeout,
+            );
+            let owned_scope;
+            let mut step_request = request.clone();
+            step_request.global_stats = global_stats.clone();
+            let eff_scope = if !step_request.derived.is_empty() {
+                owned_scope =
+                    engine.with_derived_overlays(Arc::new(scope.clone()), &step_request.derived);
+                step_request.derived.clear();
+                &owned_scope
+            } else {
+                scope
+            };
+            let prepared = engine.prepare_search(
+                eff_scope,
+                &step_request,
+                parsed.post_filter.as_ref(),
+                sec,
+                cancel,
+            )?;
             let found = if message.hybrid_fetch_depth.is_none()
                 && skip_query_step(
                     parsed.suggest_only,
@@ -384,30 +414,29 @@ pub(super) fn query(
                 {
                     let cap = usize::try_from(limit).unwrap_or(usize::MAX);
                     if let Some(capped) =
-                        engine.cap_scope_to_first_n_per_unit(scope, &request.query, cap, sec)?
+                        engine.cap_scope_to_first_n_per_unit(eff_scope, &prepared, cap, sec)?
                     {
                         capped_scope = capped;
                         (true, &capped_scope)
                     } else {
-                        (false, scope)
+                        (false, eff_scope)
                     }
                 } else {
-                    (false, scope)
+                    (false, eff_scope)
                 };
                 let query_out = engine.query_step(
                     query_scope,
-                    request,
-                    parsed.post_filter.as_ref(),
+                    &step_request,
+                    &prepared,
                     sec,
                     message.several,
                     scroll.is_some(),
-                    global_stats.clone(),
                     message.hybrid_fetch_depth,
                 )?;
                 Some((terminated_early, query_out))
             };
             let aggs = aggs
-                .map(|tree| engine.partial_aggs(scope, request, tree, sec))
+                .map(|tree| engine.partial_aggs(eff_scope, &step_request, tree, sec, &prepared))
                 .transpose()?;
             let suggest = parsed
                 .suggest
@@ -600,14 +629,34 @@ fn scroll_page(
         ..
     } = moment::at(Some(step.now), || {
         engine.run_partial(&scope, true, |scope| {
-            engine.query_step(
-                scope,
-                &request,
+            let cancel = request.timeout.map_or_else(
+                quorix_common::CancellationToken::new,
+                quorix_common::CancellationToken::with_timeout,
+            );
+            let owned_scope;
+            let mut step_request = request.clone();
+            let eff_scope = if !step_request.derived.is_empty() {
+                owned_scope =
+                    engine.with_derived_overlays(Arc::new(scope.clone()), &step_request.derived);
+                step_request.derived.clear();
+                &owned_scope
+            } else {
+                scope
+            };
+            let prepared = engine.prepare_search(
+                eff_scope,
+                &step_request,
                 state.parsed.post_filter.as_ref(),
+                &sec,
+                cancel,
+            )?;
+            engine.query_step(
+                eff_scope,
+                &step_request,
+                &prepared,
                 &sec,
                 step.several,
                 true,
-                None,
                 None,
             )
         })

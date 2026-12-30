@@ -138,8 +138,8 @@ struct Run<'a> {
     max_clause_count: usize,
     parsed: RefCell<HashMap<usize, Rc<ParsedSearch>>>,
     prepared: RefCell<HashMap<(usize, usize), Rc<PreparedInnerHit<'a>>>>,
-    joined: RefCell<HashMap<usize, Rc<quorix_query::JoinInnerHits>>>,
-    plans: RefCell<HashMap<usize, Rc<PreparedShardPlan>>>,
+    joined: RefCell<HashMap<(usize, usize), Rc<quorix_query::JoinInnerHits>>>,
+    plans: RefCell<HashMap<(usize, usize), Rc<PreparedShardPlan>>>,
 }
 
 impl<'a> Run<'a> {
@@ -184,15 +184,24 @@ impl<'a> Run<'a> {
         Ok(prepared)
     }
 
-    /// The inner documents of a `has_child` or `has_parent` definition over all segments.
-    fn joined(&self, def: &InnerHitDef) -> QuorixResult<Rc<quorix_query::JoinInnerHits>> {
-        if let Some(found) = self.joined.borrow().get(&def.id) {
+    fn group_of(&self, segment: usize) -> usize {
+        let count = self.scope.group_count();
+        (0..count)
+            .find(|&g| self.scope.group_segment_range(g).contains(&segment))
+            .unwrap_or(0)
+    }
+
+    /// The inner documents of a `has_child` or `has_parent` definition over the owner's shard unit.
+    fn joined(
+        &self,
+        def: &InnerHitDef,
+        group: usize,
+    ) -> QuorixResult<Rc<quorix_query::JoinInnerHits>> {
+        if let Some(found) = self.joined.borrow().get(&(def.id, group)) {
             return Ok(Rc::clone(found));
         }
-        let readers: Vec<&dyn SegmentReader> = self
-            .scope
-            .snapshot
-            .segments
+        let range = self.scope.group_segment_range(group);
+        let readers: Vec<&dyn SegmentReader> = self.scope.snapshot.segments[range]
             .iter()
             .map(|s| s.as_ref())
             .collect();
@@ -203,29 +212,48 @@ impl<'a> Run<'a> {
             self.analyzers,
             Bm25Params::default(),
         )?);
-        self.joined.borrow_mut().insert(def.id, Rc::clone(&joined));
+        self.joined
+            .borrow_mut()
+            .insert((def.id, group), Rc::clone(&joined));
         Ok(joined)
     }
 
-    fn plan(&self, def: &InnerHitDef) -> QuorixResult<Rc<PreparedShardPlan>> {
-        if let Some(found) = self.plans.borrow().get(&def.id) {
+    fn plan(&self, def: &InnerHitDef, group: usize) -> QuorixResult<Rc<PreparedShardPlan>> {
+        if let Some(found) = self.plans.borrow().get(&(def.id, group)) {
             return Ok(Rc::clone(found));
         }
-        let readers: Vec<&dyn SegmentReader> = self
-            .scope
-            .snapshot
-            .segments
+        let range = self.scope.group_segment_range(group);
+        let readers: Vec<&dyn SegmentReader> = self.scope.snapshot.segments[range]
             .iter()
             .map(|s| s.as_ref())
             .collect();
-        let plan = Rc::new(PreparedShardPlan::prepare(
+        let cancel = quorix_common::CancellationToken::new();
+        let breakers = self.engine.breaker_registry();
+        let rewritten_opt = quorix_query::rewrite_knn_if_needed(
             &def.query,
+            &quorix_query::KnnRewriteContext {
+                segments: &readers,
+                sec: self.sec,
+                analyzers: self.analyzers,
+                cancel: &cancel,
+                breakers: Some(&breakers),
+                keep_explain_meta: true,
+            },
+        )?;
+        let effective = rewritten_opt.as_ref().unwrap_or(&def.query);
+        let plan = Rc::new(PreparedShardPlan::prepare(
+            effective,
             &readers,
             self.sec,
             self.analyzers,
-            QueryExecOptions::default(),
+            QueryExecOptions {
+                knn_checked: true,
+                ..QueryExecOptions::default()
+            },
         )?);
-        self.plans.borrow_mut().insert(def.id, Rc::clone(&plan));
+        self.plans
+            .borrow_mut()
+            .insert((def.id, group), Rc::clone(&plan));
         Ok(plan)
     }
 
@@ -248,6 +276,8 @@ impl<'a> Run<'a> {
         } else {
             None
         };
+        let owner_group = self.group_of(owner.segment);
+        let group_range = self.scope.group_segment_range(owner_group);
         let docs: Vec<InnerDoc> = match &prepared {
             Some(prepared) => prepared
                 .candidates(owner.doc)
@@ -259,11 +289,11 @@ impl<'a> Run<'a> {
                 })
                 .collect(),
             None => self
-                .joined(def)?
-                .candidates(owner.segment, owner.doc)
+                .joined(def, owner_group)?
+                .candidates(owner.segment - group_range.start, owner.doc)
                 .iter()
                 .map(|&(segment_index, doc_id, score)| InnerDoc {
-                    segment_index,
+                    segment_index: segment_index + group_range.start,
                     doc_id,
                     score,
                 })
@@ -342,20 +372,29 @@ impl<'a> Run<'a> {
         let path_parts: Option<Vec<String>> =
             nested.map(|path| path.split('.').map(str::to_owned).collect());
         let plan = if request.explain && !winners.is_empty() {
-            Some(self.plan(def)?)
+            Some(self.plan(def, owner_group)?)
         } else {
             None
         };
+        let unit_segments = &segments[group_range.clone()];
+        let unit_winners: Vec<_> = winners
+            .into_iter()
+            .map(|mut w| {
+                w.segment_index -= group_range.start;
+                w
+            })
+            .collect();
         let mut hits = fetch_inner_hits(
-            segments,
+            unit_segments,
             &request,
-            winners,
+            unit_winners,
             plan.as_deref(),
             path_parts.as_deref(),
             self.analyzers,
             self.sec,
         )?;
         for hit in &mut hits {
+            hit.segment_index += group_range.start;
             hit.index = self.index.to_owned();
             if nested.is_some() {
                 hit.id.clone_from(&owner.id);
@@ -472,6 +511,7 @@ impl<'a> Run<'a> {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: extras,
+            resolved_unit_queries: Vec::new(),
             terminated_early: None,
             // A nested hit always names its root document.
             omit_hit_id: nested.is_none()
@@ -537,16 +577,60 @@ impl SingleNodeEngine {
         }
         let analyzers = self.analyzers_for_targets(&scope.indices);
         let max_clause_count = self.bool_max_clause_count();
-        for (target, group) in scope.hits_by_target(&result.response.hits) {
+        let group_count = scope.group_count();
+        let mut by_group: std::collections::BTreeMap<usize, Vec<(usize, usize, u32)>> =
+            std::collections::BTreeMap::new();
+        for (pos, hit) in result.response.hits.iter().enumerate() {
+            let group = (0..group_count)
+                .find(|&g| scope.group_segment_range(g).contains(&hit.segment_index))
+                .unwrap_or(0);
+            by_group
+                .entry(group)
+                .or_default()
+                .push((pos, hit.segment_index, hit.doc_id));
+        }
+        for (group_idx, group) in by_group {
+            let target = scope.group_target(group_idx);
             let (Some(index), Some(shard)) =
                 (scope.indices.get(target), scope.snapshot.shards.get(target))
             else {
                 continue;
             };
             let mapping = shard.mapping_snapshot.load();
-            let mut rewritten = rewrite_query_for_index(query, &mapping)?;
-            self.rewrite_index_field(scope, target, &mut rewritten, sec)?;
-            let defs = extract_inner_hit_defs(&rewritten)?;
+            let resolved_query = result
+                .resolved_unit_queries
+                .get(group_idx)
+                .and_then(Option::as_ref);
+            let owned_rewritten;
+            let source_query = if let Some(rq) = resolved_query {
+                rq
+            } else {
+                let mut rewritten = rewrite_query_for_index(query, &mapping)?;
+                self.rewrite_index_field(scope, target, &mut rewritten, sec)?;
+                let range = scope.group_segment_range(group_idx);
+                let readers: Vec<&dyn SegmentReader> = scope.snapshot.segments[range]
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .collect();
+                let cancel = quorix_common::CancellationToken::new();
+                let breakers = self.breaker_registry();
+                if let Some(knn_resolved) = quorix_query::rewrite_knn_if_needed(
+                    &rewritten,
+                    &quorix_query::KnnRewriteContext {
+                        segments: &readers,
+                        sec,
+                        analyzers: &analyzers,
+                        cancel: &cancel,
+                        breakers: Some(&breakers),
+                        keep_explain_meta: true,
+                    },
+                )? {
+                    rewritten = knn_resolved;
+                }
+                owned_rewritten = rewritten;
+                &owned_rewritten
+            };
+            let defs = extract_inner_hit_defs(source_query)?;
             let run = Run {
                 engine: self,
                 scope,

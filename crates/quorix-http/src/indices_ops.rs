@@ -2489,6 +2489,19 @@ impl SingleNodeEngine {
             Some(&analyzers),
             false,
         )?;
+        let cancel = quorix_common::CancellationToken::new();
+        let breakers = self.breaker_registry();
+        let query = quorix_query::rewrite_knn_on_shard(
+            query,
+            &quorix_query::KnnRewriteContext {
+                segments: &seg_refs,
+                sec,
+                analyzers: &analyzers,
+                cancel: &cancel,
+                breakers: Some(&breakers),
+                keep_explain_meta: true,
+            },
+        )?;
         let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
             &query,
             &seg_refs,
@@ -2504,7 +2517,7 @@ impl SingleNodeEngine {
             &[(seg_idx, doc_id)],
             &analyzers,
             sec,
-            quorix_common::CancellationToken::new(),
+            cancel,
         )?;
         let explanation = quorix_search::explain_document(
             &plan,

@@ -23,6 +23,7 @@ mod interval_source;
 pub mod intervals;
 pub mod join_scope;
 pub mod joining;
+pub mod knn_rewrite;
 pub mod mapping_boost;
 pub mod max_score;
 pub mod moment;
@@ -99,19 +100,20 @@ pub use dsl::{
     HYBRID_MIN_QUERIES, HasChildQuery, HasParentQuery, HybridQuery, IdsQuery, InnerHitsSpec,
     IntervalAllOfRule, IntervalAnyOfRule, IntervalFilter, IntervalFuzzyRule, IntervalMatchRule,
     IntervalPrefixRule, IntervalRegexpRule, IntervalRule, IntervalWildcardRule, IntervalsQuery,
-    KnnMethodParameters, KnnQuery, MAX_QUERY_DEPTH, MatchAllQuery, MatchBoolPrefixQuery,
-    MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery,
-    MinimumShouldMatch, MltDocRef, MoreLikeThisLike, MoreLikeThisQuery, MsmClause, MsmSimple,
-    MultiMatchQuery, MultiMatchType, MultiValueMode, NestedQuery, NestedScoreMode, NeuralQuery,
-    NeuralSparseMethodParams, NeuralSparseQuery, ParentIdQuery, PinnedDocRef, PinnedQuery,
-    PrefixQuery, Query, QueryStringQuery, RandomScoreFunction, RangeBound, RangeQuery,
-    RangeRelation, RangeValue, RankFeatureFunction, RankFeatureQuery, RankFeaturesQuery,
-    RegexpQuery, ResolvedJoin, ScoreFunction, ScoreFunctionKind, ScoreMode, ScriptQuery,
-    ScriptScoreQuery, ShardSelection, SimpleQueryStringFlags, SimpleQueryStringQuery, SliceLayout,
-    SliceQuery, SpanContainingQuery, SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery,
-    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, TermQuery,
-    TermValue, TermsLookupQuery, TermsQuery, TermsSetQuery, WildcardQuery, ZeroTermsQuery,
-    contains_hybrid, parse_minimum_should_match, parse_query_dsl, parse_query_dsl_bytes,
+    KnnExplainMeta, KnnMethodParameters, KnnQuery, KnnResolvedQuery, MAX_QUERY_DEPTH,
+    MatchAllQuery, MatchBoolPrefixQuery, MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery,
+    MatchPhraseQuery, MatchQuery, MinimumShouldMatch, MltDocRef, MoreLikeThisLike,
+    MoreLikeThisQuery, MsmClause, MsmSimple, MultiMatchQuery, MultiMatchType, MultiValueMode,
+    NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseMethodParams, NeuralSparseQuery,
+    ParentIdQuery, PinnedDocRef, PinnedQuery, PrefixQuery, Query, QueryStringQuery,
+    RandomScoreFunction, RangeBound, RangeQuery, RangeRelation, RangeValue, RankFeatureFunction,
+    RankFeatureQuery, RankFeaturesQuery, RegexpQuery, ResolvedJoin, ScoreFunction,
+    ScoreFunctionKind, ScoreMode, ScriptQuery, ScriptScoreQuery, SegmentKnnHits, ShardSelection,
+    SimpleQueryStringFlags, SimpleQueryStringQuery, SliceLayout, SliceQuery, SpanContainingQuery,
+    SpanFieldMaskingQuery, SpanFirstQuery, SpanMultiQuery, SpanNearQuery, SpanNotQuery,
+    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, TermQuery, TermValue, TermsLookupQuery,
+    TermsQuery, TermsSetQuery, WildcardQuery, ZeroTermsQuery, contains_hybrid,
+    parse_minimum_should_match, parse_query_dsl, parse_query_dsl_bytes,
 };
 pub use exec::{
     DisjunctionStrategy, GlobalDfsStats, GlobalFieldStats, GlobalTermEntry, GlobalTermKeyStats,
@@ -158,11 +160,15 @@ pub use hybrid::{
     normalize_scores, rrf_score_for_rank, validate_rank_constant, validate_weights,
 };
 pub use intervals::{DEFAULT_INTERVAL_K1, score_interval_freq};
+pub use join_scope::{contains_knn, contains_knn_or_resolved};
 pub use joining::{
     InnerHitDef, InnerHitKind, JOIN_RELATION_SEPARATOR, JoinFieldValue, JoinInnerHits,
     JoinRelationMap, NESTED_PATH_FIELD, PreparedInnerHit, extract_inner_hit_defs, nested_offsets,
     nested_path_bitset, parse_join_field_value, query_has_inner_hits, validate_join_document,
     validate_routing_co_location,
+};
+pub use knn_rewrite::{
+    KnnRewriteContext, knn_doc_score, rewrite_knn_if_needed, rewrite_knn_on_shard,
 };
 pub use max_score::{
     DisMaxField, MaxScoreBulkScorer, MaxScoreClause, MaxScoreDisMaxScorer, MaxScoreStats,

@@ -39,6 +39,7 @@ mod ism_live_http;
 mod job_runner_http;
 mod join_field_http;
 mod knn_plugin;
+mod knn_shard_rewrite;
 mod ltr_sltr;
 mod mapping_types_http;
 mod ml_api_89_ops;
