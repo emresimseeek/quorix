@@ -11,6 +11,8 @@ mod kway;
 pub mod live_docs;
 pub mod merger;
 pub mod policy;
+#[cfg(test)]
+mod policy_sim;
 
 pub use delete_queue::{
     DELETED_DOC_ID, DocIdRemap, DrainApplyReport, MergeDeleteQueue, MergeDeleteQueueStats, MergeId,
