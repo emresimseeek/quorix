@@ -323,33 +323,44 @@ mod tests {
 
     #[test]
     fn parallel_map_indices_keeps_prior_results_and_errors_when_another_item_panics() {
-        // Every worker grabs at least two items when item_count exceeds PARALLEL_MAX_THREADS * 2.
-        // Record the thread that handled item 0 (an Err), then panic when that same thread runs
-        // a later item. Without per-item catch_unwind, the panic discards item 0's Err and
-        // reports a false panic on index 0.
-        let err_thread = std::sync::OnceLock::new();
+        // Under work-stealing, a specific index (like 0) is not guaranteed to be followed by a
+        // second item on the same thread. By the pigeonhole principle, with strictly more items
+        // than PARALLEL_MAX_THREADS, at least one worker must process at least two items.
+        // Record the first index each worker returns Err on, then panic on the first second item
+        // processed by any worker and verify that worker's earlier Err is preserved.
+        thread_local! {
+            static FIRST_ERR_IDX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        }
         let panicked = std::sync::atomic::AtomicBool::new(false);
-        let items = (PARALLEL_MAX_THREADS * 2) + 4;
+        let pair = std::sync::OnceLock::new();
+        let items = PARALLEL_MAX_THREADS + 2;
         let out = parallel_map_indices(items, |idx| {
-            if idx == 0 {
-                let _ = err_thread.set(thread::current().id());
-                return Err(QuorixError::IllegalArgument {
-                    reason: "item 0 error".to_owned(),
-                });
+            let prior = FIRST_ERR_IDX.with(std::cell::Cell::get);
+            if let Some(first_idx) = prior {
+                if !panicked.swap(true, Ordering::AcqRel) {
+                    let _ = pair.set((first_idx, idx));
+                    panic!("boom on {idx}");
+                }
+                return Ok(idx);
             }
-            if idx >= PARALLEL_MAX_THREADS
-                && err_thread.get() == Some(&thread::current().id())
-                && !panicked.swap(true, Ordering::AcqRel)
-            {
-                panic!("boom on {idx}");
-            }
-            Ok(idx)
+            FIRST_ERR_IDX.with(|cell| cell.set(Some(idx)));
+            Err(QuorixError::IllegalArgument {
+                reason: format!("item {idx} error"),
+            })
         });
         assert_eq!(out.len(), items);
+        let &(err_idx, panic_idx) = pair
+            .get()
+            .expect("pigeonhole guarantees a worker processes two items");
         assert!(
-            matches!(&out[0], Err(QuorixError::IllegalArgument { reason }) if reason == "item 0 error"),
-            "item 0 lost its real error: {:?}",
-            out[0]
+            matches!(&out[err_idx], Err(QuorixError::IllegalArgument { reason }) if reason == &format!("item {err_idx} error")),
+            "item {err_idx} lost its real error: {:?}",
+            out[err_idx]
+        );
+        assert!(
+            matches!(&out[panic_idx], Err(QuorixError::Internal { reason, .. }) if reason.contains("panicked")),
+            "item {panic_idx} did not report its panic: {:?}",
+            out[panic_idx]
         );
         let panic_count = out
             .iter()

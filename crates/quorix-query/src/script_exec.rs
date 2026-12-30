@@ -474,6 +474,7 @@ struct CachedFieldValues {
     doubles: Vec<f64>,
     bools: Vec<bool>,
     keywords: Vec<Arc<str>>,
+    binaries: Vec<Vec<u8>>,
     geo_points: Vec<PainlessGeoPoint>,
     /// Ordinals of the loaded document.
     ordinals: Vec<u32>,
@@ -517,6 +518,7 @@ impl CachedFieldValues {
         self.doubles.clear();
         self.bools.clear();
         self.keywords.clear();
+        self.binaries.clear();
         self.geo_points.clear();
     }
 }
@@ -621,6 +623,7 @@ impl<'a> SegmentDocValuesBridge<'a> {
                 .map(|fi| fi.field_type.to_string());
             let kind = match (field_type.as_deref(), reader.column_kind()) {
                 (Some("geo_point"), _) => DocValuesFieldKind::GeoPoint,
+                (Some("binary"), ColumnKind::SortedKeyword) => DocValuesFieldKind::Binary,
                 (Some("date_nanos"), ColumnKind::NumericI64) => DocValuesFieldKind::DateNanos,
                 (_, ColumnKind::NumericU64) => DocValuesFieldKind::UnsignedLong,
                 (_, column) => column_kind_to_painless(column),
@@ -729,6 +732,13 @@ impl<'a> SegmentDocValuesBridge<'a> {
                 }
                 ColumnKind::SortedKeyword => {
                     f.load_keywords(doc_id);
+                    if f.kind == DocValuesFieldKind::Binary {
+                        for encoded in &f.cache.keywords {
+                            if let Some(decoded) = crate::terms_lookup::base64_decode(encoded) {
+                                f.cache.binaries.push(decoded);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -793,6 +803,17 @@ impl<'a> SegmentDocValuesBridge<'a> {
                 }
             })
             .collect();
+        let bin_slices: Vec<Vec<&[u8]>> = self
+            .fields
+            .iter()
+            .map(|entry| {
+                if entry.cache.binaries.is_empty() {
+                    Vec::new()
+                } else {
+                    entry.cache.binaries.iter().map(Vec::as_slice).collect()
+                }
+            })
+            .collect();
         let const_slices: Vec<&str> = self
             .constants
             .iter()
@@ -802,6 +823,7 @@ impl<'a> SegmentDocValuesBridge<'a> {
             index_name: &self.index_name,
             fields: &self.fields,
             kw_slices: &kw_slices,
+            bin_slices: &bin_slices,
             constants: &self.constants,
             const_slices: &const_slices,
             is_live: self.current_doc_live,
@@ -817,6 +839,7 @@ struct DocValuesView<'b, 'a> {
     index_name: &'b str,
     fields: &'b [BridgeFieldEntry<'a>],
     kw_slices: &'b [Vec<&'b str>],
+    bin_slices: &'b [Vec<&'b [u8]>],
     constants: &'b [(String, String)],
     const_slices: &'b [&'b str],
     is_live: bool,
@@ -967,6 +990,14 @@ impl DocValuesProvider for DocValuesView<'_, '_> {
                     None
                 } else {
                     Some(DocValuesRef::Keyword(slice))
+                }
+            }
+            DocValuesFieldKind::Binary => {
+                let slice = &self.bin_slices[idx];
+                if slice.is_empty() {
+                    None
+                } else {
+                    Some(DocValuesRef::Binary(slice))
                 }
             }
             DocValuesFieldKind::GeoPoint => {

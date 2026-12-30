@@ -674,3 +674,90 @@ fn sql_executes_conditions_with_500_terms() {
         .join()
         .expect("500 terms");
 }
+
+#[tokio::test]
+async fn select_star_and_ppl_source_omit_score_unless_named() {
+    let exec = QuorixSqlExecutor::new();
+    let seg = build_http_logs_segment(&sample_logs());
+    exec.register_index(
+        "http_logs",
+        vec![Arc::clone(&seg)],
+        SecurityContext::unrestricted(),
+        BTreeSet::new(),
+    )
+    .expect("register http_logs");
+    exec.register_index(
+        "http_logs_b",
+        vec![Arc::clone(&seg)],
+        SecurityContext::unrestricted(),
+        BTreeSet::new(),
+    )
+    .expect("register http_logs_b");
+
+    let col_names = |batches: &[datafusion::arrow::record_batch::RecordBatch]| -> Vec<String> {
+        batches[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect()
+    };
+
+    for sql in [
+        "SELECT * FROM http_logs",
+        "SELECT * FROM http_logs ORDER BY _score DESC",
+        "SELECT * FROM (SELECT * FROM http_logs) sub",
+        "SELECT * FROM http_logs a JOIN http_logs_b b ON a.host = b.host",
+        "SELECT a.* FROM http_logs a",
+    ] {
+        let batches = exec.execute_sql(sql).await.expect(sql);
+        let cols = col_names(&batches);
+        assert!(
+            !cols.iter().any(|c| c == SCORE_COLUMN_NAME),
+            "unexpected _score in `{sql}`: {cols:?}"
+        );
+    }
+
+    for sql in [
+        "SELECT *, _score FROM http_logs",
+        "SELECT host, _score FROM http_logs",
+        "SELECT * FROM (SELECT host, _score FROM http_logs) sub",
+    ] {
+        let batches = exec.execute_sql(sql).await.expect(sql);
+        let cols = col_names(&batches);
+        assert!(
+            cols.iter().any(|c| c == SCORE_COLUMN_NAME),
+            "expected _score in `{sql}`: {cols:?}"
+        );
+    }
+
+    let mut ppl_exec = quorix_sql_ppl::PplExecutor::new(Arc::new(
+        quorix_common::CircuitBreakerRegistry::with_batch_size(
+            quorix_common::BreakerLimits {
+                parent: 64 * 1024 * 1024,
+                request: 32 * 1024 * 1024,
+                in_flight_requests: 32 * 1024 * 1024,
+                fielddata: 32 * 1024 * 1024,
+                knn: 32 * 1024 * 1024,
+                script: 32 * 1024 * 1024,
+            },
+            0,
+        ),
+    ));
+    ppl_exec.register_index(
+        "http_logs",
+        vec![seg],
+        SecurityContext::unrestricted(),
+        BTreeSet::new(),
+    );
+    let ppl_batches = ppl_exec
+        .execute("source=http_logs", &SecurityContext::unrestricted())
+        .await
+        .expect("ppl source");
+    assert!(
+        !col_names(&ppl_batches)
+            .iter()
+            .any(|c| c == SCORE_COLUMN_NAME),
+        "unexpected _score in PPL source=http_logs"
+    );
+}

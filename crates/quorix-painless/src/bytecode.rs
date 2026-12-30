@@ -54,6 +54,8 @@ pub enum CoerceKind {
     F64,
     /// Unbox/convert to boolean.
     Bool,
+    /// Unbox/convert to a 16-bit UTF-16 `char` (`java.lang.Character`).
+    Char,
     /// Box a primitive value into a 16-byte `DefValue`.
     Def,
     /// Reference identity conversion (null-safe no-op).
@@ -1490,9 +1492,8 @@ impl<'a, 'p> Lowering<'a, 'p> {
 
     fn coerce_kind(ty: &PainlessType) -> CoerceKind {
         match ty {
-            PainlessType::Int | PainlessType::Byte | PainlessType::Short | PainlessType::Char => {
-                CoerceKind::I32
-            }
+            PainlessType::Int | PainlessType::Byte | PainlessType::Short => CoerceKind::I32,
+            PainlessType::Char => CoerceKind::Char,
             PainlessType::Long => CoerceKind::I64,
             PainlessType::Float => CoerceKind::F32,
             PainlessType::Double => CoerceKind::F64,

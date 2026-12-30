@@ -439,7 +439,6 @@ async fn dls_fls_and_permissions_are_enforced_on_remote_nodes() {
         .expect("schema")
         .iter()
         .filter_map(|c| c["name"].as_str())
-        .filter(|name| *name != "_score")
         .collect();
     columns.sort_unstable();
     assert_eq!(columns, ["id", "tenant", "val"], "{sql_res}");

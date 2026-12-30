@@ -2284,6 +2284,34 @@ const DEBUG_METHODS: &[MethodSig] = &[
     im("trace", 2, TypeDesc::Void, &[TypeDesc::Def, TypeDesc::Def]),
 ];
 
+const BYTESREF_METHODS: &[MethodSig] = &[
+    im("utf8ToString", 0, TypeDesc::String, &[]),
+    im("equals", 1, TypeDesc::Boolean, &[TypeDesc::Def]),
+    im("hashCode", 0, TypeDesc::Int, &[]),
+    im("toString", 0, TypeDesc::String, &[]),
+];
+
+const BYTESREF_FIELDS: &[FieldSig] = &[
+    FieldSig {
+        name: "length",
+        field_type: TypeDesc::Int,
+        is_static: false,
+        writable: false,
+    },
+    FieldSig {
+        name: "offset",
+        field_type: TypeDesc::Int,
+        is_static: false,
+        writable: false,
+    },
+    FieldSig {
+        name: "bytes",
+        field_type: TypeDesc::Array,
+        is_static: false,
+        writable: false,
+    },
+];
+
 const GEOPOINT_METHODS: &[MethodSig] = &[
     im("getLat", 0, TypeDesc::Double, &[]),
     im("getLon", 0, TypeDesc::Double, &[]),
@@ -2697,6 +2725,12 @@ pub static ALLOWLIST_CLASSES: &[ClassSpec] = &[
         constructors: &[],
         fields: DEBUG_FIELDS,
         methods: DEBUG_METHODS,
+    },
+    ClassSpec {
+        name: "BytesRef",
+        constructors: &[],
+        fields: BYTESREF_FIELDS,
+        methods: BYTESREF_METHODS,
     },
     ClassSpec {
         name: "GeoPoint",
@@ -3638,6 +3672,7 @@ mod tests {
             "Field",
             "Score",
             "Debug",
+            "BytesRef",
             "GeoPoint",
             "GeoShape",
             "IllegalArgumentException",

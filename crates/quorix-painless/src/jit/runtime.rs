@@ -1039,6 +1039,7 @@ fn doc_value_to_def(arena: &mut ScriptArena, value: DocValue<'_>) -> Result<DefV
             let owned = text.to_owned();
             arena.alloc_str(&owned)
         }
+        DocValue::Binary(_) => Err(ScriptError::TypeError),
         DocValue::GeoPoint(point) => make_geo(arena, point),
     }
 }
@@ -1111,6 +1112,7 @@ fn doc_field_values(
                     DocValue::Boolean(v) => DefValue::from_bool(v),
                     DocValue::GeoPoint(point) => make_geo(arena, point)?,
                     DocValue::Keyword(_) => unreachable!(),
+                    DocValue::Binary(_) => return Err(ScriptError::TypeError),
                 }
             }
         };

@@ -241,6 +241,7 @@ impl QuorixSqlExecutor {
                     guard.clone()
                 };
                 let rewritten = rewrite_sql_for_datafusion(sql, &known_fields, &known_tables);
+                let rewritten = expand_wildcards_without_score(&rewritten, &self.ctx).await;
                 let df = self.ctx.sql(&rewritten).await?;
                 let arrow_schema = Arc::new(df.schema().as_arrow().clone());
                 let mut batches = df.collect().await?;
@@ -1096,6 +1097,282 @@ fn rewrite_sql_for_datafusion(
     let quoted = quote_dotted_fields(&table_quoted, known_dotted);
     let functions = rewrite_sql_functions(&quoted);
     rewrite_order_by_nulls(&functions)
+}
+
+/// Expands `SELECT *` and `SELECT alias.*` using registered schemas without the virtual
+/// `_score` column, matching OpenSearch 3.10.1 (`_score` is returned only when named).
+async fn expand_wildcards_without_score(sql: &str, ctx: &SessionContext) -> String {
+    use datafusion::sql::sqlparser::ast::Statement;
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    let Ok(mut stmts) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return sql.to_owned();
+    };
+    let mut changed = false;
+    let mut ctes = BTreeMap::new();
+    for stmt in &mut stmts {
+        if let Statement::Query(query) = stmt {
+            let _ = rewrite_query_wildcards(query, ctx, &mut ctes, &mut changed).await;
+        }
+    }
+    if changed && stmts.len() == 1 {
+        stmts[0].to_string()
+    } else {
+        sql.to_owned()
+    }
+}
+
+fn has_wildcard_options(opts: &datafusion::sql::sqlparser::ast::WildcardAdditionalOptions) -> bool {
+    opts.opt_ilike.is_some()
+        || opts.opt_exclude.is_some()
+        || opts.opt_except.is_some()
+        || opts.opt_replace.is_some()
+        || opts.opt_rename.is_some()
+        || opts.opt_alias.is_some()
+}
+
+fn quote_sql_ident(name: &str) -> datafusion::sql::sqlparser::ast::Ident {
+    datafusion::sql::sqlparser::ast::Ident::with_quote('"', name)
+}
+
+fn relation_key(name: &datafusion::sql::sqlparser::ast::ObjectName) -> String {
+    name.0
+        .last()
+        .and_then(|part| part.as_ident().map(|id| id.value.clone()))
+        .unwrap_or_else(|| name.to_string())
+}
+
+async fn lookup_table_columns(ctx: &SessionContext, name: &str) -> Option<Vec<String>> {
+    let schema = ctx.catalog("datafusion")?.schema("public")?;
+    let table = match schema.table(name).await.ok().flatten() {
+        Some(t) => t,
+        None => schema
+            .table(&name.to_ascii_lowercase())
+            .await
+            .ok()
+            .flatten()?,
+    };
+    Some(
+        table
+            .schema()
+            .fields()
+            .iter()
+            .filter(|f| f.name() != SCORE_COLUMN_NAME)
+            .map(|f| f.name().clone())
+            .collect(),
+    )
+}
+
+fn rewrite_query_wildcards<'a>(
+    query: &'a mut datafusion::sql::sqlparser::ast::Query,
+    ctx: &'a SessionContext,
+    ctes: &'a mut BTreeMap<String, Vec<String>>,
+    changed: &'a mut bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<String>>> + Send + 'a>> {
+    Box::pin(async move {
+        let mut local_ctes = ctes.clone();
+        if let Some(with) = query.with.as_mut() {
+            for cte in &mut with.cte_tables {
+                let name = cte.alias.name.value.clone();
+                if let Some(cols) =
+                    rewrite_query_wildcards(&mut cte.query, ctx, &mut local_ctes, changed).await
+                {
+                    let out = if cte.alias.columns.is_empty() {
+                        cols
+                    } else {
+                        cte.alias
+                            .columns
+                            .iter()
+                            .map(|c| c.name.value.clone())
+                            .collect()
+                    };
+                    local_ctes.insert(name, out);
+                }
+            }
+        }
+        rewrite_set_expr_wildcards(&mut query.body, ctx, &mut local_ctes, changed).await
+    })
+}
+
+fn rewrite_set_expr_wildcards<'a>(
+    body: &'a mut datafusion::sql::sqlparser::ast::SetExpr,
+    ctx: &'a SessionContext,
+    ctes: &'a mut BTreeMap<String, Vec<String>>,
+    changed: &'a mut bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<String>>> + Send + 'a>> {
+    Box::pin(async move {
+        use datafusion::sql::sqlparser::ast::SetExpr;
+        match body {
+            SetExpr::Select(select) => rewrite_select_wildcards(select, ctx, ctes, changed).await,
+            SetExpr::Query(inner) => rewrite_query_wildcards(inner, ctx, ctes, changed).await,
+            SetExpr::SetOperation { left, right, .. } => {
+                let l = rewrite_set_expr_wildcards(left, ctx, ctes, changed).await;
+                let _ = rewrite_set_expr_wildcards(right, ctx, ctes, changed).await;
+                l
+            }
+            _ => None,
+        }
+    })
+}
+
+async fn resolve_table_factor_cols(
+    factor: &mut datafusion::sql::sqlparser::ast::TableFactor,
+    ctx: &SessionContext,
+    ctes: &mut BTreeMap<String, Vec<String>>,
+    changed: &mut bool,
+) -> Option<(String, Vec<String>)> {
+    use datafusion::sql::sqlparser::ast::TableFactor;
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            let key = relation_key(name);
+            let cols = ctes
+                .get(&key)
+                .cloned()
+                .or(lookup_table_columns(ctx, &key).await)?;
+            let qual = alias.as_ref().map(|a| a.name.value.clone()).unwrap_or(key);
+            Some((qual, cols))
+        }
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let cols = rewrite_query_wildcards(subquery, ctx, ctes, changed).await?;
+            let (qual, out_cols) = match alias {
+                Some(a) => {
+                    let mapped = if a.columns.is_empty() {
+                        cols
+                    } else {
+                        a.columns.iter().map(|c| c.name.value.clone()).collect()
+                    };
+                    (a.name.value.clone(), mapped)
+                }
+                None => (String::new(), cols),
+            };
+            Some((qual, out_cols))
+        }
+        _ => None,
+    }
+}
+
+async fn rewrite_select_wildcards(
+    select: &mut datafusion::sql::sqlparser::ast::Select,
+    ctx: &SessionContext,
+    ctes: &mut BTreeMap<String, Vec<String>>,
+    changed: &mut bool,
+) -> Option<Vec<String>> {
+    use datafusion::sql::sqlparser::ast::{Expr, SelectItem, SelectItemQualifiedWildcardKind};
+
+    let mut relations: Vec<(String, Vec<String>)> = Vec::new();
+    let mut all_resolved = true;
+    for from_item in &mut select.from {
+        if let Some(rel) =
+            resolve_table_factor_cols(&mut from_item.relation, ctx, ctes, changed).await
+        {
+            relations.push(rel);
+        } else {
+            all_resolved = false;
+        }
+        for join in &mut from_item.joins {
+            if let Some(rel) =
+                resolve_table_factor_cols(&mut join.relation, ctx, ctes, changed).await
+            {
+                relations.push(rel);
+            } else {
+                all_resolved = false;
+            }
+        }
+    }
+
+    let qualify_all = relations.len() > 1;
+    let mut new_proj = Vec::with_capacity(select.projection.len());
+    let mut out_cols: Option<Vec<String>> = Some(Vec::new());
+    let mut select_changed = false;
+
+    for item in std::mem::take(&mut select.projection) {
+        match item {
+            SelectItem::Wildcard(ref opts)
+                if all_resolved
+                    && !relations.is_empty()
+                    && !has_wildcard_options(opts)
+                    && relations.iter().all(|(_, cols)| !cols.is_empty()) =>
+            {
+                select_changed = true;
+                for (qual, cols) in &relations {
+                    for col in cols {
+                        let expr = if qualify_all && !qual.is_empty() {
+                            Expr::CompoundIdentifier(vec![
+                                quote_sql_ident(qual),
+                                quote_sql_ident(col),
+                            ])
+                        } else {
+                            Expr::Identifier(quote_sql_ident(col))
+                        };
+                        new_proj.push(SelectItem::UnnamedExpr(expr));
+                        if let Some(out) = out_cols.as_mut() {
+                            out.push(col.clone());
+                        }
+                    }
+                }
+            }
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(ref name),
+                ref opts,
+            ) if !has_wildcard_options(opts) => {
+                let target = relation_key(name);
+                if let Some((qual, cols)) = relations
+                    .iter()
+                    .find(|(q, _)| q == &target || q.eq_ignore_ascii_case(&target))
+                    && !cols.is_empty()
+                {
+                    select_changed = true;
+                    for col in cols {
+                        let expr = Expr::CompoundIdentifier(vec![
+                            quote_sql_ident(qual),
+                            quote_sql_ident(col),
+                        ]);
+                        new_proj.push(SelectItem::UnnamedExpr(expr));
+                        if let Some(out) = out_cols.as_mut() {
+                            out.push(col.clone());
+                        }
+                    }
+                } else {
+                    out_cols = None;
+                    new_proj.push(item);
+                }
+            }
+            SelectItem::UnnamedExpr(ref expr) => {
+                if let Some(out) = out_cols.as_mut() {
+                    match expr {
+                        Expr::Identifier(id) => out.push(id.value.clone()),
+                        Expr::CompoundIdentifier(ids) => {
+                            if let Some(last) = ids.last() {
+                                out.push(last.value.clone());
+                            } else {
+                                out_cols = None;
+                            }
+                        }
+                        _ => out_cols = None,
+                    }
+                }
+                new_proj.push(item);
+            }
+            SelectItem::ExprWithAlias { ref alias, .. } => {
+                if let Some(out) = out_cols.as_mut() {
+                    out.push(alias.value.clone());
+                }
+                new_proj.push(item);
+            }
+            other => {
+                out_cols = None;
+                new_proj.push(other);
+            }
+        }
+    }
+    select.projection = new_proj;
+    if select_changed {
+        *changed = true;
+    }
+    out_cols
 }
 
 fn table_name_needs_quoting(name: &str) -> bool {
