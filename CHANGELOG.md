@@ -1074,7 +1074,7 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Models that run on the node itself, the training of models, and the execution of tools and agents over
   `_plugins/_ml` are refused; remote models work.
 - Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
-  `quorix migrate` copies the data of a running cluster.
+  `quorix migrate` copies the data of a running cluster ([#214](https://github.com/emresimseeek/quorix/issues/214)).
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
 - Fields of the type `semantic`: `fixed_char_length` snaps to the next UTF-8 character boundary when `char_limit` lands inside a surrogate pair (for example emoji), whereas OpenSearch 3.10.1 splits unpaired UTF-16 surrogates. With `skip_existing_embedding: true`, the embedding is reused when the node handling the request holds a copy of the document.
