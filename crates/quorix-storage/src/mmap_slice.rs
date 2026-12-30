@@ -353,10 +353,23 @@ impl fmt::Debug for MmapSlice {
     }
 }
 
-/// Returns free bytes available to non-root callers on the filesystem containing `path`, or `None`
-/// when unavailable on this platform or if `statvfs` fails.
+/// Disk capacity and availability of a filesystem volume hosting a data path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpace {
+    /// Total bytes on the volume.
+    pub total_bytes: u64,
+    /// Unallocated bytes including blocks reserved for root.
+    pub free_bytes: u64,
+    /// Free bytes available to non-root callers (`f_bavail`).
+    pub available_bytes: u64,
+    /// Filesystem device identifier (`st_dev`) used to deduplicate shared volumes.
+    pub device_id: u64,
+}
+
+/// Returns capacity and availability for the filesystem containing `path`, or `None` when
+/// unavailable on this platform or if `statvfs`/`stat` fails.
 #[must_use]
-pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -373,19 +386,100 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
         }
         // SAFETY: `libc::statvfs` returned `0`, so `stat` is fully initialized by the OS.
         let stat = unsafe { stat.assume_init() };
+        let mut meta = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `c_path` is NUL-terminated and `meta.as_mut_ptr()` is aligned writable storage.
+        let device_id = if unsafe { libc::stat(c_path.as_ptr(), meta.as_mut_ptr()) } == 0 {
+            // SAFETY: `libc::stat` returned `0`, so `meta` is fully initialized.
+            let meta = unsafe { meta.assume_init() };
+            #[allow(clippy::unnecessary_cast)]
+            {
+                meta.st_dev as u64
+            }
+        } else {
+            0
+        };
         let unit = if stat.f_frsize > 0 {
             u128::from(stat.f_frsize)
         } else {
             u128::from(stat.f_bsize)
         };
-        let total = u128::from(stat.f_bavail).saturating_mul(unit);
-        Some(total.min(u128::from(u64::MAX)) as u64)
+        let clamp = |blocks: u128| blocks.saturating_mul(unit).min(u128::from(u64::MAX)) as u64;
+        Some(DiskSpace {
+            total_bytes: clamp(u128::from(stat.f_blocks)),
+            free_bytes: clamp(u128::from(stat.f_bfree)),
+            available_bytes: clamp(u128::from(stat.f_bavail)),
+            device_id,
+        })
     }
     #[cfg(not(unix))]
     {
         let _ = path;
         None
     }
+}
+
+/// Returns free bytes available to non-root callers on the filesystem containing `path`, or `None`
+/// when unavailable on this platform or if `statvfs` fails.
+#[must_use]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    disk_space(path).map(|d| d.available_bytes)
+}
+
+/// Samples every distinct volume backing `paths` (deduplicated by `device_id`).
+///
+/// Returns `None` if `paths` is empty or if probing any path fails (a failed path is treated as
+/// unknown rather than skipped).
+#[must_use]
+pub fn sample_volume_disk_spaces(paths: &[std::path::PathBuf]) -> Option<Vec<DiskSpace>> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut volumes = Vec::with_capacity(paths.len());
+    for path in paths {
+        let space = disk_space(path)?;
+        if space.total_bytes == 0 {
+            return None;
+        }
+        if space.device_id != 0 && !seen.insert(space.device_id) {
+            continue;
+        }
+        volumes.push(space);
+    }
+    (!volumes.is_empty()).then_some(volumes)
+}
+
+/// Samples every distinct volume backing `paths` (deduplicated by `device_id`) and returns the
+/// volume with the highest used fraction, matching OpenSearch's per-path watermark evaluation.
+#[must_use]
+pub fn fullest_volume_disk_space(paths: &[std::path::PathBuf]) -> Option<DiskSpace> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut worst: Option<DiskSpace> = None;
+    for path in paths {
+        let Some(space) = disk_space(path) else {
+            continue;
+        };
+        if space.total_bytes == 0 {
+            continue;
+        }
+        if space.device_id != 0 && !seen.insert(space.device_id) {
+            continue;
+        }
+        let replace = match worst {
+            None => true,
+            Some(prev) => {
+                // Compare used fraction `(total - avail) / total` exactly with u128 cross-product.
+                let cur_used = u128::from(space.total_bytes.saturating_sub(space.available_bytes));
+                let prev_used = u128::from(prev.total_bytes.saturating_sub(prev.available_bytes));
+                cur_used.saturating_mul(u128::from(prev.total_bytes))
+                    > prev_used.saturating_mul(u128::from(space.total_bytes))
+            }
+        };
+        if replace {
+            worst = Some(space);
+        }
+    }
+    worst
 }
 
 #[cfg(test)]
@@ -593,6 +687,17 @@ mod tests {
             );
             mapped.drop_file_cache().expect("drop file cache");
             assert_eq!(&*mapped, payload.as_slice());
+        }
+
+        #[test]
+        fn sample_volume_disk_spaces_treats_failed_path_as_unknown() {
+            let dir = TempDir::new("volumes");
+            let valid = dir.child("");
+            let missing = dir.child("does-not-exist-volume");
+            let ok = sample_volume_disk_spaces(std::slice::from_ref(&valid));
+            assert!(ok.is_some_and(|v| v.len() == 1 && v[0].total_bytes > 0));
+            assert!(sample_volume_disk_spaces(&[valid, missing]).is_none());
+            assert!(sample_volume_disk_spaces(&[]).is_none());
         }
     }
 }

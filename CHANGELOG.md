@@ -11,8 +11,11 @@ Before you update:
 
 - **Take a snapshot. There is no way back to 1.2.1 without one once every node runs the new version.** When every known node
   reports placement version `6` (`LATEST_PLACEMENT_VERSION`), the cluster raises its placement version automatically so per-index
-  weighted shard balancing activates at one log position. While even one older node remains in the cluster, the cluster stays on
-  the old placement version and old placement rules; nothing breaks during a rolling upgrade.
+  weighted shard balancing and disk watermarks activate at one log position. While even one older node remains in the cluster, the
+  cluster stays on the old placement version and old placement rules; nothing breaks during a rolling upgrade.
+- **Check free disk space before upgrading.** Volumes at or above `95%` (default `cluster.routing.allocation.disk.watermark.flood_stage`)
+  automatically mark indices with a copy on that node `index.blocks.read_only_allow_delete: true` (`429 cluster_block_exception` on writes)
+  once placement version `6` is active; this applies to Docker, Helm, and kind volumes too.
 
 ### Added
 
@@ -39,12 +42,25 @@ Before you update:
   and `unit_shards = 1` during initial placement, and fresh primaries spread per index first. Known differences: `balance.threshold`
   values below `1.0` are floored at `1.0` in rebalancing to prevent oscillation (since a move only improves quadratic imbalance when
   `weight_diff > 1.0`), in-place primary/replica role swaps without moving a copy are not performed, and allocation awareness
-  attributes are not yet enforced by `Placement` (settings are accepted with no effect), and `cluster.routing.allocation.disk.*`
-  watermark settings are accepted dynamically without being wired to `WatermarkMonitor` or `Placement` (no automatic flood-stage
-  read-only block or disk-aware allocation). The new allocator is gated on
+  attributes are not yet enforced by `Placement` (settings are accepted with no effect). The new allocator is gated on
   `INDEX_BALANCE_PLACEMENT_VERSION` (`6`, shared under `LATEST_PLACEMENT_VERSION`), raised automatically once every known node
   reports it so mixed-version rolling upgrades stay on the old placement until the switch entry; after the switch, 1.2.1 or older
   nodes cannot join and existing clusters move at most `cluster_concurrent_rebalance` copies at a time.
+- Disk watermark monitoring now runs on the cluster manager every `30s` (OpenSearch 3.10.1's `DiskThresholdMonitor` /
+  `DiskThresholdDecider`, gated on `INDEX_BALANCE_PLACEMENT_VERSION` `6`) ([#219](https://github.com/emresimseeek/quorix/issues/219)).
+  Each node probes every distinct `path.data` volume (`statvfs`, deduplicated by `st_dev`; any failed path counts as unknown) in a
+  single-flight background `spawn_blocking` task and returns the cached reading plus its age and rounded per-shard store sizes on
+  `METHOD_PING` (no `statvfs` on the ping path; samples older than three intervals count as unknown). The manager evaluates every
+  volume individually, commits level changes only (no hysteresis) under `custom["disk_usage"]`, refuses replicas and moves above
+  `low` (`85%`, while still allowing fresh empty primaries), plans high-watermark (`90%`) evacuations in leader memory using shard
+  sizes and incoming relocation bytes (`include_relocations`, skipping unknown sizes and never moving onto a target that would
+  reach `low`) and commits only `MoveCopy` decisions, applies and auto-releases the single `index.blocks.read_only_allow_delete`
+  (`429 cluster_block_exception`) block at `flood_stage` (`95%`, releasing below `high` when all hosting nodes report fresh usage,
+  even on a single data node), manages transient `cluster.blocks.create_index` atomically via `SetTransientClusterSetting` without
+  overruling persistent user settings, releases monitor-managed blocks when `disk.threshold_enabled` is set to `false`, validates
+  merged persistent+transient watermarks (including `null` resets), and reports each node's own live disk volumes in
+  `_cat/allocation` and `_nodes/stats/fs` (leaving unknown nodes empty rather than copying another node's disk). Known
+  differences: background merges do not reserve disk space, and WAL `ENOSPC` handling is tracked separately in #197.
 
 ### Fixed
 

@@ -44,15 +44,24 @@ mod cluster_tests;
 #[cfg(test)]
 mod tests;
 
+pub use allocation_rules::{
+    CLUSTER_CREATE_INDEX_AUTO_RELEASE, CLUSTER_CREATE_INDEX_BLOCK,
+    DEFAULT_DISK_WATERMARK_FLOOD_STAGE, DEFAULT_DISK_WATERMARK_HIGH, DEFAULT_DISK_WATERMARK_LOW,
+    DISK_ENABLE_FOR_SINGLE_DATA_NODE, DISK_INCLUDE_RELOCATIONS, DISK_REROUTE_INTERVAL,
+    DISK_THRESHOLD_ENABLED, DISK_USAGE_CUSTOM_KIND, DISK_WATERMARK_FLOOD_STAGE,
+    DISK_WATERMARK_HIGH, DISK_WATERMARK_LOW, DiskUsageLevel, DiskWatermarkValue, DiskWatermarks,
+    NodeDiskUsage, SHARD_SIZE_ROUNDING_BYTES, VolumeDiskSpace, cluster_create_index_block,
+    disk_usage_map, round_shard_size_up, transient_create_index_block,
+};
 pub use cluster::{
     COMPAT_108_ATTR, COMPAT_110_ATTR, COMPAT_SEMANTIC_OPTIONS_ATTR, ClusterNode, CopyMove,
     HISTORY_PLACEMENT_VERSION, INDEX_BALANCE_PLACEMENT_VERSION, IndexAllocation,
-    LATEST_PLACEMENT_VERSION, MAX_CLUSTER_NODES, ML_ENCRYPTED_CREDENTIALS_ATTR, PLACEMENT_VERSION,
-    PRIMARY_TERM_PLACEMENT_VERSION, RESIZE_OWNER_CUSTOM_KIND, RESIZE_OWNER_PLACEMENT_VERSION,
-    ResizeOwner, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, node_supports_108_features,
-    node_supports_110_features, node_supports_encrypted_ml_credentials,
-    node_supports_semantic_options, reported_placement_version, should_split_new_index,
-    should_split_new_index_with,
+    LATEST_PLACEMENT_VERSION, MAX_CLUSTER_NODES, ML_ENCRYPTED_CREDENTIALS_ATTR, MovePlanner,
+    PLACEMENT_VERSION, PRIMARY_TERM_PLACEMENT_VERSION, RESIZE_OWNER_CUSTOM_KIND,
+    RESIZE_OWNER_PLACEMENT_VERSION, ResizeOwner, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED,
+    can_move_unit_copy, node_supports_108_features, node_supports_110_features,
+    node_supports_encrypted_ml_credentials, node_supports_semantic_options,
+    reported_placement_version, should_split_new_index, should_split_new_index_with,
 };
 pub use local_wal::{LocalWalMetadataStore, WalRecoveryStats};
 pub use state::{

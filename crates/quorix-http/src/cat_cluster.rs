@@ -17,8 +17,8 @@ use crate::cat_list::{
 use crate::cat_stats::CellUnits;
 use crate::cluster_health::Status;
 use crate::cluster_report::{
-    CopySizes, allocation_rows, gather_copy_sizes, index_rows, local_sizes, node_rows,
-    percent_text, recovery_rows, shard_rows,
+    CopySizes, allocation_rows, gather_copy_sizes, gather_node_disks, index_rows, local_sizes,
+    node_rows, percent_text, recovery_rows, shard_rows,
 };
 use crate::cluster_view::{ClusterView, IndexView, host_of};
 use crate::engine::SingleNodeEngine;
@@ -380,11 +380,13 @@ pub(crate) async fn cat_allocation(
         .filter(|index| is_index_allowed(sec, &index.name))
         .collect();
     let sizes = gather_copy_sizes(engine, &view, &visible, &ctx.headers).await;
+    let disks = gather_node_disks(engine, &view, &nodes, &ctx.headers).await;
     let unit = opts.bytes;
     let rows = allocation_rows(
         &view,
         &nodes,
         &sizes,
+        &disks,
         |bytes| format_bytes(bytes, unit),
         filter.is_none(),
     );

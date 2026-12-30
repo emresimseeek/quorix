@@ -2643,6 +2643,16 @@ impl<F> AdminHttpHandler<F> {
         let registry = self.engine.breaker_registry();
         registry.flush_all_cached_credits();
         let breakers = registry.all_stats();
+        let local_volumes = self.engine.cluster().local_disk_volumes().or_else(|| {
+            (!self.engine.cluster().is_clustered()).then(|| {
+                let d = crate::host_stats::disk_usage();
+                vec![quorix_common::VolumeDiskSpace {
+                    device_id: 0,
+                    total_bytes: d.total,
+                    available_bytes: d.available,
+                }]
+            })
+        });
         let answers = crate::nodes_report::collect(
             &self.engine,
             ctx,
@@ -2650,7 +2660,16 @@ impl<F> AdminHttpHandler<F> {
             &nodes,
             &remote_path,
             true,
-            |node| node_stats_json(node, &stats, &indices, &breakers, metrics.as_ref()),
+            |node| {
+                node_stats_json(
+                    node,
+                    &stats,
+                    &indices,
+                    &breakers,
+                    metrics.as_ref(),
+                    local_volumes.as_deref(),
+                )
+            },
         )
         .await;
         let mut out = Vec::with_capacity(768);
@@ -2731,6 +2750,7 @@ fn node_stats_json(
     indices: &NodeIndexStats,
     breakers: &[quorix_common::BreakerStats],
     metrics: Option<&BTreeSet<String>>,
+    local_volumes: Option<&[quorix_common::VolumeDiskSpace]>,
 ) -> Vec<u8> {
     use crate::stats_model::{Json, Obj};
     let h = indices.opts.human;
@@ -2933,33 +2953,53 @@ fn node_stats_json(
         sections.push(("thread_pool", pools.done()));
     }
     if want("fs") {
-        let disk = crate::host_stats::disk_usage();
-        let entry = |o: Obj| {
-            o.u("total_in_bytes", disk.total)
-                .u("free_in_bytes", disk.available)
-                .u("available_in_bytes", disk.available)
-                .u("cache_reserved_in_bytes", 0)
-        };
-        sections.push((
-            "fs",
-            Obj::new(h)
-                .u("timestamp", now)
-                .j("total", entry(Obj::new(h)).done())
-                .j(
-                    "data",
-                    Json::Arr(vec![
+        let fs_obj = match local_volumes.filter(|v| !v.is_empty()) {
+            Some(vols) => {
+                let total_bytes = vols
+                    .iter()
+                    .fold(0u64, |acc, v| acc.saturating_add(v.total_bytes));
+                let avail_bytes = vols
+                    .iter()
+                    .fold(0u64, |acc, v| acc.saturating_add(v.available_bytes));
+                let entry = |o: Obj, total: u64, avail: u64| {
+                    o.u("total_in_bytes", total)
+                        .u("free_in_bytes", avail)
+                        .u("available_in_bytes", avail)
+                        .u("cache_reserved_in_bytes", 0)
+                };
+                let data_entries: Vec<Json> = vols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let path = if i == 0 {
+                            "data".to_owned()
+                        } else {
+                            format!("data_{i}")
+                        };
                         entry(
                             Obj::new(h)
-                                .s("path", "data")
+                                .s("path", &path)
                                 .s("mount", "/")
                                 .s("type", "local"),
+                            v.total_bytes,
+                            v.available_bytes,
                         )
-                        .done(),
-                    ]),
-                )
+                        .done()
+                    })
+                    .collect();
+                Obj::new(h)
+                    .u("timestamp", now)
+                    .j("total", entry(Obj::new(h), total_bytes, avail_bytes).done())
+                    .j("data", Json::Arr(data_entries))
+                    .j("io_stats", Obj::new(h).done())
+                    .done()
+            }
+            None => Obj::new(h)
+                .u("timestamp", now)
                 .j("io_stats", Obj::new(h).done())
                 .done(),
-        ));
+        };
+        sections.push(("fs", fs_obj));
     }
     if want("transport") {
         sections.push((

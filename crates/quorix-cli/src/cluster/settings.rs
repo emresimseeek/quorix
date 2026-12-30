@@ -101,6 +101,9 @@ pub fn format_addr(host: &str, port: u16) -> String {
     }
 }
 
+/// Default interval between disk watermark monitor checks (`cluster.info.update.interval`).
+pub const DEFAULT_DISK_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Everything the cluster runtime needs from the configuration.
 #[derive(Debug, Clone)]
 pub struct ClusterSettings {
@@ -134,6 +137,8 @@ pub struct ClusterSettings {
     pub manager_timeout: Duration,
     /// Largest request body a node accepts from another node (`http.max_content_length`).
     pub max_request_body: u64,
+    /// Interval between leader disk watermark checks (defaults to 30 s).
+    pub disk_check_interval: Duration,
 }
 
 impl ClusterSettings {
@@ -174,6 +179,7 @@ impl ClusterSettings {
             mutual_tls: config.transport_tls.is_some(),
             manager_timeout: CLUSTER_MANAGER_TIMEOUT,
             max_request_body: config.http_max_content_length,
+            disk_check_interval: DEFAULT_DISK_CHECK_INTERVAL,
         })
     }
 

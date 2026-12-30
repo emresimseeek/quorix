@@ -577,6 +577,22 @@ impl SingleNodeEngine {
             .collect()
     }
 
+    /// Rounded-up store size in bytes for every shard unit currently open on this node.
+    #[must_use]
+    pub fn local_shard_sizes(&self) -> Vec<(IndexUuid, u32, u64)> {
+        let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::new();
+        for shards in indices.values() {
+            for shard in shards {
+                let st = Self::lock(shard);
+                let bytes = quorix_common::round_shard_size_up(st.store_size_bytes());
+                drop(st);
+                out.push((shard.key.uuid, shard.key.shard, bytes));
+            }
+        }
+        out
+    }
+
     /// Primary shard units assigned to this node whose existing files on disk are not open yet,
     /// grouped by index uuid with sorted shard numbers. Brand-new `CopyRole::New` indices and
     /// already-open replicas undergoing promotion are excluded.

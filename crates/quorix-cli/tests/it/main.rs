@@ -5,6 +5,7 @@ mod cluster_aggs;
 mod cluster_any_node;
 mod cluster_by_query_auth;
 mod cluster_convert;
+mod cluster_disk_watermarks;
 mod cluster_filtered_alias;
 mod cluster_jobs;
 mod cluster_jobs_secure;

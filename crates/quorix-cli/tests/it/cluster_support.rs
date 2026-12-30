@@ -547,6 +547,14 @@ impl Cluster {
             net: Arc::clone(net),
         });
         let _ = core.gate.set(gate);
+        // Pin every test cluster node to a fixed empty volume so results never depend on the host disk.
+        core.set_disk_probe(Arc::new(|| {
+            Some(vec![quorix_common::VolumeDiskSpace {
+                device_id: 1,
+                total_bytes: 100 << 30,
+                available_bytes: 100 << 30,
+            }])
+        }));
         Slot {
             secure,
             roles,
@@ -630,6 +638,14 @@ impl Cluster {
             net: Arc::clone(&self.net),
         });
         let _ = core.gate.set(gate);
+        // Pin every test cluster node to a fixed empty volume so results never depend on the host disk.
+        core.set_disk_probe(Arc::new(|| {
+            Some(vec![quorix_common::VolumeDiskSpace {
+                device_id: 1,
+                total_bytes: 100 << 30,
+                available_bytes: 100 << 30,
+            }])
+        }));
         self.slots.get_mut(name).expect("slot").node = Some(node);
     }
 

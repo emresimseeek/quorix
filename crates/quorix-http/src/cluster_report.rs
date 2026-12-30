@@ -681,22 +681,100 @@ pub(crate) fn node_rows(
         .collect()
 }
 
+/// Collects live disk totals for each selected node: reads this node's cached volumes directly
+/// and asks every other selected node for `/_nodes/_local/stats/fs`. Unknown or unreachable nodes
+/// are omitted from the map (never substituted with another node's disk).
+pub(crate) async fn gather_node_disks(
+    engine: &Arc<SingleNodeEngine>,
+    view: &ClusterView,
+    nodes: &[Arc<ClusterNode>],
+    headers: &HeaderMap,
+) -> BTreeMap<NodeId, crate::host_stats::DiskUsage> {
+    let mut out = BTreeMap::new();
+    let cluster = engine.cluster();
+    let mut remote = Vec::new();
+    for node in nodes {
+        if node.id == view.local.id {
+            let local_vols = cluster.local_disk_volumes().or_else(|| {
+                (!cluster.is_clustered()).then(|| {
+                    let d = disk_usage();
+                    vec![quorix_common::VolumeDiskSpace {
+                        device_id: 0,
+                        total_bytes: d.total,
+                        available_bytes: d.available,
+                    }]
+                })
+            });
+            if let Some(vols) = local_vols.filter(|v| !v.is_empty()) {
+                out.insert(
+                    node.id.clone(),
+                    crate::host_stats::DiskUsage {
+                        total: vols
+                            .iter()
+                            .fold(0u64, |acc, v| acc.saturating_add(v.total_bytes)),
+                        available: vols
+                            .iter()
+                            .fold(0u64, |acc, v| acc.saturating_add(v.available_bytes)),
+                    },
+                );
+            }
+        } else {
+            remote.push(Arc::clone(node));
+        }
+    }
+    if !remote.is_empty() && cluster.is_clustered() {
+        let replies = get_from_nodes(
+            &cluster,
+            &remote,
+            "/_nodes/_local/stats/fs",
+            headers,
+            FANOUT_TIMEOUT,
+        )
+        .await;
+        for reply in replies {
+            let Ok(body) = reply.body else { continue };
+            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                continue;
+            };
+            let Some(total_obj) = doc
+                .get("nodes")
+                .and_then(|n| n.get(reply.node.id.as_str()))
+                .and_then(|n| n.get("fs"))
+                .and_then(|f| f.get("total"))
+            else {
+                continue;
+            };
+            let (Some(total), Some(available)) = (
+                total_obj
+                    .get("total_in_bytes")
+                    .and_then(serde_json::Value::as_u64),
+                total_obj
+                    .get("available_in_bytes")
+                    .and_then(serde_json::Value::as_u64),
+            ) else {
+                continue;
+            };
+            out.insert(
+                reply.node.id.clone(),
+                crate::host_stats::DiskUsage { total, available },
+            );
+        }
+    }
+    out
+}
+
 /// `_cat/allocation`: copies and bytes per node, then the copies that have no node.
 pub(crate) fn allocation_rows(
     view: &ClusterView,
     nodes: &[Arc<ClusterNode>],
     sizes: &CopySizes,
+    disks: &BTreeMap<NodeId, crate::host_stats::DiskUsage>,
     unit: impl Fn(u64) -> String,
     include_unassigned: bool,
 ) -> Vec<Vec<String>> {
-    let disk = disk_usage();
-    let used = disk.used();
-    let percent = used
-        .saturating_mul(100)
-        .checked_div(disk.total)
-        .unwrap_or(0);
     let mut rows: Vec<Vec<String>> = Vec::new();
     for node in nodes {
+        let disk = disks.get(&node.id).copied();
         // A copy that is moving here counts for its new node already.
         let copies: usize = view
             .indices()
@@ -727,20 +805,22 @@ pub(crate) fn allocation_rows(
                 held + arriving
             })
             .sum();
-        rows.push(row_of(
-            COLS_CAT_ALLOCATION,
-            vec![
-                ("shards", copies.to_string()),
-                ("disk.indices", unit(sizes.store_on(&node.id))),
-                ("disk.used", unit(used)),
-                ("disk.avail", unit(disk.available)),
-                ("disk.total", unit(disk.total)),
-                ("disk.percent", percent.to_string()),
-                ("host", host_of(&node.data_addr).to_owned()),
-                ("ip", host_of(&node.data_addr).to_owned()),
-                ("node", node.name.clone()),
-            ],
-        ));
+        let mut fields = vec![
+            ("shards", copies.to_string()),
+            ("disk.indices", unit(sizes.store_on(&node.id))),
+            ("host", host_of(&node.data_addr).to_owned()),
+            ("ip", host_of(&node.data_addr).to_owned()),
+            ("node", node.name.clone()),
+        ];
+        if let Some(d) = disk {
+            let used = d.used();
+            let percent = used.saturating_mul(100).checked_div(d.total).unwrap_or(0);
+            fields.push(("disk.used", unit(used)));
+            fields.push(("disk.avail", unit(d.available)));
+            fields.push(("disk.total", unit(d.total)));
+            fields.push(("disk.percent", percent.to_string()));
+        }
+        rows.push(row_of(COLS_CAT_ALLOCATION, fields));
     }
     if include_unassigned {
         let unassigned = view
@@ -1443,7 +1523,14 @@ mod tests {
     fn allocation_rows_end_with_the_unassigned_copies() {
         let view = two_node_view();
         let sizes = CopySizes::default();
-        let rows = allocation_rows(&view, view.nodes(), &sizes, |b| b.to_string(), true);
+        let rows = allocation_rows(
+            &view,
+            view.nodes(),
+            &sizes,
+            &BTreeMap::new(),
+            |b| b.to_string(),
+            true,
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], "2");
         let manager = COLS_CAT_NODES

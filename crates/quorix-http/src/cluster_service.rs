@@ -315,6 +315,12 @@ pub trait ClusterService: Send + Sync {
         })
     }
 
+    /// Live per-volume disk usage cached by this node's background probe, or `None` when
+    /// unavailable/stale.
+    fn local_disk_volumes(&self) -> Option<Vec<quorix_common::VolumeDiskSpace>> {
+        None
+    }
+
     /// Runs a request of a background job and waits for the answer, at most `request.timeout`.
     /// Without `node` it enters through the front handler of this node, which sends it where the
     /// data is; with `node` that node answers it alone. Blocks the calling thread.

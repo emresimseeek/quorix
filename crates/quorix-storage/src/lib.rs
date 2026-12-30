@@ -38,7 +38,10 @@ pub use commit::{
 };
 #[cfg(unix)]
 pub use mmap_slice::advise_raw_fd;
-pub use mmap_slice::{FileAdvice, MmapSlice, ReadAdvice, advise_fd_range, available_disk_bytes};
+pub use mmap_slice::{
+    DiskSpace, FileAdvice, MmapSlice, ReadAdvice, advise_fd_range, available_disk_bytes,
+    disk_space, fullest_volume_disk_space, sample_volume_disk_spaces,
+};
 pub use object_retry::{
     ObjectCancelToken, ObjectRetryPolicy, ObjectRetryStats, RetryingObjectStore,
 };
