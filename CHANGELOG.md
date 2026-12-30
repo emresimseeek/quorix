@@ -64,6 +64,8 @@ Before you update:
 
 ### Fixed
 
+- `_rethrottle` is no longer ignored when it arrives before the slices of an update by query, delete by query or reindex have
+  started, or just before one of them goes to sleep ([#233](https://github.com/emresimseeek/quorix/issues/233)).
 - PPL now validates scalar and aggregate function names and argument counts at plan time (returning HTTP `400` `SemanticCheckException` naming the function instead of `null`), matches OpenSearch 3.10.1 (`plugins.calcite.enabled=true`) behavior for common math (including `md5`, `sha1` and `sha2`), string, date/time, conditional, type/conversion, JSON, IP (`cidrmatch`), multi-value, and aggregate (`c`, `distinct_count_approx`, `var_pop`, `var_samp`, `stddev_pop`, `stddev_samp`, `median`, `percentile`, `percentile_approx`, `first`/`earliest`, `last`/`latest`, `list`, `values`, `take`) functions including empty-input `stats` rows and integral `eventstats`/`streamstats sum` types, and merges index mapping fields into local single-index and multi-index/wildcard SQL/PPL schemas so mapped fields with no indexed values read as `null` instead of `400 Field [...] not found.` ([#213](https://github.com/emresimseeek/quorix/issues/213)).
 - Metadata field names (`_id`, `_source`) are now accepted inside `object` and `nested` mappings (reserved only at the document
   root), and `strict_date_optional_time` accepts trailing `T` (`2026-12-22T`) and comma fractional separators with matching range

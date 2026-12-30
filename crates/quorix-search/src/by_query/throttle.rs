@@ -8,7 +8,7 @@ use std::time::Duration;
 use hashbrown::HashMap;
 use quorix_common::{CancellationToken, QuorixError, QuorixResult, SecurityContext};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::tasks::{NodeTasksInfo, TaskRegistry};
@@ -48,8 +48,10 @@ struct ThrottleState {
 
 struct ThrottleInner {
     state: Mutex<ThrottleState>,
-    notify: Notify,
+    gen_tx: watch::Sender<u64>,
     throttled_millis: AtomicU64,
+    #[cfg(test)]
+    before_sleep_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Shared, thread-safe token-bucket rate controller supporting live `_rethrottle`.
@@ -73,6 +75,7 @@ impl ThrottleHandle {
     #[must_use]
     pub fn new(rps: f64) -> Self {
         let normalized = normalize_rps(rps);
+        let (gen_tx, _) = watch::channel(0u64);
         Self {
             inner: Arc::new(ThrottleInner {
                 state: Mutex::new(ThrottleState {
@@ -81,8 +84,10 @@ impl ThrottleHandle {
                     wait_started: None,
                     generation: 0,
                 }),
-                notify: Notify::new(),
+                gen_tx,
                 throttled_millis: AtomicU64::new(0),
+                #[cfg(test)]
+                before_sleep_hook: Mutex::new(None),
             }),
         }
     }
@@ -126,7 +131,6 @@ impl ThrottleHandle {
     ///   restarts the elapsed wait clock from now.
     pub fn rethrottle(&self, new_rps: f64) {
         let normalized = normalize_rps(new_rps);
-        let mut wake = false;
         if let Ok(mut guard) = self.inner.state.lock() {
             let old_rps = guard.rps;
             guard.rps = normalized;
@@ -135,7 +139,9 @@ impl ThrottleHandle {
                 guard.next_available = now;
                 guard.wait_started = None;
                 guard.generation = guard.generation.wrapping_add(1);
-                wake = true;
+                // Publish while holding the mutex so a waiter that drops the lock and
+                // enters `wait_for` afterwards always observes the new generation.
+                self.inner.gen_tx.send_replace(guard.generation);
             } else if guard.next_available > now && old_rps > 0.0 && normalized >= old_rps {
                 let remaining = guard.next_available.duration_since(now);
                 let scaled = remaining
@@ -146,11 +152,8 @@ impl ThrottleHandle {
                     guard.wait_started = Some(now);
                 }
                 guard.generation = guard.generation.wrapping_add(1);
-                wake = true;
+                self.inner.gen_tx.send_replace(guard.generation);
             }
-        }
-        if wake {
-            self.inner.notify.notify_waiters();
         }
     }
 
@@ -214,6 +217,7 @@ impl ThrottleHandle {
         let mut scheduled_wait = false;
         let mut wait_start = Instant::now();
         let mut seen_gen = 0u64;
+        let mut gen_rx = self.inner.gen_tx.subscribe();
 
         loop {
             if cancel.is_cancelled() {
@@ -225,7 +229,7 @@ impl ThrottleHandle {
                 });
             }
 
-            let wait_dur = {
+            let (wait_dur, lock_gen) = {
                 let mut guard = self.inner.state.lock().map_err(|_| QuorixError::Internal {
                     reason: "ThrottleHandle mutex poisoned".to_owned(),
                     caused_by: None,
@@ -269,10 +273,20 @@ impl ThrottleHandle {
                     return Ok(0);
                 }
 
-                scheduled.duration_since(now)
+                (scheduled.duration_since(now), guard.generation)
             };
 
-            let notified = self.inner.notify.notified();
+            #[cfg(test)]
+            if let Some(hook) = self
+                .inner
+                .before_sleep_hook
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+            {
+                hook();
+            }
+
             tokio::select! {
                 () = wait_cancelled(cancel) => {
                     // Only finished delays count in throttled_millis; clear throttled_until_millis.
@@ -301,7 +315,7 @@ impl ThrottleHandle {
                     guard.wait_started = None;
                     return Ok(slept);
                 }
-                () = notified => {
+                _ = gen_rx.wait_for(|&g| g != lock_gen) => {
                     // Rethrottle either set unlimited or rescheduled the wait; loop handles both.
                 }
             }
@@ -549,5 +563,36 @@ mod tests {
         assert_eq!(until_after_rt, 1700);
         assert_eq!(started.elapsed(), Duration::from_millis(2000));
         assert_eq!(slept, 1700);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rethrottle_unlimited_between_wait_calc_and_select_is_not_lost() {
+        let throttle = ThrottleHandle::new(5.0); // 10 items = 2000ms
+        let cancel = CancellationToken::new();
+        let bg = throttle.clone();
+        *throttle.inner.before_sleep_hook.lock().expect("lock") =
+            Some(Arc::new(move || bg.rethrottle(-1.0)));
+
+        let started = Instant::now();
+        let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(slept, 0);
+        assert_eq!(throttle.throttled_millis(), 0);
+        assert_eq!(throttle.throttled_until_millis(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rethrottle_speedup_between_wait_calc_and_select_applies_to_current_batch() {
+        let throttle = ThrottleHandle::new(5.0); // 10 items = 2000ms
+        let cancel = CancellationToken::new();
+        let bg = throttle.clone();
+        *throttle.inner.before_sleep_hook.lock().expect("lock") =
+            Some(Arc::new(move || bg.rethrottle(50.0))); // 10x faster = 200ms
+
+        let started = Instant::now();
+        let slept = throttle.wait_after_batch(10, &cancel).await.expect("ok");
+        assert_eq!(started.elapsed(), Duration::from_millis(200));
+        assert_eq!(slept, 200);
+        assert_eq!(throttle.throttled_millis(), 200);
     }
 }

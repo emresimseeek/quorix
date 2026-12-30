@@ -400,20 +400,60 @@ fn status_map(
     map
 }
 
+fn slice_rate(requests_per_second: f64, slices: usize) -> f64 {
+    if requests_per_second <= 0.0 || slices == 0 {
+        -1.0
+    } else {
+        requests_per_second / slices as f64
+    }
+}
+
+struct LiveState {
+    requests_per_second: f64,
+    children: Vec<(String, Arc<Worker>)>,
+}
+
 /// A by-query request that runs on this node.
 pub(crate) struct LiveTask {
     kind: Kind,
     main: Worker,
-    children: Mutex<Vec<(String, Arc<Worker>)>>,
+    state: Mutex<LiveState>,
     done: watch::Sender<bool>,
 }
 
 impl LiveTask {
     fn child_workers(&self) -> Vec<(String, Arc<Worker>)> {
-        self.children
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .children
             .clone()
+    }
+
+    /// Creates and registers all slice workers atomically under the current task rate so a
+    /// concurrent `_rethrottle` cannot leave later slices on the initial rate.
+    fn register_children(
+        &self,
+        guards: Vec<(usize, TaskGuard)>,
+    ) -> Vec<(usize, TaskGuard, Arc<Worker>)> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let per_slice_rps = slice_rate(state.requests_per_second, guards.len());
+        let mut registered = Vec::with_capacity(guards.len());
+        for (slice, guard) in guards {
+            let worker = Arc::new(Worker::new(
+                Some(slice),
+                per_slice_rps,
+                guard.token().clone(),
+            ));
+            state
+                .children
+                .push((guard.task_id().to_owned(), Arc::clone(&worker)));
+            registered.push((slice, guard, worker));
+        }
+        registered
     }
 
     /// Status of the task, with the statuses of its slices when it is sliced.
@@ -452,24 +492,33 @@ impl LiveTask {
     }
 
     /// Changes the rate of the task, split over the slices that still run.
+    ///
+    /// Stores the new rate under the same lock that registers slice workers so a `_rethrottle`
+    /// that arrives before slices are prepared applies to every slice.
     pub(crate) fn rethrottle(&self, requests_per_second: f64) {
-        let children = self.child_workers();
-        if children.is_empty() {
-            self.main.throttle.rethrottle(requests_per_second);
+        let rate = if requests_per_second <= 0.0 {
+            -1.0
+        } else {
+            requests_per_second
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.requests_per_second = rate;
+        if state.children.is_empty() {
+            self.main.throttle.rethrottle(rate);
             return;
         }
-        let running: Vec<_> = children
+        let running: Vec<_> = state
+            .children
             .iter()
             .filter(|(_, w)| !w.done.load(Ordering::Acquire))
             .collect();
         if running.is_empty() {
             return;
         }
-        let share = if requests_per_second <= 0.0 {
-            requests_per_second
-        } else {
-            requests_per_second / running.len() as f64
-        };
+        let share = slice_rate(rate, running.len());
         for (_, worker) in running {
             worker.throttle.rethrottle(share);
         }
@@ -3586,7 +3635,14 @@ impl Run {
         let live = Arc::new(LiveTask {
             kind: plan.kind,
             main: Worker::new(None, plan.requests_per_second, guard.token().clone()),
-            children: Mutex::new(Vec::new()),
+            state: Mutex::new(LiveState {
+                requests_per_second: if plan.requests_per_second <= 0.0 {
+                    -1.0
+                } else {
+                    plan.requests_per_second
+                },
+                children: Vec::new(),
+            }),
             done,
         });
         live_tasks()
@@ -3626,13 +3682,8 @@ impl Run {
         let mut failures: Vec<(Value, u16)> = Vec::new();
         let mut dest_indices: BTreeSet<String> = BTreeSet::new();
         if view.slices > 1 {
-            let per_slice_rps = if plan.requests_per_second <= 0.0 {
-                -1.0
-            } else {
-                plan.requests_per_second / view.slices as f64
-            };
             let per_slice_docs = plan.max_docs.map(|m| m / view.slices as u64);
-            let mut joins = Vec::with_capacity(view.slices);
+            let mut guards = Vec::with_capacity(view.slices);
             for slice in 0..view.slices {
                 let spec = TaskSpec::new(plan.kind.action())
                     .with_type(TASK_TYPE_TRANSPORT)
@@ -3640,17 +3691,11 @@ impl Run {
                     .with_target_indices(plan.target_indices.clone())
                     .with_parent_task_id(Some(self.guard.task_id().to_owned()))
                     .with_status(TaskStatus::default());
-                let guard = registry().register(spec, &sec);
-                let worker = Arc::new(Worker::new(
-                    Some(slice),
-                    per_slice_rps,
-                    guard.token().clone(),
-                ));
-                self.live
-                    .children
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push((guard.task_id().to_owned(), Arc::clone(&worker)));
+                guards.push((slice, registry().register(spec, &sec)));
+            }
+            let registered = self.live.register_children(guards);
+            let mut joins = Vec::with_capacity(registered.len());
+            for (slice, guard, worker) in registered {
                 let (engine, sec, plan, view, handle) = (
                     Arc::clone(&engine),
                     sec.clone(),
@@ -3784,13 +3829,8 @@ impl Run {
             None
         };
         if view.slices > 1 {
-            let per_slice_rps = if plan.requests_per_second <= 0.0 {
-                -1.0
-            } else {
-                plan.requests_per_second / view.slices as f64
-            };
             let per_slice_docs = plan.max_docs.map(|m| m / view.slices as u64);
-            let mut joins = Vec::with_capacity(view.slices);
+            let mut guards = Vec::with_capacity(view.slices);
             for slice in 0..view.slices {
                 let spec = TaskSpec::new(plan.kind.action())
                     .with_type(TASK_TYPE_TRANSPORT)
@@ -3798,17 +3838,11 @@ impl Run {
                     .with_target_indices(plan.target_indices.clone())
                     .with_parent_task_id(Some(self.guard.task_id().to_owned()))
                     .with_status(TaskStatus::default());
-                let guard = registry().register(spec, &sec);
-                let worker = Arc::new(Worker::new(
-                    Some(slice),
-                    per_slice_rps,
-                    guard.token().clone(),
-                ));
-                self.live
-                    .children
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push((guard.task_id().to_owned(), Arc::clone(&worker)));
+                guards.push((slice, registry().register(spec, &sec)));
+            }
+            let registered = self.live.register_children(guards);
+            let mut joins = Vec::with_capacity(registered.len());
+            for (slice, guard, worker) in registered {
                 if let Some(scope) = local_scope.as_ref().map(Arc::clone) {
                     let request = slice_request(&view.request, slice, view.slices);
                     let (engine, sec, plan, ops, handle) = (
@@ -5671,5 +5705,69 @@ mod tests {
         drop(pager);
         let cleared_id = rt.block_on(rx).expect("scroll_clear must run on drop");
         assert_eq!(cleared_id, "sc-drop-1");
+    }
+
+    fn make_live_task(rps: f64) -> LiveTask {
+        let (done, _) = watch::channel(false);
+        LiveTask {
+            kind: Kind::Update,
+            main: Worker::new(None, rps, CancellationToken::new()),
+            state: Mutex::new(LiveState {
+                requests_per_second: if rps <= 0.0 { -1.0 } else { rps },
+                children: Vec::new(),
+            }),
+            done,
+        }
+    }
+
+    #[test]
+    fn rethrottle_before_slice_registration_applies_to_all_slices() {
+        let sec = SecurityContext::unrestricted();
+        let make_guards = || {
+            (0..2)
+                .map(|slice| {
+                    (
+                        slice,
+                        registry().register(TaskSpec::new(Kind::Update.action()), &sec),
+                    )
+                })
+                .collect()
+        };
+
+        let unlimited = make_live_task(0.0001);
+        unlimited.rethrottle(-1.0);
+        let workers = unlimited.register_children(make_guards());
+        assert_eq!(workers.len(), 2);
+        for (_, _, worker) in workers {
+            assert_eq!(worker.throttle.requests_per_second(), -1.0);
+        }
+
+        let sped_up = make_live_task(0.0001);
+        sped_up.rethrottle(20.0);
+        let workers = sped_up.register_children(make_guards());
+        assert_eq!(workers.len(), 2);
+        for (_, _, worker) in workers {
+            assert_eq!(worker.throttle.requests_per_second(), 10.0);
+        }
+    }
+
+    #[test]
+    fn rethrottle_after_slice_registration_updates_only_running_slices() {
+        let sec = SecurityContext::unrestricted();
+        let live = make_live_task(0.0001);
+        let guards = (0..2)
+            .map(|slice| {
+                (
+                    slice,
+                    registry().register(TaskSpec::new(Kind::Update.action()), &sec),
+                )
+            })
+            .collect();
+        let workers = live.register_children(guards);
+        workers[0].2.done.store(true, Ordering::Release);
+
+        live.rethrottle(20.0);
+        assert_eq!(workers[0].2.throttle.requests_per_second(), 0.00005);
+        assert_eq!(workers[1].2.throttle.requests_per_second(), 20.0);
     }
 }
