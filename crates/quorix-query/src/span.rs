@@ -42,18 +42,25 @@
 
 use std::collections::{HashMap, HashSet};
 
+use hashbrown::HashMap as FastHashMap;
 use quorix_analysis::AnalyzerRegistry;
-use quorix_common::{QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{
+    CancellationToken, CircuitBreakerRegistry, MemoryReservation, QuorixError, QuorixResult,
+    SecurityContext,
+};
 use quorix_index::{
     PositionOccurrence, ScopedPositionsReader, ScopedTermDict, SegmentReader, TermMeta,
 };
 
-use crate::automaton::{compile_regexp, compile_wildcard, expand_fuzzy_terms};
+use crate::automaton::{
+    RequestBytesGuard, compile_regexp, compile_wildcard,
+    expand_fuzzy_terms_with_cancel_and_breakers,
+};
 use crate::batch::{Bm25NormLut, ScoreBuffer, SelectionMask};
 use crate::bm25::{Bm25Params, OMITTED_NORM_BYTE, ShardFieldStats, compute_avgdl, compute_idf};
 use crate::dsl::{Query, SpanQuery};
 use crate::exec::{QueryExecutionStats, ShardStatsView, cache_term_stat};
-use crate::phrase::{PhraseModel, expand_prefix_terms, score_phrase_bm25};
+use crate::phrase::{PhraseModel, expand_prefix_terms_with_cancel, score_phrase_bm25};
 
 /// Expansion cap for `span_multi` `prefix` / `wildcard` / `regexp` (Lucene
 /// `BooleanQuery.getMaxClauseCount()` parity).
@@ -454,18 +461,144 @@ impl WithinSpanIterator {
 // Term expansion (`span_multi`)
 // ============================================================================
 
+/// Pre-expanded term metadata for `span_multi` nodes in one segment, keyed by node pointer
+/// address.
+pub(crate) type PreexpandedSpanMulti = FastHashMap<usize, Vec<(Vec<u8>, TermMeta)>>;
+
+fn span_multi_too_many_terms(field: &str, pattern: &str) -> QuorixError {
+    QuorixError::IllegalState {
+        reason: format!(
+            "[{field}:{pattern} ] exceeds maxClauseCount [ Boolean maxClauseCount is set to {SPAN_MULTI_MAX_EXPANSIONS}]"
+        ),
+    }
+}
+
+/// Expands every `span_multi` leaf inside `q` once for `segment` so window evaluation never
+/// re-walks the term dictionary per 1024-doc batch.
+///
+/// Memory for retained terms is reserved incrementally against
+/// [`quorix_common::BreakerKind::Request`] and returned with the map so it is released on drop.
+pub(crate) fn preexpand_span_multi(
+    q: &SpanQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    cancel: Option<&CancellationToken>,
+    breakers: Option<&CircuitBreakerRegistry>,
+) -> QuorixResult<(PreexpandedSpanMulti, Option<MemoryReservation>)> {
+    fn walk(
+        q: &SpanQuery,
+        segment: &dyn SegmentReader,
+        sec: &SecurityContext,
+        cancel: Option<&CancellationToken>,
+        out: &mut PreexpandedSpanMulti,
+        guard: &mut RequestBytesGuard<'_>,
+    ) -> QuorixResult<()> {
+        match q {
+            SpanQuery::Term(_) => {}
+            SpanQuery::Multi(m) => {
+                let field = multi_field(&m.inner);
+                if let Some(fid) = segment.field_id_by_name(field, sec)
+                    && let Some(dict) = segment.term_dict(fid, sec)
+                {
+                    let terms = expand_multi_terms_with_cancel_and_breakers(
+                        &m.inner, &dict, cancel, guard,
+                    )?;
+                    out.insert(std::ptr::from_ref(m).addr(), terms);
+                }
+            }
+            SpanQuery::Near(n) => {
+                for c in &n.clauses {
+                    walk(c, segment, sec, cancel, out, guard)?;
+                }
+            }
+            SpanQuery::Or(o) => {
+                for c in &o.clauses {
+                    walk(c, segment, sec, cancel, out, guard)?;
+                }
+            }
+            SpanQuery::Not(n) => {
+                walk(&n.include, segment, sec, cancel, out, guard)?;
+                walk(&n.exclude, segment, sec, cancel, out, guard)?;
+            }
+            SpanQuery::First(f) => walk(&f.inner, segment, sec, cancel, out, guard)?,
+            SpanQuery::Containing(c) => {
+                walk(&c.little, segment, sec, cancel, out, guard)?;
+                walk(&c.big, segment, sec, cancel, out, guard)?;
+            }
+            SpanQuery::Within(c) => {
+                walk(&c.little, segment, sec, cancel, out, guard)?;
+                walk(&c.big, segment, sec, cancel, out, guard)?;
+            }
+            SpanQuery::FieldMasking(m) => {
+                if sec.can_access_field_unmasked(&m.field) {
+                    walk(&m.inner, segment, sec, cancel, out, guard)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = PreexpandedSpanMulti::new();
+    let mut guard = RequestBytesGuard::new(breakers);
+    walk(q, segment, sec, cancel, &mut out, &mut guard)?;
+    Ok((out, guard.into_reservation()))
+}
+
 /// Expands a `span_multi` inner `prefix` / `wildcard` / `regexp` / `fuzzy` query against `dict`.
 pub(crate) fn expand_multi_terms(
     inner: &Query,
     dict: &ScopedTermDict<'_>,
 ) -> QuorixResult<Vec<(Vec<u8>, TermMeta)>> {
+    let mut guard = RequestBytesGuard::new(None);
+    expand_multi_terms_with_cancel_and_breakers(inner, dict, None, &mut guard)
+}
+
+/// Like [`expand_multi_terms`], checking `cancel` periodically, enforcing
+/// [`SPAN_MULTI_MAX_EXPANSIONS`] during the walk, and charging retained terms to `guard`.
+fn expand_multi_terms_with_cancel_and_breakers(
+    inner: &Query,
+    dict: &ScopedTermDict<'_>,
+    cancel: Option<&CancellationToken>,
+    guard: &mut RequestBytesGuard<'_>,
+) -> QuorixResult<Vec<(Vec<u8>, TermMeta)>> {
     match inner {
         Query::Prefix(q) => {
-            expand_prefix_terms(dict, q.value.as_bytes(), SPAN_MULTI_MAX_EXPANSIONS)
+            let terms = expand_prefix_terms_with_cancel(
+                dict,
+                q.value.as_bytes(),
+                SPAN_MULTI_MAX_EXPANSIONS + 1,
+                cancel,
+            )?;
+            if terms.len() > SPAN_MULTI_MAX_EXPANSIONS {
+                return Err(span_multi_too_many_terms(
+                    &q.field,
+                    &format!("{}*", q.value),
+                ));
+            }
+            let bytes: usize = terms
+                .iter()
+                .map(|(t, _)| std::mem::size_of::<(Vec<u8>, TermMeta)>() + t.len())
+                .sum();
+            guard.grow(bytes as u64)?;
+            Ok(terms)
         }
         Query::Wildcard(q) => {
             let dfa = compile_wildcard(&q.value, q.case_insensitive, q.max_determinized_states)?;
-            dfa.intersect_term_dict(dict, Some(SPAN_MULTI_MAX_EXPANSIONS))
+            let mut terms = Vec::new();
+            dfa.intersect_term_dict_stream_with_cancel(
+                dict,
+                Some(SPAN_MULTI_MAX_EXPANSIONS + 1),
+                cancel,
+                |t, m| {
+                    if terms.len() >= SPAN_MULTI_MAX_EXPANSIONS {
+                        return Err(span_multi_too_many_terms(&q.field, &q.value));
+                    }
+                    let bytes = std::mem::size_of::<(Vec<u8>, TermMeta)>() + t.len();
+                    guard.grow(bytes as u64)?;
+                    terms.push((t.to_vec(), m));
+                    Ok(true)
+                },
+            )?;
+            Ok(terms)
         }
         Query::Regexp(q) => {
             let dfa = compile_regexp(
@@ -474,25 +607,61 @@ pub(crate) fn expand_multi_terms(
                 q.case_insensitive,
                 q.max_determinized_states,
             )?;
-            dfa.intersect_term_dict(dict, Some(SPAN_MULTI_MAX_EXPANSIONS))
+            let mut terms = Vec::new();
+            dfa.intersect_term_dict_stream_with_cancel(
+                dict,
+                Some(SPAN_MULTI_MAX_EXPANSIONS + 1),
+                cancel,
+                |t, m| {
+                    if terms.len() >= SPAN_MULTI_MAX_EXPANSIONS {
+                        return Err(span_multi_too_many_terms(
+                            &q.field,
+                            &format!("/{}/", q.value),
+                        ));
+                    }
+                    let bytes = std::mem::size_of::<(Vec<u8>, TermMeta)>() + t.len();
+                    guard.grow(bytes as u64)?;
+                    terms.push((t.to_vec(), m));
+                    Ok(true)
+                },
+            )?;
+            Ok(terms)
         }
-        Query::Fuzzy(q) => Ok(expand_fuzzy_terms(
-            dict,
-            &q.value,
-            q.fuzziness,
-            q.prefix_length,
-            q.max_expansions,
-            q.transpositions,
-        )?
-        .into_iter()
-        .map(|t| (t.term, t.meta))
-        .collect()),
+        Query::Fuzzy(q) => {
+            let (terms, fuzzy_res) = expand_fuzzy_terms_with_cancel_and_breakers(
+                dict,
+                &q.value,
+                q.fuzziness,
+                q.prefix_length,
+                q.max_expansions,
+                q.transpositions,
+                cancel,
+                guard.breakers(),
+            )?;
+            drop(fuzzy_res);
+            let bytes: usize = terms
+                .iter()
+                .map(|t| std::mem::size_of::<(Vec<u8>, TermMeta)>() + t.term.len())
+                .sum();
+            guard.grow(bytes as u64)?;
+            Ok(terms.into_iter().map(|t| (t.term, t.meta)).collect())
+        }
         _ => Err(QuorixError::IllegalArgument {
             reason:
                 "[span_multi] [match] must be a [prefix], [wildcard], [regexp], or [fuzzy] query"
                     .to_owned(),
         }),
     }
+}
+
+/// Wrapper preserving the previous helper signature used by `prepare` fallback.
+pub(crate) fn expand_multi_terms_with_cancel(
+    inner: &Query,
+    dict: &ScopedTermDict<'_>,
+    cancel: Option<&CancellationToken>,
+) -> QuorixResult<Vec<(Vec<u8>, TermMeta)>> {
+    let mut guard = RequestBytesGuard::new(None);
+    expand_multi_terms_with_cancel_and_breakers(inner, dict, cancel, &mut guard)
 }
 
 fn multi_field(inner: &Query) -> &str {
@@ -642,6 +811,8 @@ fn prepare(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     leaves: &mut Vec<Leaf>,
+    preexpanded: Option<&PreexpandedSpanMulti>,
+    cancel: Option<&CancellationToken>,
 ) -> QuorixResult<Node> {
     Ok(match q {
         SpanQuery::Term(t) => {
@@ -674,13 +845,19 @@ fn prepare(
         }
         SpanQuery::Multi(m) => {
             let field = multi_field(&m.inner);
-            let Some(fid) = segment.field_id_by_name(field, sec) else {
-                return Ok(Node::Empty);
+            let terms = if let Some(cached) =
+                preexpanded.and_then(|map| map.get(&std::ptr::from_ref(m).addr()))
+            {
+                cached.clone()
+            } else {
+                let Some(fid) = segment.field_id_by_name(field, sec) else {
+                    return Ok(Node::Empty);
+                };
+                let Some(dict) = segment.term_dict(fid, sec) else {
+                    return Ok(Node::Empty);
+                };
+                expand_multi_terms_with_cancel(&m.inner, &dict, cancel)?
             };
-            let Some(dict) = segment.term_dict(fid, sec) else {
-                return Ok(Node::Empty);
-            };
-            let terms = expand_multi_terms(&m.inner, &dict)?;
             if terms.is_empty() {
                 return Ok(Node::Empty);
             }
@@ -694,7 +871,7 @@ fn prepare(
         SpanQuery::Near(n) => {
             let mut clauses = Vec::with_capacity(n.clauses.len());
             for c in &n.clauses {
-                let p = prepare(c, segment, sec, leaves)?;
+                let p = prepare(c, segment, sec, leaves, preexpanded, cancel)?;
                 if is_empty(&p) {
                     return Ok(Node::Empty);
                 }
@@ -709,7 +886,7 @@ fn prepare(
         SpanQuery::Or(o) => {
             let mut clauses = Vec::with_capacity(o.clauses.len());
             for c in &o.clauses {
-                let p = prepare(c, segment, sec, leaves)?;
+                let p = prepare(c, segment, sec, leaves, preexpanded, cancel)?;
                 if !is_empty(&p) {
                     clauses.push(p);
                 }
@@ -721,12 +898,12 @@ fn prepare(
             }
         }
         SpanQuery::Not(n) => {
-            let include = prepare(&n.include, segment, sec, leaves)?;
+            let include = prepare(&n.include, segment, sec, leaves, preexpanded, cancel)?;
             if is_empty(&include) {
                 return Ok(Node::Empty);
             }
             let included = leaves.len();
-            let exclude = prepare(&n.exclude, segment, sec, leaves)?;
+            let exclude = prepare(&n.exclude, segment, sec, leaves, preexpanded, cancel)?;
             for leaf in &mut leaves[included..] {
                 leaf.weighs = false;
             }
@@ -742,7 +919,7 @@ fn prepare(
             }
         }
         SpanQuery::First(f) => {
-            let inner = prepare(&f.inner, segment, sec, leaves)?;
+            let inner = prepare(&f.inner, segment, sec, leaves, preexpanded, cancel)?;
             if is_empty(&inner) {
                 Node::Empty
             } else {
@@ -753,8 +930,8 @@ fn prepare(
             }
         }
         SpanQuery::Containing(c) => {
-            let little = prepare(&c.little, segment, sec, leaves)?;
-            let big = prepare(&c.big, segment, sec, leaves)?;
+            let little = prepare(&c.little, segment, sec, leaves, preexpanded, cancel)?;
+            let big = prepare(&c.big, segment, sec, leaves, preexpanded, cancel)?;
             if is_empty(&little) || is_empty(&big) {
                 Node::Empty
             } else {
@@ -765,8 +942,8 @@ fn prepare(
             }
         }
         SpanQuery::Within(c) => {
-            let little = prepare(&c.little, segment, sec, leaves)?;
-            let big = prepare(&c.big, segment, sec, leaves)?;
+            let little = prepare(&c.little, segment, sec, leaves, preexpanded, cancel)?;
+            let big = prepare(&c.big, segment, sec, leaves, preexpanded, cancel)?;
             if is_empty(&little) || is_empty(&big) {
                 Node::Empty
             } else {
@@ -782,7 +959,7 @@ fn prepare(
             if !sec.can_access_field_unmasked(&m.field) {
                 return Ok(Node::Empty);
             }
-            prepare(&m.inner, segment, sec, leaves)?
+            prepare(&m.inner, segment, sec, leaves, preexpanded, cancel)?
         }
     })
 }
@@ -1043,7 +1220,7 @@ pub(crate) fn freq_in_doc(
     doc_id: u32,
 ) -> QuorixResult<Option<f64>> {
     let mut leaves = Vec::new();
-    let root = prepare(q, segment, sec, &mut leaves)?;
+    let root = prepare(q, segment, sec, &mut leaves, None, None)?;
     if is_empty(&root) {
         return Ok(None);
     }
@@ -1062,6 +1239,8 @@ pub(crate) fn eval_span_window(
     _analyzers: &AnalyzerRegistry,
     bm25: Bm25Params,
     term_stat_cache: &TermStatCache,
+    preexpanded: Option<&PreexpandedSpanMulti>,
+    cancel: Option<&CancellationToken>,
     base_doc: u32,
     active_mask: &SelectionMask,
     needs_score: bool,
@@ -1075,7 +1254,7 @@ pub(crate) fn eval_span_window(
     // Defense in depth: alias rewriting or programmatic ASTs may bypass the parser.
     q.validate()?;
     let mut leaves = Vec::new();
-    let root = prepare(q, segment, sec, &mut leaves)?;
+    let root = prepare(q, segment, sec, &mut leaves, preexpanded, cancel)?;
     if is_empty(&root) {
         return Ok(());
     }

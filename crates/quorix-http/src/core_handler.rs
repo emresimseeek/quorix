@@ -913,6 +913,35 @@ impl<F> CoreHttpHandler<F> {
         } else {
             None
         };
+        let task_guard = {
+            let mut spec = quorix_search::TaskSpec::new(quorix_search::ACTION_SEARCH)
+                .with_cancel_token(quorix_common::CancellationToken::new());
+            if let Some(ref idx) = expr {
+                spec.target_indices = idx
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+            crate::by_query::registry().register(spec, &sec)
+        };
+        let task_cancel = task_guard.token().clone();
+        struct CancelOnDrop {
+            token: quorix_common::CancellationToken,
+            finished: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.token.cancel();
+                }
+            }
+        }
+        let mut cancel_on_drop = CancelOnDrop {
+            token: task_cancel.clone(),
+            finished: false,
+        };
         let result = if step.is_none()
             && let Some(pit_id) = crate::remote_clusters::extract_cross_pit_id(&payload)
             && let Some(cursor) =
@@ -920,6 +949,7 @@ impl<F> CoreHttpHandler<F> {
         {
             let eng = Arc::clone(&engine);
             let sec_for_local = sec.clone();
+            let local_cancel = task_cancel.clone();
             crate::remote_clusters::execute_pit_search_with_local(
                 &engine,
                 &pit_id,
@@ -932,19 +962,27 @@ impl<F> CoreHttpHandler<F> {
                 move |fwd_body, fwd_params| {
                     let eng = Arc::clone(&eng);
                     let sec_for_local = sec_for_local.clone();
+                    let local_cancel = local_cancel.clone();
                     async move {
                         blocking(move || {
-                            let mut out = Vec::with_capacity(1024);
-                            run_search(
-                                &eng,
-                                None,
-                                &fwd_body,
-                                &fwd_params,
-                                &sec_for_local,
-                                &mut out,
-                                None,
-                            )?;
-                            Ok(out)
+                            crate::engine::with_search_cancel(local_cancel, || {
+                                quorix_query::with_bool_max_clause_count(
+                                    eng.bool_max_clause_count(),
+                                    || {
+                                        let mut out = Vec::with_capacity(1024);
+                                        run_search(
+                                            &eng,
+                                            None,
+                                            &fwd_body,
+                                            &fwd_params,
+                                            &sec_for_local,
+                                            &mut out,
+                                            None,
+                                        )?;
+                                        Ok(out)
+                                    },
+                                )
+                            })
                         })
                         .await
                     }
@@ -962,6 +1000,7 @@ impl<F> CoreHttpHandler<F> {
             )?;
             let eng = Arc::clone(&engine);
             let sec_for_local = sec.clone();
+            let local_cancel = task_cancel.clone();
             crate::remote_clusters::execute_search_with_options(
                 &engine,
                 &split,
@@ -974,19 +1013,27 @@ impl<F> CoreHttpHandler<F> {
                 move |local_expr, fwd_body, fwd_params| {
                     let eng = Arc::clone(&eng);
                     let sec_for_local = sec_for_local.clone();
+                    let local_cancel = local_cancel.clone();
                     async move {
                         blocking(move || {
-                            let mut out = Vec::with_capacity(1024);
-                            run_search(
-                                &eng,
-                                local_expr.as_deref(),
-                                &fwd_body,
-                                &fwd_params,
-                                &sec_for_local,
-                                &mut out,
-                                None,
-                            )?;
-                            Ok(out)
+                            crate::engine::with_search_cancel(local_cancel, || {
+                                quorix_query::with_bool_max_clause_count(
+                                    eng.bool_max_clause_count(),
+                                    || {
+                                        let mut out = Vec::with_capacity(1024);
+                                        run_search(
+                                            &eng,
+                                            local_expr.as_deref(),
+                                            &fwd_body,
+                                            &fwd_params,
+                                            &sec_for_local,
+                                            &mut out,
+                                            None,
+                                        )?;
+                                        Ok(out)
+                                    },
+                                )
+                            })
                         })
                         .await
                     }
@@ -995,26 +1042,35 @@ impl<F> CoreHttpHandler<F> {
             )
             .await
         } else {
+            let local_cancel = task_cancel.clone();
             blocking(move || {
-                let mut out = Vec::with_capacity(1024);
-                if let Some(step) = step {
-                    step.run(&engine, expr.as_deref(), &payload, &params, &sec, &mut out)?;
-                    return Ok(out);
-                }
-                run_search_with_filters(
-                    &engine,
-                    expr.as_deref(),
-                    &payload,
-                    &params,
-                    &sec,
-                    header_filters.as_ref(),
-                    &mut out,
-                    None,
-                )?;
-                Ok(out)
+                // Keep the task registered in `/_tasks` until the worker thread exits, even if
+                // the HTTP future is dropped on client disconnect.
+                let _task_guard = task_guard;
+                crate::engine::with_search_cancel(local_cancel, || {
+                    quorix_query::with_bool_max_clause_count(engine.bool_max_clause_count(), || {
+                        let mut out = Vec::with_capacity(1024);
+                        if let Some(step) = step {
+                            step.run(&engine, expr.as_deref(), &payload, &params, &sec, &mut out)?;
+                            return Ok(out);
+                        }
+                        run_search_with_filters(
+                            &engine,
+                            expr.as_deref(),
+                            &payload,
+                            &params,
+                            &sec,
+                            header_filters.as_ref(),
+                            &mut out,
+                            None,
+                        )?;
+                        Ok(out)
+                    })
+                })
             })
             .await
         };
+        cancel_on_drop.finished = true;
         match result {
             Ok(body) => {
                 drop(guard);
@@ -1096,11 +1152,16 @@ impl<F> CoreHttpHandler<F> {
                             );
                         }
                         let allow_partial = allow_partial_results(&eng, &fwd_params)?;
-                        let mut result = eng.count_scope_partial(
-                            &scope,
-                            &parsed.request,
-                            &sec_for_local,
-                            allow_partial,
+                        let mut result = quorix_query::with_bool_max_clause_count(
+                            eng.bool_max_clause_count(),
+                            || {
+                                eng.count_scope_partial(
+                                    &scope,
+                                    &parsed.request,
+                                    &sec_for_local,
+                                    allow_partial,
+                                )
+                            },
                         )?;
                         if let Some(limit) = parsed.terminate_after
                             && limit > 0
@@ -1436,16 +1497,15 @@ fn lookup_field_mapping<'a>(
     meta: &'a quorix_common::IndexMetadata,
     path: &str,
 ) -> Option<&'a FieldMapping> {
-    if let Some(field) = meta.mapping.fields.get(path) {
-        return Some(field);
+    let field = meta.mapping.get_field_path(path)?;
+    // Resolve one alias hop so query validation checks the target field's type and analyzer.
+    if field.field_type == FieldType::Alias
+        && let Some(target) = field.alias_path.as_deref()
+        && let Some(resolved) = meta.mapping.get_field_path(target)
+    {
+        return Some(resolved);
     }
-    let mut parts = path.split('.');
-    let first = parts.next()?;
-    let mut current = meta.mapping.fields.get(first)?;
-    for part in parts {
-        current = current.sub_fields.get(part)?;
-    }
-    Some(current)
+    Some(field)
 }
 
 fn is_text_like_field(ft: FieldType) -> bool {

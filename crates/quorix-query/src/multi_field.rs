@@ -6,6 +6,8 @@
 //! (`.del`), DLS, and FLS are enforced fail-closed at the storage boundary.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
 use quorix_common::{FieldId, QuorixError, QuorixResult, SecurityContext};
@@ -24,6 +26,614 @@ use crate::score_fold::TextClauses;
 
 /// Default relative cutoff frequency for `common` terms queries (matches OpenSearch 3.10.1).
 pub const DEFAULT_COMMON_CUTOFF_FREQUENCY: f64 = 0.001;
+
+#[cfg(test)]
+static TEST_CROSS_FIELDS_RESOLVES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_COMBINED_FIELDS_RESOLVES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_test_multi_field_resolves() {
+    TEST_CROSS_FIELDS_RESOLVES.store(0, Ordering::Relaxed);
+    TEST_COMBINED_FIELDS_RESOLVES.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn test_cross_fields_resolves() -> usize {
+    TEST_CROSS_FIELDS_RESOLVES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn test_combined_fields_resolves() -> usize {
+    TEST_COMBINED_FIELDS_RESOLVES.load(Ordering::Relaxed)
+}
+
+pub(crate) struct ResolvedCrossFieldsGroup {
+    zero_terms_all: bool,
+    required_terms: usize,
+    separate_duplicates: bool,
+    fields: Vec<Option<FieldId>>,
+    tokens: Vec<ResolvedCrossFieldToken>,
+}
+
+struct ResolvedCrossFieldToken {
+    mult: u32,
+    term_handles: Vec<ResolvedCrossFieldTermHandle>,
+}
+
+struct ResolvedCrossFieldTermHandle {
+    fid: FieldId,
+    meta: quorix_index::TermMeta,
+    weight: f32,
+    inverse_norms: Bm25NormLut,
+}
+
+pub(crate) struct ResolvedCrossFieldsPlan {
+    groups: Vec<ResolvedCrossFieldsGroup>,
+}
+
+pub(crate) struct ResolvedCombinedFieldsPlan {
+    no_match: bool,
+    zero_terms_all: bool,
+    required_terms: usize,
+    avgdl: f32,
+    field_handles: Vec<(Option<FieldId>, f32)>,
+    tokens: Vec<ResolvedCombinedFieldToken>,
+}
+
+struct ResolvedCombinedFieldToken {
+    weight: f32,
+    postings: Vec<(FieldId, quorix_index::TermMeta, f32)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_cross_fields_plan(
+    q: &MultiMatchQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    bm25: Bm25Params,
+    field_stat_cache: &HashMap<String, ShardFieldStats>,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) -> QuorixResult<ResolvedCrossFieldsPlan> {
+    #[cfg(test)]
+    TEST_CROSS_FIELDS_RESOLVES.fetch_add(1, Ordering::Relaxed);
+
+    let mut fields = expand_fields(&q.fields, &[segment], sec)?;
+    if fields.is_empty() {
+        return Ok(ResolvedCrossFieldsPlan { groups: Vec::new() });
+    }
+    for f in &mut fields {
+        f.boost *= crate::mapping_boost::boost_of_field(&q.mapping_boosts, &f.name);
+    }
+    let groups = group_fields_by_analyzer(&fields, q.analyzer.as_deref(), &[segment], sec);
+    let mut resolved_groups = Vec::with_capacity(groups.len());
+
+    for (analyzer_name, group_fields) in &groups {
+        let token_counts = analyze_token_counts(analyzers, analyzer_name, &q.query)?;
+        if token_counts.is_empty() {
+            if q.zero_terms_query == ZeroTermsQuery::All {
+                resolved_groups.push(ResolvedCrossFieldsGroup {
+                    zero_terms_all: true,
+                    required_terms: 0,
+                    separate_duplicates: false,
+                    fields: Vec::new(),
+                    tokens: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let total_clauses: usize = token_counts.iter().map(|(_, c)| *c as usize).sum();
+        let Some(required) =
+            required_text_clauses(q.minimum_should_match.as_ref(), q.operator, total_clauses)
+        else {
+            continue;
+        };
+        let required_terms = match q.operator {
+            MatchOperator::And => token_counts.len(),
+            MatchOperator::Or => required,
+        };
+        let separate_duplicates = q.operator == MatchOperator::Or && required_terms > 1;
+        let reachable = if separate_duplicates {
+            total_clauses
+        } else {
+            token_counts.len()
+        };
+        if required_terms > reachable {
+            continue;
+        }
+        let field_ids: Vec<Option<FieldId>> = group_fields
+            .iter()
+            .map(|f| segment.field_id_by_name(&f.name, sec))
+            .collect();
+        let field_stats_per_field: Vec<ShardFieldStats> = group_fields
+            .iter()
+            .map(|f| {
+                lookup_field_stats(&f.name, segment, sec, field_stat_cache)
+                    .unwrap_or_else(|| ShardFieldStats::new(1, 1))
+            })
+            .collect();
+        let field_norm_luts: Vec<Bm25NormLut> = field_stats_per_field
+            .iter()
+            .map(|fs| {
+                let avgdl = compute_avgdl(fs.sum_total_term_freq, fs.doc_count);
+                Bm25NormLut::from_params(bm25, avgdl)
+            })
+            .collect();
+
+        let mut tokens = Vec::with_capacity(token_counts.len());
+        let mut group_possible = true;
+        for (tok, mult) in &token_counts {
+            let stats_pairs: Vec<(u64, ShardFieldStats)> = group_fields
+                .iter()
+                .zip(field_stats_per_field.iter())
+                .map(|(f, fs)| {
+                    (
+                        lookup_term_df(&f.name, tok.as_bytes(), segment, sec, term_stat_cache),
+                        *fs,
+                    )
+                })
+                .collect();
+            let blended_dfs = blend_doc_freqs(&stats_pairs);
+            if blended_dfs.iter().all(|df| *df == 0) {
+                if q.operator == MatchOperator::And {
+                    group_possible = false;
+                    break;
+                }
+                continue;
+            }
+            let mut term_handles = Vec::new();
+            for (f_idx, f) in group_fields.iter().enumerate() {
+                let Some(fid) = field_ids[f_idx] else {
+                    continue;
+                };
+                let Some(dict) = segment.term_dict(fid, sec) else {
+                    continue;
+                };
+                let Some(meta) = dict.seek_exact(tok.as_bytes())? else {
+                    continue;
+                };
+                let fs = &field_stats_per_field[f_idx];
+                let idf = compute_idf(fs.doc_count.max(1), blended_dfs[f_idx]) as f32;
+                let weight = (f.boost * q.boost) * idf;
+                term_handles.push(ResolvedCrossFieldTermHandle {
+                    fid,
+                    meta,
+                    weight,
+                    inverse_norms: field_norm_luts[f_idx],
+                });
+            }
+            if term_handles.is_empty() && q.operator == MatchOperator::And {
+                group_possible = false;
+                break;
+            }
+            tokens.push(ResolvedCrossFieldToken {
+                mult: *mult,
+                term_handles,
+            });
+        }
+        if group_possible {
+            resolved_groups.push(ResolvedCrossFieldsGroup {
+                zero_terms_all: false,
+                required_terms,
+                separate_duplicates,
+                fields: field_ids,
+                tokens,
+            });
+        }
+    }
+    Ok(ResolvedCrossFieldsPlan {
+        groups: resolved_groups,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_cross_fields_window_resolved(
+    q: &MultiMatchQuery,
+    plan: &ResolvedCrossFieldsPlan,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    out_mask.clear_all();
+    if active_mask.is_empty() || plan.groups.is_empty() {
+        return Ok(());
+    }
+    let mut group_max_scores = ScoreBuffer::new();
+    let mut group_other_scores = ScoreBuffer::new();
+    let mut matched_any_group = SelectionMask::new_empty();
+    let use_tb = needs_score && q.tie_breaker != 0.0;
+    let end_doc = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+
+    for group in &plan.groups {
+        if group.zero_terms_all {
+            let group_mask = *active_mask;
+            if needs_score {
+                group_mask.for_each_active(|rel| {
+                    let idx = rel as usize;
+                    let s = 1.0_f32;
+                    if !matched_any_group.is_set(idx) {
+                        group_max_scores.0[idx] = s;
+                    } else if s > group_max_scores.0[idx] {
+                        if use_tb {
+                            group_other_scores.0[idx] += group_max_scores.0[idx];
+                        }
+                        group_max_scores.0[idx] = s;
+                    } else if use_tb {
+                        group_other_scores.0[idx] += s;
+                    }
+                });
+            }
+            matched_any_group.or_assign(&group_mask);
+            continue;
+        }
+        let _ = &group.fields;
+        let mut term_match_counts = [0_u16; MICRO_BATCH_DOCS];
+        let mut group_scores = [0.0_f64; MICRO_BATCH_DOCS];
+        let mut group_possible = true;
+
+        for tok in &group.tokens {
+            let mult = tok.mult;
+            let mut term_max = ScoreBuffer::new();
+            let mut term_other = if use_tb {
+                vec![0.0_f64; MICRO_BATCH_DOCS]
+            } else {
+                Vec::new()
+            };
+            let mut term_matched_any = SelectionMask::new_empty();
+
+            for handle in &tok.term_handles {
+                let Some(postings) = segment.postings(handle.fid, sec) else {
+                    continue;
+                };
+                let mut cursor = postings.open_cursor(handle.meta.to_term_posting_meta())?;
+                let norms = if needs_score {
+                    segment.norms(handle.fid, sec)
+                } else {
+                    None
+                };
+                let mut doc = cursor.advance(base_doc);
+                while doc < end_doc && doc != quorix_index::NO_MORE_DOCS {
+                    stats.visited_postings = stats.visited_postings.saturating_add(1);
+                    let rel = (doc - base_doc) as usize;
+                    if active_mask.is_set(rel) {
+                        if needs_score {
+                            let tf = cursor.freq().max(1) as f32;
+                            let dl = norms
+                                .and_then(|n| n.get(doc as usize).copied())
+                                .unwrap_or(OMITTED_NORM_BYTE);
+                            let s = handle.weight
+                                - handle.weight / (1.0_f32 + tf * handle.inverse_norms.get(dl));
+                            if !term_matched_any.is_set(rel) {
+                                term_max.0[rel] = s;
+                            } else if s > term_max.0[rel] {
+                                if use_tb {
+                                    term_other[rel] += f64::from(term_max.0[rel]);
+                                }
+                                term_max.0[rel] = s;
+                            } else if use_tb {
+                                term_other[rel] += f64::from(s);
+                            }
+                        }
+                        term_matched_any.set(rel);
+                    }
+                    doc = cursor.advance(doc.saturating_add(1));
+                }
+            }
+
+            if term_matched_any.is_empty() && q.operator == MatchOperator::And {
+                group_possible = false;
+                break;
+            }
+            let count_step = if group.separate_duplicates {
+                u16::try_from(mult).unwrap_or(u16::MAX)
+            } else {
+                1
+            };
+            term_matched_any.for_each_active(|rel| {
+                let idx = rel as usize;
+                term_match_counts[idx] = term_match_counts[idx].saturating_add(count_step);
+                if needs_score {
+                    let s = if use_tb {
+                        (f64::from(term_max.0[idx]) + f64::from(q.tie_breaker) * term_other[idx])
+                            as f32
+                    } else {
+                        term_max.0[idx]
+                    };
+                    group_scores[idx] += f64::from(if mult > 1 { s * mult as f32 } else { s });
+                }
+            });
+        }
+
+        if !group_possible {
+            continue;
+        }
+        let req_u16 = group.required_terms as u16;
+        let mut group_mask = SelectionMask::new_empty();
+        active_mask.for_each_active(|rel| {
+            let idx = rel as usize;
+            if term_match_counts[idx] >= req_u16 {
+                group_mask.set(idx);
+                if needs_score {
+                    let s = group_scores[idx] as f32;
+                    if !matched_any_group.is_set(idx) {
+                        group_max_scores.0[idx] = s;
+                    } else if s > group_max_scores.0[idx] {
+                        if use_tb {
+                            group_other_scores.0[idx] += group_max_scores.0[idx];
+                        }
+                        group_max_scores.0[idx] = s;
+                    } else if use_tb {
+                        group_other_scores.0[idx] += s;
+                    }
+                }
+            }
+        });
+        matched_any_group.or_assign(&group_mask);
+    }
+
+    *out_mask = matched_any_group;
+    if needs_score && !out_mask.is_empty() {
+        let tb = q.tie_breaker;
+        out_mask.for_each_active(|rel| {
+            let idx = rel as usize;
+            let combined = if use_tb {
+                group_max_scores.0[idx] + tb * group_other_scores.0[idx]
+            } else {
+                group_max_scores.0[idx]
+            };
+            out_scores.0[idx] += combined;
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_combined_fields_plan(
+    q: &CombinedFieldsQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    field_stat_cache: &HashMap<String, ShardFieldStats>,
+    term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
+) -> QuorixResult<ResolvedCombinedFieldsPlan> {
+    #[cfg(test)]
+    TEST_COMBINED_FIELDS_RESOLVES.fetch_add(1, Ordering::Relaxed);
+
+    let fields = expand_fields(&q.fields, &[segment], sec)?;
+    if fields.is_empty() {
+        return Ok(ResolvedCombinedFieldsPlan {
+            no_match: true,
+            zero_terms_all: false,
+            required_terms: 0,
+            avgdl: 1.0,
+            field_handles: Vec::new(),
+            tokens: Vec::new(),
+        });
+    }
+    let analyzer_name = resolve_field_analyzer(&fields[0].name, None, &[segment], sec);
+    let tokens = analyze_unique_tokens(analyzers, &analyzer_name, &q.query)?;
+    if tokens.is_empty() {
+        return Ok(ResolvedCombinedFieldsPlan {
+            no_match: q.zero_terms_query != ZeroTermsQuery::All,
+            zero_terms_all: q.zero_terms_query == ZeroTermsQuery::All,
+            required_terms: 0,
+            avgdl: 1.0,
+            field_handles: Vec::new(),
+            tokens: Vec::new(),
+        });
+    }
+    let Some(required_terms) =
+        required_text_clauses(q.minimum_should_match.as_ref(), q.operator, tokens.len())
+    else {
+        return Ok(ResolvedCombinedFieldsPlan {
+            no_match: true,
+            zero_terms_all: false,
+            required_terms: 0,
+            avgdl: 1.0,
+            field_handles: Vec::new(),
+            tokens: Vec::new(),
+        });
+    };
+
+    let mut pseudo_doc_count = 0_u64;
+    let mut pseudo_sum_ttf = 0_i64;
+    let mut field_handles = Vec::with_capacity(fields.len());
+    for f in &fields {
+        let weight_f = f.boost;
+        if let Some(fs) = lookup_field_stats(&f.name, segment, sec, field_stat_cache)
+            && fs.doc_count > 0
+        {
+            if fs.doc_count > pseudo_doc_count {
+                pseudo_doc_count = fs.doc_count;
+            }
+            pseudo_sum_ttf = (pseudo_sum_ttf as f64
+                + f64::from(weight_f) * (fs.sum_total_term_freq as f64))
+                as i64;
+        }
+        let fid = segment.field_id_by_name(&f.name, sec);
+        field_handles.push((fid, weight_f));
+    }
+    if pseudo_doc_count == 0 {
+        pseudo_doc_count = 1;
+    }
+    let avgdl = compute_avgdl(pseudo_sum_ttf, pseudo_doc_count) as f32;
+
+    let mut resolved_tokens = Vec::with_capacity(tokens.len());
+    for tok in &tokens {
+        let mut combined_df = 0_u64;
+        for f in &fields {
+            let df = lookup_term_df(&f.name, tok.as_bytes(), segment, sec, term_stat_cache);
+            if df > combined_df {
+                combined_df = df;
+            }
+        }
+        if combined_df == 0 {
+            if q.operator == MatchOperator::And {
+                return Ok(ResolvedCombinedFieldsPlan {
+                    no_match: true,
+                    zero_terms_all: false,
+                    required_terms: 0,
+                    avgdl,
+                    field_handles,
+                    tokens: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let weight =
+            q.boost * (compute_idf(pseudo_doc_count, combined_df.min(pseudo_doc_count)) as f32);
+        let mut postings = Vec::new();
+        for (f_idx, _f) in fields.iter().enumerate() {
+            let (fid_opt, weight_f) = field_handles[f_idx];
+            let Some(fid) = fid_opt else {
+                continue;
+            };
+            let Some(dict) = segment.term_dict(fid, sec) else {
+                continue;
+            };
+            let Some(meta) = dict.seek_exact(tok.as_bytes())? else {
+                continue;
+            };
+            postings.push((fid, meta, weight_f));
+        }
+        if postings.is_empty() && q.operator == MatchOperator::And {
+            return Ok(ResolvedCombinedFieldsPlan {
+                no_match: true,
+                zero_terms_all: false,
+                required_terms: 0,
+                avgdl,
+                field_handles,
+                tokens: Vec::new(),
+            });
+        }
+        resolved_tokens.push(ResolvedCombinedFieldToken { weight, postings });
+    }
+    Ok(ResolvedCombinedFieldsPlan {
+        no_match: false,
+        zero_terms_all: false,
+        required_terms,
+        avgdl,
+        field_handles,
+        tokens: resolved_tokens,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_combined_fields_window_resolved(
+    q: &CombinedFieldsQuery,
+    plan: &ResolvedCombinedFieldsPlan,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    bm25: Bm25Params,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    stats: &mut QueryExecutionStats,
+) -> QuorixResult<()> {
+    out_mask.clear_all();
+    if active_mask.is_empty() || plan.no_match {
+        return Ok(());
+    }
+    if plan.zero_terms_all {
+        *out_mask = *active_mask;
+        if needs_score && q.boost != 0.0 {
+            out_scores.add_assign_const_masked(out_mask, q.boost);
+        }
+        return Ok(());
+    }
+
+    let mut pseudo_dl = [0.0_f32; MICRO_BATCH_DOCS];
+    if needs_score {
+        let norms_per_field: Vec<_> = plan
+            .field_handles
+            .iter()
+            .map(|&(fid, weight_f)| (fid.and_then(|id| segment.norms(id, sec)), weight_f))
+            .collect();
+        active_mask.for_each_active(|rel| {
+            let doc = base_doc + u32::from(rel);
+            let mut norm_value = 0.0_f32;
+            for &(norms, weight_f) in &norms_per_field {
+                if let Some(n) = norms
+                    && let Some(&norm_byte) = n.get(doc as usize)
+                {
+                    norm_value += weight_f * (byte4_to_int(norm_byte) as f32);
+                }
+            }
+            let combined_byte = if norm_value == 0.0 {
+                OMITTED_NORM_BYTE
+            } else {
+                int_to_byte4((norm_value + 0.5_f32).floor().min(i32::MAX as f32) as u32)
+            };
+            pseudo_dl[rel as usize] = byte4_to_int(combined_byte) as f32;
+        });
+    }
+
+    let k1 = bm25.k1;
+    let b = bm25.b;
+    let one_minus_b = 1.0_f32 - b;
+    let avgdl = plan.avgdl;
+    let mut term_match_counts = [0_u16; MICRO_BATCH_DOCS];
+    let mut local_scores = [0.0_f64; MICRO_BATCH_DOCS];
+    let end_doc = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
+
+    for tok in &plan.tokens {
+        let mut pseudo_tf = [0.0_f32; MICRO_BATCH_DOCS];
+        let mut term_matched = SelectionMask::new_empty();
+        for &(fid, meta, weight_f) in &tok.postings {
+            let Some(postings) = segment.postings(fid, sec) else {
+                continue;
+            };
+            let mut cursor = postings.open_cursor(meta.to_term_posting_meta())?;
+            let mut doc = cursor.advance(base_doc);
+            while doc < end_doc && doc != quorix_index::NO_MORE_DOCS {
+                stats.visited_postings = stats.visited_postings.saturating_add(1);
+                let rel = (doc - base_doc) as usize;
+                if active_mask.is_set(rel) {
+                    if needs_score {
+                        let tf = cursor.freq().max(1) as f32;
+                        pseudo_tf[rel] += tf * weight_f;
+                    }
+                    term_matched.set(rel);
+                }
+                doc = cursor.advance(doc.saturating_add(1));
+            }
+        }
+        if term_matched.is_empty() && q.operator == MatchOperator::And {
+            return Ok(());
+        }
+        term_matched.for_each_active(|rel| {
+            let idx = rel as usize;
+            term_match_counts[idx] = term_match_counts[idx].saturating_add(1);
+            if needs_score {
+                let freq = pseudo_tf[idx];
+                let dl = pseudo_dl[idx];
+                let inverse_norm = 1.0_f32 / (k1 * (one_minus_b + b * dl / avgdl));
+                let s = tok.weight - tok.weight / (1.0_f32 + freq * inverse_norm);
+                local_scores[idx] += f64::from(s);
+            }
+        });
+    }
+
+    let req_u16 = plan.required_terms as u16;
+    active_mask.for_each_active(|rel| {
+        let idx = rel as usize;
+        if term_match_counts[idx] >= req_u16 {
+            out_mask.set(idx);
+            if needs_score {
+                out_scores.0[idx] += local_scores[idx] as f32;
+            }
+        }
+    });
+    Ok(())
+}
 
 /// Maximum consecutive missing `FieldId` slots tolerated when probing `SegmentReader::field_info`
 /// (ensures FLS-denied gaps do not terminate field enumeration prematurely).

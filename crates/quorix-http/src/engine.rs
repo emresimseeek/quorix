@@ -1577,6 +1577,10 @@ impl PublishedReaders {
         }
     }
 
+    pub(crate) fn keyword_normalizers(&self) -> Arc<BTreeMap<String, String>> {
+        self.keyword_normalizers.load_full()
+    }
+
     pub(crate) fn set_constant_keywords(&self, values: BTreeMap<String, String>) {
         let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         let values = Arc::new(values);
@@ -3133,6 +3137,38 @@ pub struct SearchScope {
     pub(crate) shard_bases: BTreeMap<String, u32>,
     /// Full searched shard list per split index when a query contains `slice`.
     pub(crate) slice_shards: BTreeMap<String, Vec<u32>>,
+}
+
+thread_local! {
+    static SEARCH_CANCEL: std::cell::RefCell<Option<CancellationToken>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `cancel` installed as the ambient cancellation token for search execution on
+/// this thread.
+pub(crate) fn with_search_cancel<T>(cancel: CancellationToken, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<CancellationToken>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            SEARCH_CANCEL.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(SEARCH_CANCEL.with(|slot| slot.borrow_mut().replace(cancel)));
+    f()
+}
+
+/// Combines the ambient search cancellation token (if any) with an optional request `timeout`.
+pub(crate) fn current_search_cancel(timeout: Option<Duration>) -> CancellationToken {
+    let base = SEARCH_CANCEL.with(|slot| slot.borrow().clone());
+    match (base, timeout) {
+        (Some(tok), Some(t)) => Instant::now()
+            .checked_add(t)
+            .map_or_else(|| tok.clone(), |d| tok.child_with_deadline(d)),
+        (Some(tok), None) => tok,
+        (None, Some(t)) => CancellationToken::with_timeout(t),
+        (None, None) => CancellationToken::new(),
+    }
 }
 
 /// Per-target and per-shard-unit prepared queries built once for a request, together with a
@@ -16855,9 +16891,7 @@ impl SingleNodeEngine {
             return self.search_scope(&wrapped, &inner, sec, force_shard_doc);
         }
         let started = std::time::Instant::now();
-        let cancel = request
-            .timeout
-            .map_or_else(CancellationToken::new, CancellationToken::with_timeout);
+        let cancel = current_search_cancel(request.timeout);
         let result = (|| {
             let prepared = self.prepare_search(scope, request, None, sec, cancel)?;
             self.search_scope_with_prepared(scope, request, &prepared, sec, force_shard_doc)
@@ -17857,9 +17891,7 @@ impl SingleNodeEngine {
                 return Err(too_many_buckets_error(max_buckets, declared));
             }
         }
-        let cancel = request
-            .timeout
-            .map_or_else(CancellationToken::new, CancellationToken::with_timeout);
+        let cancel = current_search_cancel(request.timeout);
         let prepared = self.prepare_search(scope, request, post_filter, sec, cancel)?;
         // Fast path for filtered `size: 0` aggregation queries with no `post_filter`:
         // evaluate segment queries ONCE, derive `total_hits` directly, and only collect

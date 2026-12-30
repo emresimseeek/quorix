@@ -12,12 +12,24 @@ fn query_shard(reason: impl Into<String>) -> QuorixError {
     }
 }
 
+fn resolved_field_type(meta: &IndexMetadata, field: &str) -> Option<FieldType> {
+    let f = meta.mapping.get_field_path(field)?;
+    if f.field_type == FieldType::Alias {
+        return f
+            .alias_path
+            .as_deref()
+            .and_then(|target| meta.mapping.get_field_path(target))
+            .map(|target| target.field_type);
+    }
+    Some(f.field_type)
+}
+
 /// Checks a single `(kind, field, field_type)` pair against OpenSearch's field-type query rules.
 ///
 /// Covers `geo_point`, `geo_shape`, `binary`, and pattern/phrase-prefix/fuzzy type restrictions in
 /// one table so every leaf query and multi-field query shares the exact same error type and text.
 fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixResult<()> {
-    let Some(ft) = meta.mapping.get_field_path(field).map(|f| f.field_type) else {
+    let Some(ft) = resolved_field_type(meta, field) else {
         return Ok(());
     };
     match (ft, kind) {
@@ -78,7 +90,7 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
 }
 
 fn check_field_value(meta: &IndexMetadata, field: &str, text: &str) -> QuorixResult<()> {
-    let Some(ft) = meta.mapping.get_field_path(field).map(|f| f.field_type) else {
+    let Some(ft) = resolved_field_type(meta, field) else {
         return Ok(());
     };
     let trimmed = text.trim();

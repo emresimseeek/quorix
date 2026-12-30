@@ -371,6 +371,8 @@ pub struct PercolatorIndex {
     fallback: Vec<usize>,
     /// Optional explicit field types.
     field_types: HashMap<String, PercolatorFieldType>,
+    /// Optional keyword field normalizer filter lists (`field_path -> comma-separated filters`).
+    keyword_normalizers: Arc<BTreeMap<String, String>>,
     /// Default analyzer for text fields (defaults to `"standard"`).
     default_analyzer: String,
 }
@@ -390,8 +392,19 @@ impl PercolatorIndex {
             inverted: HashMap::new(),
             fallback: Vec::new(),
             field_types: HashMap::new(),
+            keyword_normalizers: Arc::new(BTreeMap::new()),
             default_analyzer: "standard".to_owned(),
         }
+    }
+
+    /// Declares keyword field normalizer filter lists (`field_path -> comma-separated filters`)
+    /// so ephemeral percolator segments lower both indexed document values and query terms.
+    pub fn register_keyword_normalizers(
+        &mut self,
+        normalizers: BTreeMap<String, String>,
+    ) -> &mut Self {
+        self.keyword_normalizers = Arc::new(normalizers);
+        self
     }
 
     /// Declares the [`PercolatorFieldType`] for `field`.
@@ -440,6 +453,7 @@ impl PercolatorIndex {
             analyzers,
             &self.default_analyzer,
             &self.field_types,
+            &self.keyword_normalizers,
         );
         match extracted {
             ExtractedClause::Never => {}
@@ -481,8 +495,13 @@ impl PercolatorIndex {
             return Ok(Vec::new());
         }
 
-        let (segment, doc_terms) =
-            build_single_doc_segment(doc, &self.field_types, &self.default_analyzer, analyzers)?;
+        let (segment, doc_terms) = build_single_doc_segment(
+            doc,
+            &self.field_types,
+            &self.keyword_normalizers,
+            &self.default_analyzer,
+            analyzers,
+        )?;
 
         // Gather deduplicated candidate query indices from inverted index + fallback list.
         let mut seen: HashSet<usize> = HashSet::new();
@@ -517,8 +536,13 @@ impl PercolatorIndex {
         if self.queries.is_empty() {
             return Ok(Vec::new());
         }
-        let (segment, _) =
-            build_single_doc_segment(doc, &self.field_types, &self.default_analyzer, analyzers)?;
+        let (segment, _) = build_single_doc_segment(
+            doc,
+            &self.field_types,
+            &self.keyword_normalizers,
+            &self.default_analyzer,
+            analyzers,
+        )?;
         let all: Vec<usize> = (0..self.queries.len()).collect();
         eval_candidates(&self.queries, &all, segment.as_ref(), analyzers, sec)
     }
@@ -557,19 +581,34 @@ fn eval_candidates(
 ///
 /// Soundness invariant: if a document matches `query`, then either the query is classified as
 /// `Fallback`, or the document MUST contain at least one `(field, term)` emitted in `AnyOf`.
+fn normalize_keyword_if_configured(
+    keyword_normalizers: &BTreeMap<String, String>,
+    field: &str,
+    value: &str,
+) -> String {
+    if let Some(filters) = keyword_normalizers.get(field) {
+        quorix_index::apply_normalizer_filters(filters, std::borrow::Cow::Borrowed(value))
+            .into_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
 fn extract_candidate_clause(
     query: &Query,
     analyzers: &AnalyzerRegistry,
     default_analyzer: &str,
     field_types: &HashMap<String, PercolatorFieldType>,
+    keyword_normalizers: &BTreeMap<String, String>,
 ) -> ExtractedClause {
     match query {
         Query::MatchNone(_) => ExtractedClause::Never,
         Query::Term(q) => match &q.value {
             TermValue::String(s) => {
                 // If field is explicitly `Text` or inferred as text, term matches indexed token.
-                // Exact `Keyword` fields also index verbatim `s`.
-                ExtractedClause::AnyOf(vec![(q.field.clone(), s.clone())])
+                // Exact `Keyword` fields apply their configured normalizer (if any).
+                let norm = normalize_keyword_if_configured(keyword_normalizers, &q.field, s);
+                ExtractedClause::AnyOf(vec![(q.field.clone(), norm)])
             }
             TermValue::Bool(b) => ExtractedClause::AnyOf(vec![(
                 q.field.clone(),
@@ -581,7 +620,11 @@ fn extract_candidate_clause(
             let mut pairs = Vec::with_capacity(q.values.len());
             for v in &q.values {
                 match v {
-                    TermValue::String(s) => pairs.push((q.field.clone(), s.clone())),
+                    TermValue::String(s) => {
+                        let norm =
+                            normalize_keyword_if_configured(keyword_normalizers, &q.field, s);
+                        pairs.push((q.field.clone(), norm));
+                    }
                     TermValue::Bool(b) => pairs.push((
                         q.field.clone(),
                         if *b { "true" } else { "false" }.to_owned(),
@@ -662,7 +705,13 @@ fn extract_candidate_clause(
             // Try to extract from the most selective `must` or `filter` clause first.
             let mut best_conj: Option<Vec<(String, String)>> = None;
             for clause in q.must.iter().chain(q.filter.iter()) {
-                match extract_candidate_clause(clause, analyzers, default_analyzer, field_types) {
+                match extract_candidate_clause(
+                    clause,
+                    analyzers,
+                    default_analyzer,
+                    field_types,
+                    keyword_normalizers,
+                ) {
                     ExtractedClause::Never => return ExtractedClause::Never,
                     ExtractedClause::Fallback => {}
                     ExtractedClause::AnyOf(pairs) => {
@@ -678,8 +727,13 @@ fn extract_candidate_clause(
             if q.must.is_empty() && q.filter.is_empty() && !q.should.is_empty() {
                 let mut union = Vec::new();
                 for clause in &q.should {
-                    match extract_candidate_clause(clause, analyzers, default_analyzer, field_types)
-                    {
+                    match extract_candidate_clause(
+                        clause,
+                        analyzers,
+                        default_analyzer,
+                        field_types,
+                        keyword_normalizers,
+                    ) {
                         ExtractedClause::Never => {}
                         ExtractedClause::Fallback => return ExtractedClause::Fallback,
                         ExtractedClause::AnyOf(pairs) => union.extend(pairs),
@@ -693,19 +747,37 @@ fn extract_candidate_clause(
             }
             ExtractedClause::Fallback
         }
-        Query::ConstantScore(q) => {
-            extract_candidate_clause(&q.filter, analyzers, default_analyzer, field_types)
-        }
-        Query::Boosting(q) => {
-            extract_candidate_clause(&q.positive, analyzers, default_analyzer, field_types)
-        }
-        Query::FunctionScore(q) => {
-            extract_candidate_clause(&q.query, analyzers, default_analyzer, field_types)
-        }
+        Query::ConstantScore(q) => extract_candidate_clause(
+            &q.filter,
+            analyzers,
+            default_analyzer,
+            field_types,
+            keyword_normalizers,
+        ),
+        Query::Boosting(q) => extract_candidate_clause(
+            &q.positive,
+            analyzers,
+            default_analyzer,
+            field_types,
+            keyword_normalizers,
+        ),
+        Query::FunctionScore(q) => extract_candidate_clause(
+            &q.query,
+            analyzers,
+            default_analyzer,
+            field_types,
+            keyword_normalizers,
+        ),
         Query::DisMax(q) => {
             let mut union = Vec::new();
             for sub in &q.queries {
-                match extract_candidate_clause(sub, analyzers, default_analyzer, field_types) {
+                match extract_candidate_clause(
+                    sub,
+                    analyzers,
+                    default_analyzer,
+                    field_types,
+                    keyword_normalizers,
+                ) {
                     ExtractedClause::Never => {}
                     ExtractedClause::Fallback => return ExtractedClause::Fallback,
                     ExtractedClause::AnyOf(pairs) => union.extend(pairs),
@@ -728,6 +800,7 @@ type SingleDocSegment = (Arc<dyn SegmentReader>, HashSet<(String, String)>);
 fn build_single_doc_segment(
     doc: &PercolatorDocument,
     field_types: &HashMap<String, PercolatorFieldType>,
+    keyword_normalizers: &Arc<BTreeMap<String, String>>,
     default_analyzer: &str,
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<SingleDocSegment> {
@@ -874,8 +947,10 @@ fn build_single_doc_segment(
                 let mut kw_counts: BTreeMap<String, u32> = BTreeMap::new();
                 for v in values {
                     if let PercolatorFieldValue::Text(s) = v {
-                        doc_terms.insert((field_name.clone(), s.clone()));
-                        *kw_counts.entry(s.clone()).or_insert(0) += 1;
+                        let norm =
+                            normalize_keyword_if_configured(keyword_normalizers, field_name, s);
+                        doc_terms.insert((field_name.clone(), norm.clone()));
+                        *kw_counts.entry(norm).or_insert(0) += 1;
                     }
                 }
                 if !kw_counts.is_empty() {
@@ -1130,6 +1205,9 @@ fn build_single_doc_segment(
             reason: format!("percolator QsegSegmentReader::from_qseg failed: {e}"),
             caused_by: None,
         })?;
+    if !keyword_normalizers.is_empty() {
+        seg_reader.set_keyword_normalizers_shared(keyword_normalizers);
+    }
     Ok((Arc::new(seg_reader), doc_terms))
 }
 

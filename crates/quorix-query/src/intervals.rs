@@ -9,14 +9,21 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use hashbrown::HashMap as FastHashMap;
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream};
-use quorix_common::{FieldId, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{
+    CancellationToken, CircuitBreakerRegistry, FieldId, MemoryReservation, QuorixError,
+    QuorixResult, SecurityContext,
+};
 use quorix_index::{PositionOccurrence, ScopedPositionsReader, SegmentReader, TermMeta};
 
 use crate::automaton::{
-    DEFAULT_FUZZY_MAX_EXPANSIONS, DEFAULT_MAX_DETERMINIZED_STATES, compile_regexp,
-    compile_wildcard, expand_fuzzy_terms,
+    DEFAULT_FUZZY_MAX_EXPANSIONS, DEFAULT_MAX_DETERMINIZED_STATES, RequestBytesGuard,
+    compile_regexp, compile_wildcard, expand_fuzzy_terms_with_cancel,
+    expand_fuzzy_terms_with_cancel_and_breakers,
 };
 use crate::batch::{ScoreBuffer, SelectionMask};
 use crate::dsl::{
@@ -27,15 +34,35 @@ use crate::exec::QueryExecutionStats;
 use crate::interval_source::{
     self as source, DocSource, Relation, Source, SourceRef, frequency, min_extent, walk,
 };
-use crate::phrase::{analyze_phrase_tokens, expand_prefix_terms};
+use crate::phrase::{analyze_phrase_tokens, expand_prefix_terms_with_cancel};
 use crate::script_exec::{CompiledSearchScript, ScriptParam, ScriptValue};
 use quorix_painless::ScriptContext;
 
 /// Default Lucene 10 saturating interval scoring parameter.
 pub const DEFAULT_INTERVAL_K1: f32 = 1.0;
 
-/// Default expansion cap for `prefix` / `wildcard` interval leaves.
-const DEFAULT_INTERVAL_MAX_EXPANSIONS: usize = 1_024;
+/// Default expansion cap for `prefix` / `wildcard` / `regexp` interval leaves matching
+/// OpenSearch 3.10.1 (`128`).
+const DEFAULT_INTERVAL_MAX_EXPANSIONS: usize = 128;
+
+#[cfg(test)]
+static TEST_INTERVAL_SCRIPT_COMPILES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_test_interval_script_compiles() {
+    TEST_INTERVAL_SCRIPT_COMPILES.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn test_interval_script_compiles() -> usize {
+    TEST_INTERVAL_SCRIPT_COMPILES.load(Ordering::Relaxed)
+}
+
+fn interval_too_many_terms(pattern: &str, limit: usize) -> QuorixError {
+    QuorixError::IllegalState {
+        reason: format!("Automaton [{pattern}] expanded to too many terms (limit {limit})"),
+    }
+}
 
 /// Computes Lucene 10 saturating interval score: `boost * (1 - k1 / (k1 + freq))`, in the
 /// order of operations of Lucene.
@@ -194,6 +221,218 @@ fn analyze_edges(
     Ok(edges)
 }
 
+/// Pre-expanded term metadata for interval `prefix` / `wildcard` / `regexp` / `fuzzy` rules in
+/// one segment, keyed by rule pointer address.
+pub(crate) type PreexpandedIntervalTerms = FastHashMap<usize, Vec<TermMeta>>;
+
+/// Expands all `prefix`, `wildcard`, `regexp`, and `fuzzy` rules of `q` once for `segment` so
+/// window evaluation never re-walks the term dictionary per 1024-doc batch.
+///
+/// Memory for the retained [`TermMeta`] lists is reserved incrementally against
+/// [`quorix_common::BreakerKind::Request`] and returned with the map so it is released on drop.
+pub(crate) fn preexpand_interval_rules(
+    q: &IntervalsQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    cancel: Option<&CancellationToken>,
+    breakers: Option<&CircuitBreakerRegistry>,
+) -> QuorixResult<(PreexpandedIntervalTerms, Option<MemoryReservation>)> {
+    let mut out = PreexpandedIntervalTerms::new();
+    let mut guard = RequestBytesGuard::new(breakers);
+    let visit = |rule: &IntervalRule,
+                 out: &mut PreexpandedIntervalTerms,
+                 guard: &mut RequestBytesGuard<'_>|
+     -> QuorixResult<()> {
+        #[allow(clippy::too_many_arguments)]
+        fn walk_rule(
+            rule: &IntervalRule,
+            default_field: &str,
+            segment: &dyn SegmentReader,
+            sec: &SecurityContext,
+            analyzers: &AnalyzerRegistry,
+            cancel: Option<&CancellationToken>,
+            out: &mut PreexpandedIntervalTerms,
+            guard: &mut RequestBytesGuard<'_>,
+        ) -> QuorixResult<()> {
+            match rule {
+                IntervalRule::Match(r) => {
+                    if let Some(f) = r.filter.as_deref().and_then(IntervalFilter::rule) {
+                        walk_rule(
+                            f,
+                            default_field,
+                            segment,
+                            sec,
+                            analyzers,
+                            cancel,
+                            out,
+                            guard,
+                        )?;
+                    }
+                }
+                IntervalRule::AllOf(r) => {
+                    for child in &r.intervals {
+                        walk_rule(
+                            child,
+                            default_field,
+                            segment,
+                            sec,
+                            analyzers,
+                            cancel,
+                            out,
+                            guard,
+                        )?;
+                    }
+                    if let Some(f) = r.filter.as_deref().and_then(IntervalFilter::rule) {
+                        walk_rule(
+                            f,
+                            default_field,
+                            segment,
+                            sec,
+                            analyzers,
+                            cancel,
+                            out,
+                            guard,
+                        )?;
+                    }
+                }
+                IntervalRule::AnyOf(r) => {
+                    for child in &r.intervals {
+                        walk_rule(
+                            child,
+                            default_field,
+                            segment,
+                            sec,
+                            analyzers,
+                            cancel,
+                            out,
+                            guard,
+                        )?;
+                    }
+                    if let Some(f) = r.filter.as_deref().and_then(IntervalFilter::rule) {
+                        walk_rule(
+                            f,
+                            default_field,
+                            segment,
+                            sec,
+                            analyzers,
+                            cancel,
+                            out,
+                            guard,
+                        )?;
+                    }
+                }
+                IntervalRule::Prefix(r) => {
+                    let field = r.use_field.as_deref().unwrap_or(default_field);
+                    if let Some(id) = segment.field_id_by_name(field, sec)
+                        && let Some(dict) = segment.term_dict(id, sec)
+                    {
+                        let prefix = single_term(&r.prefix, r.analyzer.as_deref(), analyzers)?;
+                        let cap = DEFAULT_INTERVAL_MAX_EXPANSIONS;
+                        let terms = expand_prefix_terms_with_cancel(
+                            &dict,
+                            prefix.as_bytes(),
+                            cap + 1,
+                            cancel,
+                        )?;
+                        if terms.len() > cap {
+                            return Err(interval_too_many_terms(&format!("{prefix}*"), cap));
+                        }
+                        guard.grow((terms.len() * std::mem::size_of::<TermMeta>()) as u64)?;
+                        out.insert(
+                            std::ptr::from_ref(r).addr(),
+                            terms.into_iter().map(|(_, m)| m).collect(),
+                        );
+                    }
+                }
+                IntervalRule::Wildcard(r) => {
+                    let field = r.use_field.as_deref().unwrap_or(default_field);
+                    if let Some(id) = segment.field_id_by_name(field, sec)
+                        && let Some(dict) = segment.term_dict(id, sec)
+                    {
+                        let dfa =
+                            compile_wildcard(&r.pattern, false, DEFAULT_MAX_DETERMINIZED_STATES)?;
+                        let cap = DEFAULT_INTERVAL_MAX_EXPANSIONS;
+                        let mut metas = Vec::new();
+                        dfa.intersect_term_dict_stream_with_cancel(
+                            &dict,
+                            Some(cap + 1),
+                            cancel,
+                            |_, m| {
+                                if metas.len() >= cap {
+                                    return Err(interval_too_many_terms(&r.pattern, cap));
+                                }
+                                guard.grow(std::mem::size_of::<TermMeta>() as u64)?;
+                                metas.push(m);
+                                Ok(true)
+                            },
+                        )?;
+                        out.insert(std::ptr::from_ref(r).addr(), metas);
+                    }
+                }
+                IntervalRule::Regexp(r) => {
+                    let field = r.use_field.as_deref().unwrap_or(default_field);
+                    if let Some(id) = segment.field_id_by_name(field, sec)
+                        && let Some(dict) = segment.term_dict(id, sec)
+                    {
+                        let dfa = compile_regexp(
+                            &r.pattern,
+                            r.flags,
+                            r.case_insensitive,
+                            DEFAULT_MAX_DETERMINIZED_STATES,
+                        )?;
+                        let cap = r.max_expansions.unwrap_or(DEFAULT_INTERVAL_MAX_EXPANSIONS);
+                        let mut metas = Vec::new();
+                        dfa.intersect_term_dict_stream_with_cancel(
+                            &dict,
+                            Some(cap + 1),
+                            cancel,
+                            |_, m| {
+                                if metas.len() >= cap {
+                                    return Err(interval_too_many_terms(&r.pattern, cap));
+                                }
+                                guard.grow(std::mem::size_of::<TermMeta>() as u64)?;
+                                metas.push(m);
+                                Ok(true)
+                            },
+                        )?;
+                        out.insert(std::ptr::from_ref(r).addr(), metas);
+                    }
+                }
+                IntervalRule::Fuzzy(r) => {
+                    let field = r.use_field.as_deref().unwrap_or(default_field);
+                    if let Some(id) = segment.field_id_by_name(field, sec)
+                        && let Some(dict) = segment.term_dict(id, sec)
+                    {
+                        let term = single_term(&r.term, r.analyzer.as_deref(), analyzers)?;
+                        let (terms, fuzzy_res) = expand_fuzzy_terms_with_cancel_and_breakers(
+                            &dict,
+                            &term,
+                            r.fuzziness,
+                            r.prefix_length,
+                            DEFAULT_FUZZY_MAX_EXPANSIONS,
+                            r.transpositions,
+                            cancel,
+                            guard.breakers(),
+                        )?;
+                        drop(fuzzy_res);
+                        guard.grow((terms.len() * std::mem::size_of::<TermMeta>()) as u64)?;
+                        out.insert(
+                            std::ptr::from_ref(r).addr(),
+                            terms.into_iter().map(|t| t.meta).collect(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        walk_rule(rule, &q.field, segment, sec, analyzers, cancel, out, guard)
+    };
+    require_positions(&q.field, segment, sec)?;
+    visit(&q.rule, &mut out, &mut guard)?;
+    Ok((out, guard.into_reservation()))
+}
+
 /// Builds the source tree of a query for one segment.
 struct Binder<'a> {
     segment: &'a dyn SegmentReader,
@@ -203,7 +442,10 @@ struct Binder<'a> {
     leaves: Vec<Leaf>,
     /// Number of the leaf for a field, a kind of rule and its text: equal clauses are one leaf.
     known: HashMap<(String, String), usize>,
-    scripts: Vec<Rc<ScriptFilter>>,
+    scripts: Vec<(Option<usize>, Rc<ScriptFilter>)>,
+    script_cache: Option<&'a mut FastHashMap<usize, CompiledSearchScript>>,
+    preexpanded: Option<&'a PreexpandedIntervalTerms>,
+    cancel: Option<&'a CancellationToken>,
 }
 
 impl Binder<'_> {
@@ -353,36 +595,59 @@ impl Binder<'_> {
 
     fn prefix(&mut self, r: &IntervalPrefixRule) -> QuorixResult<SourceRef> {
         let field = self.field(r.use_field.as_deref())?.to_owned();
+        let addr = std::ptr::from_ref(r).addr();
+        let pre = self.preexpanded.and_then(|m| m.get(&addr)).cloned();
         let prefix = single_term(&r.prefix, r.analyzer.as_deref(), self.analyzers)?;
         self.leaf(&field, format!("prefix {prefix}"), |this, id| {
+            if let Some(metas) = pre {
+                return Ok(metas);
+            }
             let Some(dict) = this.segment.term_dict(id, this.sec) else {
                 return Ok(Vec::new());
             };
-            let terms =
-                expand_prefix_terms(&dict, prefix.as_bytes(), DEFAULT_INTERVAL_MAX_EXPANSIONS)?;
+            let terms = expand_prefix_terms_with_cancel(
+                &dict,
+                prefix.as_bytes(),
+                DEFAULT_INTERVAL_MAX_EXPANSIONS,
+                this.cancel,
+            )?;
             Ok(terms.into_iter().map(|(_, meta)| meta).collect())
         })
     }
 
     fn wildcard(&mut self, r: &IntervalWildcardRule) -> QuorixResult<SourceRef> {
         let field = self.field(r.use_field.as_deref())?.to_owned();
+        let addr = std::ptr::from_ref(r).addr();
+        let pre = self.preexpanded.and_then(|m| m.get(&addr)).cloned();
         self.leaf(&field, format!("wildcard {}", r.pattern), |this, id| {
+            if let Some(metas) = pre {
+                return Ok(metas);
+            }
             let Some(dict) = this.segment.term_dict(id, this.sec) else {
                 return Ok(Vec::new());
             };
             let dfa = compile_wildcard(&r.pattern, false, DEFAULT_MAX_DETERMINIZED_STATES)?;
-            let terms = dfa.intersect_term_dict(&dict, Some(DEFAULT_INTERVAL_MAX_EXPANSIONS))?;
+            let terms = dfa.intersect_term_dict_with_cancel(
+                &dict,
+                Some(DEFAULT_INTERVAL_MAX_EXPANSIONS),
+                this.cancel,
+            )?;
             Ok(terms.into_iter().map(|(_, meta)| meta).collect())
         })
     }
 
     fn regexp(&mut self, r: &IntervalRegexpRule) -> QuorixResult<SourceRef> {
         let field = r.use_field.as_deref().unwrap_or(self.default_field);
+        let addr = std::ptr::from_ref(r).addr();
+        let pre = self.preexpanded.and_then(|m| m.get(&addr)).cloned();
         let key = format!(
             "regexp {:?} {} {:?} {}",
             r.flags, r.case_insensitive, r.max_expansions, r.pattern
         );
         self.leaf(field, key, |this, id| {
+            if let Some(metas) = pre {
+                return Ok(metas);
+            }
             let Some(dict) = this.segment.term_dict(id, this.sec) else {
                 return Ok(Vec::new());
             };
@@ -393,29 +658,35 @@ impl Binder<'_> {
                 DEFAULT_MAX_DETERMINIZED_STATES,
             )?;
             let cap = r.max_expansions.unwrap_or(DEFAULT_INTERVAL_MAX_EXPANSIONS);
-            let terms = dfa.intersect_term_dict(&dict, Some(cap))?;
+            let terms = dfa.intersect_term_dict_with_cancel(&dict, Some(cap), this.cancel)?;
             Ok(terms.into_iter().map(|(_, meta)| meta).collect())
         })
     }
 
     fn fuzzy(&mut self, r: &IntervalFuzzyRule) -> QuorixResult<SourceRef> {
         let field = self.field(r.use_field.as_deref())?.to_owned();
+        let addr = std::ptr::from_ref(r).addr();
+        let pre = self.preexpanded.and_then(|m| m.get(&addr)).cloned();
         let term = single_term(&r.term, r.analyzer.as_deref(), self.analyzers)?;
         let key = format!(
             "fuzzy {:?} {} {} {term}",
             r.fuzziness, r.prefix_length, r.transpositions
         );
         self.leaf(&field, key, |this, id| {
+            if let Some(metas) = pre {
+                return Ok(metas);
+            }
             let Some(dict) = this.segment.term_dict(id, this.sec) else {
                 return Ok(Vec::new());
             };
-            let terms = expand_fuzzy_terms(
+            let terms = expand_fuzzy_terms_with_cancel(
                 &dict,
                 &term,
                 r.fuzziness,
                 r.prefix_length,
                 DEFAULT_FUZZY_MAX_EXPANSIONS,
                 r.transpositions,
+                this.cancel,
             )?;
             Ok(terms.into_iter().map(|t| t.meta).collect())
         })
@@ -430,13 +701,28 @@ impl Binder<'_> {
             return Ok(input);
         };
         if let IntervalFilter::Script(spec) = filter {
-            let mut wrapped = spec.clone();
-            wrapped.source = format!("def interval = params.interval; {}", spec.source);
-            let script = CompiledSearchScript::compile(&wrapped, ScriptContext::Filter)?;
-            self.scripts.push(Rc::new(ScriptFilter {
-                script: RefCell::new(script),
-                error: RefCell::new(None),
-            }));
+            let addr = std::ptr::from_ref(spec).addr();
+            let script = if let Some(cached) = self
+                .script_cache
+                .as_deref_mut()
+                .and_then(|c| c.remove(&addr))
+            {
+                cached
+            } else {
+                #[cfg(test)]
+                TEST_INTERVAL_SCRIPT_COMPILES.fetch_add(1, Ordering::Relaxed);
+                let mut wrapped = spec.clone();
+                wrapped.source = format!("def interval = params.interval; {}", spec.source);
+                CompiledSearchScript::compile(&wrapped, ScriptContext::Filter)?
+            };
+            let cache_key = self.script_cache.is_some().then_some(addr);
+            self.scripts.push((
+                cache_key,
+                Rc::new(ScriptFilter {
+                    script: RefCell::new(script),
+                    error: RefCell::new(None),
+                }),
+            ));
             return Ok(Rc::new(Source::Script(input, self.scripts.len() - 1)));
         }
         let Some(rule) = filter.rule() else {
@@ -585,7 +871,7 @@ struct DocPositions<'a> {
     segment: &'a dyn SegmentReader,
     sec: &'a SecurityContext,
     leaves: &'a [Leaf],
-    scripts: &'a [Rc<ScriptFilter>],
+    scripts: &'a [(Option<usize>, Rc<ScriptFilter>)],
     doc_id: u32,
     /// One reader per term of a leaf, opened when the leaf is needed for the first time.
     readers: Vec<Option<Vec<ScopedPositionsReader<'a>>>>,
@@ -634,7 +920,7 @@ impl DocSource for DocPositions<'_> {
     }
 
     fn accepts(&self, script: usize) -> Box<dyn FnMut(i32, i32, i32) -> bool> {
-        let filter = Rc::clone(&self.scripts[script]);
+        let filter = Rc::clone(&self.scripts[script].1);
         Box::new(move |start, end, gaps| filter.accepts(start, end, gaps))
     }
 }
@@ -670,6 +956,9 @@ pub(crate) fn eval_intervals_window(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
+    preexpanded: Option<&PreexpandedIntervalTerms>,
+    script_cache: Option<&mut FastHashMap<usize, CompiledSearchScript>>,
+    cancel: Option<&CancellationToken>,
     base_doc: u32,
     active_mask: &SelectionMask,
     needs_score: bool,
@@ -678,11 +967,14 @@ pub(crate) fn eval_intervals_window(
     stats: &mut QueryExecutionStats,
 ) -> QuorixResult<()> {
     let mut matched = SelectionMask::new_empty();
-    for_each_match(
+    for_each_match_with(
         q,
         segment,
         sec,
         analyzers,
+        preexpanded,
+        script_cache,
+        cancel,
         base_doc,
         active_mask,
         stats,
@@ -707,6 +999,35 @@ pub(crate) fn for_each_match(
     base_doc: u32,
     active_mask: &SelectionMask,
     stats: &mut QueryExecutionStats,
+    on_match: impl FnMut(usize, f32),
+) -> QuorixResult<()> {
+    for_each_match_with(
+        q,
+        segment,
+        sec,
+        analyzers,
+        None,
+        None,
+        None,
+        base_doc,
+        active_mask,
+        stats,
+        on_match,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn for_each_match_with(
+    q: &IntervalsQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    preexpanded: Option<&PreexpandedIntervalTerms>,
+    mut script_cache: Option<&mut FastHashMap<usize, CompiledSearchScript>>,
+    cancel: Option<&CancellationToken>,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    stats: &mut QueryExecutionStats,
     mut on_match: impl FnMut(usize, f32),
 ) -> QuorixResult<()> {
     if active_mask.is_empty() {
@@ -721,6 +1042,9 @@ pub(crate) fn for_each_match(
         leaves: Vec::new(),
         known: HashMap::new(),
         scripts: Vec::new(),
+        script_cache: script_cache.as_deref_mut(),
+        preexpanded,
+        cancel,
     };
     let root = binder.rule(&q.rule)?;
     let Binder {
@@ -737,6 +1061,15 @@ pub(crate) fn for_each_match(
     }
     .of(&root, stats)?;
     if candidates.is_empty() {
+        if let Some(cache) = script_cache {
+            for (addr, rc) in scripts {
+                if let Some(addr) = addr
+                    && let Ok(sf) = Rc::try_unwrap(rc)
+                {
+                    cache.insert(addr, sf.script.into_inner());
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -771,7 +1104,21 @@ pub(crate) fn for_each_match(
             on_match(rel as usize, freq);
         }
     });
-    let failed = failed.or_else(|| scripts.iter().find_map(|s| s.error.borrow_mut().take()));
+    drop(doc);
+    let failed = failed.or_else(|| {
+        scripts
+            .iter()
+            .find_map(|(_, s)| s.error.borrow_mut().take())
+    });
+    if let Some(cache) = script_cache {
+        for (addr, rc) in scripts {
+            if let Some(addr) = addr
+                && let Ok(sf) = Rc::try_unwrap(rc)
+            {
+                cache.insert(addr, sf.script.into_inner());
+            }
+        }
+    }
     if let Some(error) = failed {
         return Err(error);
     }

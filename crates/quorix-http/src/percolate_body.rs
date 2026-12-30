@@ -379,6 +379,10 @@ impl SingleNodeEngine {
             for (name, kind) in types {
                 stored.register_field_type(name, kind);
             }
+            let normalizers = shard.readers.keyword_normalizers();
+            if !normalizers.is_empty() {
+                stored.register_keyword_normalizers((*normalizers).clone());
+            }
             let analyzers = self.analyzers_for_targets(std::slice::from_ref(index));
             let mut request =
                 SearchRequest::new(index.clone(), Query::MatchAll(MatchAllQuery { boost: 1.0 }));

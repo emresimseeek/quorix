@@ -434,6 +434,102 @@ pub fn extract_window_sort_keys(
 
 /// Extracts sort keys for every active document inside a single 1024-doc window using the
 /// provided [`quorix_query::AnalyzerRegistry`] (required for `nested.filter` evaluation).
+#[cfg(test)]
+static TEST_NESTED_SORT_FILTER_EVALS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_test_nested_sort_filter_evals() {
+    TEST_NESTED_SORT_FILTER_EVALS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn test_nested_sort_filter_evals() -> usize {
+    TEST_NESTED_SORT_FILTER_EVALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Per-search cache of evaluated `nested.filter` bitsets keyed by `(segment, sort_spec_index)`
+/// so each segment evaluates a nested sort filter at most once across all 1024-doc windows,
+/// rewriting multi-term queries once for the whole shard and reserving breaker bytes before
+/// allocating each bitset.
+#[derive(Default)]
+pub struct NestedSortFilterCache {
+    entries: std::collections::HashMap<
+        (quorix_common::SegmentUlid, usize),
+        std::sync::Arc<quorix_common::FixedBitset>,
+    >,
+    rewritten_filters: std::collections::HashMap<usize, quorix_query::Query>,
+    breakers: Option<quorix_common::CircuitBreakerRegistry>,
+    reservations: Vec<quorix_common::MemoryReservation>,
+}
+
+impl NestedSortFilterCache {
+    /// Attaches a circuit breaker registry so cached bitsets are reserved against
+    /// [`quorix_common::BreakerKind::Request`] before allocation.
+    #[must_use]
+    pub fn with_breakers(
+        mut self,
+        breakers: Option<quorix_common::CircuitBreakerRegistry>,
+    ) -> Self {
+        self.breakers = breakers;
+        self
+    }
+
+    /// Rewrites scoring multi-term leaves inside every `nested.filter` once across all `segments`
+    /// of the shard so `top_terms_*` and clause limits match shard-wide semantics.
+    pub fn rewrite_nested_filters(
+        &mut self,
+        sort_specs: &[SortSpec],
+        segments: &[&dyn SegmentReader],
+        sec: &SecurityContext,
+        cancel: Option<&quorix_common::CancellationToken>,
+    ) -> QuorixResult<()> {
+        for (idx, spec) in sort_specs.iter().enumerate() {
+            if let Some(nested) = &spec.nested
+                && let Some(filter) = &nested.filter
+            {
+                let rewritten = quorix_query::rewrite_multi_terms_on_shard(
+                    filter,
+                    segments,
+                    sec,
+                    cancel,
+                    self.breakers.as_ref(),
+                )?;
+                self.rewritten_filters.insert(idx, rewritten);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rewrites scoring multi-term leaves inside every `nested.filter` across all `segments` of a
+/// shard once before per-segment sort evaluation begins.
+pub(crate) fn rewrite_sort_nested_filters<'a>(
+    sort_specs: &'a [SortSpec],
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    cancel: Option<&quorix_common::CancellationToken>,
+    breakers: Option<&quorix_common::CircuitBreakerRegistry>,
+) -> QuorixResult<std::borrow::Cow<'a, [SortSpec]>> {
+    if !sort_specs
+        .iter()
+        .any(|s| s.nested.as_ref().is_some_and(|n| n.filter.is_some()))
+    {
+        return Ok(std::borrow::Cow::Borrowed(sort_specs));
+    }
+    let mut owned = sort_specs.to_vec();
+    for spec in &mut owned {
+        if let Some(nested) = spec.nested.as_mut()
+            && let Some(filter) = nested.filter.as_ref()
+        {
+            nested.filter = Some(quorix_query::rewrite_multi_terms_on_shard(
+                filter, segments, sec, cancel, breakers,
+            )?);
+        }
+    }
+    Ok(std::borrow::Cow::Owned(owned))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn extract_window_sort_keys_with_analyzers(
     segment: &dyn SegmentReader,
@@ -458,6 +554,39 @@ pub fn extract_window_sort_keys_with_analyzers(
         sec,
         analyzers,
         false,
+        None,
+        out_per_field,
+    )
+}
+
+/// Like [`extract_window_sort_keys_with_analyzers`], reusing evaluated `nested.filter` bitsets
+/// across windows via `nested_filter_cache`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_window_sort_keys_with_cache(
+    segment: &dyn SegmentReader,
+    seg_doc_offset: u32,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    sort_specs: &[SortSpec],
+    scores: &[f32; MICRO_BATCH_DOCS],
+    sec: &SecurityContext,
+    analyzers: &quorix_query::AnalyzerRegistry,
+    nested_filter_cache: Option<&mut NestedSortFilterCache>,
+    out_per_field: &mut Vec<[SortValue; MICRO_BATCH_DOCS]>,
+) -> QuorixResult<()> {
+    extract_window_sort_keys_inner(
+        segment,
+        seg_doc_offset,
+        0,
+        0,
+        base_doc,
+        active_mask,
+        sort_specs,
+        scores,
+        sec,
+        analyzers,
+        false,
+        nested_filter_cache,
         out_per_field,
     )
 }
@@ -477,6 +606,7 @@ pub(crate) fn extract_window_sort_keys_deferring_ids(
     scores: &[f32; MICRO_BATCH_DOCS],
     sec: &SecurityContext,
     analyzers: &quorix_query::AnalyzerRegistry,
+    nested_filter_cache: Option<&mut NestedSortFilterCache>,
     out_per_field: &mut Vec<[SortValue; MICRO_BATCH_DOCS]>,
 ) -> QuorixResult<()> {
     extract_window_sort_keys_inner(
@@ -491,6 +621,7 @@ pub(crate) fn extract_window_sort_keys_deferring_ids(
         sec,
         analyzers,
         true,
+        nested_filter_cache,
         out_per_field,
     )
 }
@@ -508,6 +639,7 @@ fn extract_window_sort_keys_inner(
     sec: &SecurityContext,
     analyzers: &quorix_query::AnalyzerRegistry,
     defer_ids: bool,
+    mut nested_filter_cache: Option<&mut NestedSortFilterCache>,
     out_per_field: &mut Vec<[SortValue; MICRO_BATCH_DOCS]>,
 ) -> QuorixResult<()> {
     // Ensure scratch matrix matches `sort_specs.len()` and is initialized to missing/custom.
@@ -600,6 +732,7 @@ fn extract_window_sort_keys_inner(
                         segment,
                         &dv,
                         nested,
+                        field_idx,
                         base_doc,
                         active_mask,
                         spec.mode,
@@ -607,6 +740,7 @@ fn extract_window_sort_keys_inner(
                         cast,
                         sec,
                         analyzers,
+                        nested_filter_cache.as_deref_mut(),
                         col_buf,
                     )?;
                 } else {
@@ -958,6 +1092,7 @@ fn extract_nested_dv_column_window(
     segment: &dyn SegmentReader,
     dv: &ScopedDocValues<'_>,
     nested: &crate::request::NestedSortSpec,
+    field_idx: usize,
     base_doc: u32,
     active_mask: &SelectionMask,
     mode: SortMode,
@@ -965,6 +1100,7 @@ fn extract_nested_dv_column_window(
     cast: Option<NumericCast>,
     sec: &SecurityContext,
     analyzers: &quorix_query::AnalyzerRegistry,
+    nested_filter_cache: Option<&mut NestedSortFilterCache>,
     col_buf: &mut [SortValue; MICRO_BATCH_DOCS],
 ) -> QuorixResult<()> {
     let Some(bj) = segment.block_join(sec) else {
@@ -974,9 +1110,39 @@ fn extract_nested_dv_column_window(
         return Ok(());
     };
 
-    // Evaluate optional `nested.filter` against child documents in this segment.
-    let filter_matches: Option<std::sync::Arc<quorix_common::FixedBitset>> =
-        if let Some(filter) = &nested.filter {
+    // Evaluate optional `nested.filter` against child documents once per segment, using the
+    // shard-rewritten query when available and reserving breaker bytes before allocation.
+    let filter_matches: Option<std::sync::Arc<quorix_common::FixedBitset>> = if let Some(filter) =
+        &nested.filter
+    {
+        let key = (segment.segment_ulid(), field_idx);
+        if let Some(cache) = nested_filter_cache {
+            if let Some(cached) = cache.entries.get(&key) {
+                Some(std::sync::Arc::clone(cached))
+            } else {
+                let effective_filter = cache.rewritten_filters.get(&field_idx).unwrap_or(filter);
+                if let Some(breakers) = &cache.breakers {
+                    let max_doc = segment.effective_live_docs(sec).max_doc();
+                    let bytes = (quorix_common::words_for_bits(max_doc)
+                        * std::mem::size_of::<u64>()) as u64;
+                    let res = breakers.reserve(quorix_common::BreakerKind::Request, bytes)?;
+                    cache.reservations.push(res);
+                }
+                #[cfg(test)]
+                TEST_NESTED_SORT_FILTER_EVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (bits, _) = quorix_query::execute_query_to_bitset(
+                    effective_filter,
+                    segment,
+                    sec,
+                    analyzers,
+                    quorix_query::QueryExecOptions::default(),
+                )?;
+                cache.entries.insert(key, std::sync::Arc::clone(&bits));
+                Some(bits)
+            }
+        } else {
+            #[cfg(test)]
+            TEST_NESTED_SORT_FILTER_EVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (bits, _) = quorix_query::execute_query_to_bitset(
                 filter,
                 segment,
@@ -985,9 +1151,10 @@ fn extract_nested_dv_column_window(
                 quorix_query::QueryExecOptions::default(),
             )?;
             Some(bits)
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
 
     let mut child_docs: Vec<u32> = Vec::new();
     let mut err: Option<QuorixError> = None;
@@ -1563,5 +1730,292 @@ mod reduce_tests {
     fn double_sum_adds_all_values() {
         let vals = [0.5_f64, 1.25, 2.0];
         assert_eq!(reduce_f64(&vals, SortMode::Sum), Some(3.75));
+    }
+
+    #[test]
+    fn nested_sort_filter_evaluates_once_per_segment() {
+        use quorix_common::{FieldId, SegmentUlid};
+        use quorix_index::{
+            BlockJoinBlock, BlockJoinWriter, DocValuesSectionWriter, FieldInfoEntry,
+            FieldInfosProto, PostingInput, PostingsSectionWriter, QsegReader, QsegWriter,
+            SectionKind, TermDictSectionWriter, TermMeta,
+        };
+        use std::sync::Arc;
+
+        let parents = 800_u32; // 2,400 docs = 3 windows of 1,024
+        let total_docs = parents * 3;
+        let id = SegmentUlid::from_bytes([0x55; 16]);
+        let mut qseg = QsegWriter::new(id, total_docs).expect("qseg");
+        qseg.add_field_infos(&FieldInfosProto {
+            schema_version: 1,
+            fields: vec![
+                FieldInfoEntry {
+                    field_id: 1,
+                    name: "items.price".to_owned(),
+                    field_type: "long".to_owned(),
+                    multi_valued: false,
+                    indexed: false,
+                    doc_values: true,
+                    stored: false,
+                    norms: false,
+                    has_positions: false,
+                    has_offsets: false,
+                    analyzer: None,
+                    similarity: None,
+                },
+                FieldInfoEntry {
+                    field_id: 2,
+                    name: "items.tag".to_owned(),
+                    field_type: "keyword".to_owned(),
+                    multi_valued: false,
+                    indexed: true,
+                    doc_values: false,
+                    stored: false,
+                    norms: false,
+                    has_positions: false,
+                    has_offsets: false,
+                    analyzer: None,
+                    similarity: None,
+                },
+            ],
+        })
+        .expect("fields");
+
+        let mut prices: Vec<Option<i64>> = vec![None; total_docs as usize];
+        let mut posts = Vec::new();
+        let mut blocks = Vec::new();
+        for p in 0..parents {
+            let c0 = p * 3;
+            let c1 = c0 + 1;
+            let parent = c0 + 2;
+            blocks.push(BlockJoinBlock::new(c0, parent).expect("block"));
+            prices[c0 as usize] = Some(i64::from(p));
+            prices[c1 as usize] = Some(i64::from(p * 2));
+            if p % 2 == 0 {
+                posts.push(PostingInput::new(c0, 1, 0));
+            }
+        }
+        let mut dv = DocValuesSectionWriter::new(total_docs).expect("dv");
+        dv.add_i64_column(FieldId::new(1), &prices).expect("prices");
+        let (dv_bytes, _) = dv.finish().expect("dv finish");
+        qseg.add_section(SectionKind::DocValues, dv_bytes)
+            .expect("dv sec");
+
+        let mut pw = PostingsSectionWriter::new();
+        let mut tw = TermDictSectionWriter::new();
+        let m = pw.write_term(&posts, false).expect("term");
+        let meta = TermMeta::from(&m);
+        tw.write_field(
+            2,
+            u64::from(total_docs),
+            std::iter::once((b"keep".as_slice(), meta)),
+        )
+        .expect("dict");
+        let (td, _) = tw.finish().expect("finish dict");
+        qseg.add_section(SectionKind::TermDictFst, td)
+            .expect("dict sec");
+        qseg.add_section(SectionKind::Postings, pw.finish())
+            .expect("post sec");
+        BlockJoinWriter::from_blocks(total_docs, &blocks)
+            .expect("bj")
+            .write_to_qseg(&mut qseg)
+            .expect("write bj");
+        let (raw, _) = qseg.into_bytes().expect("bytes");
+        let reader = Arc::new(QsegReader::open_bytes(raw).expect("open"));
+        let seg = quorix_index::QsegSegmentReader::from_qseg(reader, None, None).expect("seg");
+
+        let filter =
+            quorix_query::parse_query_dsl(r#"{"term":{"items.tag":"keep"}}"#).expect("parse");
+        let spec = SortSpec {
+            field: SortField::Field("items.price".to_owned()),
+            order: SortOrder::Asc,
+            mode: SortMode::Min,
+            missing: SortMissing::Last,
+            unmapped_type: None,
+            numeric_type: None,
+            scaled_float_factor: None,
+            nested: Some(crate::request::NestedSortSpec {
+                path: "items".to_owned(),
+                filter: Some(filter),
+                max_children: None,
+            }),
+        };
+        let specs = [spec];
+        let analyzers = quorix_query::AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let scores = [0.0_f32; MICRO_BATCH_DOCS];
+        let mut cache = NestedSortFilterCache::default();
+        let mut out = Vec::new();
+        reset_test_nested_sort_filter_evals();
+        for win in 0..3_u32 {
+            let mut mask = SelectionMask::new_empty();
+            for p in 0..parents {
+                let doc = p * 3 + 2;
+                let base = win * MICRO_BATCH_DOCS as u32;
+                if doc >= base && doc < base + MICRO_BATCH_DOCS as u32 {
+                    mask.set((doc - base) as usize);
+                }
+            }
+            extract_window_sort_keys_with_cache(
+                &seg,
+                0,
+                win * MICRO_BATCH_DOCS as u32,
+                &mask,
+                &specs,
+                &scores,
+                &sec,
+                &analyzers,
+                Some(&mut cache),
+                &mut out,
+            )
+            .expect("extract");
+        }
+        assert_eq!(test_nested_sort_filter_evals(), 1);
+    }
+
+    #[test]
+    fn nested_sort_filter_top_terms_rewrites_once_for_shard_and_reserves_before_alloc() {
+        use quorix_common::{
+            BreakerLimits, CircuitBreakerRegistry, FieldId, MemoryBudget, MemoryProfile,
+            SegmentUlid,
+        };
+        use quorix_index::{
+            BlockJoinBlock, BlockJoinWriter, DocValuesSectionWriter, FieldInfoEntry,
+            FieldInfosProto, PostingInput, PostingsSectionWriter, QsegReader, QsegWriter,
+            SectionKind, TermDictSectionWriter, TermMeta,
+        };
+        use std::sync::Arc;
+
+        let make_seg = |ulid_byte: u8, tag: &[u8]| {
+            let total_docs = 2_u32; // doc 0 = child, doc 1 = parent
+            let id = SegmentUlid::from_bytes([ulid_byte; 16]);
+            let mut qseg = QsegWriter::new(id, total_docs).expect("qseg");
+            qseg.add_field_infos(&FieldInfosProto {
+                schema_version: 1,
+                fields: vec![
+                    FieldInfoEntry {
+                        field_id: 1,
+                        name: "items.price".to_owned(),
+                        field_type: "long".to_owned(),
+                        multi_valued: false,
+                        indexed: false,
+                        doc_values: true,
+                        stored: false,
+                        norms: false,
+                        has_positions: false,
+                        has_offsets: false,
+                        analyzer: None,
+                        similarity: None,
+                    },
+                    FieldInfoEntry {
+                        field_id: 2,
+                        name: "items.tag".to_owned(),
+                        field_type: "keyword".to_owned(),
+                        multi_valued: false,
+                        indexed: true,
+                        doc_values: false,
+                        stored: false,
+                        norms: false,
+                        has_positions: false,
+                        has_offsets: false,
+                        analyzer: None,
+                        similarity: None,
+                    },
+                ],
+            })
+            .expect("fields");
+            let mut dv = DocValuesSectionWriter::new(total_docs).expect("dv");
+            dv.add_i64_column(FieldId::new(1), &[Some(10), None])
+                .expect("prices");
+            let (dv_bytes, _) = dv.finish().expect("dv finish");
+            qseg.add_section(SectionKind::DocValues, dv_bytes)
+                .expect("dv sec");
+            let mut pw = PostingsSectionWriter::new();
+            let mut tw = TermDictSectionWriter::new();
+            let m = pw
+                .write_term(&[PostingInput::new(0, 1, 0)], false)
+                .expect("term");
+            let meta = TermMeta::from(&m);
+            tw.write_field(2, u64::from(total_docs), std::iter::once((tag, meta)))
+                .expect("dict");
+            let (td, _) = tw.finish().expect("finish dict");
+            qseg.add_section(SectionKind::TermDictFst, td)
+                .expect("dict sec");
+            qseg.add_section(SectionKind::Postings, pw.finish())
+                .expect("post sec");
+            BlockJoinWriter::from_blocks(total_docs, &[BlockJoinBlock::new(0, 1).expect("block")])
+                .expect("bj")
+                .write_to_qseg(&mut qseg)
+                .expect("write bj");
+            let (raw, _) = qseg.into_bytes().expect("bytes");
+            let reader = Arc::new(QsegReader::open_bytes(raw).expect("open"));
+            quorix_index::QsegSegmentReader::from_qseg(reader, None, None).expect("seg")
+        };
+
+        // Segment 0 holds `z1`, segment 1 holds `a1`: shard-wide `top_terms_1` must select `a1`.
+        let seg0 = make_seg(0x61, b"z1");
+        let seg1 = make_seg(0x62, b"a1");
+        let filter = quorix_query::parse_query_dsl(
+            r#"{"wildcard":{"items.tag":{"value":"*1","rewrite":"top_terms_1"}}}"#,
+        )
+        .expect("parse");
+        let spec = SortSpec {
+            field: SortField::Field("items.price".to_owned()),
+            order: SortOrder::Asc,
+            mode: SortMode::Min,
+            missing: SortMissing::Last,
+            unmapped_type: None,
+            numeric_type: None,
+            scaled_float_factor: None,
+            nested: Some(crate::request::NestedSortSpec {
+                path: "items".to_owned(),
+                filter: Some(filter),
+                max_children: None,
+            }),
+        };
+        let specs = [spec];
+        let sec = SecurityContext::unrestricted();
+        let analyzers = quorix_query::AnalyzerRegistry::with_builtins();
+        let rewritten =
+            rewrite_sort_nested_filters(&specs, &[&seg0, &seg1], &sec, None, None).expect("rw");
+        let chosen = rewritten[0]
+            .nested
+            .as_ref()
+            .and_then(|n| n.filter.as_ref())
+            .expect("filter");
+        match chosen {
+            quorix_query::Query::Term(t) => assert_eq!(t.value.as_term_string(), "a1"),
+            other => panic!("expected global top_terms_1 term `a1`, got {other:?}"),
+        }
+
+        // Tiny request breaker must reject BEFORE `execute_query_to_bitset` allocates/runs.
+        let budget = MemoryBudget::from_total_bytes(64 * 1024 * 1024, MemoryProfile::Balanced);
+        let tiny = CircuitBreakerRegistry::with_batch_size(
+            BreakerLimits {
+                request: 4,
+                ..BreakerLimits::from_budget(&budget)
+            },
+            0,
+        );
+        let mut cache = NestedSortFilterCache::default().with_breakers(Some(tiny));
+        let mut mask = SelectionMask::new_empty();
+        mask.set(1);
+        let scores = [0.0_f32; MICRO_BATCH_DOCS];
+        let mut out = Vec::new();
+        reset_test_nested_sort_filter_evals();
+        let err = extract_window_sort_keys_with_cache(
+            &seg0,
+            0,
+            0,
+            &mask,
+            &rewritten,
+            &scores,
+            &sec,
+            &analyzers,
+            Some(&mut cache),
+            &mut out,
+        );
+        assert!(matches!(err, Err(QuorixError::CircuitBreaking { .. })));
+        assert_eq!(test_nested_sort_filter_evals(), 0);
     }
 }

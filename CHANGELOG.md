@@ -36,6 +36,12 @@ Before you update:
   random-token texts, updates with frequent refreshes dropped from 7.94 to 5.20 CPU s/1k documents on one node (median of 5 runs;
   23–32 segments vs 33) and from 15.42 to 11.12 CPU s/1k on three nodes with one replica (median of 5 runs; 48 vs 60 segments);
   mixed updates dropped from 0.49 to 0.33 CPU s/1k (98 vs 106 segments).
+- `wildcard`, `regexp`, `fuzzy`, `prefix`, `intervals` and `span_multi` read the terms of a field once for each segment, stop
+  when the client is gone and respect `indices.query.bool.max_clause_count`. `*abcd*` on 400,000 documents takes 0.11 s
+  instead of 14.5 s ([#211](https://github.com/emresimseeek/quorix/issues/211)).
+- `nested`, `has_child`, `has_parent`, `parent_id`, `cross_fields`, `combined_fields`, `knn_score` scripts and nested sort filters
+  no longer repeat their preparation for every batch of documents. `nested` on 400,000 parents takes 12 ms instead of 4.2 s
+  ([#220](https://github.com/emresimseeek/quorix/issues/220)).
 - Security Analytics (`plugin-secana`) is no longer enabled by `all-plugins`: `_cat/plugins` and `_nodes/plugins` omit it, and all
   `/_plugins/_security_analytics/*` routes answer `501 not_implemented_exception` naming Security Analytics
   ([#216](https://github.com/emresimseeek/quorix/issues/216)).

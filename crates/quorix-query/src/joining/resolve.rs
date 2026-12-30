@@ -87,7 +87,7 @@ pub(crate) fn has_child_across(
 ) -> QuorixResult<Option<Vec<ParentMatch>>> {
     let states: Vec<SegmentJoinState> = group
         .iter()
-        .map(|&pos| load_join_state(segments[pos], sec))
+        .map(|&pos| load_join_state(segments[pos], sec, None))
         .collect::<QuorixResult<_>>()?;
     if states.iter().all(|s| s.join_field.is_none()) {
         return Ok(None);
@@ -168,7 +168,7 @@ pub(crate) fn has_parent_across(
 ) -> QuorixResult<Option<Vec<ChildMatch>>> {
     let states: Vec<SegmentJoinState> = group
         .iter()
-        .map(|&pos| load_join_state(segments[pos], sec))
+        .map(|&pos| load_join_state(segments[pos], sec, None))
         .collect::<QuorixResult<_>>()?;
     if states.iter().all(|s| s.join_field.is_none()) {
         return Ok(None);

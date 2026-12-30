@@ -123,7 +123,8 @@ pub use exec::{
     bind_segment_filter_cache_breakers, collect_dfs_needs, execute_query_filter_match,
     execute_query_on_segment, execute_query_on_shard, execute_query_to_bitset,
     execute_top_k_on_segment, execute_top_k_on_shard, normalize_range_for_segment,
-    numeric_term_to_bkd_exact, query_can_match_segment, segment_filter_cache_stats,
+    numeric_term_to_bkd_exact, query_can_match_segment, rewrite_multi_terms_on_shard,
+    segment_filter_cache_stats, with_bool_max_clause_count,
 };
 pub use function_score::{
     ScoreModeAccum, apply_fvf_modifier, combine_boost_mode, eval_decay_score, random_score_hash,
@@ -251,3 +252,6 @@ pub const UPSTREAM_CRATES: &[&str] = &[
     quorix_vector::CRATE_NAME,
     quorix_painless::CRATE_NAME,
 ];
+
+#[cfg(test)]
+mod joining_once_tests;
