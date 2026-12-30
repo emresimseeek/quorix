@@ -107,6 +107,7 @@ pub fn spawn(
                     state.state_version,
                 )
                 .await;
+            core.prune_member_watchers(&state);
             sync_cluster_uuid(&core, &state, &mut saved_uuid);
             let mut failed = false;
             let caught_up = core.is_caught_up();

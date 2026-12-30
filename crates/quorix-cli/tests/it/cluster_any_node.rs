@@ -2472,6 +2472,19 @@ async fn live_resize_owner_and_legacy_marker_survive_manager_change() {
     // Tracked target owned by live survivor `owner_node`.
     let owner_core = cluster.node(owner_node).cluster_core().expect("core");
     let owner_eng = cluster.node(owner_node).engine().expect("engine");
+    wait_for("owner_node sees write block on src_s", || async {
+        owner_core
+            .applied_state()
+            .and_then(|s| s.index_by_name("src_s").cloned())
+            .is_some_and(|m| {
+                m.settings
+                    .extra
+                    .get("index.blocks.write")
+                    .map(String::as_str)
+                    == Some("true")
+            })
+    })
+    .await;
     let src_uuid = owner_eng.get_index_metadata("src_s").expect("src").uuid;
     let spec = quorix_http::engine::ResizeOwnerSpec {
         source_uuid: src_uuid,
@@ -4410,4 +4423,233 @@ async fn bulk_with_invalid_item_on_another_node_writes_nothing() {
     stop(a).await;
     stop(b).await;
     stop(c).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ack_waits_for_live_followers_to_apply_and_times_out_to_false() {
+    let cluster = Cluster::start("ack-after-apply").await;
+    cluster.create("a", "blk_src", 0).await;
+    cluster.wait_in_sync("blk_src", 1).await;
+    assert_eq!(
+        cluster
+            .http(
+                "a",
+                "PUT",
+                "/map_idx",
+                r#"{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"dynamic":"strict","properties":{"base":{"type":"keyword"}}}}"#,
+            )
+            .await
+            .status,
+        200
+    );
+    cluster.wait_in_sync("map_idx", 1).await;
+    cluster.create("a", "ali_idx", 0).await;
+    cluster.wait_in_sync("ali_idx", 1).await;
+    assert!(cluster.put("a", "ali_idx", "1", r#"{"k":"v"}"#).await);
+    assert_eq!(
+        cluster
+            .http("a", "POST", "/ali_idx/_refresh", "")
+            .await
+            .status,
+        200
+    );
+
+    let leader = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| {
+            let core = cluster.node(n).cluster_core().expect("core");
+            core.leader_id().as_ref() == Some(&core.node_id)
+        })
+        .expect("leader");
+    let followers: Vec<&'static str> = ["a", "b", "c"]
+        .into_iter()
+        .filter(|n| *n != leader)
+        .collect();
+    let other = followers[0];
+    let lagged = followers[1];
+    let leader_id = cluster
+        .node(leader)
+        .cluster_core()
+        .expect("core")
+        .node_id
+        .clone();
+    let lagged_id = cluster
+        .node(lagged)
+        .cluster_core()
+        .expect("core")
+        .node_id
+        .clone();
+
+    // Hold Raft replication and `cluster.applied_wait` to one follower; leader + `other` keep quorum.
+    cluster
+        .net
+        .set(&leader_id, &lagged_id, "cluster.raft", Kind::Hold);
+
+    // Invalid and overflowing timeouts are rejected with 400 before committing anything.
+    for bad in ["not_a_duration", "999999999999999999999d"] {
+        let r_bad = cluster
+            .http(
+                other,
+                "PUT",
+                &format!("/fresh_bad?timeout={bad}"),
+                r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+            )
+            .await;
+        assert_eq!(r_bad.status, 400, "{bad}: {}", r_bad.body);
+    }
+    assert!(
+        cluster
+            .node(leader)
+            .cluster_core()
+            .expect("core")
+            .state()
+            .index_by_name("fresh_bad")
+            .is_none(),
+        "invalid timeout must not commit index creation"
+    );
+
+    // Every cluster change returns 200 with acknowledged: false after `timeout`, never hanging.
+    let r_blk = cluster
+        .http(
+            other,
+            "PUT",
+            "/blk_src/_settings?timeout=400ms",
+            r#"{"index.blocks.write":true}"#,
+        )
+        .await;
+    assert_eq!(r_blk.status, 200, "{}", r_blk.body);
+    assert_eq!(r_blk.json().expect("json")["acknowledged"], false);
+
+    let r_map = cluster
+        .http(
+            other,
+            "PUT",
+            "/map_idx/_mapping?timeout=400ms",
+            r#"{"properties":{"extra":{"type":"keyword"}}}"#,
+        )
+        .await;
+    assert_eq!(r_map.status, 200, "{}", r_map.body);
+    assert_eq!(r_map.json().expect("json")["acknowledged"], false);
+
+    let r_ali = cluster
+        .http(
+            other,
+            "POST",
+            "/_aliases?timeout=400ms",
+            r#"{"actions":[{"add":{"index":"ali_idx","alias":"my_alias_held"}}]}"#,
+        )
+        .await;
+    assert_eq!(r_ali.status, 200, "{}", r_ali.body);
+    assert_eq!(r_ali.json().expect("json")["acknowledged"], false);
+
+    // Create index timeout matches OpenSearch: both acknowledged and shards_acknowledged are false.
+    let r_cr = cluster
+        .http(
+            other,
+            "PUT",
+            "/fresh_idx?timeout=400ms",
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+        )
+        .await;
+    assert_eq!(r_cr.status, 200, "{}", r_cr.body);
+    let cr_json = r_cr.json().expect("json");
+    assert_eq!(cr_json["acknowledged"], false);
+    assert_eq!(cr_json["shards_acknowledged"], false);
+
+    // cluster_manager_timeout must not cut off the ack wait on the follower->leader RPC.
+    let r_split_budget = cluster
+        .http(
+            other,
+            "POST",
+            "/_aliases?cluster_manager_timeout=500ms&timeout=1500ms",
+            r#"{"actions":[{"add":{"index":"ali_idx","alias":"my_alias_split"}}]}"#,
+        )
+        .await;
+    assert_eq!(r_split_budget.status, 200, "{}", r_split_budget.body);
+    assert_eq!(r_split_budget.json().expect("json")["acknowledged"], false);
+
+    // timeout=0s and timeout=-1 return acknowledged: false without waiting.
+    let r_zero = cluster
+        .http(
+            other,
+            "POST",
+            "/_aliases?timeout=0s",
+            r#"{"actions":[{"add":{"index":"ali_idx","alias":"my_alias_zero"}}]}"#,
+        )
+        .await;
+    assert_eq!(r_zero.status, 200, "{}", r_zero.body);
+    assert_eq!(r_zero.json().expect("json")["acknowledged"], false);
+
+    let r_neg = cluster
+        .http(
+            other,
+            "POST",
+            "/_aliases?timeout=-1",
+            r#"{"actions":[{"add":{"index":"ali_idx","alias":"my_alias_neg"}}]}"#,
+        )
+        .await;
+    assert_eq!(r_neg.status, 200, "{}", r_neg.body);
+    assert_eq!(r_neg.json().expect("json")["acknowledged"], false);
+
+    // Prove the request stays pending while the follower is held and the SAME request answers
+    // `acknowledged: true` once the hold is lifted (no real-time sleep proof).
+    cluster
+        .net
+        .set(&leader_id, &lagged_id, "cluster.applied_wait", Kind::Hold);
+    let other_addr = cluster.node(other).local_addr();
+    let pending = tokio::spawn(async move {
+        http_request(
+            other_addr,
+            "POST",
+            "/_aliases?timeout=30s",
+            r#"{"actions":[{"add":{"index":"ali_idx","alias":"my_alias_ok"}}]}"#,
+        )
+        .await
+    });
+    cluster
+        .net
+        .wait_held(&lagged_id, "cluster.applied_wait")
+        .await;
+    assert!(
+        !pending.is_finished(),
+        "request answered while follower apply wait was still held"
+    );
+
+    cluster.net.lift_all();
+
+    let r_ali_ok = pending.await.expect("join pending alias request");
+    assert_eq!(r_ali_ok.status, 200, "{}", r_ali_ok.body);
+    assert_eq!(r_ali_ok.json().expect("json")["acknowledged"], true);
+
+    // Every earlier change is now applied on `lagged` with zero sleeps or wait_for calls.
+    let s_ali = cluster
+        .http(lagged, "GET", "/my_alias_ok/_search", "")
+        .await;
+    assert_eq!(s_ali.status, 200, "{}", s_ali.body);
+    let s_blk = cluster.http(lagged, "GET", "/blk_src/_settings", "").await;
+    assert_eq!(s_blk.status, 200, "{}", s_blk.body);
+    assert!(
+        s_blk.body.contains(r#""write":"true""#),
+        "lagged settings missing block: {}",
+        s_blk.body
+    );
+    let s_map = cluster.http(lagged, "GET", "/map_idx/_mapping", "").await;
+    assert_eq!(s_map.status, 200, "{}", s_map.body);
+    assert!(
+        s_map.body.contains(r#""extra""#),
+        "lagged mapping missing extra: {}",
+        s_map.body
+    );
+    let s_fresh = cluster.http(lagged, "GET", "/fresh_idx", "").await;
+    assert_eq!(s_fresh.status, 200, "{}", s_fresh.body);
+
+    // Auto-created index on first document write is also visible on `lagged` immediately.
+    let r_auto = cluster
+        .http(other, "PUT", "/auto_idx/_doc/1", r#"{"k":"v"}"#)
+        .await;
+    assert_eq!(r_auto.status, 201, "{}", r_auto.body);
+    let s_auto = cluster.http(lagged, "GET", "/auto_idx", "").await;
+    assert_eq!(s_auto.status, 200, "{}", s_auto.body);
+
+    cluster.shutdown().await;
 }

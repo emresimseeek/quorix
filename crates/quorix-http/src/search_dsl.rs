@@ -157,7 +157,13 @@ pub fn parse_timeout(raw: &str) -> QuorixResult<Option<Duration>> {
             )));
         }
     };
-    Ok(Some(Duration::from_secs_f64(secs.max(0.0))))
+    let secs = secs.max(0.0);
+    let duration = Duration::try_from_secs_f64(secs).map_err(|_| {
+        illegal(format!(
+            "failed to parse setting [timeout] with value [{raw}] as a time value: value is out of range"
+        ))
+    })?;
+    Ok(Some(duration))
 }
 
 fn parse_bool_param(name: &str, raw: &str) -> QuorixResult<bool> {
@@ -3819,6 +3825,8 @@ mod tests {
         );
         assert_eq!(parse_timeout("-1").expect("none"), None);
         assert!(parse_timeout("5parsecs").is_err());
+        assert!(parse_timeout("106752d").is_ok());
+        assert!(parse_timeout("999999999999999999999d").is_err());
     }
 
     #[test]

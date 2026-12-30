@@ -19,10 +19,10 @@ use super::membership::{
 };
 use super::replica_apply::wait_for_version;
 use super::wire::{
-    DiscoverReply, DiscoverRequest, HttpAnswerHead, HttpCallHead, JoinRequest, LeaderRef,
-    LeaveRequest, METHOD_DELTA, METHOD_DISCOVER, METHOD_HTTP, METHOD_JOIN, METHOD_LEAVE,
-    METHOD_PING, METHOD_RAFT, PingReply, PingRequest, decode, encode, encode_http_answer,
-    respond_bytes,
+    AppliedWaitReply, AppliedWaitRequest, DiscoverReply, DiscoverRequest, HttpAnswerHead,
+    HttpCallHead, JoinRequest, LeaderRef, LeaveRequest, METHOD_APPLIED_WAIT, METHOD_DELTA,
+    METHOD_DISCOVER, METHOD_HTTP, METHOD_JOIN, METHOD_LEAVE, METHOD_PING, METHOD_RAFT, PingReply,
+    PingRequest, decode, encode, encode_http_answer, respond_bytes,
 };
 
 /// Largest request of a small control call.
@@ -187,9 +187,11 @@ async fn dispatch(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
                 node: core.describe(),
                 cluster_uuid: core.cluster_uuid_text(),
                 primary_open: Some(core.scan_local_open_report()),
+                applied_state_version: Some(core.applied_state_version()),
             };
             reply_json(&call.respond, &reply).await
         }
+        METHOD_APPLIED_WAIT => applied_wait(core, call).await,
         METHOD_DELTA => apply_delta(core, call).await,
         METHOD_HTTP => run_http(core, call).await,
         other => match core.methods.find(other) {
@@ -286,6 +288,19 @@ fn is_transient(err: &QuorixError) -> bool {
             | QuorixError::Timeout { .. }
             | QuorixError::Io { .. }
     )
+}
+
+async fn applied_wait(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), NodeCallError> {
+    let req: AppliedWaitRequest = decode(&call.body.collect(MAX_CONTROL_REQUEST).await?)?;
+    let wait = Duration::from_millis(req.timeout_ms);
+    let local_deadline = tokio::time::Instant::now() + wait;
+    let deadline = local_deadline.min(call.deadline);
+    let wait_for = req.state_version.min(req.after_version.saturating_add(1));
+    let _ = core.wait_local_applied(wait_for, deadline).await;
+    let reply = AppliedWaitReply {
+        applied_state_version: core.applied_state_version(),
+    };
+    reply_json(&call.respond, &reply).await
 }
 
 async fn apply_delta(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), NodeCallError> {

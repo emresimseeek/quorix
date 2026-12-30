@@ -111,6 +111,7 @@ enum PingResult {
     Alive(
         Box<ClusterNode>,
         Option<quorix_http::cluster_service::PrimaryOpenReport>,
+        Option<u64>,
     ),
     Failed {
         unreachable: bool,
@@ -134,9 +135,11 @@ async fn ping(core: &ClusterCore, node: &ClusterNode, body: Vec<u8>) -> PingResu
     )
     .await;
     match answer.and_then(|bytes| decode::<PingReply>(&bytes)) {
-        Ok(reply) if reply.node.id == node.id => {
-            PingResult::Alive(Box::new(reply.node), reply.primary_open)
-        }
+        Ok(reply) if reply.node.id == node.id => PingResult::Alive(
+            Box::new(reply.node),
+            reply.primary_open,
+            reply.applied_state_version,
+        ),
         Ok(reply) => PingResult::Failed {
             unreachable: true,
             reason: format!("address answers as node [{}]", reply.node.id),
@@ -215,7 +218,7 @@ async fn handle_result(
     // would compute other allocations; it is treated like a node that does not answer.
     let needed = core.state().placement_version;
     let result = match result {
-        PingResult::Alive(described, _) if described.placement_version < needed => {
+        PingResult::Alive(described, _, _) if described.placement_version < needed => {
             PingResult::Failed {
                 unreachable: true,
                 reason: format!("it runs a version without placement version [{needed}]"),
@@ -224,7 +227,10 @@ async fn handle_result(
         other => other,
     };
     match result {
-        PingResult::Alive(described, primary_open) => {
+        PingResult::Alive(described, primary_open, applied_state_version) => {
+            if let Some(version) = applied_state_version {
+                core.record_member_applied(&described.id, &described.process_id, version);
+            }
             match primary_open {
                 Some(report) if report.unopened.is_some() => {
                     core.merge_open_report(node.id.clone(), report);

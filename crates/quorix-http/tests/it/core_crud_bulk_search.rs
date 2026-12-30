@@ -1293,3 +1293,66 @@ async fn filter_path_pretty_and_compression_apply_to_core_responses() {
     assert_eq!(via_source.json()["count"], 1);
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn min_score_applies_to_aggregations_and_size_zero_totals() {
+    let n = node().await;
+    for (id, cat, title) in [
+        ("1", "a", "rust rust rust"),
+        ("2", "b", "rust search engine indexing"),
+        ("3", "b", "other unrelated words"),
+    ] {
+        let r = n
+            .call(
+                "PUT",
+                &format!("/ms/_doc/{id}?refresh=true"),
+                &json!({ "cat": cat, "title": title }).to_string(),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+
+    // match_all (score 1.0) with min_score=2.0 yields zero total and empty buckets at size:0.
+    let ma = search(
+        &n,
+        "/ms/_search",
+        r#"{"size":0,"min_score":2.0,"query":{"match_all":{}},"aggs":{"cats":{"terms":{"field":"cat.keyword"}}}}"#,
+    )
+    .await;
+    assert_eq!(ma["hits"]["total"]["value"], 0, "{ma}");
+    assert_eq!(ma["aggregations"]["cats"]["buckets"], json!([]));
+
+    // Discover the highest score so only doc "1" clears min_score.
+    let all = search(
+        &n,
+        "/ms/_search",
+        r#"{"size":10,"query":{"match":{"title":"rust"}}}"#,
+    )
+    .await;
+    let hits = all["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    let top_score = hits[0]["_score"].as_f64().unwrap();
+    let low_score = hits[1]["_score"].as_f64().unwrap();
+    let threshold = f64::midpoint(top_score, low_score);
+
+    for size in [0, 10] {
+        let resp = search(
+            &n,
+            "/ms/_search",
+            &json!({
+                "size": size,
+                "min_score": threshold,
+                "query": { "match": { "title": "rust" } },
+                "aggs": { "cats": { "terms": { "field": "cat.keyword" } } }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(resp["hits"]["total"]["value"], 1, "size={size}: {resp}");
+        let buckets = resp["aggregations"]["cats"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 1, "size={size}: {resp}");
+        assert_eq!(buckets[0]["key"], "a");
+        assert_eq!(buckets[0]["doc_count"], 1);
+    }
+    n.shutdown().await;
+}
