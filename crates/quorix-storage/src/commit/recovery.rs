@@ -714,9 +714,15 @@ pub async fn recover_shard<S: StorageIo>(
         });
     };
 
-    // 4. Replay WAL from min_wal_gen (or 0 on fresh shard).
+    // 4. Replay WAL from min_wal_gen (or 0 on fresh shard). Allow skipping a valid leading orphan
+    // continuation chain ONLY when the first retained generation is exactly `min_wal_gen` (> 1).
     let wal_replay = if wal_dir_exists {
-        replay_wal_dir(io, buf_pool, wal_dir, shard_uuid, min_wal_gen, wal_options)
+        let opts = wal_options.with_allow_leading_orphan_for_gen(
+            wal_options
+                .allow_leading_orphan_for_gen
+                .or_else(|| (min_wal_gen > 1).then_some(min_wal_gen)),
+        );
+        replay_wal_dir(io, buf_pool, wal_dir, shard_uuid, min_wal_gen, opts)
             .await
             .map_err(ShardRecoveryError::Io)?
     } else {

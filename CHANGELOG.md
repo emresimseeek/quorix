@@ -64,6 +64,15 @@ Before you update:
 
 ### Fixed
 
+- Confirmed writes could be lost after a restart when a large bulk request was written over two WAL files, or when a node
+  stopped twice before a commit. 1.0.0 to 1.2.1 have the fault, single nodes too
+  ([#226](https://github.com/emresimseeek/quorix/issues/226)).
+  - A shard whose WAL is damaged in the middle, or misses a range of sequence numbers, now stays closed and names the file
+    and the range; before, the rest of the log was dropped silently. In a cluster the copy is built again from another
+    node. On a single node restore a snapshot, or accept the loss once with `POST /_cluster/reroute`,
+    `allocate_stale_primary` and `accept_data_loss: true`.
+  - When a write fails on the disk and cannot be cleaned up, the shard answers 503 until it is opened again.
+  - Copies that already differ are not repaired by the update: set `index.number_of_replicas` to 0 and back.
 - After a crash during a segment merge, deleted documents could reappear and updated documents could be returned twice when the
   merge carried both previously committed deletes and newer uncommitted deletes ([#228](https://github.com/emresimseeek/quorix/issues/228)).
   To repair an affected index, run `POST /_reindex` into a new index (replacing or deduplicating any affected documents).

@@ -30,12 +30,13 @@ pub use group_commit::{
 };
 pub use reader::{
     ReplayedEntry, SegmentReplayReport, TruncationReason, WalReplayError, WalReplayOptions,
-    WalReplayReader, WalReplayResult, WalTruncation, replay_slices,
+    WalReplayReader, WalReplayResult, WalTornTail, WalTruncation, find_seq_hole,
+    replay_options_for_commit, replay_slices,
 };
 pub use segment_pool::{
     AcquiredWalSegment, DEFAULT_MAX_RECYCLED_SEGMENTS, RetireStats, WAL_ALLOC_TEMP_PREFIX,
     WAL_ALLOC_TEMP_SUFFIX, WAL_RECYCLE_PREFIX, WAL_SEGMENT_PREFIX, WAL_SEGMENT_SUFFIX,
     WalPoolStats, WalSegmentPool, WalSegmentPoolConfig, is_wal_alloc_temp_filename,
     parse_wal_recycle_filename, parse_wal_segment_filename, replay_wal_dir,
-    wal_alloc_temp_filename, wal_recycle_filename, wal_segment_filename,
+    wal_alloc_temp_filename, wal_recycle_filename, wal_segment_filename, zero_torn_tails,
 };
