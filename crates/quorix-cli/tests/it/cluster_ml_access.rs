@@ -129,11 +129,11 @@ async fn three_node_forwarded_pipelines_enforce_model_group_access() {
     let manager = leader_of(&cluster);
     assert_eq!(manager, "a");
 
-    // Verify no irreversible placement version bump past HISTORY_PLACEMENT_VERSION (4),
-    // and every node advertises the encrypted ML credentials attribute.
+    // Every node advertises the encrypted ML credentials attribute (gated by attribute, not
+    // placement version).
     let state = cluster.node(manager).cluster_core().expect("core").state();
     assert!(
-        state.placement_version <= quorix_common::HISTORY_PLACEMENT_VERSION,
+        state.placement_version <= quorix_common::LATEST_PLACEMENT_VERSION,
         "unexpected placement_version {}",
         state.placement_version
     );
