@@ -2,8 +2,8 @@
 //!.
 
 use quorix_common::{
-    BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixError, QuorixResult,
-    SecurityContext,
+    BreakerKind, CancellationToken, CircuitBreakerRegistry, MemoryReservation, QuorixError,
+    QuorixResult, SecurityContext,
 };
 use quorix_index::ColumnKind;
 use quorix_index::SegmentReader;
@@ -41,6 +41,7 @@ pub type DeclaredFields = std::collections::BTreeMap<String, (ColumnKind, Option
 #[derive(Clone, Copy, Default)]
 pub struct AggContext<'a> {
     breaker: Option<&'a CircuitBreakerRegistry>,
+    cancel: Option<&'a CancellationToken>,
     scores: Option<ScoreSource<'a>>,
     owners: Option<&'a [usize]>,
     index_names: Option<&'a [String]>,
@@ -55,6 +56,7 @@ impl<'a> AggContext<'a> {
     pub const fn new(breaker: Option<&'a CircuitBreakerRegistry>) -> Self {
         Self {
             breaker,
+            cancel: None,
             scores: None,
             owners: None,
             index_names: None,
@@ -62,6 +64,21 @@ impl<'a> AggContext<'a> {
             declared: None,
             partial: None,
         }
+    }
+
+    /// Propagates the request cancellation token into nested query/k-NN evaluations.
+    #[must_use]
+    pub const fn with_cancel(self, cancel: &'a CancellationToken) -> Self {
+        Self {
+            cancel: Some(cancel),
+            ..self
+        }
+    }
+
+    /// Request cancellation token, when supplied by the caller.
+    #[must_use]
+    pub const fn cancel(&self) -> Option<&'a CancellationToken> {
+        self.cancel
     }
 
     /// The documents of the run are the nested documents of `path` (`None`: root documents).
@@ -72,6 +89,7 @@ impl<'a> AggContext<'a> {
     {
         AggContext {
             breaker: self.breaker,
+            cancel: self.cancel,
             scores: self.scores,
             owners: self.owners,
             index_names: self.index_names,

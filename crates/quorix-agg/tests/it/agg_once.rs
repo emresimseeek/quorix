@@ -910,6 +910,7 @@ fn fast_range_and_fused_aggs_match_reference_across_edge_cases() {
         &clean_segs,
         &sec_unrestricted,
         None,
+        None,
         &[0, 1],
         &["logs-0".to_owned(), "logs-1".to_owned()],
         Some(&source),

@@ -140,6 +140,7 @@ impl SingleNodeEngine {
         }
         // The rule itself may use fields that the user cannot see.
         let internal = SecurityContext::unrestricted();
+        let cancel = quorix_common::CancellationToken::new();
         let (matches, _) = self.evaluate_filter_docs_per_segment(
             &raw.segments,
             &raw.del_gens,
@@ -148,6 +149,7 @@ impl SingleNodeEngine {
             &self.analyzers_for_targets(&scope.indices),
             &internal,
             false,
+            &cancel,
             None,
         )?;
         Ok(matches

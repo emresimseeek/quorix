@@ -21,7 +21,6 @@ use quorix_index::{
     ScopedDenseBitset, ScopedDocValues, ScopedPostings, ScopedTermDict, SegmentReader, TermMeta,
 };
 use quorix_vector::{DistanceMetric, FilteredSearchParams, RadialConstraint};
-use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::automaton::{RewriteMode, compile_regexp, compile_wildcard, expand_fuzzy_terms};
@@ -33,9 +32,9 @@ use crate::bmw::{
 use crate::cbo::{QueryCostStats, optimize_query};
 use crate::dsl::{
     BoolQuery, BoostingQuery, ConstantScoreQuery, DisMaxQuery, ExistsQuery, FunctionScoreQuery,
-    FuzzyQuery, IdsQuery, KnnQuery, MatchOperator, MatchQuery, PrefixQuery, Query, RangeBound,
-    RangeQuery, RegexpQuery, ScoreFunctionKind, TermQuery, TermValue, TermsQuery, TermsSetQuery,
-    WildcardQuery, ZeroTermsQuery, required_text_clauses,
+    FuzzyQuery, IdsQuery, MatchOperator, MatchQuery, PrefixQuery, Query, RangeBound, RangeQuery,
+    RegexpQuery, ScoreFunctionKind, TermQuery, TermValue, TermsQuery, TermsSetQuery, WildcardQuery,
+    ZeroTermsQuery, required_text_clauses,
 };
 use crate::function_score::{
     ScoreModeAccum, combine_boost_mode_f64, eval_decay_window_f64, eval_fvf_window_f64,
@@ -1117,6 +1116,9 @@ pub struct QueryExecOptions {
     pub bm25: Bm25Params,
     /// Whether to run [`optimize_query`] before execution (default `true`).
     pub enable_cbo: bool,
+    /// Set to `true` when the caller has already checked/rewritten `knn` for this shard, so
+    /// non-k-NN queries pay neither a second tree walk nor a clone.
+    pub knn_checked: bool,
 }
 
 impl Default for QueryExecOptions {
@@ -1124,6 +1126,7 @@ impl Default for QueryExecOptions {
         Self {
             bm25: Bm25Params::default(),
             enable_cbo: true,
+            knn_checked: false,
         }
     }
 }
@@ -1142,11 +1145,28 @@ pub fn execute_query_on_shard(
     if let Some((ids, boost)) = ids_query_constant_boost(query) {
         return Ok(execute_ids_on_shard(ids, boost, segments, sec));
     }
+    let rewritten_opt = if options.knn_checked {
+        None
+    } else {
+        let cancel = CancellationToken::new();
+        crate::knn_rewrite::rewrite_knn_if_needed(
+            query,
+            &crate::knn_rewrite::KnnRewriteContext {
+                segments,
+                sec,
+                analyzers,
+                cancel: &cancel,
+                breakers: None,
+                keep_explain_meta: false,
+            },
+        )?
+    };
+    let effective_query = rewritten_opt.as_ref().unwrap_or(query);
     let mut shard_stats = ShardStatsView::from_segments(segments, sec);
     let optimized = if options.enable_cbo {
-        optimize_query(query.clone(), &shard_stats)
+        optimize_query(effective_query.clone(), &shard_stats)
     } else {
-        query.clone()
+        effective_query.clone()
     };
     shard_stats.bm25 = options.bm25;
     let plan = fold_plan_boosts(
@@ -1183,7 +1203,6 @@ pub fn execute_query_on_shard(
         let live_docs = segment.effective_live_docs(sec);
 
         let mut base_doc = 0_u32;
-        let mut knn_cache = Vec::new();
         let mut range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>> = FastHashMap::new();
         let mut term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>> =
             FastHashMap::new();
@@ -1226,7 +1245,6 @@ pub fn execute_query_on_shard(
                         bm25: options.bm25,
                         field_stat_cache: &field_stat_cache,
                         term_stat_cache: &term_stat_cache,
-                        knn_cache: &mut knn_cache,
                         shared_range_bitsets: None,
                         shared_term_bitsets: None,
                         range_bitsets: &mut range_bitsets,
@@ -1354,7 +1372,8 @@ fn plan_is_stat_free(plan: &Query) -> bool {
         | Query::MatchNone(_)
         | Query::Range(_)
         | Query::Term(_)
-        | Query::Ids(_) => true,
+        | Query::Ids(_)
+        | Query::KnnResolved(_) => true,
         Query::ConstantScore(q) => plan_is_stat_free(&q.filter),
         Query::Bool(b) => b
             .must
@@ -2562,7 +2581,8 @@ fn collect_plan_stats(
         | Query::DistanceFeature(_)
         | Query::RankFeature(_)
         | Query::RankFeatures(_)
-        | Query::NeuralSparse(_) => {}
+        | Query::NeuralSparse(_)
+        | Query::KnnResolved(_) => {}
     }
     Ok(())
 }
@@ -2937,6 +2957,9 @@ pub(crate) struct ResolvedSegmentPlan<'seg> {
     /// Documents that each `Query::Pinned` node pins in this segment (see
     /// [`pinned_docs_in_segment`]), keyed by the node address.
     pinned_docs: FastHashMap<usize, Vec<(u32, usize)>>,
+    /// Pre-resolved segment slot inside each `Query::KnnResolved` node, keyed by the
+    /// `KnnResolvedQuery` allocation address, so window evaluation is an O(1) slice index.
+    knn_seg_slots: FastHashMap<usize, usize>,
 }
 
 /// Range filter that is checked against the numeric doc-values column of the documents that
@@ -2978,6 +3001,7 @@ impl<'seg> ResolvedSegmentPlan<'seg> {
             verified_ranges: FastHashSet::default(),
             ids_docs: FastHashMap::new(),
             pinned_docs: FastHashMap::new(),
+            knn_seg_slots: FastHashMap::new(),
         };
         let mut analyzed_cache: FastHashMap<(String, String), Vec<AnalyzedTerm>> =
             FastHashMap::new();
@@ -3828,6 +3852,12 @@ fn resolve_plan_node<'seg>(
                 term_memo,
                 out,
             )?;
+        }
+        Query::KnnResolved(q) => {
+            if let Some(slot) = q.segment_slot(seg_ulid) {
+                out.knn_seg_slots
+                    .insert(std::ptr::from_ref(q.as_ref()).addr(), slot);
+            }
         }
         Query::Pinned(q) => {
             out.pinned_docs
@@ -5090,7 +5120,6 @@ struct ExecCtx<'a, 'seg> {
     bm25: Bm25Params,
     field_stat_cache: &'a HashMap<String, ShardFieldStats>,
     term_stat_cache: &'a HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
-    knn_cache: &'a mut Vec<(KnnQuery, HashMap<u32, f32>)>,
     shared_range_bitsets: Option<&'a FastHashMap<RangeCacheKey, Arc<FixedBitset>>>,
     shared_term_bitsets: Option<&'a FastHashMap<TermFilterCacheKey, Arc<FixedBitset>>>,
     range_bitsets: &'a mut FastHashMap<RangeCacheKey, Arc<FixedBitset>>,
@@ -5756,7 +5785,11 @@ fn eval_query_window(
             out_mask,
             out_scores,
         ),
-        Query::Knn(q) => eval_knn_window(
+        Query::Knn(_) => Err(QuorixError::Internal {
+            reason: "[knn] query must be rewritten into KnnResolved before execution".to_owned(),
+            caused_by: None,
+        }),
+        Query::KnnResolved(q) => eval_knn_resolved_window(
             q,
             base_doc,
             active_mask,
@@ -5835,8 +5868,8 @@ fn eval_query_window(
     }
 }
 
-fn eval_knn_window(
-    q: &KnnQuery,
+fn eval_knn_resolved_window(
+    q: &crate::dsl::KnnResolvedQuery,
     base_doc: u32,
     active_mask: &SelectionMask,
     needs_score: bool,
@@ -5844,137 +5877,29 @@ fn eval_knn_window(
     out_scores: &mut ScoreBuffer,
     ctx: &mut ExecCtx<'_, '_>,
 ) -> QuorixResult<()> {
-    let cache_pos = if let Some(idx) = ctx
-        .knn_cache
-        .iter()
-        .position(|(cached_q, _)| cached_q.canonical_eq(q))
+    let seg_hits = match ctx
+        .resolved_plan
+        .and_then(|rp| rp.knn_seg_slots.get(&std::ptr::from_ref(q).addr()))
+        .copied()
     {
-        idx
-    } else {
-        let mut hits_map = HashMap::new();
-        if let Some(field_id) = ctx.segment.field_id_by_name(&q.field, ctx.sec) {
-            if let Some(fi) = ctx.segment.field_info(field_id, ctx.sec)
-                && fi.field_type != "knn_vector"
-            {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!("Field '{}' is not knn_vector type.", q.field),
-                });
-            }
-            if let Some(scoped_vec) = ctx.segment.vector_index(field_id, ctx.sec) {
-                let filter_bitmap = if let Some(filter_q) = q.filter.as_deref() {
-                    let mut bm = RoaringBitmap::new();
-                    let priv_token = InternalSystemPrivilege::acquire_audited_internal(
-                        "quorix-query::knn_filter",
-                    );
-                    let max_doc = ctx.segment.doc_count_internal(&priv_token);
-                    let live_docs = ctx.segment.effective_live_docs(ctx.sec);
-                    let mut nested_cache = Vec::new();
-                    let mut nested_range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>> =
-                        FastHashMap::new();
-                    let mut nested_term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>> =
-                        FastHashMap::new();
-                    let mut nested_shape_bitsets: FastHashMap<ShapeCacheKey, Arc<FixedBitset>> =
-                        FastHashMap::new();
-                    let mut nested_phrase_cache = PhraseCursorCache::new();
-                    let mut nested_match_cache = MatchCursorCache::new();
-                    let mut f_base = 0_u32;
-                    while f_base < max_doc {
-                        let mut live_w = SelectionMask::new_empty();
-                        let valid = valid_docs_in_window(f_base, max_doc);
-                        if live_w.fill_from_effective_live_docs(&live_docs, f_base) > 0 {
-                            live_w.and_assign(&valid_tail_mask(valid));
-                            if !live_w.is_empty() {
-                                let mut f_out = SelectionMask::new_empty();
-                                let mut f_scores = ScoreBuffer::new();
-                                let mut f_ctx = ExecCtx {
-                                    segment: ctx.segment,
-                                    sec: ctx.sec,
-                                    analyzers: ctx.analyzers,
-                                    bm25: ctx.bm25,
-                                    field_stat_cache: ctx.field_stat_cache,
-                                    term_stat_cache: ctx.term_stat_cache,
-                                    knn_cache: &mut nested_cache,
-                                    shared_range_bitsets: None,
-                                    shared_term_bitsets: None,
-                                    range_bitsets: &mut nested_range_bitsets,
-                                    term_bitsets: &mut nested_term_bitsets,
-                                    shape_bitsets: &mut nested_shape_bitsets,
-                                    phrase_cache: &mut nested_phrase_cache,
-                                    match_cache: &mut nested_match_cache,
-                                    resolved_plan: None,
-                                    scratch: ctx.scratch,
-                                    competitive_pruning: None,
-                                    max_doc: ctx.max_doc,
-                                    stats: ctx.stats,
-                                };
-                                eval_query_window(
-                                    filter_q,
-                                    f_base,
-                                    &live_w,
-                                    false,
-                                    &mut f_out,
-                                    &mut f_scores,
-                                    &mut f_ctx,
-                                )?;
-                                f_out.for_each_active(|rel| {
-                                    bm.insert(f_base + u32::from(rel));
-                                });
-                            }
-                        }
-                        let Some(next) = f_base.checked_add(MICRO_BATCH_DOCS as u32) else {
-                            break;
-                        };
-                        f_base = next;
-                    }
-                    Some(bm)
-                } else {
-                    None
-                };
-
-                let metric = scoped_vec.metric();
-                let has_score_transform = scoped_vec.score_transform().is_some();
-                let radial =
-                    compile_knn_radial(metric, has_score_transform, q.min_score, q.max_distance)?;
-                let mut params = match (q.k, radial) {
-                    (Some(k), Some(r)) => FilteredSearchParams::new(k).with_radial(r),
-                    (Some(k), None) => FilteredSearchParams::new(k),
-                    (None, Some(r)) => FilteredSearchParams::radial_only(r),
-                    (None, None) => FilteredSearchParams::new(0),
-                };
-                if let Some(ef) = q.ef_search {
-                    params = params.with_ef_search(ef);
-                }
-                params = params.with_oversample_factor(q.oversample_factor.unwrap_or(1.0));
-
-                let (hits, _stats) =
-                    scoped_vec.search_filtered(&q.vector, filter_bitmap.as_ref(), &params)?;
-                for (doc_id, score) in hits {
-                    let final_score = if has_score_transform {
-                        score
-                    } else {
-                        to_opensearch_knn_score(metric, score)
-                    };
-                    hits_map.insert(doc_id, final_score);
-                }
-            }
-        }
-        ctx.knn_cache.push((q.clone(), hits_map));
-        ctx.knn_cache.len() - 1
+        Some(slot) => q.hits_at_slot(slot),
+        None => q.hits_for_segment(ctx.segment.segment_ulid())?,
     };
-
-    let hits = &ctx.knn_cache[cache_pos].1;
-    if hits.is_empty() {
+    if seg_hits.doc_ids.is_empty() {
         return Ok(());
     }
     let window_end = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
-    for (&doc_id, &raw_score) in hits {
-        if doc_id >= base_doc && doc_id < window_end {
-            let rel = (doc_id - base_doc) as usize;
-            if active_mask.is_set(rel) {
-                out_mask.set(rel);
-                if needs_score {
-                    out_scores.as_mut_array()[rel] += raw_score * q.boost;
-                }
+    let start = seg_hits.doc_ids.partition_point(|&d| d < base_doc);
+    for idx in start..seg_hits.doc_ids.len() {
+        let doc_id = seg_hits.doc_ids[idx];
+        if doc_id >= window_end {
+            break;
+        }
+        let rel = (doc_id - base_doc) as usize;
+        if active_mask.is_set(rel) {
+            out_mask.set(rel);
+            if needs_score {
+                out_scores.as_mut_array()[rel] += seg_hits.scores[idx] * q.boost;
             }
         }
     }
@@ -11752,10 +11677,27 @@ impl PreparedShardPlan {
         analyzers: &AnalyzerRegistry,
         options: QueryExecOptions,
     ) -> QuorixResult<Self> {
-        let optimized = if options.enable_cbo {
-            optimize_query(query.clone(), shard_stats)
+        let rewritten_opt = if options.knn_checked {
+            None
         } else {
-            query.clone()
+            let cancel = CancellationToken::new();
+            crate::knn_rewrite::rewrite_knn_if_needed(
+                query,
+                &crate::knn_rewrite::KnnRewriteContext {
+                    segments,
+                    sec,
+                    analyzers,
+                    cancel: &cancel,
+                    breakers: None,
+                    keep_explain_meta: false,
+                },
+            )?
+        };
+        let effective_query = rewritten_opt.as_ref().unwrap_or(query);
+        let optimized = if options.enable_cbo {
+            optimize_query(effective_query.clone(), shard_stats)
+        } else {
+            effective_query.clone()
         };
         shard_stats.bm25 = options.bm25;
         let plan = fold_plan_boosts(
@@ -11848,9 +11790,32 @@ impl PreparedShardPlan {
         bm25: Bm25Params,
     ) -> QuorixResult<Self> {
         shard_stats.bm25 = bm25;
-        let plan = lower_multi_field_queries(query.clone(), shard_stats, segments, sec, analyzers)?;
+        let rewritten_opt = if crate::join_scope::contains_knn(query) {
+            let cancel = CancellationToken::new();
+            Some(crate::knn_rewrite::rewrite_knn_on_shard(
+                query.clone(),
+                &crate::knn_rewrite::KnnRewriteContext {
+                    segments,
+                    sec,
+                    analyzers,
+                    cancel: &cancel,
+                    breakers: None,
+                    keep_explain_meta: true,
+                },
+            )?)
+        } else {
+            None
+        };
+        let effective_query = rewritten_opt.as_ref().unwrap_or(query);
+        let plan = lower_multi_field_queries(
+            effective_query.clone(),
+            shard_stats,
+            segments,
+            sec,
+            analyzers,
+        )?;
         let mut plan = Self::from_lowered(plan, shard_stats, segments, sec, analyzers, bm25)?;
-        plan.request = Some(Box::new(query.clone()));
+        plan.request = Some(Box::new(effective_query.clone()));
         Ok(plan)
     }
 
@@ -12087,12 +12052,26 @@ impl PreparedShardPlan {
         }
         for (at, feature) in sltr.model.features.iter().enumerate() {
             if let Some(query) = &feature.query {
-                let plan = PreparedShardPlan::prepare(
+                let rewritten_opt = crate::knn_rewrite::rewrite_knn_if_needed(
                     query,
+                    &crate::knn_rewrite::KnnRewriteContext {
+                        segments,
+                        sec,
+                        analyzers,
+                        cancel,
+                        breakers: None,
+                        keep_explain_meta: false,
+                    },
+                )?;
+                let plan = PreparedShardPlan::prepare(
+                    rewritten_opt.as_ref().unwrap_or(query),
                     segments,
                     sec,
                     analyzers,
-                    QueryExecOptions::default(),
+                    QueryExecOptions {
+                        knn_checked: true,
+                        ..QueryExecOptions::default()
+                    },
                 )?;
                 let factor = if feature.is_script { 1.0 } else { sltr.boost };
                 for ((seg_idx, win), positions) in &windows {
@@ -12249,7 +12228,6 @@ impl PreparedShardPlan {
         };
         let active_resolved = resolved_plan.or(local_resolved.as_ref());
         let live_docs = segment.effective_live_docs(sec);
-        let mut knn_cache = Vec::new();
         let mut range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>> = FastHashMap::new();
         let mut term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>> =
             FastHashMap::new();
@@ -12282,7 +12260,6 @@ impl PreparedShardPlan {
                 bm25: self.bm25,
                 field_stat_cache: &self.field_stat_cache,
                 term_stat_cache: &self.term_stat_cache,
-                knn_cache: &mut knn_cache,
                 shared_range_bitsets: shared_filters.map(|c| &c.range_bitsets),
                 shared_term_bitsets: shared_filters.map(|c| &c.term_bitsets),
                 range_bitsets: &mut range_bitsets,
@@ -12349,7 +12326,6 @@ impl PreparedShardPlan {
                         bm25: self.bm25,
                         field_stat_cache: &self.field_stat_cache,
                         term_stat_cache: &self.term_stat_cache,
-                        knn_cache: &mut knn_cache,
                         shared_range_bitsets: shared_filters.map(|c| &c.range_bitsets),
                         shared_term_bitsets: shared_filters.map(|c| &c.term_bitsets),
                         range_bitsets: &mut range_bitsets,
@@ -12872,32 +12848,6 @@ fn precompute_term_filter_bitset(
     Ok(())
 }
 
-fn plan_has_knn(query: &Query) -> bool {
-    match query {
-        Query::Knn(_) => true,
-        Query::Bool(b) => {
-            b.must.iter().any(plan_has_knn)
-                || b.filter.iter().any(plan_has_knn)
-                || b.should.iter().any(plan_has_knn)
-                || b.must_not.iter().any(plan_has_knn)
-        }
-        Query::ConstantScore(q) => plan_has_knn(&q.filter),
-        Query::Boosting(q) => plan_has_knn(&q.positive) || plan_has_knn(&q.negative),
-        Query::DisMax(q) => q.queries.iter().any(plan_has_knn),
-        Query::FunctionScore(q) => {
-            plan_has_knn(&q.query)
-                || q.functions
-                    .iter()
-                    .any(|f| f.filter.as_ref().is_some_and(plan_has_knn))
-        }
-        Query::Nested(q) => plan_has_knn(&q.query),
-        Query::HasChild(q) => plan_has_knn(&q.query),
-        Query::HasParent(q) => plan_has_knn(&q.query),
-        Query::Pinned(q) => plan_has_knn(&q.organic),
-        _ => false,
-    }
-}
-
 /// Options for [`execute_top_k_on_shard`] / [`execute_top_k_on_segment`].
 #[derive(Clone, Copy)]
 pub struct TopKSearchOptions<'a> {
@@ -12923,6 +12873,10 @@ pub struct TopKSearchOptions<'a> {
     pub stats_segments: Option<&'a [&'a dyn SegmentReader]>,
     /// Pre-collected cluster-wide statistics for `dfs_query_then_fetch`.
     pub global_stats: Option<&'a GlobalDfsStats>,
+    /// Optional request circuit-breaker registry for shard-level k-NN rewrites.
+    pub breakers: Option<&'a quorix_common::CircuitBreakerRegistry>,
+    /// Set to `true` when the caller has already checked/rewritten `knn` for this shard.
+    pub knn_checked: bool,
 }
 
 impl std::fmt::Debug for TopKSearchOptions<'_> {
@@ -12956,6 +12910,8 @@ impl<'a> TopKSearchOptions<'a> {
             security,
             stats_segments: None,
             global_stats: None,
+            breakers: None,
+            knn_checked: false,
         }
     }
 }
@@ -14203,6 +14159,7 @@ pub fn execute_top_k_on_shard(
             QueryExecOptions {
                 bm25: options.bm25,
                 enable_cbo: options.enable_cbo,
+                knn_checked: options.knn_checked,
             },
         )?;
         let (_in_flight_guard, _) = InFlightSearchGuard::enter();
@@ -14244,10 +14201,28 @@ pub fn execute_top_k_on_shard(
         None => ShardStatsView::from_segments(options.stats_segments.unwrap_or(segments), sec)
             .with_similarity_from(segments, options.stats_segments.unwrap_or(segments)),
     };
-    let optimized_query = if options.enable_cbo {
-        optimize_query(query.clone(), &shard_stats)
+    let rewritten_opt = if options.knn_checked {
+        None
     } else {
-        query.clone()
+        let fallback_cancel = CancellationToken::new();
+        let rewrite_cancel = options.cancel.unwrap_or(&fallback_cancel);
+        crate::knn_rewrite::rewrite_knn_if_needed(
+            query,
+            &crate::knn_rewrite::KnnRewriteContext {
+                segments,
+                sec,
+                analyzers: options.analyzers,
+                cancel: rewrite_cancel,
+                breakers: options.breakers,
+                keep_explain_meta: false,
+            },
+        )?
+    };
+    let effective_query = rewritten_opt.as_ref().unwrap_or(query);
+    let optimized_query = if options.enable_cbo {
+        optimize_query(effective_query.clone(), &shard_stats)
+    } else {
+        effective_query.clone()
     };
     let plan_query = fold_plan_boosts(
         lower_multi_field_queries(
@@ -14571,10 +14546,7 @@ pub fn execute_top_k_on_shard(
                     1
                 };
                 (w, false)
-            } else if segments.len() == 1
-                && max_docs[0] >= INTRA_SEGMENT_PARALLEL_MIN_DOCS
-                && !plan_has_knn(&prepared.plan)
-            {
+            } else if segments.len() == 1 && max_docs[0] >= INTRA_SEGMENT_PARALLEL_MIN_DOCS {
                 let window_count = (max_docs[0] as usize).div_ceil(MICRO_BATCH_DOCS);
                 let w = adaptive_worker_count(
                     window_count,
@@ -14723,38 +14695,11 @@ pub fn execute_top_k_on_shard(
         }
     }
 
-    let (mut result_hits, total_hits, max_score) = if let Some(merged) = merged_result {
+    let (result_hits, total_hits, max_score) = if let Some(merged) = merged_result {
         merged
     } else {
         let result = collector.finish();
         (result.hits, result.total_hits, result.max_score)
-    };
-    let total_hits = if let Query::Knn(knn) = query
-        && let Some(knn_k) = knn.k
-    {
-        result_hits.truncate(knn_k);
-        let capped = total_hits.value.min(knn_k as u64);
-        match options.track_total_hits {
-            TrackTotalHits::Accurate => TotalHits {
-                value: capped,
-                relation: TotalHitsRelation::Eq,
-            },
-            TrackTotalHits::Count(cap) => {
-                if capped > cap {
-                    TotalHits {
-                        value: cap,
-                        relation: TotalHitsRelation::Gte,
-                    }
-                } else {
-                    TotalHits {
-                        value: capped,
-                        relation: TotalHitsRelation::Eq,
-                    }
-                }
-            }
-        }
-    } else {
-        total_hits
     };
     exec_stats.docs_matched = total_hits.value;
     let hits = result_hits
@@ -15908,6 +15853,7 @@ mod range_filter_parity_tests {
         let opts = QueryExecOptions {
             bm25: Bm25Params::default(),
             enable_cbo: false,
+            knn_checked: false,
         };
         let bad_bound = range_json("price_f", "lt", 1e40);
         let json =

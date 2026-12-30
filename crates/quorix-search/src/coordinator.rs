@@ -113,10 +113,18 @@ pub struct HybridSubqueryHit {
 #[derive(Default)]
 pub struct QueryState {
     explain_plans: Vec<Option<Arc<PreparedShardPlan>>>,
+    rescore_plans: Vec<Vec<Arc<PreparedShardPlan>>>,
+    resolved_queries: Vec<Option<Query>>,
     hybrid_total_hits: Option<TotalHits>,
 }
 
 impl QueryState {
+    /// Shard-rewritten query per group (when the request contained a `knn` clause), so
+    /// `inner_hits` reuses the exact resolved query and explain metadata without re-searching.
+    #[must_use]
+    pub fn resolved_queries(&self) -> &[Option<Query>] {
+        &self.resolved_queries
+    }
     /// True union match count computed during [`LocalSearchCoordinator::query_hybrid`].
     #[must_use]
     pub const fn hybrid_total_hits(&self) -> Option<TotalHits> {
@@ -130,6 +138,8 @@ struct QueryPhase {
     total_hits: TotalHits,
     max_score: Option<f32>,
     explain_plan: Option<Arc<PreparedShardPlan>>,
+    rescore_plans: Vec<Arc<PreparedShardPlan>>,
+    resolved_query: Option<Query>,
     /// A segment stopped at the deadline of the request; the candidates are the partial result.
     timed_out: bool,
 }
@@ -498,13 +508,30 @@ fn push_primitive_bounded<'a>(
 #[derive(Debug, Clone)]
 pub struct LocalSearchCoordinator {
     pools: Arc<ThreadPoolRegistry>,
+    breakers: Arc<std::sync::RwLock<Option<quorix_common::CircuitBreakerRegistry>>>,
 }
 
 impl LocalSearchCoordinator {
     /// Creates a new coordinator backed by `pools` (must contain `PoolKind::Search`).
     #[must_use]
     pub fn new(pools: Arc<ThreadPoolRegistry>) -> Self {
-        Self { pools }
+        Self {
+            pools,
+            breakers: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Attaches or replaces the request circuit-breaker registry (used by shard-level k-NN
+    /// rewrites).
+    pub fn set_breakers(&self, breakers: quorix_common::CircuitBreakerRegistry) {
+        *self.breakers.write().unwrap_or_else(|e| e.into_inner()) = Some(breakers);
+    }
+
+    fn breakers_snapshot(&self) -> Option<quorix_common::CircuitBreakerRegistry> {
+        self.breakers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Returns the underlying [`ThreadPoolRegistry`].
@@ -786,6 +813,8 @@ impl LocalSearchCoordinator {
             },
             QueryState {
                 explain_plans: phase.explain_plans,
+                rescore_plans: phase.rescore_plans,
+                resolved_queries: phase.resolved_queries,
                 hybrid_total_hits: None,
             },
         ))
@@ -823,6 +852,11 @@ impl LocalSearchCoordinator {
                 request,
                 page,
                 state.explain_plans.first().and_then(Option::as_deref),
+                state
+                    .rescore_plans
+                    .first()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
                 FetchMode::root(force_shard_doc),
                 analyzers,
                 sec,
@@ -859,6 +893,11 @@ impl LocalSearchCoordinator {
                         shards[idx].1,
                         winners,
                         state.explain_plans.get(idx).and_then(Option::as_deref),
+                        state
+                            .rescore_plans
+                            .get(idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         FetchMode::root(force_shard_doc),
                         analyzers,
                         sec,
@@ -883,6 +922,11 @@ impl LocalSearchCoordinator {
                         shards[idx].1,
                         winners,
                         state.explain_plans.get(idx).and_then(Option::as_deref),
+                        state
+                            .rescore_plans
+                            .get(idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         FetchMode::root(force_shard_doc),
                         analyzers,
                         sec,
@@ -932,6 +976,11 @@ impl LocalSearchCoordinator {
                     shards[idx].1,
                     winners,
                     state.explain_plans.get(idx).and_then(Option::as_deref),
+                    state
+                        .rescore_plans
+                        .get(idx)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
                     FetchMode::root(force_shard_doc),
                     analyzers,
                     sec,
@@ -1084,7 +1133,20 @@ impl LocalSearchCoordinator {
         } else {
             None
         };
-        let active_query = rewritten_query.as_ref().unwrap_or(&request.query);
+        let base_query = rewritten_query.as_ref().unwrap_or(&request.query);
+        let breakers = self.breakers_snapshot();
+        let knn_rewritten = quorix_query::rewrite_knn_if_needed(
+            base_query,
+            &quorix_query::KnnRewriteContext {
+                segments: &seg_refs,
+                sec,
+                analyzers,
+                cancel: eff_cancel,
+                breakers: breakers.as_ref(),
+                keep_explain_meta: request.explain,
+            },
+        )?;
+        let active_query = knn_rewritten.as_ref().unwrap_or(base_query);
 
         // Fast Score-Only Path: delegate directly to Block-Max WAND / MaxScoreBulkScorer.
         let mut phase = if fast_path {
@@ -1097,6 +1159,8 @@ impl LocalSearchCoordinator {
             opts.cancel = Some(eff_cancel);
             opts.stats_segments = stats_segments;
             opts.global_stats = request.global_stats.as_deref();
+            opts.breakers = breakers.as_ref();
+            opts.knn_checked = true;
 
             let res = match execute_top_k_on_shard(active_query, &seg_refs, opts) {
                 Ok(res) => res,
@@ -1109,6 +1173,8 @@ impl LocalSearchCoordinator {
                         },
                         max_score: None,
                         explain_plan: None,
+                        rescore_plans: Vec::new(),
+                        resolved_query: knn_rewritten,
                         timed_out: true,
                     });
                 }
@@ -1134,6 +1200,8 @@ impl LocalSearchCoordinator {
                 total_hits: res.total_hits,
                 max_score: res.max_score,
                 explain_plan: None,
+                rescore_plans: Vec::new(),
+                resolved_query: knn_rewritten,
                 timed_out: false,
             }
         } else {
@@ -1148,6 +1216,7 @@ impl LocalSearchCoordinator {
                     QueryExecOptions {
                         bm25: request.bm25,
                         enable_cbo: request.enable_cbo,
+                        knn_checked: true,
                     },
                 )?,
                 None => PreparedShardPlan::prepare_with_stats(
@@ -1159,6 +1228,7 @@ impl LocalSearchCoordinator {
                     QueryExecOptions {
                         bm25: request.bm25,
                         enable_cbo: request.enable_cbo,
+                        knn_checked: true,
                     },
                 )?,
             });
@@ -1251,13 +1321,6 @@ impl LocalSearchCoordinator {
                     Err(err) => return Err(err),
                 };
                 check_not_cancelled(eff_cancel)?;
-                let total_matched = if let quorix_query::Query::Knn(knn) = &request.query
-                    && let Some(knn_k) = knn.k
-                {
-                    total_matched.min(knn_k as u64)
-                } else {
-                    total_matched
-                };
                 let total_hits = match request.track_total_hits {
                     TrackTotalHits::Accurate => TotalHits {
                         value: total_matched,
@@ -1282,6 +1345,8 @@ impl LocalSearchCoordinator {
                     total_hits,
                     max_score,
                     explain_plan: None,
+                    rescore_plans: Vec::new(),
+                    resolved_query: knn_rewritten,
                     timed_out,
                 });
             }
@@ -1593,13 +1658,6 @@ impl LocalSearchCoordinator {
                 sorted.truncate(k);
             }
 
-            let mut total_matched = if let quorix_query::Query::Knn(knn) = &request.query
-                && let Some(knn_k) = knn.k
-            {
-                total_matched.min(knn_k as u64)
-            } else {
-                total_matched
-            };
             if search_after.is_some()
                 && skip_counts_and_max
                 && total_matched == 0
@@ -1634,6 +1692,8 @@ impl LocalSearchCoordinator {
                 total_hits,
                 max_score: global_max_score,
                 explain_plan,
+                rescore_plans: Vec::new(),
+                resolved_query: knn_rewritten,
                 timed_out,
             }
         };
@@ -1659,15 +1719,40 @@ impl LocalSearchCoordinator {
             let (head, tail) = phase.winners.split_at_mut(window);
             let docs: Vec<(usize, u32)> =
                 head.iter().map(|w| (w.segment_index, w.doc_id)).collect();
+            let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
+            let breakers = self.breakers_snapshot();
+            let rewritten_opt = quorix_query::rewrite_knn_if_needed(
+                &clause.query,
+                &quorix_query::KnnRewriteContext {
+                    segments: &seg_refs,
+                    sec,
+                    analyzers,
+                    cancel,
+                    breakers: breakers.as_ref(),
+                    keep_explain_meta: request.explain,
+                },
+            )?;
+            let effective_clause = rewritten_opt.as_ref().unwrap_or(&clause.query);
             let scores = self.score_docs(
                 segments,
-                &clause.query,
+                effective_clause,
                 &docs,
                 analyzers,
                 sec,
                 cancel.clone(),
             )?;
             let tracing = request.explain;
+            if tracing {
+                let unfolded = PreparedShardPlan::prepare_unfolded(
+                    effective_clause,
+                    &seg_refs,
+                    &seg_refs,
+                    sec,
+                    analyzers,
+                    quorix_query::Bm25Params::default(),
+                )?;
+                phase.rescore_plans.push(Arc::new(unfolded));
+            }
             for (winner, second) in head.iter_mut().zip(scores) {
                 if tracing {
                     push_rescore_step(winner, true, second);
@@ -1707,12 +1792,28 @@ impl LocalSearchCoordinator {
             return Ok(out);
         }
         let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
-        let plan = PreparedShardPlan::prepare(
+        let breakers = self.breakers_snapshot();
+        let rewritten_opt = quorix_query::rewrite_knn_if_needed(
             query,
+            &quorix_query::KnnRewriteContext {
+                segments: &seg_refs,
+                sec,
+                analyzers,
+                cancel: &cancel,
+                breakers: breakers.as_ref(),
+                keep_explain_meta: false,
+            },
+        )?;
+        let effective_query = rewritten_opt.as_ref().unwrap_or(query);
+        let plan = PreparedShardPlan::prepare(
+            effective_query,
             &seg_refs,
             sec,
             analyzers,
-            QueryExecOptions::default(),
+            QueryExecOptions {
+                knn_checked: true,
+                ..QueryExecOptions::default()
+            },
         )?;
         let mut windows: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for (pos, &(seg_idx, doc_id)) in docs.iter().enumerate() {
@@ -1767,14 +1868,28 @@ impl LocalSearchCoordinator {
         }
 
         let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
-        let plan = Arc::new(PreparedShardPlan::prepare(
+        let breakers = self.breakers_snapshot();
+        let rewritten_opt = quorix_query::rewrite_knn_if_needed(
             &request.query,
+            &quorix_query::KnnRewriteContext {
+                segments: &seg_refs,
+                sec,
+                analyzers,
+                cancel: &eff_cancel,
+                breakers: breakers.as_ref(),
+                keep_explain_meta: false,
+            },
+        )?;
+        let effective_query = rewritten_opt.as_ref().unwrap_or(&request.query);
+        let plan = Arc::new(PreparedShardPlan::prepare(
+            effective_query,
             &seg_refs,
             sec,
             analyzers,
             QueryExecOptions {
                 bm25: quorix_query::Bm25Params::default(),
                 enable_cbo: request.enable_cbo,
+                knn_checked: true,
             },
         )?);
 
@@ -1926,6 +2041,7 @@ impl LocalSearchCoordinator {
             QueryExecOptions {
                 bm25: request.bm25,
                 enable_cbo: request.enable_cbo,
+                knn_checked: false,
             },
             request.explain,
         )
@@ -1987,6 +2103,11 @@ impl LocalSearchCoordinator {
             .map(|_| hashbrown::HashSet::new())
             .collect();
 
+        let mut rewritten_subs: Vec<Vec<Option<Query>>> = parts
+            .iter()
+            .map(|(_, _, h, _)| vec![None; h.queries.len()])
+            .collect();
+        #[allow(clippy::needless_range_loop)]
         for position in 0..num_queries {
             let mut hits: Vec<HybridSubqueryHit> = Vec::new();
             for (group_idx, (range, request, hybrid, shared_filter)) in parts.iter().enumerate() {
@@ -1994,7 +2115,21 @@ impl LocalSearchCoordinator {
                 let Some(sub_query) = hybrid.queries.get(position) else {
                     continue;
                 };
-                let pushed = push_down_hybrid_filter(sub_query, shared_filter.as_ref());
+                let seg_refs: Vec<&dyn SegmentReader> =
+                    segments[range.clone()].iter().map(Arc::as_ref).collect();
+                let breakers = self.breakers_snapshot();
+                let pushed = quorix_query::rewrite_knn_on_shard(
+                    push_down_hybrid_filter(sub_query, shared_filter.as_ref()),
+                    &quorix_query::KnnRewriteContext {
+                        segments: &seg_refs,
+                        sec,
+                        analyzers,
+                        cancel: &cancel,
+                        breakers: breakers.as_ref(),
+                        keep_explain_meta: request.explain,
+                    },
+                )?;
+                rewritten_subs[group_idx][position] = Some(pushed.clone());
                 if use_field_sort {
                     let mut sub_req = (*request).clone();
                     sub_req.query = pushed;
@@ -2062,6 +2197,7 @@ impl LocalSearchCoordinator {
                     opts.bm25 = request.bm25;
                     opts.enable_cbo = request.enable_cbo;
                     opts.cancel = Some(&cancel);
+                    opts.breakers = breakers.as_ref();
                     let res = execute_top_k_on_shard(&pushed, &seg_refs, opts)?;
                     if res.total_hits.relation == TotalHitsRelation::Gte
                         || res.total_hits.value > res.hits.len() as u64
@@ -2158,8 +2294,9 @@ impl LocalSearchCoordinator {
         let mut total_count = 0_u64;
         for (group_idx, (range, _request, hybrid, shared_filter)) in parts.iter().enumerate() {
             if shard_needs_exact[group_idx] {
-                total_count = total_count.saturating_add(count_hybrid_shard_matches(
+                total_count = total_count.saturating_add(count_hybrid_shard_matches_rewritten(
                     &segments[range.clone()],
+                    &rewritten_subs[group_idx],
                     hybrid,
                     shared_filter.as_ref(),
                     analyzers,
@@ -2175,12 +2312,26 @@ impl LocalSearchCoordinator {
         };
 
         let mut explain_plans = Vec::with_capacity(shards.len());
-        for (range, request) in &shards {
+        for (group_idx, (range, request)) in shards.iter().enumerate() {
             explain_plans.push(if request.explain && !candidates.is_empty() {
                 let seg_refs: Vec<&dyn SegmentReader> =
                     segments[range.clone()].iter().map(Arc::as_ref).collect();
+                let explain_query = if let Some((_, _, hybrid, _)) = parts.get(group_idx) {
+                    Query::Hybrid(HybridQuery {
+                        queries: rewritten_subs[group_idx]
+                            .iter()
+                            .filter_map(Clone::clone)
+                            .collect(),
+                        pagination_depth: hybrid.pagination_depth,
+                        filter: None,
+                        boost: hybrid.boost,
+                        name: hybrid.name.clone(),
+                    })
+                } else {
+                    request.query.clone()
+                };
                 Some(Arc::new(PreparedShardPlan::prepare_unfolded(
-                    &request.query,
+                    &explain_query,
                     &seg_refs,
                     &seg_refs,
                     sec,
@@ -2196,6 +2347,8 @@ impl LocalSearchCoordinator {
             subqueries,
             QueryState {
                 explain_plans,
+                rescore_plans: Vec::new(),
+                resolved_queries: Vec::new(),
                 hybrid_total_hits: Some(total_hits),
             },
         ))
@@ -2257,6 +2410,11 @@ impl LocalSearchCoordinator {
             .map(|_| hashbrown::HashSet::new())
             .collect();
 
+        let mut rewritten_subs: Vec<Vec<Option<Query>>> = parts
+            .iter()
+            .map(|(_, h, _)| vec![None; h.queries.len()])
+            .collect();
+        #[allow(clippy::needless_range_loop)]
         for position in 0..hybrid.queries.len() {
             let mut hits: Vec<HybridDocHit> = Vec::new();
             for (part_idx, (range, hybrid, shared_filter)) in parts.iter().enumerate() {
@@ -2264,7 +2422,21 @@ impl LocalSearchCoordinator {
                 let Some(sub_query) = hybrid.queries.get(position) else {
                     continue;
                 };
-                let pushed = push_down_hybrid_filter(sub_query, shared_filter.as_ref());
+                let seg_refs: Vec<&dyn SegmentReader> =
+                    segments[range.clone()].iter().map(Arc::as_ref).collect();
+                let breakers = self.breakers_snapshot();
+                let pushed = quorix_query::rewrite_knn_on_shard(
+                    push_down_hybrid_filter(sub_query, shared_filter.as_ref()),
+                    &quorix_query::KnnRewriteContext {
+                        segments: &seg_refs,
+                        sec,
+                        analyzers,
+                        cancel: eff_cancel,
+                        breakers: breakers.as_ref(),
+                        keep_explain_meta: shards[part_idx].1.explain,
+                    },
+                )?;
+                rewritten_subs[part_idx][position] = Some(pushed.clone());
                 if use_field_sort {
                     let mut sub_req = shards[part_idx].1.clone();
                     sub_req.query = pushed;
@@ -2310,6 +2482,7 @@ impl LocalSearchCoordinator {
                     opts.bm25 = request.bm25;
                     opts.enable_cbo = request.enable_cbo;
                     opts.cancel = Some(eff_cancel);
+                    opts.breakers = breakers.as_ref();
                     let res = execute_top_k_on_shard(&pushed, &seg_refs, opts)?;
                     if res.total_hits.relation == TotalHitsRelation::Gte
                         || res.total_hits.value > res.hits.len() as u64
@@ -2350,8 +2523,9 @@ impl LocalSearchCoordinator {
         let mut union_count = 0_u64;
         for (part_idx, (range, hybrid, shared_filter)) in parts.iter().enumerate() {
             if shard_needs_exact[part_idx] {
-                union_count = union_count.saturating_add(count_hybrid_shard_matches(
+                union_count = union_count.saturating_add(count_hybrid_shard_matches_rewritten(
                     &segments[range.clone()],
+                    &rewritten_subs[part_idx],
                     hybrid,
                     shared_filter.as_ref(),
                     analyzers,
@@ -2396,12 +2570,26 @@ impl LocalSearchCoordinator {
         };
 
         let mut explain_plans = Vec::with_capacity(shards.len());
-        for (range, request) in shards {
+        for (part_idx, (range, request)) in shards.iter().enumerate() {
             explain_plans.push(if request.explain && !fused.is_empty() {
                 let seg_refs: Vec<&dyn SegmentReader> =
                     segments[range.clone()].iter().map(Arc::as_ref).collect();
+                let explain_query = if let Some((_, hybrid, _)) = parts.get(part_idx) {
+                    Query::Hybrid(HybridQuery {
+                        queries: rewritten_subs[part_idx]
+                            .iter()
+                            .filter_map(Clone::clone)
+                            .collect(),
+                        pagination_depth: hybrid.pagination_depth,
+                        filter: None,
+                        boost: hybrid.boost,
+                        name: hybrid.name.clone(),
+                    })
+                } else {
+                    request.query.clone()
+                };
                 Some(Arc::new(PreparedShardPlan::prepare_unfolded(
-                    &request.query,
+                    &explain_query,
                     &seg_refs,
                     &seg_refs,
                     sec,
@@ -2440,6 +2628,8 @@ impl LocalSearchCoordinator {
             total_hits,
             max_score: raw_max_score,
             explain_plans,
+            rescore_plans: Vec::new(),
+            resolved_queries: Vec::new(),
             timed_out: false,
         })
     }
@@ -2474,11 +2664,13 @@ fn push_rescore_step(winner: &mut SortCandidate, in_window: bool, second: Option
     winner.rescore_trace = Some(steps.into_boxed_slice());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_hits(
     segments: &[Arc<dyn SegmentReader>],
     request: &SearchRequest,
     winners: Vec<SortCandidate>,
     explain_plan: Option<&PreparedShardPlan>,
+    precomputed_rescore_plans: &[Arc<PreparedShardPlan>],
     mode: FetchMode<'_>,
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
@@ -2488,24 +2680,33 @@ fn fetch_hits(
         nested_path,
     } = mode;
     let resolve_ids = nested_path.is_none();
-    let rescore_plans = if explain_plan.is_some() && !request.rescore.is_empty() {
-        let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
-        let mut plans = Vec::with_capacity(request.rescore.len());
-        for clause in &request.rescore {
-            let plan = PreparedShardPlan::prepare_unfolded(
-                &clause.query,
-                &seg_refs,
-                &seg_refs,
-                sec,
-                analyzers,
-                quorix_query::Bm25Params::default(),
-            )?;
-            plans.push((clause, plan));
-        }
-        plans
-    } else {
-        Vec::new()
-    };
+    let rescore_plans: Vec<(&crate::RescoreClause, Arc<PreparedShardPlan>)> =
+        if explain_plan.is_some() && !request.rescore.is_empty() {
+            if precomputed_rescore_plans.len() == request.rescore.len() {
+                request
+                    .rescore
+                    .iter()
+                    .zip(precomputed_rescore_plans.iter().cloned())
+                    .collect()
+            } else {
+                let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
+                let mut plans = Vec::with_capacity(request.rescore.len());
+                for clause in &request.rescore {
+                    let plan = PreparedShardPlan::prepare_unfolded(
+                        &clause.query,
+                        &seg_refs,
+                        &seg_refs,
+                        sec,
+                        analyzers,
+                        quorix_query::Bm25Params::default(),
+                    )?;
+                    plans.push((clause, Arc::new(plan)));
+                }
+                plans
+            }
+        } else {
+            Vec::new()
+        };
     let return_scores =
         request.sort.is_empty() || sort_needs_score(&request.sort) || request.track_scores;
     let omit_source = request.should_omit_source();
@@ -2780,6 +2981,7 @@ pub fn fetch_inner_hits(
         request,
         winners,
         explain_plan,
+        &[],
         FetchMode {
             force_shard_doc: false,
             nested_path,
@@ -2820,6 +3022,8 @@ struct MergedPhase {
     total_hits: TotalHits,
     max_score: Option<f32>,
     explain_plans: Vec<Option<Arc<PreparedShardPlan>>>,
+    rescore_plans: Vec<Vec<Arc<PreparedShardPlan>>>,
+    resolved_queries: Vec<Option<Query>>,
     timed_out: bool,
 }
 
@@ -2895,6 +3099,14 @@ fn merge_query_phases(
         .iter_mut()
         .map(|phase| phase.explain_plan.take())
         .collect();
+    let rescore_plans = phases
+        .iter_mut()
+        .map(|phase| std::mem::take(&mut phase.rescore_plans))
+        .collect();
+    let resolved_queries = phases
+        .iter_mut()
+        .map(|phase| phase.resolved_query.take())
+        .collect();
     if phases.len() == 1
         && let Some(phase) = phases.pop()
     {
@@ -2903,6 +3115,8 @@ fn merge_query_phases(
             total_hits: phase.total_hits,
             max_score: phase.max_score,
             explain_plans,
+            rescore_plans,
+            resolved_queries,
             timed_out: phase.timed_out,
         };
     }
@@ -2931,6 +3145,8 @@ fn merge_query_phases(
         total_hits,
         max_score,
         explain_plans,
+        rescore_plans,
+        resolved_queries,
         timed_out,
     }
 }
@@ -2957,8 +3173,9 @@ fn validate_hybrid_request(request: &SearchRequest, hybrid: &HybridQuery) -> Quo
     Ok(())
 }
 
-fn count_hybrid_shard_matches(
+fn count_hybrid_shard_matches_rewritten(
     segments: &[Arc<dyn SegmentReader>],
+    rewritten_subs: &[Option<Query>],
     hybrid: &HybridQuery,
     shared_filter: Option<&Query>,
     analyzers: &AnalyzerRegistry,
@@ -2967,7 +3184,13 @@ fn count_hybrid_shard_matches(
     let pushed_queries: Vec<Query> = hybrid
         .queries
         .iter()
-        .map(|sub| push_down_hybrid_filter(sub, shared_filter))
+        .enumerate()
+        .map(|(i, sub)| {
+            rewritten_subs
+                .get(i)
+                .and_then(Clone::clone)
+                .unwrap_or_else(|| push_down_hybrid_filter(sub, shared_filter))
+        })
         .collect();
     let union_query = Query::Hybrid(HybridQuery {
         queries: pushed_queries,
@@ -3009,6 +3232,28 @@ pub fn unwrap_hybrid_query(query: &Query) -> Option<(&HybridQuery, Vec<Query>)> 
         }
         _ => None,
     }
+}
+
+/// When `query` is a `hybrid` query (optionally wrapped in outer `bool.filter` clauses such as
+/// alias filters), pushes the combined `hybrid.filter` and wrapper filters into every sub-query
+/// and clears `hybrid.filter`. Returns other queries unchanged.
+pub fn push_hybrid_filters(query: Query) -> Query {
+    let Some((hybrid, wrapper_filters)) = unwrap_hybrid_query(&query) else {
+        return query;
+    };
+    let shared_filter = combine_filters(hybrid.filter.as_deref(), &wrapper_filters);
+    let queries = hybrid
+        .queries
+        .iter()
+        .map(|sub| push_down_hybrid_filter(sub, shared_filter.as_ref()))
+        .collect();
+    Query::Hybrid(HybridQuery {
+        queries,
+        pagination_depth: hybrid.pagination_depth,
+        filter: None,
+        boost: hybrid.boost,
+        name: hybrid.name.clone(),
+    })
 }
 
 fn combine_filters(hybrid_filter: Option<&Query>, wrapper_filters: &[Query]) -> Option<Query> {

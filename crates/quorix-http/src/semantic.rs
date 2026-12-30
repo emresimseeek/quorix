@@ -3125,6 +3125,11 @@ fn rewrite_one_semantic_neural(
                 filter: rewritten_filter,
                 ef_search: q.method_parameters.as_ref().and_then(|mp| mp.ef_search),
                 oversample_factor: None,
+                expand_nested_docs: q
+                    .method_parameters
+                    .as_ref()
+                    .and_then(|mp| mp.expand_nested_docs)
+                    .unwrap_or(false),
                 boost: q.boost,
             }));
             let wrapped = if chunking {

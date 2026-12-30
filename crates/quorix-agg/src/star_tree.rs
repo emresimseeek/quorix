@@ -62,6 +62,17 @@ pub fn execute_aggs_with_star_tree_stats(
     sec: &SecurityContext,
     breaker: Option<&CircuitBreakerRegistry>,
 ) -> QuorixResult<(BTreeMap<String, AggResult>, StarTreeExecutionStats)> {
+    execute_aggs_with_star_tree_stats_cancel(tree, segments, sec, breaker, None)
+}
+
+/// [`execute_aggs_with_star_tree_stats`] with a request cancellation token.
+pub fn execute_aggs_with_star_tree_stats_cancel(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
+) -> QuorixResult<(BTreeMap<String, AggResult>, StarTreeExecutionStats)> {
     if !segments.is_empty()
         && !tree.is_empty()
         && !sec.has_dls()
@@ -71,7 +82,7 @@ pub fn execute_aggs_with_star_tree_stats(
         return Ok((results, stats));
     }
 
-    let results = execute_aggs_all_docs_fallback(tree, segments, sec, breaker)?;
+    let results = execute_aggs_all_docs_fallback(tree, segments, sec, breaker, cancel)?;
     let stats = StarTreeExecutionStats {
         star_tree_segments_used: 0,
         fallback_segments_used: segments.len(),

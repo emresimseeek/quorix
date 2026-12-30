@@ -120,6 +120,11 @@ pub enum Query {
     ParentId(ParentIdQuery),
     /// Vector k-NN similarity search query with optional pre-filter and radial bounds.
     Knn(Box<KnnQuery>),
+    /// Internal shard-rewritten k-NN query holding per-segment winning `(doc_id, score)` pairs.
+    ///
+    /// Created only by [`crate::knn_rewrite::rewrite_knn_on_shard`]; never parsed from DSL, never
+    /// serialized to another node, and never exposed to users.
+    KnnResolved(std::sync::Arc<KnnResolvedQuery>),
     /// OpenSearch 3.10.1 `neural` query rewritten to `knn` via an `EmbeddingProvider`.
     Neural(Box<NeuralQuery>),
     /// `terms` query whose values are fetched from a document or a query before the search runs.
@@ -161,7 +166,7 @@ impl Query {
 
     /// Returns the explicit boost multiplier carried by this query node (`0.0` for `match_none`).
     #[must_use]
-    pub const fn boost(&self) -> f32 {
+    pub fn boost(&self) -> f32 {
         match self {
             Self::MatchAll(q) => q.boost,
             Self::MatchNone(_) => 0.0,
@@ -209,6 +214,7 @@ impl Query {
             Self::HasParent(q) => q.boost,
             Self::ParentId(q) => q.boost,
             Self::Knn(q) => q.boost,
+            Self::KnnResolved(q) => q.boost,
             Self::Neural(q) => q.boost,
             Self::TermsLookup(q) => q.boost,
             Self::Hybrid(q) => q.boost,
@@ -267,6 +273,7 @@ impl Query {
             Self::HasParent(q) => q.boost *= factor,
             Self::ParentId(q) => q.boost *= factor,
             Self::Knn(q) => q.boost *= factor,
+            Self::KnnResolved(q) => std::sync::Arc::make_mut(q).boost *= factor,
             Self::Neural(q) => q.boost *= factor,
             Self::TermsLookup(q) => q.boost *= factor,
             Self::Hybrid(q) => q.boost *= factor,
@@ -481,6 +488,7 @@ impl Query {
             (Self::HasParent(a), Self::HasParent(b)) => a.canonical_eq(b),
             (Self::ParentId(a), Self::ParentId(b)) => a.canonical_eq(b),
             (Self::Knn(a), Self::Knn(b)) => a.canonical_eq(b),
+            (Self::KnnResolved(a), Self::KnnResolved(b)) => a.canonical_eq(b),
             (Self::Neural(a), Self::Neural(b)) => a.canonical_eq(b),
             (Self::TermsLookup(a), Self::TermsLookup(b)) => a.canonical_eq(b),
             (Self::Hybrid(a), Self::Hybrid(b)) => a.canonical_eq(b),
@@ -3310,6 +3318,9 @@ pub struct KnnQuery {
     pub ef_search: Option<usize>,
     /// Optional Stage-2 `rescore.oversample_factor` multiplier (`None` when omitted or disabled).
     pub oversample_factor: Option<f32>,
+    /// When `true` inside a `nested` query, return all matching sibling child vectors of each
+    /// winning parent with their scores instead of only the single best child per parent.
+    pub expand_nested_docs: bool,
     /// Outer query boost multiplier (default `1.0`).
     pub boost: f32,
 }
@@ -3327,6 +3338,7 @@ impl KnnQuery {
             filter: None,
             ef_search: None,
             oversample_factor: None,
+            expand_nested_docs: false,
             boost: 1.0,
         }
     }
@@ -3343,6 +3355,7 @@ impl KnnQuery {
             && self.max_distance.map(norm_bits) == other.max_distance.map(norm_bits)
             && self.ef_search == other.ef_search
             && self.oversample_factor.map(norm_bits) == other.oversample_factor.map(norm_bits)
+            && self.expand_nested_docs == other.expand_nested_docs
             && norm_bits(self.boost) == norm_bits(other.boost)
             && self.vector.len() == other.vector.len()
             && self
@@ -3355,6 +3368,120 @@ impl KnnQuery {
                 (Some(a), Some(b)) => a.canonical_eq(b),
                 _ => false,
             }
+    }
+}
+
+/// Per-segment winning hits held by [`KnnResolvedQuery`], sorted ascending by `doc_id`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentKnnHits {
+    /// Segment-local winning document IDs in strictly ascending order.
+    pub doc_ids: Box<[u32]>,
+    /// Pre-boost similarity scores parallel to `doc_ids`.
+    pub scores: Box<[f32]>,
+}
+
+/// Metadata retained only when `explain: true` so a non-matching document can explain why it
+/// missed the shard's top-`k` winners.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnnExplainMeta {
+    /// Original unrewritten `knn` query (with its filter already rewritten if it contained k-NN).
+    pub origin: KnnQuery,
+    /// Minimum score among the collected top-`k` winners (`None` when empty or radial-only).
+    pub min_top_k_score: Option<f32>,
+}
+
+/// Internal shard-rewritten form of a [`KnnQuery`] holding the shard-wide winning documents and
+/// pre-boost scores per segment (Lucene `DocAndScoreQuery` equivalent).
+#[derive(Debug, Clone)]
+pub struct KnnResolvedQuery {
+    /// Target `knn_vector` field name.
+    pub field: String,
+    /// Outer boost multiplier (default `1.0`).
+    pub boost: f32,
+    /// Requested top-`k` (`None` for radial-only queries).
+    pub k: Option<usize>,
+    /// Per-segment hits parallel to `segment_ulids`.
+    pub per_segment: Box<[SegmentKnnHits]>,
+    /// Snapshot guard: expected `SegmentUlid` per shard-local segment position.
+    pub segment_ulids: Box<[quorix_common::SegmentUlid]>,
+    /// Optional explain metadata (populated only when `keep_explain_meta` is `true`).
+    pub explain_meta: Option<Box<KnnExplainMeta>>,
+    /// Request circuit-breaker reservation covering this query's retained hit slices; dropped
+    /// automatically when the last `Arc<KnnResolvedQuery>` is released.
+    pub mem_reservation: Option<std::sync::Arc<quorix_common::MemoryReservation>>,
+}
+
+impl PartialEq for KnnResolvedQuery {
+    fn eq(&self, other: &Self) -> bool {
+        self.field == other.field
+            && self.boost == other.boost
+            && self.k == other.k
+            && self.segment_ulids == other.segment_ulids
+            && self.per_segment == other.per_segment
+            && self.explain_meta == other.explain_meta
+    }
+}
+
+impl KnnResolvedQuery {
+    /// Returns the total winning documents across all segments.
+    #[must_use]
+    pub fn total_winners(&self) -> usize {
+        self.per_segment.iter().map(|s| s.doc_ids.len()).sum()
+    }
+
+    /// Resolves the segment slot for `segment_ulid` once (for caching in `ResolvedSegmentPlan`).
+    #[must_use]
+    pub fn segment_slot(&self, segment_ulid: quorix_common::SegmentUlid) -> Option<usize> {
+        self.segment_ulids.iter().position(|&u| u == segment_ulid)
+    }
+
+    /// O(1) lookup by pre-resolved segment slot.
+    #[inline]
+    #[must_use]
+    pub fn hits_at_slot(&self, slot: usize) -> &SegmentKnnHits {
+        &self.per_segment[slot]
+    }
+
+    /// Looks up winning hits for `segment_ulid`, failing closed if the segment does not belong
+    /// to the pinned shard snapshot that created this rewrite.
+    pub fn hits_for_segment(
+        &self,
+        segment_ulid: quorix_common::SegmentUlid,
+    ) -> quorix_common::QuorixResult<&SegmentKnnHits> {
+        let idx = self.segment_slot(segment_ulid).ok_or_else(|| {
+            quorix_common::QuorixError::Internal {
+                reason: format!(
+                    "resolved knn query evaluated against unexpected segment {segment_ulid}"
+                ),
+                caused_by: None,
+            }
+        })?;
+        Ok(&self.per_segment[idx])
+    }
+
+    /// Structural equality normalizing `-0.0` to `+0.0`.
+    #[must_use]
+    pub fn canonical_eq(&self, other: &Self) -> bool {
+        fn norm_bits(v: f32) -> u32 {
+            if v == 0.0 { 0 } else { v.to_bits() }
+        }
+        self.field == other.field
+            && norm_bits(self.boost) == norm_bits(other.boost)
+            && self.k == other.k
+            && self.segment_ulids == other.segment_ulids
+            && self.per_segment.len() == other.per_segment.len()
+            && self
+                .per_segment
+                .iter()
+                .zip(&other.per_segment)
+                .all(|(a, b)| {
+                    a.doc_ids == b.doc_ids
+                        && a.scores.len() == b.scores.len()
+                        && a.scores
+                            .iter()
+                            .zip(&b.scores)
+                            .all(|(&x, &y)| norm_bits(x) == norm_bits(y))
+                })
     }
 }
 
@@ -3567,6 +3694,7 @@ pub fn contains_hybrid(query: &Query) -> bool {
         Query::HasChild(hc) => contains_hybrid(&hc.query),
         Query::HasParent(hp) => contains_hybrid(&hp.query),
         Query::Knn(k) => k.filter.as_deref().is_some_and(contains_hybrid),
+        Query::KnnResolved(_) => false,
         Query::Neural(n) => n.filter.as_deref().is_some_and(contains_hybrid),
         Query::ScriptScore(ss) => contains_hybrid(&ss.query),
         Query::Sltr(q) => q

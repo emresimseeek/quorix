@@ -354,6 +354,7 @@ pub fn estimate_cost(query: &Query, stats: &dyn QueryCostStats) -> u64 {
             q.k.map_or(filter_cost, |k| (k as u64).min(filter_cost))
                 .saturating_add(8)
         }
+        Query::KnnResolved(r) => (r.total_winners() as u64).saturating_add(4),
         Query::Neural(q) => {
             let filter_cost = q
                 .filter

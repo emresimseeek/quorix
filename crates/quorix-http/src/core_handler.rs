@@ -1688,6 +1688,7 @@ fn suggest_only_result(took: Duration, shards_total: u32) -> crate::engine::Engi
         pipeline_telemetry: None,
         profile: None,
         hit_extras: Vec::new(),
+        resolved_unit_queries: Vec::new(),
         terminated_early: None,
         omit_hit_id: false,
         suggest_json: None,
@@ -2273,6 +2274,7 @@ impl SearchRun<'_> {
                     request,
                     aggs,
                     parsed.post_filter.as_ref(),
+                    parsed.terminate_after,
                     sec,
                     scroll,
                 )
@@ -2288,9 +2290,6 @@ impl SearchRun<'_> {
             scope: &kept_scope,
             ..*self
         };
-        if let Some(limit) = parsed.terminate_after.filter(|&limit| limit > 0) {
-            run.terminate_after(request, limit, &mut result)?;
-        }
         run.decorate(request, &mut result, after_query)?;
         Ok(SearchPage {
             result,
@@ -2857,64 +2856,6 @@ impl SearchRun<'_> {
                 );
             }
         }
-        Ok(())
-    }
-
-    /// Limits a result to the first `limit` matching documents per shard unit.
-    fn terminate_after(
-        &self,
-        request: &SearchRequest,
-        limit: u64,
-        result: &mut crate::engine::EngineSearchResult,
-    ) -> QuorixResult<()> {
-        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
-        if self.scope.has_unit_groups() || self.scope.indices.len() > 1 {
-            let Some(mut limited) = self
-                .engine
-                .terminate_after_units(self.scope, request, cap, self.sec)?
-            else {
-                result.terminated_early = Some(false);
-                return Ok(());
-            };
-            limited.aggregations_json = result.aggregations_json.take();
-            limited.terminated_early = Some(true);
-            *result = limited;
-            return Ok(());
-        }
-        let exceeded_total = result.response.total_hits.value > limit;
-        if !exceeded_total && result.response.hits.len() as u64 <= limit {
-            result.terminated_early = Some(false);
-            return Ok(());
-        }
-        if !request.sort.is_empty() {
-            let first_ids =
-                self.engine
-                    .first_n_matching_ids(self.scope, &request.query, cap, self.sec)?;
-            if !first_ids.is_empty() {
-                let limited = SearchRequest {
-                    query: Query::Ids(quorix_query::IdsQuery {
-                        values: first_ids,
-                        boost: 1.0,
-                    }),
-                    from: 0,
-                    size: cap,
-                    ..request.clone()
-                };
-                let mut limited = self
-                    .engine
-                    .search_scope(self.scope, &limited, self.sec, false)?;
-                limited.response.total_hits.value = limit;
-                limited.aggregations_json = result.aggregations_json.take();
-                *result = limited;
-            }
-        } else {
-            if exceeded_total {
-                result.response.total_hits.value = limit;
-            }
-            result.response.hits.truncate(cap);
-            result.hit_indices.truncate(cap);
-        }
-        result.terminated_early = Some(true);
         Ok(())
     }
 }

@@ -166,6 +166,7 @@ pub fn validate_neural_sparse_conflicts(query: &Query) -> QuorixResult<()> {
             .filter
             .as_deref()
             .map_or(Ok(()), validate_neural_sparse_conflicts),
+        Query::KnnResolved(_) => Ok(()),
         Query::Neural(n) => n
             .filter
             .as_deref()
@@ -228,6 +229,7 @@ fn first_pending_neural_sparse(query: &Query) -> Option<&quorix_query::NeuralSpa
         Query::HasChild(hc) => first_pending_neural_sparse(&hc.query),
         Query::HasParent(hp) => first_pending_neural_sparse(&hp.query),
         Query::Knn(k) => k.filter.as_deref().and_then(first_pending_neural_sparse),
+        Query::KnnResolved(_) => None,
         Query::Neural(n) => n.filter.as_deref().and_then(first_pending_neural_sparse),
         _ => None,
     }
@@ -445,6 +447,7 @@ pub fn rewrite_neural_sparse_queries_with_analyzers(
             }
             Ok((Query::Knn(out), count))
         }
+        Query::KnnResolved(r) => Ok((Query::KnnResolved(r.clone()), 0)),
         Query::Neural(n) => {
             let mut out = n.clone();
             let mut count = 0;
