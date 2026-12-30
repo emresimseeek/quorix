@@ -148,7 +148,6 @@ impl SingleNodeEngine {
             &self.analyzers_for_targets(&scope.indices),
             &internal,
             false,
-            None,
         )?;
         Ok(matches
             .iter()
