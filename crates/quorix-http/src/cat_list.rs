@@ -521,7 +521,7 @@ pub fn matches_any_pattern(name: &str, filter: Option<&str>) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 fn has_index_restriction(sec: &SecurityContext) -> bool {
-    !sec.is_unrestricted()
+    !crate::field_rules::is_unrestricted(sec)
         || sec.principal.attributes.contains_key("allowed_indices")
         || sec.principal.attributes.contains_key("denied_indices")
 }
@@ -552,7 +552,7 @@ pub fn is_index_allowed(sec: &SecurityContext, index_name: &str) -> bool {
             .filter(|p| !p.is_empty())
             .any(|p| glob_match(p, index_name));
     }
-    if sec.is_unrestricted() {
+    if crate::field_rules::is_unrestricted(sec) {
         return true;
     }
     !sec.principal.username.is_empty()
@@ -774,8 +774,8 @@ fn resolve_columns(
             }
         }
     }
-    if !sec.is_unrestricted() {
-        shown.retain(|s| sec.is_field_allowed(columns[s.idx].name));
+    if !crate::field_rules::is_unrestricted(sec) {
+        shown.retain(|s| crate::field_rules::is_allowed_cat_column(sec, columns[s.idx].name));
     }
     shown
 }

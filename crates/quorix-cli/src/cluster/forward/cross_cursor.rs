@@ -1218,8 +1218,17 @@ impl ForwardingHandler {
     ) -> Result<(Rendered, Vec<Value>), Failed> {
         let deadline = started + READ_WAIT;
         sort_answered_deterministically(&mut answered, order);
-        self.reduced(base, search, plan, order, &mut answered, &mut out, deadline)
-            .await?;
+        self.reduced(
+            base,
+            search,
+            plan,
+            order,
+            &mut answered,
+            &mut out,
+            deadline,
+            sec,
+        )
+        .await?;
         if let Some(suggest_req) = &plan.suggest {
             match super::steps::merge_suggest(suggest_req, plan.typed_keys, &mut answered) {
                 Ok(json) => out.suggest = json,

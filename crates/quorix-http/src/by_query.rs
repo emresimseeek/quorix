@@ -1545,7 +1545,7 @@ fn prepare_cluster(
     }
     if plan.kind == Kind::Update {
         for index in &resolved.indices {
-            let rules = engine.index_security(sec, index);
+            let rules = crate::field_rules::FieldRules::for_index(engine, sec, index);
             if rules.has_fls() || rules.has_masking() {
                 return Err(QuorixError::Forbidden {
                     reason:
@@ -1569,16 +1569,24 @@ fn prepare_cluster(
     if plan.kind == Kind::Delete {
         request.source_filter = SourceFilter::None;
     }
-    crate::core_handler::apply_index_limits(engine, &resolved.indices, &parsed, true, &mut request)
-        .and_then(|()| {
-            crate::core_handler::validate_search_fields(
-                engine,
-                &resolved.indices,
-                &parsed,
-                &request,
-            )
-        })
-        .map_err(|err| crate::search_phase::as_shard_failure(engine, &resolved.indices, err))?;
+    crate::core_handler::apply_index_limits(
+        engine,
+        &resolved.indices,
+        &parsed,
+        true,
+        &mut request,
+        sec,
+    )
+    .and_then(|()| {
+        crate::core_handler::validate_search_fields(
+            engine,
+            &resolved.indices,
+            &parsed,
+            &request,
+            sec,
+        )
+    })
+    .map_err(|err| crate::search_phase::as_shard_failure(engine, &resolved.indices, err))?;
 
     let slices = match plan.slices {
         SlicesRequest::Count(n) => n,
@@ -1660,7 +1668,7 @@ fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> Quo
     let (scope, limited) = engine.scope_for_user(scope, sec)?;
     if plan.kind == Kind::Update {
         for index in &scope.indices {
-            let rules = engine.index_security(sec, index);
+            let rules = crate::field_rules::FieldRules::for_index(engine, sec, index);
             if rules.has_fls() || rules.has_masking() {
                 // The new version would lose the hidden fields and store the masked values.
                 return Err(QuorixError::Forbidden {
@@ -1686,11 +1694,18 @@ fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> Quo
     if plan.kind == Kind::Delete {
         request.source_filter = SourceFilter::None;
     }
-    crate::core_handler::apply_index_limits(engine, &scope.indices, &parsed, true, &mut request)
-        .and_then(|()| {
-            crate::core_handler::validate_search_fields(engine, &scope.indices, &parsed, &request)
-        })
-        .map_err(|err| crate::search_phase::as_shard_failure(engine, &scope.indices, err))?;
+    crate::core_handler::apply_index_limits(
+        engine,
+        &scope.indices,
+        &parsed,
+        true,
+        &mut request,
+        sec,
+    )
+    .and_then(|()| {
+        crate::core_handler::validate_search_fields(engine, &scope.indices, &parsed, &request, sec)
+    })
+    .map_err(|err| crate::search_phase::as_shard_failure(engine, &scope.indices, err))?;
 
     let slices = match plan.slices {
         SlicesRequest::Count(n) => n,
@@ -1770,7 +1785,7 @@ fn fetch_page_from_scope(
             .and_then(|&owner| scope.snapshot.shards.get(owner))
             .map_or_else(
                 || crate::doc_reads::source_hidden(engine, &hit.index),
-                |shard| !shard.mapping_snapshot.load().source_enabled,
+                |shard| !shard.unscoped_mapping.load().source_enabled,
             );
         docs.push(SourceDoc {
             index: hit.index.clone(),

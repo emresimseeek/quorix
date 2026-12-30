@@ -80,7 +80,7 @@ pub async fn dispatch_cat_or_list(
 ) -> Option<QuorixResult<Resp>> {
     // The permissions for the listed indices are checked already; a table shows no documents.
     let sec = if ctx.security_context.access.is_some() {
-        ctx.security_context.without_rules()
+        crate::field_rules::without_rules(&ctx.security_context)
     } else {
         ctx.security_context.clone()
     };

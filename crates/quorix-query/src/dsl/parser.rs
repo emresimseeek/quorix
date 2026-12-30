@@ -7720,7 +7720,7 @@ fn shape_query_error(reason: String) -> QuorixError {
 }
 
 /// Names of the queries the parser reads, for the hint on an unknown one.
-const QUERY_NAMES: &[&str] = &[
+pub const QUERY_NAMES: &[&str] = &[
     "bool",
     "boosting",
     "combined_fields",
@@ -7766,6 +7766,7 @@ const QUERY_NAMES: &[&str] = &[
     "script_score",
     "shape",
     "simple_query_string",
+    "sltr",
     "span_containing",
     "span_field_masking",
     "span_first",
@@ -7780,6 +7781,7 @@ const QUERY_NAMES: &[&str] = &[
     "terms_set",
     "wildcard",
     "wrapper",
+    "xy_shape",
 ];
 
 #[cfg(test)]

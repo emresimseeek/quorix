@@ -307,6 +307,29 @@ fn check_system_factory(
     Ok(())
 }
 
+fn target_unmasked(
+    engine: &SingleNodeEngine,
+    rules: &crate::field_rules::FieldRules<'_>,
+    index: &str,
+    field: &str,
+) -> bool {
+    if !rules.has_fls() && !rules.has_masking() {
+        return true;
+    }
+    if !rules.is_unmasked(field) {
+        return false;
+    }
+    if let Ok(meta) = engine.index_metadata_from_state(index)
+        && let Some(target) = meta
+            .mapping
+            .get_field_path(field)
+            .and_then(|f| f.alias_path.as_deref())
+    {
+        return rules.is_unmasked(target);
+    }
+    true
+}
+
 fn require_model_id(target: &SemanticHighlightTarget) -> QuorixResult<&str> {
     match target.model_id.as_ref() {
         Some(SemanticModelId::Text(s)) if !s.is_empty() => Ok(s.as_str()),
@@ -403,13 +426,12 @@ pub(crate) fn apply_to_engine_result(
         }
     }
 
+    let mut rules_by_index: std::collections::HashMap<&str, crate::field_rules::FieldRules<'_>> =
+        std::collections::HashMap::new();
     let mut rows = Vec::new();
     let mut groups = Vec::new();
     for target in &plan.targets {
         let model_id = require_model_id(target)?.to_owned();
-        if !sec.can_access_field_unmasked(&target.field_name) {
-            continue;
-        }
         if target.is_nested() {
             let bucket_name = target
                 .inner_hits_bucket
@@ -417,7 +439,14 @@ pub(crate) fn apply_to_engine_result(
                 .or(target.nested_path.as_deref())
                 .unwrap_or("");
             let leaf = strip_nested_prefix(&target.field_name, target.nested_path.as_deref());
-            for hit_idx in 0..hit_count {
+            for (hit_idx, hit) in result.response.hits.iter().enumerate() {
+                let hit_index = hit.index.as_str();
+                let rules = rules_by_index.entry(hit_index).or_insert_with(|| {
+                    crate::field_rules::FieldRules::for_index(engine, sec, hit_index)
+                });
+                if !target_unmasked(engine, rules, hit_index, &target.field_name) {
+                    continue;
+                }
                 let Some(inner_arr) = decoded_inner_buckets
                     .get(&(hit_idx, bucket_name.to_owned()))
                     .and_then(|h| h.get("hits"))
@@ -450,6 +479,13 @@ pub(crate) fn apply_to_engine_result(
             }
         } else {
             for (hit_idx, maybe_src) in top_sources.iter().enumerate() {
+                let hit_index = result.response.hits[hit_idx].index.as_str();
+                let rules = rules_by_index.entry(hit_index).or_insert_with(|| {
+                    crate::field_rules::FieldRules::for_index(engine, sec, hit_index)
+                });
+                if !target_unmasked(engine, rules, hit_index, &target.field_name) {
+                    continue;
+                }
                 let Some(src) = maybe_src else {
                     continue;
                 };
@@ -557,15 +593,12 @@ pub(crate) fn apply_to_rendered(
         parsed_hits.push(map);
     }
 
+    let mut rules_by_index: std::collections::HashMap<&str, crate::field_rules::FieldRules<'_>> =
+        std::collections::HashMap::new();
     let mut rows = Vec::new();
     let mut groups = Vec::new();
     for target in &plan.targets {
         let model_id = require_model_id(target)?.to_owned();
-        if let Some(sec) = sec
-            && !sec.can_access_field_unmasked(&target.field_name)
-        {
-            continue;
-        }
         if target.is_nested() {
             let bucket_name = target
                 .inner_hits_bucket
@@ -574,6 +607,17 @@ pub(crate) fn apply_to_rendered(
                 .unwrap_or("");
             let leaf = strip_nested_prefix(&target.field_name, target.nested_path.as_deref());
             for (hit_idx, map) in parsed_hits.iter().enumerate() {
+                if let Some(sec) = sec {
+                    let Some(hit_index) = map.get("_index").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let rules = rules_by_index.entry(hit_index).or_insert_with(|| {
+                        crate::field_rules::FieldRules::for_index(engine, sec, hit_index)
+                    });
+                    if !target_unmasked(engine, rules, hit_index, &target.field_name) {
+                        continue;
+                    }
+                }
                 let Some(inner_arr) = map
                     .get("inner_hits")
                     .and_then(|ih| ih.get(bucket_name))
@@ -608,6 +652,17 @@ pub(crate) fn apply_to_rendered(
             }
         } else {
             for (hit_idx, map) in parsed_hits.iter().enumerate() {
+                if let Some(sec) = sec {
+                    let Some(hit_index) = map.get("_index").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let rules = rules_by_index.entry(hit_index).or_insert_with(|| {
+                        crate::field_rules::FieldRules::for_index(engine, sec, hit_index)
+                    });
+                    if !target_unmasked(engine, rules, hit_index, &target.field_name) {
+                        continue;
+                    }
+                }
                 let Some(src) = map.get("_source") else {
                     continue;
                 };

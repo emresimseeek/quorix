@@ -34,9 +34,10 @@ use crate::sort::{
     RescoreStep, SegmentIdResolver, SortCandidate, apply_missing_sort_sentinels,
     cast_custom_missing, compare_candidates, compare_id_to_key, compare_key_prefix,
     compare_sort_value, effective_sort_specs, effective_sort_specs_with_shard_doc,
-    extract_docvalue_fields, extract_script_fields, extract_window_sort_keys_deferring_ids,
-    is_after_cursor, is_fast_score_only_sort, is_id_sort_spec,
-    normalize_search_after_missing_sentinels, sort_needs_score, validate_search_after,
+    extract_docvalue_fields, extract_script_fields_with_source_sec,
+    extract_window_sort_keys_deferring_ids, is_after_cursor, is_fast_score_only_sort,
+    is_id_sort_spec, normalize_search_after_missing_sentinels, sort_needs_score,
+    validate_search_after,
 };
 use crate::source_filter::SourceProjector;
 use crate::tasks::{ACTION_SEARCH, TASK_TYPE_TRANSPORT, TaskRegistry, TaskSpec};
@@ -2751,6 +2752,17 @@ fn fetch_hits(
     } else {
         None
     };
+    let raw_projector =
+        if hl_projector.is_none() && need_raw_source && (sec.has_fls() || sec.has_masking()) {
+            Some(SourceProjector::compile(&crate::SourceFilter::All, sec)?)
+        } else {
+            None
+        };
+    let script_source_sec = if sec.has_fls() || sec.has_masking() {
+        fetch_sec_for_projection(sec)
+    } else {
+        sec.clone()
+    };
     let mut full_sources: Vec<Option<Bytes>> = vec![None; winners.len()];
     if (!omit_source || need_raw_source || hl_projector.is_some()) && !winners.is_empty() {
         let mut by_seg: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
@@ -2760,27 +2772,36 @@ fn fetch_hits(
                 .or_default()
                 .push((pos, w.doc_id));
         }
-        let fetch_sec = if sec.has_fls() || sec.has_masking() {
-            fetch_sec_for_projection(sec)
-        } else {
-            sec.clone()
-        };
 
         for (seg_idx, entries) in by_seg {
             let doc_ids: Vec<u32> = entries.iter().map(|&(_, d)| d).collect();
-            let raw_sources =
-                block_on_fetch(segments[seg_idx].fetch_stored_sources(&doc_ids, &fetch_sec))?;
+            let raw_sources = block_on_fetch(
+                segments[seg_idx].fetch_stored_sources(&doc_ids, &script_source_sec),
+            )?;
             for ((winner_pos, _), maybe_raw) in entries.into_iter().zip(raw_sources) {
                 if let Some(raw) = maybe_raw {
-                    if need_raw_source {
-                        raw_sources_buf[winner_pos] = Some(raw.clone());
-                    }
                     // A nested document is projected inside the path that leads to it, so that
                     // patterns and field rules name its fields the way the root document does.
                     let doc = match nested_path {
                         Some(path) => wrap_in_path(path, &raw),
-                        None => raw,
+                        None => raw.clone(),
                     };
+                    let full_projected = if let Some(hp) = &hl_projector {
+                        hp.project(&doc)?
+                    } else if let Some(rp) = &raw_projector {
+                        rp.project(&doc)?
+                    } else {
+                        None
+                    };
+                    if need_raw_source {
+                        raw_sources_buf[winner_pos] = match (full_projected.as_ref(), nested_path) {
+                            (Some(projected), Some(path)) => {
+                                Some(unwrap_from_path(path, projected.clone()))
+                            }
+                            (Some(projected), None) => Some(projected.clone()),
+                            (None, _) => Some(raw),
+                        };
+                    }
                     if !omit_source {
                         fetched_sources[winner_pos] = match (projector.project(&doc)?, nested_path)
                         {
@@ -2790,8 +2811,8 @@ fn fetch_hits(
                             (projected, _) => projected,
                         };
                     }
-                    if let Some(hp) = &hl_projector {
-                        full_sources[winner_pos] = hp.project(&doc)?;
+                    if hl_projector.is_some() {
+                        full_sources[winner_pos] = full_projected;
                     }
                 }
             }
@@ -2839,13 +2860,14 @@ fn fetch_hits(
             extract_docvalue_fields(seg, w.doc_id, &request.docvalue_fields, sec, &mut fields)?;
         }
         if !request.script_fields.is_empty() {
-            extract_script_fields(
+            extract_script_fields_with_source_sec(
                 seg,
                 w.doc_id,
                 w.score,
                 &request.script_fields,
                 raw_sources_buf[pos].as_deref(),
                 sec,
+                &script_source_sec,
                 &mut fields,
             )?;
         }
@@ -3021,13 +3043,13 @@ pub fn fetch_inner_hits(
     )
 }
 
-/// `{"a":{"b":<doc>}}` for the path `["a", "b"]`.
-fn wrap_in_path(path: &[String], doc: &Bytes) -> Bytes {
+/// `{"a":{"b":<doc>}}` for the path `["a", "b"]`, with JSON-escaped field names.
+pub(crate) fn wrap_in_path(path: &[String], doc: &Bytes) -> Bytes {
     let mut out = Vec::with_capacity(doc.len() + path.len() * 8);
     for segment in path {
-        out.extend_from_slice(b"{\"");
-        out.extend_from_slice(segment.as_bytes());
-        out.extend_from_slice(b"\":");
+        out.push(b'{');
+        crate::source_filter::write_json_string(segment, &mut out);
+        out.push(b':');
     }
     out.extend_from_slice(doc);
     out.extend(std::iter::repeat_n(b'}', path.len()));
@@ -3035,7 +3057,7 @@ fn wrap_in_path(path: &[String], doc: &Bytes) -> Bytes {
 }
 
 /// The object at `path` of a projected wrapped document; `{}` when the projection removed it.
-fn unwrap_from_path(path: &[String], projected: Bytes) -> Bytes {
+pub(crate) fn unwrap_from_path(path: &[String], projected: Bytes) -> Bytes {
     let inner = std::str::from_utf8(&projected)
         .ok()
         .and_then(|text| sonic_rs::get(text, path.iter().map(String::as_str)).ok())
@@ -3118,6 +3140,20 @@ pub fn collapse_group(
             caused_by: None,
         })?;
     Ok(group_key(segment.as_ref(), field, doc.doc_id, sec)?.to_bytes())
+}
+
+/// The collapse group of one document in `segment`, as canonical bytes.
+///
+/// # Errors
+///
+/// Returns an error if the document has several values or doc values cannot be read.
+pub fn collapse_group_for_doc(
+    segment: &dyn SegmentReader,
+    field: &str,
+    doc_id: u32,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<u8>> {
+    Ok(group_key(segment, field, doc_id, sec)?.to_bytes())
 }
 
 fn merge_query_phases(

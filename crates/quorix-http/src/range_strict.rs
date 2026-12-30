@@ -3,6 +3,7 @@
 
 use quorix_common::{FieldType, IndexMetadata, QuorixError, QuorixResult};
 
+use crate::field_rules::VisibleMapping;
 use crate::sax::{ArenaValue, DedupObject, DocArenaPool, parse_document_dedup};
 
 /// The bounds of one `range` clause as written in the request.
@@ -189,9 +190,10 @@ fn read_spec(field: &str, spec: &DedupObject<'_>, numbers: bool) -> RangeCheck {
 }
 
 /// Refuses the bounds that the format of the query, else of the field, cannot read.
-pub fn check(meta: &IndexMetadata, checks: &[RangeCheck]) -> QuorixResult<()> {
+pub(crate) fn check(visible: &VisibleMapping<'_>, checks: &[RangeCheck]) -> QuorixResult<()> {
+    let mapping_root = visible.as_mapping();
     for check in checks {
-        let Some(mapping) = lookup(meta, &check.field) else {
+        let Some(mapping) = lookup_mapping(mapping_root, &check.field) else {
             continue;
         };
         if !matches!(
@@ -308,11 +310,18 @@ fn nanos_range(bound: &str, format: &str) -> Option<String> {
 }
 
 fn lookup<'a>(meta: &'a IndexMetadata, path: &str) -> Option<&'a quorix_common::FieldMapping> {
-    if let Some(field) = meta.mapping.fields.get(path) {
+    lookup_mapping(&meta.mapping, path)
+}
+
+fn lookup_mapping<'a>(
+    root: &'a quorix_common::IndexMapping,
+    path: &str,
+) -> Option<&'a quorix_common::FieldMapping> {
+    if let Some(field) = root.fields.get(path) {
         return Some(field);
     }
     let mut parts = path.split('.');
-    let mut current = meta.mapping.fields.get(parts.next()?)?;
+    let mut current = root.fields.get(parts.next()?)?;
     for part in parts {
         current = current.sub_fields.get(part)?;
     }

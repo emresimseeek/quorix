@@ -43,7 +43,7 @@ pub(crate) fn populate(
             continue;
         };
         let fields = stored.entry(index).or_insert_with(|| {
-            let mapping = shard.mapping_snapshot.load();
+            let mapping = shard.unscoped_mapping.load();
             stored_names(&mapping, &wanted)
         });
         if fields.is_empty() {

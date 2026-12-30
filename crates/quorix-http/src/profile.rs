@@ -109,9 +109,11 @@ fn shard_entry(
         .shards
         .first()
         .and_then(|shard| {
-            crate::engine::rewrite_query_for_index(
+            let rules = crate::field_rules::FieldRules::for_scope_index(sub, input.sec, index);
+            crate::engine::rewrite_query_for_index_with_rules(
                 &input.request.query,
-                &shard.mapping_snapshot.load(),
+                &shard.unscoped_mapping.load(),
+                Some(rules.as_security_context()),
             )
             .ok()
         })
@@ -287,6 +289,7 @@ fn query_section(
     let ctx = DescribeCtx {
         engine: input.engine,
         index,
+        sec: input.sec,
     };
     let root = match query
         .and_then(Value::as_object)
@@ -458,6 +461,7 @@ fn breakdown(timers: &[(&str, u64, u64)], sliced: bool) -> Value {
 struct DescribeCtx<'a> {
     engine: &'a SingleNodeEngine,
     index: &'a str,
+    sec: &'a quorix_common::SecurityContext,
 }
 
 impl DescribeCtx<'_> {
@@ -487,8 +491,11 @@ impl DescribeCtx<'_> {
     }
 
     fn field_type(&self, field: &str) -> Option<quorix_common::FieldType> {
-        self.engine
-            .field_or_flat_leaf_type_for_targets(&[self.index.to_owned()], field)
+        self.engine.field_or_flat_leaf_type_for_targets_sec(
+            &[self.index.to_owned()],
+            field,
+            self.sec,
+        )
     }
 }
 
@@ -1501,9 +1508,11 @@ fn measure_agg(
         .get("field")
         .and_then(Value::as_str)
         .and_then(|field| {
-            input
-                .engine
-                .field_or_flat_leaf_type_for_targets(&[index.to_owned()], field)
+            input.engine.field_or_flat_leaf_type_for_targets_sec(
+                &[index.to_owned()],
+                field,
+                input.sec,
+            )
         });
     let field_type = field_type.as_ref().map(|ty| ty.as_str());
     let segments = sub.snapshot.segments.len() as u64;

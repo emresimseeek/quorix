@@ -5448,7 +5448,7 @@ fn segment_filter_cache_get(
     filter_key: FilterCacheKey,
     sec: &SecurityContext,
 ) -> Option<Arc<FixedBitset>> {
-    if sec.has_dls() {
+    if !segment.allows_shared_caches() || sec.has_dls() {
         return None;
     }
     let key = segment_cache_key(segment, filter_key);
@@ -5469,7 +5469,7 @@ fn segment_filter_cache_insert(
     bitset: Arc<FixedBitset>,
     sec: &SecurityContext,
 ) {
-    if sec.has_dls() {
+    if !segment.allows_shared_caches() || sec.has_dls() {
         return;
     }
     let key = segment_cache_key(segment, filter_key);
@@ -9494,6 +9494,19 @@ fn eval_exists_single_field_window(
             )?;
             out_mask.or_assign(&sub_mask);
             remaining.and_not_assign(&sub_mask);
+        }
+    } else {
+        let mut win = [0_u64; MICRO_BATCH_WORDS];
+        if ctx.segment.fill_field_presence_window(
+            fid,
+            base_doc,
+            active_mask.as_words(),
+            &mut win,
+            ctx.sec,
+        )? {
+            let mut mask = SelectionMask::from_words(win);
+            mask.and_assign(active_mask);
+            *out_mask = mask;
         }
     }
     Ok(())
@@ -14855,7 +14868,7 @@ fn plain_deleted_docs(
     sec: &SecurityContext,
     max_doc: u32,
 ) -> Option<u32> {
-    if sec.has_dls() {
+    if !segment.allows_shared_caches() || sec.has_dls() {
         return None;
     }
     let live = segment.effective_live_docs(sec);

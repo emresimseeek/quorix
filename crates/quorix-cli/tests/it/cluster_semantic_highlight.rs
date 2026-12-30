@@ -304,3 +304,211 @@ async fn three_node_semantic_highlight_runs_once_on_coordinator() {
     let _ = stop_tx.send(());
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_index_semantic_highlight_applies_rules_per_index() {
+    use super::cluster_jobs::{basic, setup_with};
+
+    let (fake_addr, calls, stop_tx) = start_fake_hl_server().await;
+    let s = setup_with("sem-hl-rules", true).await;
+    let kms: Arc<dyn KeyEncryptionProvider> =
+        Arc::new(MockKmsProvider::new("kek-sh-rules", AeadAlgorithm::Aes256Gcm).expect("kms"));
+    let pattern = format!("^http://{fake_addr}/.*$");
+
+    for name in s.cluster.alive() {
+        let engine = s.cluster.node(name).engine().expect("engine");
+        engine.set_ml_kms(Arc::clone(&kms));
+        engine.set_ml_node_roles(NodeRoleSet {
+            is_cluster_manager_voter: true,
+            is_data: true,
+            is_ingest: true,
+            is_ml: true,
+        });
+        engine.ml_runtime().set_client_config(RemoteClientConfig {
+            ssrf_policy: SsrfPolicy::for_tests_with_patterns([pattern.clone()]).expect("policy"),
+            max_retries: 0,
+            ..RemoteClientConfig::default()
+        });
+        engine.set_neural_provider(Arc::new(MlHttpNeuralProvider::new(
+            Arc::clone(engine.ml_state()),
+            Arc::clone(engine.ml_runtime()),
+        )));
+    }
+
+    let conn = s
+        .ok(
+            s.holder,
+            "POST",
+            "/_plugins/_ml/connectors/_create",
+            json!({
+                "name": "rules_hl_conn",
+                "version": 1,
+                "protocol": "http",
+                "credential": { "key": "test" },
+                "actions": [{
+                    "action_type": "predict",
+                    "method": "POST",
+                    "url": format!("http://{fake_addr}/hl"),
+                    "headers": { "Content-Type": "application/json" },
+                    "request_body": r#"{ "inputs": ${parameters.inputs} }"#
+                }]
+            }),
+        )
+        .await;
+    let cid = conn["connector_id"].as_str().unwrap();
+    let model = s
+        .ok(
+            s.holder,
+            "POST",
+            "/_plugins/_ml/models/_register?deploy=true",
+            json!({
+                "name": "rules_hl_model",
+                "function_name": "remote",
+                "connector_id": cid
+            }),
+        )
+        .await;
+    let model_id = model["model_id"].as_str().unwrap();
+    for name in s.cluster.alive() {
+        wait_for("model replicated", || async {
+            s.cluster
+                .node(name)
+                .engine()
+                .expect("engine")
+                .ml_state()
+                .get_model(model_id)
+                .is_some()
+        })
+        .await;
+    }
+
+    for idx in ["sh_restricted", "sh_open"] {
+        s.ok(
+            s.holder,
+            "PUT",
+            &format!("/{idx}"),
+            json!({
+                "settings": { "number_of_shards": 2, "number_of_replicas": 0 },
+                "mappings": { "properties": { "body": { "type": "text" } } }
+            }),
+        )
+        .await;
+        for i in 0..4 {
+            s.ok(
+                s.holder,
+                "PUT",
+                &format!("/{idx}/_doc/{i}?refresh=true"),
+                json!({ "body": format!("Intro {i}. Rust distributed search works. Bye.") }),
+            )
+            .await;
+        }
+    }
+
+    s.ok(
+        s.holder,
+        "PUT",
+        "/_plugins/_security/api/roles/sh_role",
+        json!({
+            "cluster_permissions": ["cluster_composite_ops", "cluster:admin/opensearch/ml/predict"],
+            "index_permissions": [
+                {
+                    "index_patterns": ["sh_restricted"],
+                    "masked_fields": ["body::/\\d+/::*"],
+                    "allowed_actions": ["read"]
+                },
+                {
+                    "index_patterns": ["sh_open"],
+                    "allowed_actions": ["read"]
+                }
+            ]
+        }),
+    )
+    .await;
+    s.ok(
+        s.holder,
+        "PUT",
+        "/_plugins/_security/api/internalusers/sh_user",
+        json!({ "password": "sh-password-1" }),
+    )
+    .await;
+    s.ok(
+        s.holder,
+        "PUT",
+        "/_plugins/_security/api/rolesmapping/sh_role",
+        json!({ "users": ["sh_user"] }),
+    )
+    .await;
+    let auth = basic("sh_user", "sh-password-1");
+    for node in s.cluster.alive() {
+        wait_for("sh_user ready", || async {
+            s.call_as(
+                Some(&auth),
+                node,
+                "GET",
+                "/_plugins/_security/whoami",
+                &Value::Null,
+            )
+            .await
+            .0 == 200
+        })
+        .await;
+    }
+
+    let other = s
+        .cluster
+        .alive()
+        .into_iter()
+        .find(|&n| n != s.holder)
+        .unwrap_or(s.holder);
+    calls.lock().expect("lock").clear();
+    let (st, resp) = s
+        .call_as(
+            Some(&auth),
+            other,
+            "POST",
+            "/sh_restricted,sh_open/_search",
+            &json!({
+                "size": 10,
+                "query": { "match_all": {} },
+                "highlight": {
+                    "require_field_match": false,
+                    "highlight_query": { "match": { "body": "rust" } },
+                    "fields": { "body": { "type": "semantic" } },
+                    "options": { "model_id": model_id }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(st, 200, "{resp}");
+    let recorded = std::mem::take(&mut *calls.lock().expect("lock"));
+    let sent_inputs: usize = recorded
+        .iter()
+        .map(|call| call["inputs"].as_array().map_or(0, Vec::len))
+        .sum();
+    assert_eq!(
+        sent_inputs, 4,
+        "only the 4 sh_open hits should be sent for semantic highlighting, got {sent_inputs}: {recorded:?}"
+    );
+    let hits = resp["hits"]["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 8, "{resp}");
+    for hit in hits {
+        match hit["_index"].as_str() {
+            Some("sh_open") => {
+                let frag = hit["highlight"]["body"][0].as_str().unwrap_or("");
+                assert!(
+                    frag.contains("<em>Rust distributed search works.</em>"),
+                    "unrestricted index lost semantic highlight: {hit}"
+                );
+            }
+            Some("sh_restricted") => {
+                assert!(
+                    hit.get("highlight").is_none(),
+                    "restricted index must not receive semantic highlight: {hit}"
+                );
+            }
+            other => panic!("unexpected index {other:?}: {hit}"),
+        }
+    }
+
+    let _ = stop_tx.send(());
+}

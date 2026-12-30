@@ -1944,6 +1944,7 @@ impl<F> AdminHttpHandler<F> {
                 caused_by: None,
             })?;
         let engine = Arc::clone(&self.engine);
+        let sec = ctx.security_context.clone();
         let resp = blocking(move || {
             if let Some(name) = index.as_deref() {
                 engine
@@ -1954,7 +1955,7 @@ impl<F> AdminHttpHandler<F> {
                 None => std::collections::BTreeMap::new(),
             };
             crate::index_settings::validate_inline_analysis_limits(&req, &extra)?;
-            let resp = engine.analyze_text(index.as_deref(), &req)?;
+            let resp = engine.analyze_text(index.as_deref(), &req, &sec)?;
             crate::index_settings::check_analyze_token_count(&resp, &extra)?;
             Ok(resp)
         })

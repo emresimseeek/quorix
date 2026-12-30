@@ -1,9 +1,10 @@
 //! `exists` queries over a field pattern, and over an object that holds a `constant_keyword`.
 
-use quorix_common::{FieldMapping, FieldType, IndexMapping, QuorixError, QuorixResult};
+use quorix_common::{FieldMapping, FieldType, QuorixError, QuorixResult};
 use quorix_query::{BoolQuery, ConstantScoreQuery, ExistsQuery, Query};
 
 use crate::fetch_fields::simple_match;
+use crate::field_rules::VisibleMapping;
 
 /// Metadata fields every document has.
 const ALWAYS: [&str; 4] = ["_id", "_index", "_version", "_seq_no"];
@@ -84,7 +85,8 @@ fn has_constant_keyword(fields: &std::collections::BTreeMap<String, FieldMapping
 
 /// The query that `q` stands for when its field is a pattern, or an object with a
 /// `constant_keyword` below it; `None` when `q` runs as it is.
-pub(crate) fn expand(q: &ExistsQuery, mapping: &IndexMapping) -> QuorixResult<Option<Query>> {
+pub(crate) fn expand(q: &ExistsQuery, visible: &VisibleMapping<'_>) -> QuorixResult<Option<Query>> {
+    let mapping = visible.as_mapping();
     let mut all = Vec::new();
     leaves("", &mapping.fields, &mut all);
     if !q.field.contains('*') {

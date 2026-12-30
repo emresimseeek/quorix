@@ -117,7 +117,7 @@ impl SingleNodeEngine {
     ) -> QuorixResult<Vec<TermValue>> {
         let mut values = Vec::new();
         if let Some(id) = &lookup.id {
-            if let Some(doc) = self.get_doc_with_security(&lookup.index, id, true, false, sec)? {
+            if let Some(doc) = self.get_doc_for_read(&lookup.index, id, true, false, sec)? {
                 values_from_source(&doc.source, &lookup.path, &mut values);
             }
         } else if let Some(inner) = &lookup.query {
@@ -176,8 +176,7 @@ impl SingleNodeEngine {
         cartesian: bool,
         sec: &SecurityContext,
     ) -> QuorixResult<Vec<quorix_index::lucene_shape::Part>> {
-        let Some(doc) = self.get_doc_with_security(&lookup.index, &lookup.id, true, false, sec)?
-        else {
+        let Some(doc) = self.get_doc_for_read(&lookup.index, &lookup.id, true, false, sec)? else {
             return Err(QuorixError::Typed {
                 status: 400,
                 error_type: "illegal_argument_exception".to_owned(),

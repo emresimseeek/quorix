@@ -193,7 +193,7 @@ impl SingleNodeEngine {
     /// `max_packed` key only when footer stats are absent.
     pub(super) fn max_timestamp_of_shard(shard: &Arc<IndexShard>, field_name: &str) -> Option<i64> {
         let is_nanos = shard
-            .mapping_snapshot
+            .unscoped_mapping
             .load()
             .get_field_path(field_name)
             .is_some_and(|field| field.field_type == FieldType::DateNanos);

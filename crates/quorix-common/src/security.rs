@@ -363,6 +363,22 @@ pub enum MaskingAlgorithm {
     Redact,
 }
 
+impl MaskingAlgorithm {
+    /// Returns a canonical, collision-free cache key identifying this masking rule.
+    #[must_use]
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::Blake2bHash => "blake2b".to_owned(),
+            Self::Sha256Hash => "sha256".to_owned(),
+            Self::Redact => "redact".to_owned(),
+            Self::RegexReplace {
+                pattern,
+                replacement,
+            } => format!("regex:{}:{pattern}:{replacement}", pattern.len()),
+        }
+    }
+}
+
 /// Field masking rule binding a wildcard field pattern to a [`MaskingAlgorithm`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldMaskingRule {
@@ -474,6 +490,11 @@ pub struct SecurityContext {
     pub masking: Vec<FieldMaskingRule>,
     /// Optional strict-DLS BM25 IDF mode (`false` = OpenSearch-compatible default).
     pub strict_dls_idf: bool,
+    /// When `enforced_by_segments()` marks DLS as enforced by segment readers even though no
+    /// concrete index had a DLS rule, allows `min_doc_count: 0` dictionary buckets on unmasked
+    /// columns while filter caches are not used.
+    #[serde(default)]
+    pub allow_min_doc_count_zero_when_enforced: bool,
     /// Permissions of the user; `None` when security is disabled or the work is internal.
     #[serde(skip)]
     pub access: Option<AccessHandle>,
@@ -491,6 +512,7 @@ impl SecurityContext {
             fls: FlsPolicy::Unrestricted,
             masking: Vec::new(),
             strict_dls_idf: false,
+            allow_min_doc_count_zero_when_enforced: false,
             access: None,
         }
     }
@@ -506,6 +528,7 @@ impl SecurityContext {
             fls: FlsPolicy::Unrestricted,
             masking: Vec::new(),
             strict_dls_idf: false,
+            allow_min_doc_count_zero_when_enforced: false,
             access: None,
         }
     }
@@ -565,6 +588,7 @@ impl SecurityContext {
             dls: DlsFilter::Unrestricted,
             fls: FlsPolicy::Unrestricted,
             masking: Vec::new(),
+            allow_min_doc_count_zero_when_enforced: false,
             ..self.clone()
         }
     }
@@ -576,8 +600,16 @@ impl SecurityContext {
     /// for it.
     #[must_use]
     pub fn enforced_by_segments(&self) -> Self {
+        self.enforced_by_segments_with_dls(true)
+    }
+
+    /// Like [`Self::enforced_by_segments`], preserving `min_doc_count: 0` on unmasked columns when
+    /// no target index carries a DLS rule.
+    #[must_use]
+    pub fn enforced_by_segments_with_dls(&self, any_dls: bool) -> Self {
         Self {
             dls: DlsFilter::deny_all(),
+            allow_min_doc_count_zero_when_enforced: !any_dls,
             ..self.without_rules()
         }
     }
@@ -740,7 +772,7 @@ impl SecurityContext {
     /// Returns `true` when `terms(min_doc_count: 0)` dictionary scans do not leak restricted terms.
     #[must_use]
     pub const fn can_use_min_doc_count_zero(&self) -> bool {
-        !self.has_dls()
+        !self.has_dls() || self.allow_min_doc_count_zero_when_enforced
     }
 
     /// Returns `true` when `dfs_query_then_fetch` global statistics do not leak restricted docs.
@@ -777,6 +809,50 @@ impl SecurityContext {
     #[must_use]
     pub fn can_access_field_unmasked(&self, field: &str) -> bool {
         self.is_field_allowed(field) && self.masking_rule_for(field).is_none()
+    }
+
+    /// Returns `true` when FLS could exclude a descendant field below `path`.
+    #[must_use]
+    pub fn fls_may_hide_descendant(&self, path: &str) -> bool {
+        fn check(policy: &FlsPolicy, path: &str) -> bool {
+            match policy {
+                FlsPolicy::Unrestricted | FlsPolicy::Include(_) => false,
+                FlsPolicy::Exclude(pats) => {
+                    pats.iter().any(|p| pattern_may_match_descendant(p, path))
+                }
+                FlsPolicy::AllOf(policies) => policies.iter().any(|p| check(p, path)),
+            }
+        }
+        check(&self.fls, path)
+    }
+
+    /// Returns `true` when a masking rule could match a descendant field below `path`.
+    #[must_use]
+    pub fn may_mask_descendant(&self, path: &str) -> bool {
+        self.masking
+            .iter()
+            .any(|r| pattern_may_match_descendant(&r.field_pattern, path))
+    }
+}
+
+/// Returns `true` when `pattern` can match some field name strictly under `"{path}."`.
+fn pattern_may_match_descendant(pattern: &str, path: &str) -> bool {
+    let prefix = format!("{path}.");
+    if field_expression(pattern).is_some() {
+        // Any regex rule may match any descendant below `path`.
+        return true;
+    }
+    let mut pat = pattern.chars();
+    let mut target = prefix.chars();
+    loop {
+        match (pat.next(), target.next()) {
+            (Some('*'), _) => return true,
+            (Some('?'), Some(_)) => {}
+            (Some(pc), Some(tc)) if pc == tc => {}
+            (Some(_), Some(_)) => return false,
+            (Some(_), None) => return true,
+            (None, _) => return false,
+        }
     }
 }
 

@@ -15,6 +15,8 @@ use crate::server::HttpRequestContext;
 
 /// Action of a search, needed for every index a search reads.
 pub(crate) const SEARCH: &str = "indices:data/read/search";
+/// Action of a document read, needed for lookups into another index.
+pub(crate) const GET: &str = "indices:data/read/get";
 const BULK_SHARD: &str = "indices:data/write/bulk[s]";
 const INDEX: &str = "indices:data/write/index";
 const DELETE: &str = "indices:data/write/delete";
@@ -985,25 +987,7 @@ impl SingleNodeEngine {
         sec: &'a SecurityContext,
         index: &str,
     ) -> Cow<'a, SecurityContext> {
-        if sec.access.is_none() && !sec.has_fls() {
-            return Cow::Borrowed(sec);
-        }
-        let resolved = if sec.access.is_some() {
-            let names = self.access_names(index);
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            sec.for_index(&names)
-        } else {
-            Cow::Borrowed(sec)
-        };
-        if resolved.has_fls()
-            && let Ok(meta) = self.index_metadata_from_state(index)
-            && let Some(extra_fls) = crate::semantic::semantic_fls_policy(&meta.mapping, &resolved)
-        {
-            let mut combined = resolved.into_owned();
-            combined.fls = combined.fls.and(&extra_fls);
-            return Cow::Owned(combined);
-        }
-        resolved
+        Cow::Owned(crate::field_rules::FieldRules::for_index(self, sec, index).into_owned())
     }
 
     /// Fails when document, field or masking rules apply to an index of `expression`.
@@ -1018,7 +1002,7 @@ impl SingleNodeEngine {
         }
         for names in self.access_targets(Some(expression))? {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            if !sec.for_index(&names).hides_nothing() {
+            if !crate::field_rules::are_names_rules_free(sec, &names) {
                 return Err(QuorixError::Forbidden {
                     reason: format!(
                         "{operation} is not supported when FLS or DLS or Fieldmasking is activated"

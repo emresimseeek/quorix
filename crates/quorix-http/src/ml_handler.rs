@@ -552,7 +552,7 @@ pub fn strip_legacy_ml_credentials_json(raw: &str) -> Option<String> {
 fn is_ml_admin(sec: &SecurityContext) -> bool {
     let anonymous_unrestricted = sec.principal.username.is_empty()
         && sec.principal.roles.is_empty()
-        && sec.is_unrestricted();
+        && crate::field_rules::is_unrestricted(sec);
     anonymous_unrestricted
         || sec
             .principal
@@ -649,7 +649,9 @@ fn check_cluster_supports_encrypted_credentials(engine: &SingleNodeEngine) -> Qu
 }
 
 fn is_anonymous_unrestricted(sec: &SecurityContext) -> bool {
-    sec.principal.username.is_empty() && sec.principal.roles.is_empty() && sec.is_unrestricted()
+    sec.principal.username.is_empty()
+        && sec.principal.roles.is_empty()
+        && crate::field_rules::is_unrestricted(sec)
 }
 
 /// Validates and selects the caller identity for ML pipeline execution.

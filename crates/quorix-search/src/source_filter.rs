@@ -299,51 +299,59 @@ impl<'a> SourceProjector<'a> {
             let mask_opt = self.masking_for(path);
 
             let mut val_buf = Vec::new();
-            let emitted_val = if let Some(mask) = mask_opt {
-                if fls_exact {
-                    self.emit_masked_value(parser, bytes, mask, &mut val_buf)?;
-                    true
-                } else {
-                    let _ = parser
+            let emitted_val = match val_byte {
+                b'{' => {
+                    if mask_opt.is_none()
+                        && inc_exact
+                        && fls_exact
+                        && self.has_no_active_descendant_rules(path)
+                    {
+                        let (raw_val, _) = parser
+                            .skip_one(true)
+                            .map_err(|e| parse_err(bytes, parser.offset(), e))?;
+                        val_buf.extend_from_slice(raw_val);
+                        true
+                    } else {
+                        self.emit_object(parser, bytes, key_buf, path, depth + 1, &mut val_buf)?
+                    }
+                }
+                b'[' => self.emit_array(
+                    parser,
+                    bytes,
+                    key_buf,
+                    path,
+                    depth + 1,
+                    inc_exact && fls_exact,
+                    mask_opt,
+                    &mut val_buf,
+                )?,
+                b'n' => {
+                    let (raw_val, _) = parser
                         .skip_one(true)
                         .map_err(|e| parse_err(bytes, parser.offset(), e))?;
-                    false
-                }
-            } else {
-                match val_byte {
-                    b'{' => {
-                        if inc_exact && fls_exact && self.has_no_active_descendant_rules(path) {
-                            let (raw_val, _) = parser
-                                .skip_one(true)
-                                .map_err(|e| parse_err(bytes, parser.offset(), e))?;
-                            val_buf.extend_from_slice(raw_val);
-                            true
-                        } else {
-                            self.emit_object(parser, bytes, key_buf, path, depth + 1, &mut val_buf)?
-                        }
+                    if inc_exact && fls_exact {
+                        val_buf.extend_from_slice(raw_val);
+                        true
+                    } else {
+                        false
                     }
-                    b'[' => self.emit_array(
-                        parser,
-                        bytes,
-                        key_buf,
-                        path,
-                        depth + 1,
-                        inc_exact && fls_exact,
-                        &mut val_buf,
-                    )?,
-                    _ => {
-                        if inc_exact && fls_exact {
+                }
+                _ => {
+                    if inc_exact && fls_exact {
+                        if let Some(mask) = mask_opt {
+                            self.emit_masked_value(parser, bytes, mask, &mut val_buf)?;
+                        } else {
                             let (raw_val, _) = parser
                                 .skip_one(true)
                                 .map_err(|e| parse_err(bytes, parser.offset(), e))?;
                             val_buf.extend_from_slice(raw_val);
-                            true
-                        } else {
-                            let _ = parser
-                                .skip_one(true)
-                                .map_err(|e| parse_err(bytes, parser.offset(), e))?;
-                            false
                         }
+                        true
+                    } else {
+                        let _ = parser
+                            .skip_one(true)
+                            .map_err(|e| parse_err(bytes, parser.offset(), e))?;
+                        false
                     }
                 }
             };
@@ -379,6 +387,7 @@ impl<'a> SourceProjector<'a> {
         path: &mut String,
         depth: usize,
         allow_scalars: bool,
+        active_mask: Option<&CompiledMask>,
         out: &mut Vec<u8>,
     ) -> QuorixResult<bool> {
         if depth > MAX_JSON_DEPTH {
@@ -434,14 +443,30 @@ impl<'a> SourceProjector<'a> {
                     path,
                     depth + 1,
                     allow_scalars,
+                    active_mask,
                     &mut elem_buf,
                 )?,
+                b'n' => {
+                    let (raw_val, _) = parser
+                        .skip_one(true)
+                        .map_err(|e| parse_err(bytes, parser.offset(), e))?;
+                    if allow_scalars {
+                        elem_buf.extend_from_slice(raw_val);
+                        true
+                    } else {
+                        false
+                    }
+                }
                 _ => {
                     if allow_scalars {
-                        let (raw_val, _) = parser
-                            .skip_one(true)
-                            .map_err(|e| parse_err(bytes, parser.offset(), e))?;
-                        elem_buf.extend_from_slice(raw_val);
+                        if let Some(mask) = active_mask {
+                            self.emit_masked_value(parser, bytes, mask, &mut elem_buf)?;
+                        } else {
+                            let (raw_val, _) = parser
+                                .skip_one(true)
+                                .map_err(|e| parse_err(bytes, parser.offset(), e))?;
+                            elem_buf.extend_from_slice(raw_val);
+                        }
                         true
                     } else {
                         let _ = parser
@@ -588,7 +613,7 @@ fn ref_as_str<'a>(r: &'a Reference<'a, 'a, str>) -> &'a str {
     }
 }
 
-fn write_json_string(s: &str, out: &mut Vec<u8>) {
+pub(crate) fn write_json_string(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
     for b in s.bytes() {
         match b {
@@ -935,7 +960,7 @@ fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
 
 /// The mask of `algorithm` for keyword doc values: it gives the same text that the masked
 /// `_source` shows for the value. `None` when the rule cannot be applied.
-pub(crate) fn doc_value_mask(algorithm: &MaskingAlgorithm) -> Option<quorix_index::ValueMask> {
+pub fn doc_value_mask(algorithm: &MaskingAlgorithm) -> Option<quorix_index::ValueMask> {
     let hex = |digest: &[u8]| {
         let mut out = Vec::with_capacity(digest.len() * 2);
         write_hex(digest, &mut out);
@@ -1091,6 +1116,36 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(&out).unwrap(),
             r#"{"title":"hello \"world\"","meta":{"ip":"10.0.0.0"},"items":[{"id":1},{"id":2}],"email":"[REDACTED]"}"#
+        );
+    }
+
+    #[test]
+    fn masking_handles_arrays_objects_and_null() {
+        let raw = Bytes::from_static(
+            br#"{"cards":["4111-2222",null,"5555-6666"],"empty":null,"pay":{"who":"alice","card":"4111-2222","cards":["3782-9999",null],"note":null}}"#,
+        );
+        let sec = SecurityContext::unrestricted()
+            .with_masking_rule(FieldMaskingRule::new(
+                "cards",
+                MaskingAlgorithm::RegexReplace {
+                    pattern: r"\d{4}$".into(),
+                    replacement: "****".into(),
+                },
+            ))
+            .with_masking_rule(FieldMaskingRule::new("empty", MaskingAlgorithm::Redact))
+            .with_masking_rule(FieldMaskingRule::new(
+                "pay",
+                MaskingAlgorithm::RegexReplace {
+                    pattern: r"\d{4}$".into(),
+                    replacement: "****".into(),
+                },
+            ));
+        let out = project_source(&raw, &SourceFilter::All, &sec)
+            .expect("project")
+            .expect("some");
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#"{"cards":["4111-****",null,"5555-****"],"empty":null,"pay":{"who":"alice","card":"4111-****","cards":["3782-****",null],"note":null}}"#
         );
     }
 }

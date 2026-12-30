@@ -85,21 +85,33 @@ impl SingleNodeEngine {
         let rules: Vec<Arc<SecurityContext>> = scope
             .indices
             .iter()
-            .map(|index| Arc::new(self.index_security(sec, index).into_owned()))
+            .map(|index| {
+                Arc::new(crate::field_rules::FieldRules::for_index(self, sec, index).into_owned())
+            })
             .collect();
-        if rules.iter().all(|rules| rules.hides_nothing()) {
-            return Ok((scope, sec.without_rules()));
+        if rules
+            .iter()
+            .all(|r| crate::field_rules::FieldRules::from_resolved(r).hides_nothing())
+        {
+            return Ok((scope, crate::field_rules::without_rules(sec)));
         }
         let allowed = self.allowed_docs(&scope, &rules)?;
         let raw = scope.snapshot.as_ref();
         let mut segments: Vec<Arc<dyn SegmentReader>> = Vec::with_capacity(raw.readers.len());
+        let nested_paths: Vec<Arc<[Vec<String>]>> = raw
+            .shards
+            .iter()
+            .map(|shard| fallback_nested_paths(&shard.unscoped_mapping.load()))
+            .collect();
+        let breakers = Some(self.breakers());
         for ((reader, &owner), allowed) in raw.readers.iter().zip(&raw.owners).zip(allowed) {
-            segments.push(Arc::new(RestrictedSegment::new(
-                reader,
-                Arc::clone(&rules[owner]),
-                allowed,
-            )));
+            segments.push(Arc::new(
+                RestrictedSegment::new(reader, Arc::clone(&rules[owner]), allowed)
+                    .with_fallback_nested_paths(Arc::clone(&nested_paths[owner]))
+                    .with_breakers(breakers.clone()),
+            ));
         }
+        let any_dls = rules.iter().any(|r| !r.dls.is_unrestricted());
         let snapshot = TargetSnapshot {
             segments,
             rules,
@@ -114,7 +126,10 @@ impl SingleNodeEngine {
             shard_bases: scope.shard_bases.clone(),
             slice_shards: scope.slice_shards.clone(),
         };
-        Ok((Arc::new(limited), sec.enforced_by_segments()))
+        Ok((
+            Arc::new(limited),
+            crate::field_rules::enforced_by_segments_with_dls(sec, any_dls),
+        ))
     }
 
     /// The documents of every segment that the document rules allow; `None` for a segment of an
@@ -134,7 +149,7 @@ impl SingleNodeEngine {
                 DlsFilter::Unrestricted => Query::MatchAll(MatchAllQuery { boost: 1.0 }),
                 DlsFilter::Predicate { raw_query_json, .. } => rewrite_query_for_index(
                     &quorix_query::parse_query_dsl(raw_query_json)?,
-                    &shard.mapping_snapshot.load(),
+                    &shard.unscoped_mapping.load(),
                 )?,
             });
         }
@@ -171,13 +186,8 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
         index: &'a IndexMetadata,
     ) -> Cow<'a, IndexMapping> {
-        let sec = self.index_security(sec, &index.name);
-        if sec.access.is_none() || !sec.has_fls() {
-            return Cow::Borrowed(&index.mapping);
-        }
-        let mut mapping = IndexMapping::clone(&index.mapping);
-        retain_visible("", &mut mapping.fields, &sec);
-        Cow::Owned(mapping)
+        crate::field_rules::FieldRules::for_index(self, sec, &index.name)
+            .visible_mapping_cow(&index.mapping)
     }
 
     /// Reads a document of an index for which the user has document, field or masking rules,
@@ -240,25 +250,159 @@ fn with_nested_docs(segment: &QsegSegmentReader, docs: Arc<FixedBitset>) -> Arc<
     Arc::new(all)
 }
 
-/// Removes hidden fields. An object stays when one of its fields is visible.
-fn retain_visible(
-    parent: &str,
-    fields: &mut BTreeMap<String, FieldMapping>,
-    sec: &SecurityContext,
-) {
-    fields.retain(|name, field| {
-        let path = if parent.is_empty() {
-            name.clone()
-        } else {
-            format!("{parent}.{name}")
-        };
-        let had_fields = !field.sub_fields.is_empty();
-        retain_visible(&path, &mut field.sub_fields, sec);
-        let is_object = matches!(field.field_type, FieldType::Object | FieldType::Nested);
-        if is_object && had_fields {
-            !field.sub_fields.is_empty()
-        } else {
-            sec.is_field_allowed(&path)
+/// Collects all mapped 1-level `nested` field paths (including nested fields inside objects)
+/// for fallback projection on legacy segments without `_quorix_nested_path`.
+pub(crate) fn fallback_nested_paths(mapping: &IndexMapping) -> Arc<[Vec<String>]> {
+    fn walk(
+        prefix: &[String],
+        fields: &BTreeMap<String, FieldMapping>,
+        out: &mut Vec<Vec<String>>,
+    ) {
+        for (name, field) in fields {
+            let mut path = prefix.to_vec();
+            path.push(name.clone());
+            match field.field_type {
+                FieldType::Nested => out.push(path),
+                FieldType::Object => walk(&path, &field.sub_fields, out),
+                _ => {}
+            }
         }
-    });
+    }
+    let mut out = Vec::new();
+    walk(&[], &mapping.fields, &mut out);
+    Arc::from(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use quorix_common::{
+        AccessPolicy, FieldMaskingRule, FlsPolicy, IndexRules, MaskingAlgorithm, Principal,
+        SegmentUlid, Tenant,
+    };
+    use quorix_index::{
+        BlockJoinWriter, FieldInfoEntry, FieldInfosProto, QsegReader, QsegWriter,
+        StoredFieldsWriter,
+    };
+
+    #[derive(Debug)]
+    struct StaticRulePolicy(IndexRules);
+
+    impl AccessPolicy for StaticRulePolicy {
+        fn allows_cluster(&self, _: &str) -> bool {
+            true
+        }
+        fn allows_index(&self, _: &str, _: &[&str]) -> bool {
+            true
+        }
+        fn index_rules(&self, _: &[&str]) -> IndexRules {
+            self.0.clone()
+        }
+        fn has_rules(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn fallback_nested_paths_projects_legacy_nested_segment() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index(
+                "legacy_idx",
+                br#"{"mappings":{"properties":{"pay":{"type":"nested","properties":{"who":{"type":"keyword"},"iban":{"type":"keyword"},"card":{"type":"keyword"}}}}}}"#,
+            )
+            .expect("create index");
+
+        // Build a segment with root doc 1 and nested child doc 0, intentionally omitting
+        // `_quorix_nested_path` to match segments created before that field existed.
+        let mut qseg = QsegWriter::new(SegmentUlid::from_bytes([0x44; 16]), 2).expect("writer");
+        qseg.add_field_infos(&FieldInfosProto {
+            schema_version: 1,
+            fields: vec![
+                FieldInfoEntry {
+                    field_id: 1,
+                    name: "pay.who".to_owned(),
+                    field_type: "keyword".to_owned(),
+                    ..Default::default()
+                },
+                FieldInfoEntry {
+                    field_id: 2,
+                    name: "pay.iban".to_owned(),
+                    field_type: "keyword".to_owned(),
+                    ..Default::default()
+                },
+                FieldInfoEntry {
+                    field_id: 3,
+                    name: "pay.card".to_owned(),
+                    field_type: "keyword".to_owned(),
+                    ..Default::default()
+                },
+            ],
+        })
+        .expect("field infos");
+        let mut stored = StoredFieldsWriter::with_defaults();
+        stored
+            .append_raw_utf8(br#"{"who":"alice","iban":"DE-1","card":"4111-2222"}"#)
+            .expect("child doc");
+        stored
+            .append_raw_utf8(br#"{"pay":[{"who":"alice","iban":"DE-1","card":"4111-2222"}]}"#)
+            .expect("root doc");
+        stored.finish_into_qseg(&mut qseg).expect("stored");
+        let mut root_bits = FixedBitset::new_empty(2);
+        root_bits.set(1);
+        let bj = BlockJoinWriter::from_root_bitset(root_bits).expect("bj");
+        bj.write_to_qseg(&mut qseg).expect("write bj");
+        let (bytes, _) = qseg.into_bytes().expect("bytes");
+        let reader = Arc::new(
+            QsegSegmentReader::from_qseg(
+                Arc::new(QsegReader::open_bytes(bytes).unwrap()),
+                None,
+                None,
+            )
+            .expect("segment"),
+        );
+
+        let shard = engine.shard("legacy_idx").expect("shard");
+        let snapshot = TargetSnapshot {
+            segments: vec![Arc::clone(&reader) as Arc<dyn SegmentReader>],
+            readers: vec![Arc::clone(&reader)],
+            owners: vec![0],
+            shards: vec![shard],
+            del_gens: vec![0],
+            ulids: vec![reader.segment_ulid()],
+            rules: Vec::new(),
+            units: Vec::new(),
+        };
+        let scope = Arc::new(SearchScope {
+            resolved: ResolvedTarget {
+                indices: vec!["legacy_idx".to_owned()],
+                ..ResolvedTarget::default()
+            },
+            snapshot: Arc::new(snapshot),
+            request_derived: Arc::new(BTreeMap::new()),
+            stats_groups: Vec::new(),
+            counted: Vec::new(),
+            shard_bases: BTreeMap::new(),
+            slice_shards: BTreeMap::new(),
+        });
+
+        let policy = Arc::new(StaticRulePolicy(IndexRules {
+            dls: DlsFilter::Unrestricted,
+            fls: FlsPolicy::Exclude(vec!["pay.iban".to_owned()]),
+            masking: vec![FieldMaskingRule::new("pay.card", MaskingAlgorithm::Redact)],
+        }));
+        let sec = SecurityContext::new(Principal::new("u"), Tenant::Global, 1).with_access(policy);
+        let (limited, lim_sec) = engine.limit_scope(scope, &sec).expect("limit_scope");
+        let seg = &limited.snapshot.segments[0];
+        let sources = block_on_ready(seg.fetch_stored_sources(&[0], &lim_sec)).expect("fetch");
+        let child_raw = sources[0].as_ref().expect("child source");
+        let child: serde_json::Value = serde_json::from_slice(child_raw).expect("json");
+        assert_eq!(
+            child,
+            serde_json::json!({"who": "alice", "card": "[REDACTED]"}),
+            "nested child doc must keep permitted fields via fallback_nested_paths: {child}"
+        );
+    }
 }

@@ -63,11 +63,11 @@ pub fn finalize(
 fn require_sort_fields(tree: &AggTree, path: &str, columns: &Columns) -> QuorixResult<()> {
     for (name, spec) in tree.iter() {
         let path = child_path(path, name);
-        for (at, field) in sort_fields(&spec.kind).enumerate() {
+        for (at, sort) in sort_fields(&spec.kind).enumerate() {
             if columns.contains_key(&sort_name(&path, at, false))
                 && !columns.contains_key(&sort_name(&path, at, true))
             {
-                return Err(no_mapping_to_sort(field));
+                return Err(no_mapping_to_sort(&sort.field));
             }
         }
         require_sort_fields(&spec.sub_aggs, &path, columns)?;

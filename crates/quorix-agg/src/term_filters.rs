@@ -6,7 +6,7 @@ use std::sync::Arc;
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::SegmentReader;
 
-use crate::ast::{AggKind, BucketKey, MetricAggSpec, TermsFilter, TermsResult};
+use crate::ast::{AggKind, BucketKey, MetricAggSpec, TermsFilter, TermsResult, TopSortSpec};
 
 /// Field types that are no strings: a regular expression cannot match their terms.
 const NON_STRING_TYPES: &[&str] = &[
@@ -260,26 +260,27 @@ pub(crate) fn reject_range_field_for(
     crate::range_values::reject_range_field(segments, field, sec, agg)
 }
 
-/// A `top_hits` sort on a field that no segment maps fails like a sort of the search does.
+/// A `top_hits` sort on a field that nothing maps fails like a sort of the search does.
 pub(crate) fn require_sort_fields_mapped(
     kind: &AggKind,
     segments: &[Arc<dyn SegmentReader>],
 ) -> QuorixResult<()> {
-    match sort_fields(kind).find(|name| !segments.is_empty() && !is_mapped(name, segments)) {
-        Some(name) => Err(no_mapping_to_sort(name)),
+    let unknown = |sort: &&TopSortSpec| {
+        !sort.mapped && !segments.is_empty() && !is_mapped(&sort.field, segments)
+    };
+    match sort_fields(kind).find(unknown) {
+        Some(sort) => Err(no_mapping_to_sort(&sort.field)),
         None => Ok(()),
     }
 }
 
 /// The fields that the sort of a `top_hits` reads.
-pub(crate) fn sort_fields(kind: &AggKind) -> impl Iterator<Item = &str> {
+pub(crate) fn sort_fields(kind: &AggKind) -> impl Iterator<Item = &TopSortSpec> {
     let sort = match kind {
         AggKind::Metric(MetricAggSpec::TopHits(top)) => top.sort.as_slice(),
         _ => &[],
     };
-    sort.iter()
-        .map(|sort| sort.field.as_str())
-        .filter(|name| !name.starts_with('_'))
+    sort.iter().filter(|sort| !sort.field.starts_with('_'))
 }
 
 /// Whether a segment maps the field `name`.

@@ -4613,6 +4613,7 @@ impl<'a> AggParser<'a> {
                                 order,
                                 missing,
                                 mode,
+                                mapped: false,
                             });
                         }
                         _ => {

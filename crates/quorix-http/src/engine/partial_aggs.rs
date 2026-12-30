@@ -44,7 +44,7 @@ impl SingleNodeEngine {
             return Ok(PartialAggsRun {
                 aggs: quorix_agg::PartialAggs::default(),
                 total: 0,
-                declared: Some(declared_fields(shards, sec)),
+                declared: Some(declared_fields(self, scope, shards, sec)),
             });
         }
         let unit_grouping = scope
@@ -123,16 +123,23 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
     ) -> QuorixResult<quorix_agg::AggTree> {
         let shards = &scope.snapshot.shards;
-        let tree = match shards.first() {
+        let mut tree = match shards.first() {
             Some(shard) => {
-                let mut own = rewrite_agg_tree_scaled(tree, &shard.mapping_snapshot.load())?;
+                let rules = crate::field_rules::FieldRules::for_scope_owner(scope, sec, 0);
+                let raw = shard.unscoped_mapping.load();
+                let visible = rules.visible_mapping(&raw);
+                let mut own = rewrite_agg_tree_scaled(tree, visible.as_mapping())?;
                 self.rewrite_index_field_in_aggs(scope, &mut own, sec)?;
                 own
             }
             None => tree.clone(),
         };
-        for shard in shards {
-            check_aggs_against_mapping(&tree, &shard.mapping_snapshot.load(), derived, sec)?;
+        for (owner, shard) in shards.iter().enumerate() {
+            let rules = crate::field_rules::FieldRules::for_scope_owner(scope, sec, owner);
+            let raw = shard.unscoped_mapping.load();
+            let visible = rules.visible_mapping(&raw);
+            check_aggs_against_mapping(&tree, visible.as_mapping(), derived, &rules)?;
+            mark_mapped_sort_fields(&mut tree, visible.as_mapping());
         }
         Ok(tree)
     }

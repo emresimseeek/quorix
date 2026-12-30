@@ -89,7 +89,7 @@ enum Plan {
 
 struct Context {
     name: String,
-    paths: Vec<String>,
+    paths: Vec<(String, Option<quorix_index::ValueMask>)>,
     null_value: Option<Value>,
     plan: Plan,
     masked: bool,
@@ -123,14 +123,14 @@ fn collect<'a>(
 }
 
 impl FieldsFetcher {
-    /// Matches `requests` against `mapping`. Fields that `sec` hides are never matched, and
+    /// Matches `requests` against `mapping`. Fields that `rules` hides are never matched, and
     /// names listed in `skip` (fields of the request itself, such as `derived`) are left to the
     /// code that computes them.
     pub(crate) fn build(
         mapping: &IndexMapping,
         requests: &[FieldAndFormat],
         skip: &BTreeSet<&str>,
-        sec: &SecurityContext,
+        rules: &crate::field_rules::FieldRules<'_>,
     ) -> QuorixResult<Self> {
         let mut all = Vec::new();
         collect("", &mapping.fields, &mut all);
@@ -173,19 +173,41 @@ impl FieldsFetcher {
                 };
                 if field.field_type == FieldType::Derived
                     || skip.contains(name)
-                    || !sec.is_field_allowed(name)
-                    || !sec.is_field_allowed(concrete)
+                    || !rules.is_field_and_target_allowed(name, concrete)
                 {
                     continue;
                 }
+                // An alias whose masking rule differs from its target behaves as hidden.
+                if name != concrete
+                    && rules.masking_rule_for(name) != rules.masking_rule_for(concrete)
+                {
+                    continue;
+                }
+                let raw_paths = mapped.source_paths(concrete);
+                let masked = !rules.is_field_and_target_unmasked(name, concrete);
+                let effective_rule = rules
+                    .masking_rule_for(name)
+                    .or_else(|| rules.masking_rule_for(concrete));
+                let effective_mask = effective_rule
+                    .and_then(|rule| quorix_search::source_filter::doc_value_mask(&rule.algorithm));
+                let paths: Vec<(String, Option<quorix_index::ValueMask>)> = raw_paths
+                    .into_iter()
+                    .map(|p| {
+                        let mask = if rules.masking_rule_for(&p) != effective_rule {
+                            effective_mask.clone()
+                        } else {
+                            None
+                        };
+                        (p, mask)
+                    })
+                    .collect();
                 let plan = plan_for(concrete, field, request.format.as_deref())?;
                 contexts.push(Context {
                     name: name.to_owned(),
-                    paths: mapped.source_paths(concrete),
+                    paths,
                     null_value: null_value_of(field),
                     plan,
-                    masked: !sec.can_access_field_unmasked(name)
-                        || !sec.can_access_field_unmasked(concrete),
+                    masked,
                 });
             }
         }
@@ -405,7 +427,7 @@ impl Context {
         mut parse: impl FnMut(&Value) -> Result<Option<FieldValue>, String>,
     ) -> Result<Vec<FieldValue>, String> {
         let mut values = Vec::new();
-        for path in &self.paths {
+        for (path, mask_fn) in &self.paths {
             let Some(found) = extract_value(source, path, self.null_value.as_ref()) else {
                 return Ok(Vec::new());
             };
@@ -414,7 +436,13 @@ impl Context {
                 if let Value::Array(items) = value {
                     queue.extend(items);
                 } else if let Some(parsed) = parse(&value)? {
-                    values.push(parsed);
+                    if let Some(mask_fn) = mask_fn {
+                        if let Some(masked) = mask_field_value(mask_fn, parsed) {
+                            values.push(masked);
+                        }
+                    } else {
+                        values.push(parsed);
+                    }
                 }
             }
         }
@@ -428,11 +456,19 @@ impl Context {
         mut parse: impl FnMut(&Value) -> Result<Vec<FieldValue>, String>,
     ) -> Result<Vec<FieldValue>, String> {
         let mut values = Vec::new();
-        for path in &self.paths {
+        for (path, mask_fn) in &self.paths {
             let Some(found) = extract_value(source, path, self.null_value.as_ref()) else {
                 return Ok(Vec::new());
             };
-            values.extend(parse(&found)?);
+            for parsed in parse(&found)? {
+                if let Some(mask_fn) = mask_fn {
+                    if let Some(masked) = mask_field_value(mask_fn, parsed) {
+                        values.push(masked);
+                    }
+                } else {
+                    values.push(parsed);
+                }
+            }
         }
         Ok(values)
     }
@@ -1157,7 +1193,7 @@ pub(crate) fn populate(
         let fetcher = match fetchers.entry(index) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let mapping = shard.mapping_snapshot.load();
+                let mapping = shard.unscoped_mapping.load();
                 if !mapping.source_enabled {
                     return Err(QuorixError::IllegalArgument {
                         reason: format!(
@@ -1166,14 +1202,8 @@ pub(crate) fn populate(
                         ),
                     });
                 }
-                // The segments already hide what the rules hide; the rules tell which of the
-                // remaining values are masked.
-                let rules = scope
-                    .snapshot
-                    .rules
-                    .get(index)
-                    .map_or(sec, |rules| &**rules);
-                entry.insert(FieldsFetcher::build(&mapping, requests, skip, rules)?)
+                let rules = crate::field_rules::FieldRules::for_scope_owner(scope, sec, index);
+                entry.insert(FieldsFetcher::build(&mapping, requests, skip, &rules)?)
             }
         };
         let source: Value = hit
@@ -1215,6 +1245,63 @@ pub(crate) fn populate(
         hit.fields.extend(values);
     }
     Ok(())
+}
+
+/// Masks a fetched field value using `mask_fn` when the alias or multi-field carries a different
+/// masking rule from its `_source` path.
+fn mask_field_value(mask_fn: &quorix_index::ValueMask, value: FieldValue) -> Option<FieldValue> {
+    match value {
+        FieldValue::Keyword(s) => Some(FieldValue::Keyword(
+            String::from_utf8_lossy(&mask_fn(s.as_bytes())).into_owned(),
+        )),
+        FieldValue::I64(i) => Some(FieldValue::Keyword(
+            String::from_utf8_lossy(&mask_fn(i.to_string().as_bytes())).into_owned(),
+        )),
+        FieldValue::U64(u) => Some(FieldValue::Keyword(
+            String::from_utf8_lossy(&mask_fn(u.to_string().as_bytes())).into_owned(),
+        )),
+        FieldValue::F64(f) => Some(FieldValue::Keyword(
+            String::from_utf8_lossy(&mask_fn(f.to_string().as_bytes())).into_owned(),
+        )),
+        FieldValue::Bool(b) => Some(FieldValue::Keyword(
+            String::from_utf8_lossy(&mask_fn(b.to_string().as_bytes())).into_owned(),
+        )),
+        FieldValue::Array(items) => {
+            let masked: Vec<FieldValue> = items
+                .into_iter()
+                .filter_map(|item| mask_field_value(mask_fn, item))
+                .collect();
+            (!masked.is_empty()).then_some(FieldValue::Array(masked))
+        }
+        FieldValue::GeoPoint { lat, lon } => {
+            let text = format!("{lat},{lon}");
+            Some(FieldValue::Keyword(
+                String::from_utf8_lossy(&mask_fn(text.as_bytes())).into_owned(),
+            ))
+        }
+        FieldValue::XyPoint { x, y } => {
+            let text = format!("{x},{y}");
+            Some(FieldValue::Keyword(
+                String::from_utf8_lossy(&mask_fn(text.as_bytes())).into_owned(),
+            ))
+        }
+        FieldValue::Map(entries) => {
+            let map: Map<String, Value> = entries
+                .into_iter()
+                .filter_map(|(k, v)| serde_json::to_value(v).ok().map(|jv| (k, jv)))
+                .collect();
+            let text = serde_json::to_string(&Value::Object(map)).ok()?;
+            Some(FieldValue::Keyword(
+                String::from_utf8_lossy(&mask_fn(text.as_bytes())).into_owned(),
+            ))
+        }
+        FieldValue::Object(entries) => {
+            let text = serde_json::to_string(&entries).ok()?;
+            Some(FieldValue::Keyword(
+                String::from_utf8_lossy(&mask_fn(text.as_bytes())).into_owned(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1259,7 +1346,8 @@ mod tests {
         source: &Value,
         sec: &SecurityContext,
     ) -> QuorixResult<BTreeMap<String, Vec<FieldValue>>> {
-        let fetcher = FieldsFetcher::build(mapping, requests, &BTreeSet::new(), sec)?;
+        let rules = crate::field_rules::FieldRules::from_resolved(sec);
+        let fetcher = FieldsFetcher::build(mapping, requests, &BTreeSet::new(), &rules)?;
         fetcher.fetch(source, &HashSet::new(), &mut |_| Vec::new())
     }
 

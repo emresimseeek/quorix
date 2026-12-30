@@ -745,7 +745,7 @@ fn count_segment_keyword_ordinals(
     let mut mask = SelectionMask::new_empty();
     let mut missing_count = 0_u64;
 
-    if let Some(term_count) = dv.term_count()? {
+    if let Some(term_count) = dv.dictionary_len()? {
         let count_bytes = (term_count as u64).saturating_mul(core::mem::size_of::<u64>() as u64);
         tracker.reserve(count_bytes)?;
         let mut counts = vec![0_u64; term_count as usize];

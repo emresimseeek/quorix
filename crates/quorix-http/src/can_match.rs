@@ -83,8 +83,8 @@ fn query_has_nested(query: &Query) -> bool {
 
 /// Whether rules hide documents, fields or values of `index_name` from the user. The statistics
 /// cover all documents, so skipping by them would tell something about the hidden ones.
-fn hides_something(sec: &SecurityContext, index_name: &str) -> bool {
-    !sec.for_index(&[index_name]).hides_nothing()
+fn hides_something(engine: &SingleNodeEngine, sec: &SecurityContext, index_name: &str) -> bool {
+    !crate::field_rules::is_index_rules_free(engine, sec, index_name)
 }
 
 /// Whether the request can end early on a query that matches nothing.
@@ -329,7 +329,7 @@ pub(crate) fn matches_nothing(
     sec: &SecurityContext,
 ) -> QuorixResult<bool> {
     // The answer must not tell that hidden documents exist.
-    if hides_something(sec, index) {
+    if hides_something(engine, sec, index) {
         return Ok(true);
     }
     let scope = engine.open_targets(std::slice::from_ref(&index.to_owned()))?;
@@ -352,7 +352,7 @@ pub(crate) fn matches_nothing_in_scope(
     sec: &SecurityContext,
 ) -> QuorixResult<bool> {
     // The answer must not tell that hidden documents exist.
-    if hides_something(sec, index) {
+    if hides_something(engine, sec, index) {
         return Ok(true);
     }
     let state = engine.store.current_state();
@@ -421,7 +421,7 @@ pub(crate) fn filter_scope(
         for group in 0..group_count {
             let target = scope.group_target(group);
             let index_name = &scope.indices[target];
-            if hides_something(sec, index_name) {
+            if hides_something(engine, sec, index_name) {
                 kept_units.push(group);
                 continue;
             }
@@ -477,7 +477,7 @@ pub(crate) fn filter_scope(
     let mut skipped_positions = Vec::new();
     for position in 0..scope.indices.len() {
         let index_name = &scope.indices[position];
-        if hides_something(sec, index_name) {
+        if hides_something(engine, sec, index_name) {
             kept.push(position);
             continue;
         }

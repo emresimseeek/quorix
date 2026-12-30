@@ -256,8 +256,8 @@ fn collect_columns(
             }
         }
         if !segments.is_empty() {
-            for (at, name) in sort_fields(&spec.kind).enumerate() {
-                let mapped = is_mapped(name, segments);
+            for (at, sort) in sort_fields(&spec.kind).enumerate() {
+                let mapped = sort.mapped || is_mapped(&sort.field, segments);
                 let info = ColumnInfo {
                     kind: None,
                     type_name: String::new(),

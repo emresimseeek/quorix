@@ -624,6 +624,9 @@ pub fn eval_random_score_window(
     let Some(dv) = segment.doc_values(fid, sec) else {
         return Ok(());
     };
+    if dv.is_masked() {
+        return Ok(());
+    }
 
     eval_random_score_from_dv(salted, &dv, base_doc, active_mask, out_scores)
 }

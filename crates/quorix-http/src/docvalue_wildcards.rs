@@ -3,11 +3,12 @@
 
 use std::collections::BTreeSet;
 
-use quorix_common::{FieldMapping, FieldType, IndexMapping};
+use quorix_common::{FieldMapping, FieldType, SecurityContext};
 use quorix_query::wildcard_match;
 use quorix_search::DocValueFieldSpec;
 
 use crate::engine::SingleNodeEngine;
+use crate::field_rules::{FieldRules, VisibleMapping};
 
 /// Metadata fields that a wildcard also matches.
 const METADATA_FIELDS: [&str; 12] = [
@@ -43,15 +44,16 @@ fn collect(
     }
 }
 
-fn mapped_names(mapping: &IndexMapping, out: &mut BTreeSet<String>) {
-    collect(&mapping.fields, "", out);
+fn mapped_names(visible: &VisibleMapping<'_>, out: &mut BTreeSet<String>) {
+    collect(&visible.as_mapping().fields, "", out);
 }
 
-/// The entries of `specs` with every wildcard replaced by the fields of `indices` it matches.
+/// The entries of `specs` with every wildcard replaced by the visible fields of `indices` it matches.
 pub(crate) fn expand(
     engine: &SingleNodeEngine,
     indices: &[String],
     specs: &[DocValueFieldSpec],
+    sec: &SecurityContext,
 ) -> Vec<DocValueFieldSpec> {
     if !specs.iter().any(|s| s.field.contains('*')) {
         return specs.to_vec();
@@ -59,7 +61,8 @@ pub(crate) fn expand(
     let mut names = BTreeSet::new();
     for index in indices {
         if let Ok(meta) = engine.get_index_metadata(index) {
-            mapped_names(&meta.mapping, &mut names);
+            let visible = FieldRules::for_index(engine, sec, index).visible_mapping(&meta.mapping);
+            mapped_names(&visible, &mut names);
         }
     }
     names.extend(METADATA_FIELDS.iter().map(|n| (*n).to_owned()));

@@ -956,7 +956,12 @@ fn prepare(
         // Masking only renames the logical field; enforce field security on both fields while
         // keeping leaves on their real postings.
         SpanQuery::FieldMasking(m) => {
-            if !sec.can_access_field_unmasked(&m.field) {
+            if !sec.can_access_field_unmasked(&m.field)
+                || segment
+                    .field_id_by_name(&m.field, sec)
+                    .and_then(|fid| segment.postings(fid, sec))
+                    .is_none()
+            {
                 return Ok(Node::Empty);
             }
             prepare(&m.inner, segment, sec, leaves, preexpanded, cancel)?

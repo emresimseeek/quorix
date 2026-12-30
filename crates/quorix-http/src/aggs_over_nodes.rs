@@ -175,9 +175,10 @@ pub fn reduce(
     plan: &AggsPlan,
     indices: &[String],
     replies: Vec<AggsReply>,
+    sec: &quorix_common::SecurityContext,
 ) -> Result<String, (u16, Value)> {
     quorix_query::moment::at(Some(plan.now), || {
-        reduce_replies(engine, plan, indices, replies)
+        reduce_replies(engine, plan, indices, replies, sec)
     })
     .map_err(|err| {
         let envelope = crate::server::err_to_http_envelope(&err);
@@ -191,6 +192,7 @@ fn reduce_replies(
     plan: &AggsPlan,
     indices: &[String],
     replies: Vec<AggsReply>,
+    sec: &quorix_common::SecurityContext,
 ) -> QuorixResult<String> {
     let tree = &plan.tree;
     let breakers = engine.breaker_registry();
@@ -211,7 +213,7 @@ fn reduce_replies(
     json = inject_top_hits_index_in_aggregations(&json, tree, first)?;
     if plan.typed_keys {
         json = apply_typed_keys_to_aggregations(&json, tree, &|field| {
-            engine.field_or_flat_leaf_type_for_targets(indices, field)
+            engine.field_or_flat_leaf_type_for_targets_sec(indices, field, sec)
         })?;
     }
     Ok(json)

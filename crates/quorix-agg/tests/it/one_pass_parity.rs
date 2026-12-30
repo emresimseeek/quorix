@@ -123,6 +123,9 @@ fn build_segments(
                 fi(12, "icnt", "long", true),
                 fi(13, "hf", "half_float", false),
                 fi(14, "ip", "ip", false),
+                // Mapped, but no document holds them.
+                fi(15, "empty_kw", "keyword", false),
+                fi(16, "empty_num", "long", false),
             ],
         })
         .expect("infos");
@@ -746,7 +749,7 @@ fn gen_bucket(rng: &mut Rng, depth: usize) -> String {
             )
         }
         1 => {
-            let field = ["val", "cnt", "sf", "hf", "nums"][rng.pick(5)];
+            let field = ["val", "cnt", "sf", "hf", "nums", "empty_num"][rng.pick(6)];
             let iv = [1.0, 2.5, 5.0][rng.pick(3)];
             let mdc = if rng.chance(40) { 0 } else { 1 };
             let off = if rng.chance(25) {
@@ -770,8 +773,20 @@ fn gen_bucket(rng: &mut Rng, depth: usize) -> String {
         }
         2 => {
             let field = [
-                "cat", "cnt", "val", "big", "flag", "sf", "hf", "ip", "ts", "tags", "icnt",
-            ][rng.pick(11)];
+                "cat",
+                "cnt",
+                "val",
+                "big",
+                "flag",
+                "sf",
+                "hf",
+                "ip",
+                "ts",
+                "tags",
+                "icnt",
+                "empty_kw",
+                "empty_num",
+            ][rng.pick(13)];
             let size = [1, 2, 3, 10][rng.pick(4)];
             let mdc = [0, 1, 2, 4][rng.pick(4)];
             let ord = match rng.pick(5) {
@@ -788,7 +803,7 @@ fn gen_bucket(rng: &mut Rng, depth: usize) -> String {
             };
             let miss = if rng.chance(30) {
                 match field {
-                    "cat" | "tags" => r#","missing":"a""#,
+                    "cat" | "tags" | "empty_kw" => r#","missing":"a""#,
                     "ip" => r#","missing":"10.0.0.1""#,
                     "flag" => r#","missing":"true""#,
                     "ts" => r#","missing":"2025-03-09T03:00:00Z""#,
@@ -834,7 +849,7 @@ fn gen_bucket(rng: &mut Rng, depth: usize) -> String {
         }
     };
 
-    let m0 = match rng.pick(10) {
+    let m0 = match rng.pick(12) {
         0 => r#""avg":{"field":"val"}"#,
         1 => r#""sum":{"field":"val"}"#,
         2 => r#""min":{"field":"cnt"}"#,
@@ -846,10 +861,22 @@ fn gen_bucket(rng: &mut Rng, depth: usize) -> String {
         8 => {
             r#""percentiles":{"field":"hf","percents":[10,50,90],"hdr":{"number_of_significant_value_digits":2}}"#
         }
+        9 => r#""max":{"field":"empty_num"}"#,
+        10 => r#""cardinality":{"field":"empty_kw"}"#,
         _ => {
             let sf = [
-                "ts_ns", "ts", "cnt", "val", "hf", "big", "cat", "ip", "flag",
-            ][rng.pick(9)];
+                "ts_ns",
+                "ts",
+                "cnt",
+                "val",
+                "hf",
+                "big",
+                "cat",
+                "ip",
+                "flag",
+                "empty_kw",
+                "empty_num",
+            ][rng.pick(11)];
             let from = rng.pick(2);
             return format!(
                 r#"{{{spec},"aggs":{{"m0":{{"avg":{{"field":"val"}}}},"th":{{"top_hits":{{"size":2,"from":{from},"_source":{{"includes":["cat"]}},"docvalue_fields":["{sf}"],"sort":[{{"{sf}":"desc"}},{{"_doc":"asc"}}]}}}}}}}}"#
