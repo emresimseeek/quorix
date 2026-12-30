@@ -547,6 +547,9 @@ pub struct NodeConfig {
     /// Whether the security plugin is enabled (`plugins.security.disabled: false`) and HTTP
     /// authentication/RBAC must be enforced. Defaults to `false` (disabled) for dev/tests.
     pub security_enabled: bool,
+    /// `plugins.security.cache.ttl_minutes`: Basic authentication cache TTL in minutes (`0`
+    /// disables caching). Defaults to `60`, matching OpenSearch Security 3.10.1.
+    pub security_cache_ttl_minutes: u64,
     /// `plugins.security.compliance.salt`: salt of the hashes that replace masked values.
     pub masking_salt: Option<String>,
     /// `quorix.insecure.allow_remote`: explicit opt-in to listen on a non-loopback address while
@@ -623,6 +626,7 @@ impl Default for NodeConfig {
             transport_tls: None,
             http_tls: None,
             security_enabled: false,
+            security_cache_ttl_minutes: 60,
             masking_salt: None,
             allow_insecure_remote: false,
             ml_keystore_path: None,
@@ -1262,6 +1266,17 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
             .as_str()
             .filter(|salt| !salt.is_empty())
             .map(str::to_owned);
+        return Ok(());
+    }
+
+    if key == "plugins.security.cache.ttl_minutes" {
+        let raw = value.as_str().unwrap_or_default().trim();
+        let minutes = raw
+            .parse::<u64>()
+            .map_err(|_| QuorixError::IllegalArgument {
+                reason: format!("invalid integer [{raw}] for setting [{key}]"),
+            })?;
+        cfg.security_cache_ttl_minutes = minutes;
         return Ok(());
     }
 
@@ -2547,7 +2562,16 @@ plugins.security.ssl.http.clientauth_mode: require
             http_tls.ca_file.as_deref(),
             Some(Path::new("/etc/quorix/ca.crt"))
         );
+        assert_eq!(cfg.security_cache_ttl_minutes, 60);
         assert!(http_tls.client_auth);
+
+        let ttl_off = NodeConfig::from_yaml_str("plugins.security.cache.ttl_minutes: 0", &[])
+            .expect("parse zero ttl");
+        assert_eq!(ttl_off.security_cache_ttl_minutes, 0);
+        let ttl_custom = NodeConfig::from_yaml_str("plugins.security.cache.ttl_minutes: 15", &[])
+            .expect("parse custom ttl");
+        assert_eq!(ttl_custom.security_cache_ttl_minutes, 15);
+        assert!(NodeConfig::from_yaml_str("plugins.security.cache.ttl_minutes: -1", &[]).is_err());
 
         let disabled = NodeConfig::from_yaml_str("plugins.security.disabled: true", &[])
             .expect("parse disabled config");

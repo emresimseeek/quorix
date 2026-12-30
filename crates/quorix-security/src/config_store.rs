@@ -13,13 +13,19 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use quorix_common::{ClusterStateDelta, LeaderStamp, MetadataStore, QuorixError, QuorixResult};
+use quorix_common::{
+    ClusterStateDelta, LeaderStamp, MetadataStore, QuorixError, QuorixResult, SystemClock,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::audit::{AuditError, AuditLogger};
+use crate::auth_cache::{
+    AuthCacheStats, DEFAULT_AUTH_CACHE_MAX_ENTRIES, DEFAULT_AUTH_CACHE_TTL_MINUTES, HmacAuthCache,
+    HmacAuthCacheConfig,
+};
 use crate::dls::compute_effective_dls;
-use crate::password::{PasswordAlgorithm, hash_password};
+use crate::password::{PasswordAlgorithm, hash_password, sha256_digest};
 use crate::policy::UserAccess;
 use crate::rbac::{
     ActionGroupRegistry, IndexPermission, RbacEvaluator, RoleDefinition, RoleMapping, UserIdentity,
@@ -166,7 +172,7 @@ pub struct SecurityAuditEvent {
 }
 
 /// Summary of one committed mutation passed to the optional persistence hook.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SecurityConfigMutation {
     /// Newly committed `security_epoch`.
     pub security_epoch: u64,
@@ -182,6 +188,20 @@ pub struct SecurityConfigMutation {
     pub status: String,
     /// New resource/configuration value, if any (`None` for deletes/operations).
     pub value: Option<Value>,
+}
+
+impl fmt::Debug for SecurityConfigMutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecurityConfigMutation")
+            .field("security_epoch", &self.security_epoch)
+            .field("principal", &self.principal)
+            .field("action", &self.action)
+            .field("resource_kind", &self.resource_kind)
+            .field("resource_id", &self.resource_id)
+            .field("status", &self.status)
+            .field("value_present", &self.value.is_some())
+            .finish()
+    }
 }
 
 /// Callback invoked synchronously after each committed mutation.
@@ -200,7 +220,7 @@ pub type SecurityStatePersister =
     Arc<dyn Fn(u64, Option<(&str, &Value)>) -> QuorixResult<()> + Send + Sync>;
 
 /// One configuration entry read from the committed metadata store.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CommittedSecurityEntry {
     /// Entry id (`_epoch` or canonical resource kind).
     pub id: String,
@@ -212,6 +232,17 @@ pub struct CommittedSecurityEntry {
     pub value: Option<Value>,
 }
 
+impl fmt::Debug for CommittedSecurityEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommittedSecurityEntry")
+            .field("id", &self.id)
+            .field("doc_epoch", &self.doc_epoch)
+            .field("raw_len", &self.raw.len())
+            .field("value_present", &self.value.is_some())
+            .finish()
+    }
+}
+
 /// Snapshot of committed security configuration entries at one metadata state version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommittedSecurityState {
@@ -221,6 +252,8 @@ pub struct CommittedSecurityState {
     pub state_epoch: u64,
     /// Changed or loaded entries.
     pub entries: Vec<CommittedSecurityEntry>,
+    /// Canonical resource kinds removed from the replicated state (reset to defaults).
+    pub removed: Vec<String>,
 }
 
 /// Durable sink and leader synchronization hooks for [`SecurityConfigStore`].
@@ -284,6 +317,19 @@ impl SecurityStateSink for FnStateSink {
 }
 
 const EPOCH_ENTRY_ID: &str = "_epoch";
+
+fn user_string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 fn build_envelope_json(epoch: u64, change: Option<(&str, &Value)>) -> (String, String) {
     let (id, value) = match change {
@@ -628,6 +674,8 @@ pub struct SecurityConfigStore {
     metadata_store: RwLock<Option<Arc<dyn MetadataStore>>>,
     /// Cached entries tagged with `cache_gen`, cleared atomically on every state change.
     access_cache: Mutex<(u64, BTreeMap<String, Arc<UserAccess>>)>,
+    /// Positive Basic-auth cache keyed by `(security_epoch, cache_gen)` and HMAC-SHA256.
+    auth_cache: Arc<HmacAuthCache>,
     cluster_name: RwLock<String>,
 }
 
@@ -663,6 +711,13 @@ impl SecurityConfigStore {
             state_sink: RwLock::new(None),
             metadata_store: RwLock::new(None),
             access_cache: Mutex::new((0, BTreeMap::new())),
+            auth_cache: Arc::new(HmacAuthCache::new(
+                Arc::new(SystemClock::new()),
+                HmacAuthCacheConfig {
+                    ttl_ms: DEFAULT_AUTH_CACHE_TTL_MINUTES.saturating_mul(60_000),
+                    max_entries: DEFAULT_AUTH_CACHE_MAX_ENTRIES,
+                },
+            )),
             cluster_name: RwLock::new(DEFAULT_CLUSTER_NAME.to_owned()),
         }
     }
@@ -702,9 +757,15 @@ impl SecurityConfigStore {
         self.security_epoch.load(Ordering::Acquire)
     }
 
-    /// Atomically increments `security_epoch` and returns the new value.
+    /// Atomically increments `security_epoch` and advances the cache generation.
     pub fn bump_security_epoch(&self) -> u64 {
-        self.security_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let next = self
+            .security_epoch
+            .load(Ordering::Acquire)
+            .saturating_add(1);
+        self.bump_cache_gen_with_epoch_locked(&mut state, Some(next));
+        next
     }
 
     /// Returns a snapshot of all recorded audit events.
@@ -797,8 +858,8 @@ impl SecurityConfigStore {
 
     /// Replaces the in-memory configuration with previously persisted state.
     ///
-    /// `resources` maps canonical resource kinds to their stored values; kinds not present keep
-    /// their defaults. The epoch never moves backwards.
+    /// Missing kinds are reset to their defaults and recorded entry versions are cleared.
+    /// The epoch never moves backwards.
     pub fn restore_state(
         &self,
         resources: BTreeMap<String, Value>,
@@ -813,12 +874,14 @@ impl SecurityConfigStore {
                 });
             }
         }
+        let mut next = ConfigState::new();
+        next.cache_gen = state.cache_gen;
         for (kind, value) in resources {
             let key = canonical_resource_kind(&kind).to_owned();
-            state.resources.insert(key, value);
+            next.resources.insert(key, value);
         }
-        self.security_epoch.fetch_max(epoch, Ordering::AcqRel);
-        self.bump_cache_gen_locked(&mut state);
+        *state = next;
+        self.bump_cache_gen_with_epoch_locked(&mut state, Some(epoch));
         Ok(())
     }
 
@@ -877,15 +940,55 @@ impl SecurityConfigStore {
             max_epoch = max_epoch.max(entry.doc_epoch);
             to_apply.push((key, entry.raw, entry.value));
         }
+        let mut to_remove = Vec::new();
+        let mut remove_version_only = Vec::new();
+        for id in batch.removed {
+            let key = canonical_resource_kind(&id).to_owned();
+            if !force_reload
+                && let Some((cur_ver, _)) = state.versions.get(&key)
+                && batch.state_version <= *cur_ver
+            {
+                continue;
+            }
+            let already_default = key != EPOCH_ENTRY_ID
+                && state
+                    .versions
+                    .get(&key)
+                    .is_some_and(|(_, raw)| raw.is_none())
+                && state.resources.get(&key) == Some(&default_resource_value(&key));
+            if already_default {
+                remove_version_only.push(key);
+            } else {
+                to_remove.push(key);
+            }
+        }
         let current_epoch = self.security_epoch.load(Ordering::Acquire);
-        if to_apply.is_empty() && version_only.is_empty() && max_epoch <= current_epoch {
+        if to_apply.is_empty()
+            && to_remove.is_empty()
+            && remove_version_only.is_empty()
+            && version_only.is_empty()
+            && max_epoch <= current_epoch
+        {
             return Ok(());
         }
         for (key, raw) in version_only {
             state.versions.insert(key, (batch.state_version, Some(raw)));
         }
-        if to_apply.is_empty() && max_epoch <= current_epoch {
+        for key in remove_version_only {
+            state.versions.insert(key, (batch.state_version, None));
+        }
+        if to_apply.is_empty() && to_remove.is_empty() && max_epoch <= current_epoch {
             return Ok(());
+        }
+        for key in to_remove {
+            if key == EPOCH_ENTRY_ID {
+                state.versions.remove(&key);
+            } else {
+                state
+                    .resources
+                    .insert(key.clone(), default_resource_value(&key));
+                state.versions.insert(key, (batch.state_version, None));
+            }
         }
         for (key, raw, value) in to_apply {
             if let Some(val) = value {
@@ -893,17 +996,118 @@ impl SecurityConfigStore {
             }
             state.versions.insert(key, (batch.state_version, Some(raw)));
         }
-        self.security_epoch.fetch_max(max_epoch, Ordering::AcqRel);
-        self.bump_cache_gen_locked(&mut state);
+        self.bump_cache_gen_with_epoch_locked(&mut state, Some(max_epoch));
         Ok(())
     }
 
-    fn bump_cache_gen_locked(&self, state: &mut ConfigState) {
+    /// Atomically returns `(security_epoch, cache_gen)` under the state read lock.
+    #[must_use]
+    pub fn current_generation(&self) -> (u64, u64) {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (self.security_epoch.load(Ordering::Acquire), state.cache_gen)
+    }
+
+    /// Atomically snapshots `(security_epoch, cache_gen, internalusers[username])`.
+    #[must_use]
+    pub fn snapshot_internal_user(&self, username: &str) -> (u64, u64, Option<Value>) {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.security_epoch.load(Ordering::Acquire);
+        let cache_gen = state.cache_gen;
+        let user = state
+            .resources
+            .get("internalusers")
+            .and_then(|users| users.get(username))
+            .filter(|value| value.is_object())
+            .cloned();
+        (epoch, cache_gen, user)
+    }
+
+    /// Configures `plugins.security.cache.ttl_minutes` (`0` disables caching and clears entries).
+    pub fn set_auth_cache_ttl_minutes(&self, ttl_minutes: u64) {
+        self.auth_cache
+            .set_ttl_ms(ttl_minutes.saturating_mul(60_000));
+    }
+
+    /// Returns a snapshot of the Basic authentication cache stats.
+    #[must_use]
+    pub fn auth_cache_stats(&self) -> AuthCacheStats {
+        self.auth_cache.cache_stats()
+    }
+
+    /// Records one slow-path password verification attempt (including dummy checks).
+    pub fn record_auth_verification(&self) {
+        self.auth_cache.record_verification();
+    }
+
+    /// Derives the ephemeral HMAC-SHA256 cache/coalescing key bound to `(epoch, cache_gen)`.
+    #[must_use]
+    pub fn derive_basic_auth_key(
+        &self,
+        epoch: u64,
+        cache_gen: u64,
+        username: &str,
+        password: &str,
+        stored_hash: Option<&str>,
+    ) -> [u8; 32] {
+        let (known, digest) = match stored_hash {
+            Some(hash) => (true, sha256_digest(hash.as_bytes())),
+            None => (false, [0u8; 32]),
+        };
+        self.auth_cache
+            .derive_key_for_gen(epoch, cache_gen, username, password, known, &digest)
+    }
+
+    /// Checks whether `(username, password)` is positively cached for `(epoch, cache_gen)`.
+    #[must_use]
+    pub fn check_basic_auth_cache(
+        &self,
+        epoch: u64,
+        cache_gen: u64,
+        username: &str,
+        password: &str,
+        stored_hash: &str,
+    ) -> bool {
+        let digest = sha256_digest(stored_hash.as_bytes());
+        self.auth_cache
+            .get_for_gen(epoch, cache_gen, username, password, &digest)
+            .is_some()
+    }
+
+    /// Stores a positive Basic authentication verification for `(epoch, cache_gen)`.
+    ///
+    /// Roles are never cached; callers resolve roles, attributes, and rights freshly per request.
+    pub fn insert_basic_auth_cache(
+        &self,
+        epoch: u64,
+        cache_gen: u64,
+        username: &str,
+        password: &str,
+        stored_hash: &str,
+    ) {
+        let digest = sha256_digest(stored_hash.as_bytes());
+        // Held over the insert, so a change cannot clear the cache in between and find an entry of
+        // the generation before it.
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if self.security_epoch.load(Ordering::Acquire) != epoch || state.cache_gen != cache_gen {
+            return;
+        }
+        self.auth_cache
+            .insert_for_gen(epoch, cache_gen, username, password, &digest, Vec::new());
+    }
+
+    fn bump_cache_gen_with_epoch_locked(&self, state: &mut ConfigState, next_epoch: Option<u64>) {
         let next_gen = state.cache_gen.wrapping_add(1);
-        state.cache_gen = next_gen;
-        self.cache_gen.store(next_gen, Ordering::Release);
+        // Clear both caches before publishing the new generation so readers never observe
+        // the new generation alongside entries from the old one.
         let mut cache = self.access_cache.lock().unwrap_or_else(|p| p.into_inner());
         *cache = (next_gen, BTreeMap::new());
+        drop(cache);
+        self.auth_cache.clear();
+        state.cache_gen = next_gen;
+        if let Some(epoch) = next_epoch {
+            self.security_epoch.fetch_max(epoch, Ordering::AcqRel);
+        }
+        self.cache_gen.store(next_gen, Ordering::Release);
     }
 
     /// Builder variant of [`Self::set_persistence_hook`].
@@ -1054,21 +1258,182 @@ impl SecurityConfigStore {
     /// Permissions of `user`: the roles in `assigned` plus those the role mappings give.
     #[must_use]
     pub fn access_for(&self, user: UserIdentity, assigned: &[String]) -> Arc<UserAccess> {
+        self.access_and_epoch_for(user, assigned).1
+    }
+
+    /// Resolves `(epoch, access)` for `user` under a single consistent generation.
+    #[must_use]
+    pub fn access_and_epoch_for(
+        &self,
+        user: UserIdentity,
+        assigned: &[String],
+    ) -> (u64, Arc<UserAccess>) {
+        loop {
+            let (epoch, cache_gen) = self.current_generation();
+            if let Some(access) = self.access_for_gen(epoch, cache_gen, user.clone(), assigned) {
+                return (epoch, access);
+            }
+        }
+    }
+
+    /// Resolves an internal user's assigned and mapped roles under one consistent generation,
+    /// returning `None` when the user does not exist.
+    #[must_use]
+    pub fn internal_user_roles_for(&self, username: &str) -> Option<(u64, Vec<String>)> {
+        loop {
+            let (epoch, cache_gen, user) = self.snapshot_internal_user(username);
+            let user = user?;
+            let identity = UserIdentity::new(username.to_owned())
+                .with_backend_roles(user_string_list(user.get("backend_roles")));
+            let mut assigned = user_string_list(user.get("roles"));
+            assigned.extend(user_string_list(user.get("opendistro_security_roles")));
+            if let Some(access) = self.access_for_gen(epoch, cache_gen, identity, &assigned) {
+                return Some((epoch, access.roles().to_vec()));
+            }
+        }
+    }
+
+    /// Resolves an internal user's full identity, effective roles, and permissions under one
+    /// consistent generation, returning `None` when the user does not exist.
+    #[must_use]
+    pub fn resolve_internal_user_access(
+        &self,
+        username: &str,
+        extra_attributes: Option<&BTreeMap<String, String>>,
+    ) -> Option<(u64, UserIdentity, Arc<UserAccess>)> {
+        loop {
+            let (epoch, cache_gen, user) = self.snapshot_internal_user(username);
+            let user = user?;
+            let mut identity = UserIdentity::new(username.to_owned())
+                .with_backend_roles(user_string_list(user.get("backend_roles")));
+            if let Some(attrs) = user.get("attributes").and_then(Value::as_object) {
+                for (key, value) in attrs {
+                    let rendered = value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string());
+                    identity = identity.with_attribute(key.clone(), rendered);
+                }
+            }
+            if let Some(extra) = extra_attributes {
+                for (key, value) in extra {
+                    identity = identity.with_attribute(key.clone(), value.clone());
+                }
+            }
+            let mut assigned = user_string_list(user.get("roles"));
+            assigned.extend(user_string_list(user.get("opendistro_security_roles")));
+            if let Some(access) = self.access_for_gen(epoch, cache_gen, identity.clone(), &assigned)
+            {
+                return Some((epoch, identity, access));
+            }
+        }
+    }
+
+    /// Resolves an internal user's current roles intersected with `token_roles`, and computes
+    /// scoped access for only those roles under one consistent generation.
+    ///
+    /// Returns `None` when the internal user does not exist and `internal_user` is true, or
+    /// `Some((epoch, access))` otherwise.
+    #[must_use]
+    pub fn resolve_token_access_for_user(
+        &self,
+        username: &str,
+        token_roles: &[String],
+        identity: UserIdentity,
+        internal_user: bool,
+    ) -> Option<(u64, Arc<UserAccess>)> {
+        loop {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let epoch = self.security_epoch.load(Ordering::Acquire);
+            let cache_gen = state.cache_gen;
+            let user = state
+                .resources
+                .get("internalusers")
+                .and_then(|users| users.get(username))
+                .filter(|value| value.is_object())
+                .cloned();
+            let evaluator = self.rbac_evaluator_from(&state);
+            drop(state);
+            let allowed_roles: Vec<String> = match user {
+                Some(user_val) => {
+                    let mut user_id = UserIdentity::new(username.to_owned())
+                        .with_backend_roles(user_string_list(user_val.get("backend_roles")));
+                    if let Some(attrs) = user_val.get("attributes").and_then(Value::as_object) {
+                        for (k, v) in attrs {
+                            let s = v
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| v.to_string());
+                            user_id = user_id.with_attribute(k.clone(), s);
+                        }
+                    }
+                    let mut assigned = user_string_list(user_val.get("roles"));
+                    assigned.extend(user_string_list(user_val.get("opendistro_security_roles")));
+                    let current: BTreeMap<String, RoleDefinition> = evaluator
+                        .resolve_roles(&user_id)
+                        .into_iter()
+                        .chain(assigned.iter().filter_map(|name| evaluator.role(name)))
+                        .map(|role| (role.name.clone(), role.clone()))
+                        .collect();
+                    token_roles
+                        .iter()
+                        .filter(|role| current.contains_key(*role))
+                        .cloned()
+                        .collect()
+                }
+                None if internal_user => return None,
+                None => token_roles.to_vec(),
+            };
+            let roles: BTreeMap<String, RoleDefinition> = allowed_roles
+                .iter()
+                .filter_map(|name| evaluator.role(name))
+                .map(|role| (role.name.clone(), role.clone()))
+                .collect();
+            let roles: Vec<RoleDefinition> = roles.into_values().collect();
+            let access = Arc::new(UserAccess::new(
+                identity.clone(),
+                &roles,
+                evaluator.action_groups(),
+            ));
+            if self.current_generation() == (epoch, cache_gen) {
+                return Some((epoch, access));
+            }
+        }
+    }
+
+    /// Resolves permissions of `user` only if the store is still at `(expected_epoch, expected_cache_gen)`.
+    ///
+    /// Returns `None` if the generation changed before or during resolution so callers retry
+    /// against the new configuration instead of mixing an old user record with a new epoch.
+    #[must_use]
+    pub fn access_for_gen(
+        &self,
+        expected_epoch: u64,
+        expected_cache_gen: u64,
+        user: UserIdentity,
+        assigned: &[String],
+    ) -> Option<Arc<UserAccess>> {
         /// Users remembered per version of the configuration.
         const MAX_USERS: usize = 1_000;
-        let current_gen = self.cache_gen.load(Ordering::Acquire);
         let key = format!("{user:?}{assigned:?}");
         {
             let cache = self.access_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if cache.0 == current_gen
+            if cache.0 == expected_cache_gen
+                && self.cache_gen.load(Ordering::Acquire) == expected_cache_gen
+                && self.security_epoch.load(Ordering::Acquire) == expected_epoch
                 && let Some(access) = cache.1.get(&key)
             {
-                return Arc::clone(access);
+                return Some(Arc::clone(access));
             }
         }
-        let (cache_gen, evaluator) = {
+        let evaluator = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            (state.cache_gen, self.rbac_evaluator_from(&state))
+            if self.security_epoch.load(Ordering::Acquire) != expected_epoch
+                || state.cache_gen != expected_cache_gen
+            {
+                return None;
+            }
+            self.rbac_evaluator_from(&state)
         };
         let roles: BTreeMap<String, RoleDefinition> = evaluator
             .resolve_roles(&user)
@@ -1078,27 +1443,54 @@ impl SecurityConfigStore {
             .collect();
         let roles: Vec<RoleDefinition> = roles.into_values().collect();
         let access = Arc::new(UserAccess::new(user, &roles, evaluator.action_groups()));
+        // Hold state.read() while checking generation and inserting so a concurrent writer
+        // (state.write()) cannot publish a new generation between the check and the insert.
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if self.security_epoch.load(Ordering::Acquire) != expected_epoch
+            || state.cache_gen != expected_cache_gen
+        {
+            return None;
+        }
         let mut cache = self.access_cache.lock().unwrap_or_else(|p| p.into_inner());
-        if cache.0 == cache_gen {
+        if cache.0 == expected_cache_gen {
             if cache.1.len() >= MAX_USERS {
                 cache.1.clear();
             }
             cache.1.insert(key, Arc::clone(&access));
         }
-        access
+        Some(access)
     }
 
     /// Permissions of `user` from only the roles in `assigned`, without role-mapping expansion.
     #[must_use]
     pub fn access_for_roles(&self, user: UserIdentity, assigned: &[String]) -> Arc<UserAccess> {
-        let evaluator = self.rbac_evaluator();
+        self.access_and_epoch_for_roles(user, assigned).1
+    }
+
+    /// Resolves `(epoch, access)` from only the roles in `assigned` under one state read lock.
+    #[must_use]
+    pub fn access_and_epoch_for_roles(
+        &self,
+        user: UserIdentity,
+        assigned: &[String],
+    ) -> (u64, Arc<UserAccess>) {
+        let (epoch, evaluator) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (
+                self.security_epoch.load(Ordering::Acquire),
+                self.rbac_evaluator_from(&state),
+            )
+        };
         let roles: BTreeMap<String, RoleDefinition> = assigned
             .iter()
             .filter_map(|name| evaluator.role(name))
             .map(|role| (role.name.clone(), role.clone()))
             .collect();
         let roles: Vec<RoleDefinition> = roles.into_values().collect();
-        Arc::new(UserAccess::new(user, &roles, evaluator.action_groups()))
+        (
+            epoch,
+            Arc::new(UserAccess::new(user, &roles, evaluator.action_groups())),
+        )
     }
 
     /// Returns a sanitized snapshot of every managed resource kind.
@@ -1577,9 +1969,7 @@ impl SecurityConfigStore {
             if let Some((entry_id, ver, raw)) = committed_entry {
                 state.versions.insert(entry_id, (ver, Some(raw)));
             }
-            self.security_epoch
-                .fetch_max(prepared.next_epoch, Ordering::AcqRel);
-            self.bump_cache_gen_locked(&mut state);
+            self.bump_cache_gen_with_epoch_locked(&mut state, Some(prepared.next_epoch));
         }
         if sink.is_some()
             && let Err(audit_err) = self.persist_audit_before_commit(&prepared.event)
@@ -2497,6 +2887,7 @@ mod tests {
                         doc_epoch: epoch,
                         value: change.map(|(_, v)| v.clone()),
                     }],
+                    removed: Vec::new(),
                 });
                 Ok(Some(state_version))
             }
@@ -2557,6 +2948,7 @@ mod tests {
                     doc_epoch: 1,
                     value: Some(json!({"r1": {"description": "v1"}})),
                 }],
+                removed: Vec::new(),
             })
             .expect("ignore stale v1");
         assert_eq!(store.get_raw("roles")["r1"]["description"], "v2");
@@ -2594,6 +2986,7 @@ mod tests {
                     doc_epoch: 1,
                     value: Some(json!({"r1": {"description": "v1"}})),
                 }],
+                removed: Vec::new(),
             })
             .expect("apply v1");
         assert_eq!(store.get_raw("roles")["r1"]["description"], "v1");
@@ -2610,6 +3003,7 @@ mod tests {
                     doc_epoch: 1,
                     value: Some(json!({"r1": {"description": "v1"}})),
                 }],
+                removed: Vec::new(),
             })
             .expect("apply v3");
 
@@ -2623,6 +3017,7 @@ mod tests {
                     doc_epoch: 1,
                     value: Some(json!({"r1": {"description": "v2"}})),
                 }],
+                removed: Vec::new(),
             })
             .expect("ignore stale v2");
         assert_eq!(store.get_raw("roles")["r1"]["description"], "v1");

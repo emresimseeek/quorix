@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Basic authentication now caches verified logins in a bounded ephemeral HMAC-SHA256 cache tied to `(security_epoch, cache_gen)`,
+  resolves user records, roles, and epochs under a single generation, coalesces concurrent logins with retries instead of false `401`s,
+  supports `plugins.security.cache.ttl_minutes` (default `60`, `0` off), clears on configuration changes and
+  `DELETE /_plugins/_security/api/cache` across all nodes, and waits for every live member to apply security changes (returning `500` on
+  timeout) ([#204](https://github.com/emresimseeek/quorix/issues/204)).
 - Cluster state changes now return `acknowledged: true` only after every live cluster member's engine has applied the change, or `200` with `acknowledged: false` once `timeout` (default `30s`) elapses, matching OpenSearch; older members without `cluster.applied_wait` are skipped during rolling updates ([#201](https://github.com/emresimseeek/quorix/issues/201)).
 - Overflowing `timeout` values now return `400` instead of panicking with `500`.
 - `min_score` now filters aggregations and `hits.total` (including `size: 0`) as in OpenSearch 3.10.1 ([#203](https://github.com/emresimseeek/quorix/issues/203)).

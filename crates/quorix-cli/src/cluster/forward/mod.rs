@@ -187,7 +187,10 @@ impl ForwardingHandler {
                 self.inner.handle(ctx).await
             };
             return match ack_limit {
-                Some(limit) => self.finish_leader_ack(limit, response).await,
+                Some(limit) => {
+                    self.finish_leader_ack(group, &method, limit, response)
+                        .await
+                }
                 None => response,
             };
         }
@@ -286,7 +289,8 @@ impl ForwardingHandler {
         match outcome {
             Outcome::Local => {
                 let response = self.resize_cluster(ctx, group).await;
-                self.finish_leader_ack(ack_limit, response).await
+                self.finish_leader_ack(group, "POST", ack_limit, response)
+                    .await
             }
             Outcome::Remote(_, answer) => to_response(answer, None),
             Outcome::Failed(response) => response,
@@ -771,7 +775,10 @@ impl ForwardingHandler {
             Outcome::Local => {
                 let response = self.run_local(ctx, None).await;
                 match ack_limit {
-                    Some(limit) => self.finish_leader_ack(limit, response).await,
+                    Some(limit) => {
+                        self.finish_leader_ack(group, &method, limit, response)
+                            .await
+                    }
                     None => response,
                 }
             }
@@ -782,16 +789,20 @@ impl ForwardingHandler {
 
     async fn finish_leader_ack(
         &self,
+        group: &str,
+        method: &str,
         timeout: Duration,
         response: Response<FullBytesBody>,
     ) -> Response<FullBytesBody> {
         if !response.status().is_success() {
             return response;
         }
+        let is_security = is_security_ack_group(group, method);
         let (mut parts, body) = response.into_parts();
         let bytes = body.into_bytes();
-        // Skip waiting when the handler itself reports `acknowledged: false` (e.g. dry-run rollover).
-        if !is_acknowledged_true(&bytes) {
+        // Security responses carry no `acknowledged` field, so wait on every successful mutation;
+        // other operations skip waiting when the handler reports `acknowledged: false`.
+        if !is_security && !is_acknowledged_true(&bytes) {
             return Response::from_parts(parts, FullBytesBody::new(bytes));
         }
         let target_version = self.core.state().state_version;
@@ -801,6 +812,20 @@ impl ForwardingHandler {
             .await
         {
             return Response::from_parts(parts, FullBytesBody::new(bytes));
+        }
+        if is_security {
+            // OpenSearch Security 3.10.1 (`FlushCacheApiAction` / `AbstractApiAction`) answers
+            // HTTP 500 when not every node acknowledges a security configuration change or flush.
+            let body = serde_json::json!({
+                "status": "INTERNAL_SERVER_ERROR",
+                "message": "Timed out waiting for all nodes to apply the security change."
+            })
+            .to_string();
+            return Response::builder()
+                .status(500)
+                .header("content-type", "application/json; charset=UTF-8")
+                .body(FullBytesBody::new(quorix_http::Bytes::from(body)))
+                .expect("static response builder");
         }
         match set_acknowledged_false(&bytes) {
             Some(rewritten) => {
@@ -4092,8 +4117,30 @@ const ACK_GROUPS: &[&str] = &[
     "ppl.settings",
 ];
 
+fn is_security_ack_group(group: &str, method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD")
+        && group.starts_with("security.")
+        && !matches!(
+            group,
+            "security.cache"
+                | "security.validate"
+                | "security.authtoken"
+                | "security.generate_obo_token"
+                | "security.who_am_i"
+                | "security.who_am_i_protected"
+                | "security.reload_http_certificates"
+                | "security.reload_transport_certificates"
+                | "security.health"
+                | "security.post_dashboards_info"
+                | "security.tenant_info"
+                | "security.authinfo"
+                | "security.config_upgrade_check"
+        )
+}
+
 fn should_wait_ack(group: &str, method: &str) -> bool {
-    !matches!(method, "GET" | "HEAD") && ACK_GROUPS.contains(&group)
+    !matches!(method, "GET" | "HEAD")
+        && (ACK_GROUPS.contains(&group) || is_security_ack_group(group, method))
 }
 
 fn add_deadline(base: Instant, extra: Duration) -> Instant {

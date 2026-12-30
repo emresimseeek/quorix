@@ -363,3 +363,123 @@ async fn nobody_can_send_a_request_with_the_identity_of_a_node() {
     assert_eq!(answer["hits"]["total"]["value"], 1);
     s.cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn password_change_waits_for_held_follower_and_rejects_old_password_everywhere() {
+    use crate::cluster_support::Kind;
+    use quorix_cli::http_request_with;
+
+    let s = setup_with("sec-ack-wait", true).await;
+    make_user(&s, "alice", "Old!Pass#1", "data*").await;
+    let old_auth = basic("alice", "Old!Pass#1");
+    let new_auth = basic("alice", "New!Pass#2");
+    let admin_auth = basic("admin", super::cluster_jobs::ADMIN_PASSWORD);
+
+    // Warm the Basic-auth cache on every node before changing the password.
+    for node in s.cluster.alive() {
+        let (status, answer) = s
+            .call_as(
+                Some(&old_auth),
+                node,
+                "GET",
+                "/_plugins/_security/whoami",
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(status, 200, "warm {node}: {answer}");
+    }
+
+    let leader = s
+        .cluster
+        .alive()
+        .into_iter()
+        .find(|n| {
+            let core = s.cluster.node(n).cluster_core().expect("core");
+            core.leader_id().as_ref() == Some(&core.node_id)
+        })
+        .expect("leader");
+    let others: Vec<&'static str> = s
+        .cluster
+        .alive()
+        .into_iter()
+        .filter(|n| *n != leader)
+        .collect();
+    let lagged = others[0];
+    let other = others[1];
+    let leader_id = s.cluster.id(leader);
+    let lagged_id = s.cluster.id(lagged);
+
+    s.cluster
+        .net
+        .set(&leader_id, &lagged_id, "cluster.applied_wait", Kind::Hold);
+    let other_addr = s.cluster.node(other).local_addr();
+    let body = json!({"password": "New!Pass#2"}).to_string();
+    let auth_hdr = admin_auth.clone();
+    let pending = tokio::spawn(async move {
+        let headers = [("authorization", auth_hdr.as_str())];
+        http_request_with(
+            other_addr,
+            "PUT",
+            "/_plugins/_security/api/internalusers/alice?timeout=30s",
+            &body,
+            &headers,
+        )
+        .await
+        .expect("http reply")
+    });
+    s.cluster
+        .net
+        .wait_held(&lagged_id, "cluster.applied_wait")
+        .await;
+    assert!(
+        !pending.is_finished(),
+        "password change answered while follower apply wait was still held"
+    );
+
+    s.cluster.net.lift_all();
+    let reply = pending.await.expect("join pending password change");
+    assert_eq!(reply.status, 200, "{}", reply.body);
+
+    // Every node has already applied the change: old password fails with 401 and new succeeds.
+    for node in s.cluster.alive() {
+        let (st_old, ans_old) = s
+            .call_as(
+                Some(&old_auth),
+                node,
+                "GET",
+                "/_plugins/_security/whoami",
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(st_old, 401, "old password on {node}: {ans_old}");
+        let (st_new, ans_new) = s
+            .call_as(
+                Some(&new_auth),
+                node,
+                "GET",
+                "/_plugins/_security/whoami",
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(st_new, 200, "new password on {node}: {ans_new}");
+    }
+
+    // When a follower does not receive/apply before timeout, answer 500 like OpenSearch Security 3.10.1.
+    s.cluster
+        .net
+        .set(&leader_id, &lagged_id, "cluster.raft", Kind::Hold);
+    let headers = [("authorization", admin_auth.as_str())];
+    let timed_out = http_request_with(
+        other_addr,
+        "DELETE",
+        "/_plugins/_security/api/cache?timeout=200ms",
+        "",
+        &headers,
+    )
+    .await
+    .expect("http reply");
+    s.cluster.net.lift_all();
+    assert_eq!(timed_out.status, 500, "{}", timed_out.body);
+
+    s.cluster.shutdown().await;
+}

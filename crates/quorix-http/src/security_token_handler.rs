@@ -144,10 +144,7 @@ pub(crate) fn on_behalf_of_response(
             subject: &caller.username,
             audience,
             roles: &roles,
-            internal_user: store
-                .get_raw("internalusers")
-                .get(&caller.username)
-                .is_some(),
+            internal_user: store.snapshot_internal_user(&caller.username).2.is_some(),
             duration_secs,
             now_secs,
         },
@@ -182,26 +179,7 @@ fn requested_duration(value: Option<&Value>) -> Option<i64> {
 
 /// Roles an internal user has now (assigned and mapped), or `None` when there is no such user.
 pub(crate) fn internal_user_roles(store: &SecurityConfigStore, name: &str) -> Option<Vec<String>> {
-    let users = store.get_raw("internalusers");
-    let user = users.get(name)?;
-    let mut assigned = string_list(user.get("roles"));
-    assigned.extend(string_list(user.get("opendistro_security_roles")));
-    let identity = UserIdentity::new(name.to_owned())
-        .with_backend_roles(string_list(user.get("backend_roles")));
-    Some(store.access_for(identity, &assigned).roles().to_vec())
-}
-
-fn string_list(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    store.internal_user_roles_for(name).map(|(_, roles)| roles)
 }
 
 /// Roles of the caller without those a client address would add.
@@ -220,7 +198,7 @@ pub(crate) fn service_account_token(
     username: &str,
     principal: &str,
 ) -> QuorixResult<Resp> {
-    let Some(Value::Object(user)) = store.get_raw("internalusers").get(username).cloned() else {
+    let Some(Value::Object(user)) = store.snapshot_internal_user(username).2 else {
         return Ok(status_message(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -251,12 +229,9 @@ pub(crate) fn service_account_token(
     };
     let mut updated: Map<String, Value> = user;
     updated.insert("password".to_owned(), Value::String(password.clone()));
-    if store
+    store
         .upsert_resource("internalusers", username, Value::Object(updated), principal)
-        .is_err()
-    {
-        return refused();
-    }
+        .map_err(|err| err.to_quorix_error())?;
     let credential = quorix_security::base64url_encode(format!("{username}:{password}").as_bytes());
     Ok(status_message(
         StatusCode::OK,

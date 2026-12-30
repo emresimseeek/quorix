@@ -8,7 +8,6 @@ use std::sync::Arc;
 use quorix_common::{QuorixError, SecurityContext};
 use quorix_plugins::{JobUser, acting_user};
 use quorix_security::{ActionGroupRegistry, UserAccess, UserIdentity, on_behalf_of};
-use serde_json::Value;
 
 use crate::engine::SingleNodeEngine;
 use crate::security_gate::{
@@ -26,18 +25,6 @@ fn denied_context(creator: &SecurityContext) -> SecurityContext {
     let principal = identity.to_principal(Vec::new());
     SecurityContext::new(principal, creator.tenant.clone(), creator.security_epoch)
         .with_access(access)
-}
-
-fn json_string_list(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn system_secs() -> u64 {
@@ -65,14 +52,9 @@ fn scoped_context(
     identity
         .attributes
         .clone_from(&creator.principal.attributes);
-    let access = store.access_for_roles(identity.clone(), roles);
+    let (epoch, access) = store.access_and_epoch_for_roles(identity.clone(), roles);
     let principal = identity.to_principal(access.roles().to_vec());
-    SecurityContext::new(
-        principal,
-        creator.tenant.clone(),
-        store.current_security_epoch(),
-    )
-    .with_access(access)
+    SecurityContext::new(principal, creator.tenant.clone(), epoch).with_access(access)
 }
 
 fn security_enforced(engine: &SingleNodeEngine) -> bool {
@@ -132,15 +114,21 @@ pub(crate) fn resolve_security(
                 .get(TOKEN_INTERNAL_ATTR)
                 .map(String::as_str)
                 != Some("false");
-            let roles = match crate::security_token_handler::internal_user_roles(
-                store,
+            let mut identity = UserIdentity::new(creator.principal.username.clone())
+                .with_backend_roles(creator.principal.backend_roles.clone());
+            identity
+                .attributes
+                .clone_from(&creator.principal.attributes);
+            let Some((epoch, access)) = store.resolve_token_access_for_user(
                 &creator.principal.username,
-            ) {
-                Some(current) => intersect_roles(&creator.principal.roles, &current),
-                None if is_internal => return denied_context(creator),
-                None => creator.principal.roles.clone(),
+                &creator.principal.roles,
+                identity.clone(),
+                is_internal,
+            ) else {
+                return denied_context(creator);
             };
-            scoped_context(engine, creator, &roles)
+            let principal = identity.to_principal(access.roles().to_vec());
+            SecurityContext::new(principal, creator.tenant.clone(), epoch).with_access(access)
         }
         Some(AUTHENTICATED_BY_API_KEY) => {
             let (Some(key_id), Some(http_sec)) = (
@@ -183,33 +171,12 @@ pub(crate) fn resolve_security(
                     denied_context(creator)
                 };
             }
-            let raw_users = store.get_raw("internalusers");
-            if let Some(user) = raw_users
-                .get(&creator.principal.username)
-                .filter(|value| value.is_object())
+            if let Some((epoch, identity, access)) =
+                store.resolve_internal_user_access(&creator.principal.username, None)
             {
-                let mut assigned = json_string_list(user.get("roles"));
-                assigned.extend(json_string_list(user.get("opendistro_security_roles")));
-                let backend_roles = json_string_list(user.get("backend_roles"));
-                let mut identity = UserIdentity::new(creator.principal.username.clone())
-                    .with_backend_roles(backend_roles);
-                if let Some(attrs) = user.get("attributes").and_then(Value::as_object) {
-                    for (key, value) in attrs {
-                        let rendered = value
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| value.to_string());
-                        identity = identity.with_attribute(key.clone(), rendered);
-                    }
-                }
-                let access = store.access_for(identity.clone(), &assigned);
                 let principal = identity.to_principal(access.roles().to_vec());
-                return SecurityContext::new(
-                    principal,
-                    creator.tenant.clone(),
-                    store.current_security_epoch(),
-                )
-                .with_access(access);
+                return SecurityContext::new(principal, creator.tenant.clone(), epoch)
+                    .with_access(access);
             }
             if security_enforced(engine) || creator.security_epoch > 0 {
                 return denied_context(creator);
@@ -219,14 +186,10 @@ pub(crate) fn resolve_security(
             identity
                 .attributes
                 .clone_from(&creator.principal.attributes);
-            let access = store.access_for(identity.clone(), &creator.principal.roles);
+            let (epoch, access) =
+                store.access_and_epoch_for(identity.clone(), &creator.principal.roles);
             let principal = identity.to_principal(access.roles().to_vec());
-            SecurityContext::new(
-                principal,
-                creator.tenant.clone(),
-                store.current_security_epoch(),
-            )
-            .with_access(access)
+            SecurityContext::new(principal, creator.tenant.clone(), epoch).with_access(access)
         }
     }
 }

@@ -1856,10 +1856,11 @@ fn change_password(
     ))
 }
 
-fn cache_stats() -> Value {
+fn cache_stats(store: &SecurityConfigStore) -> Value {
+    let auth = store.auth_cache_stats();
     json!({
         "cache_stats": {
-            "security_auth_cache": {"size": 0, "evictions": 0},
+            "security_auth_cache": {"size": auth.size, "evictions": auth.evictions},
             "security_dls_cache": {"size": 0, "evictions": 0}
         }
     })
@@ -2134,7 +2135,24 @@ fn dispatch_operation(store: &SecurityConfigStore, ctx: &HttpRequestContext) -> 
             Ok(ok_json(StatusCode::OK, permissions_info(store, &principal)))
         }
         "security.authinfo" => Ok(ok_json(StatusCode::OK, auth_info(store, &principal))),
-        "security.cache" => Ok(ok_json(StatusCode::OK, cache_stats())),
+        "security.cache" => {
+            if matches!(ctx.method, hyper::Method::GET | hyper::Method::HEAD) {
+                Ok(ok_json(StatusCode::OK, cache_stats(store)))
+            } else {
+                // OpenSearch Security 3.10.1 (`FlushCacheApiAction` / `Responses.methodNotImplemented`)
+                // returns 501 for unsupported methods on `/_plugins/_security/api/cache`.
+                Ok(ok_json(
+                    StatusCode::NOT_IMPLEMENTED,
+                    json!({
+                        "status": "NOT_IMPLEMENTED",
+                        "message": format!(
+                            "Method {} not supported for this action.",
+                            ctx.method.as_str()
+                        )
+                    }),
+                ))
+            }
+        }
         "security.flush_cache" => {
             store.record_operation(&principal, "DELETE", "cache", "*", "OK")?;
             Ok(ok_json(

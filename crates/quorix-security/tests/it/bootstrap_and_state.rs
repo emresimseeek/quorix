@@ -163,3 +163,62 @@ fn restore_state_reloads_resources_and_keeps_epoch_monotonic() {
     bad.insert("roles".to_owned(), json!("not an object"));
     assert!(store.restore_state(bad, 50).is_err());
 }
+
+#[test]
+fn restore_state_clears_kinds_absent_from_restored_state() {
+    let store = SecurityConfigStore::new();
+    store
+        .upsert_resource(
+            "roles",
+            "old_role",
+            json!({"cluster_permissions": ["*"]}),
+            "t",
+        )
+        .unwrap();
+    store
+        .upsert_resource("tenants", "old_tenant", json!({"description": "old"}), "t")
+        .unwrap();
+    assert!(store.contains_resource("roles", "old_role"));
+    assert!(store.contains_resource("tenants", "old_tenant"));
+
+    let mut restored = BTreeMap::new();
+    restored.insert(
+        "roles".to_owned(),
+        json!({"new_role": {"cluster_permissions": ["cluster:monitor/*"]}}),
+    );
+    store.restore_state(restored, 10).unwrap();
+
+    assert!(store.contains_resource("roles", "new_role"));
+    assert!(!store.contains_resource("roles", "old_role"));
+    assert!(!store.contains_resource("tenants", "old_tenant"));
+    assert_eq!(
+        store.get_raw("tenants"),
+        SecurityConfigStore::new().get_raw("tenants")
+    );
+}
+
+#[test]
+fn apply_committed_batch_resets_removed_kind_to_default() {
+    let store = SecurityConfigStore::new();
+    store
+        .upsert_resource("roles", "r1", json!({"cluster_permissions": ["*"]}), "t")
+        .unwrap();
+    assert!(store.contains_resource("roles", "r1"));
+    let before_epoch = store.current_security_epoch();
+
+    store
+        .apply_committed_batch(quorix_security::CommittedSecurityState {
+            entries: Vec::new(),
+            removed: vec!["roles".to_owned()],
+            state_version: 5,
+            state_epoch: before_epoch + 1,
+        })
+        .unwrap();
+
+    assert!(!store.contains_resource("roles", "r1"));
+    assert_eq!(
+        store.get_raw("roles"),
+        SecurityConfigStore::new().get_raw("roles")
+    );
+    assert_eq!(store.current_security_epoch(), before_epoch + 1);
+}
