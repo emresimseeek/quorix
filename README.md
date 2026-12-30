@@ -81,6 +81,12 @@ Answers are compared with a real OpenSearch 3.10.1 node before each release. The
 - pull-based Kafka ingestion (`index.ingestion_source.*`) and Security Analytics (`/_plugins/_security_analytics/*`, omitted from `_cat/plugins`) are not implemented and return HTTP `501`; `index.derived_source.enabled` is accepted with a `Warning: 299` header while `_source` stays stored normally
 - searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after` and `_shard_doc`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1; as in OpenSearch 3.10.1, `GET/DELETE /_search/point_in_time/_all` handles local and mixed contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than `scroll` (ask for a longer `scroll` time or use a point in time with `search_after`)
 
+The nightly OpenSearch 3.10.1 YAML REST suite runs `2,293` tests (`core`: `1,474`, `modules`: `819`); `2,268` pass and `25` are listed with reasons in [known_failures.json](scripts/conformance/known_failures.json) (`54` skipped). To run it locally against a throwaway loopback node named `yaml-test-cluster` (it wipes all data on the target and refuses any other host or cluster name):
+
+```sh
+python3 scripts/conformance/run_yaml.py --yes-wipe-everything --url http://127.0.0.1:19294 --spec-dir /path/to/opensearch-3.10.1 --suite all --known-failures scripts/conformance/known_failures.json --check-stale
+```
+
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).
 
 ## Comparison with OpenSearch
