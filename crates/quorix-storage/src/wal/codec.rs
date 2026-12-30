@@ -1273,6 +1273,8 @@ pub struct EncodedWalFrame {
 /// - Payloads exceeding a single frame's capacity are split into
 ///   `FLAG_CONT_START -> FLAG_CONT_MID* -> FLAG_CONT_END` frames carrying monotonic `lsn` and
 ///   constant `term`, seamlessly spanning `wal_gen` boundaries.
+///   A writer starts a chain that does not fit into the rest of a file at the beginning of the
+///   next one ([`Self::plan_append_frames`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalWriteCursor {
     shard_uuid: [u8; 16],
@@ -1474,6 +1476,29 @@ impl WalWriteCursor {
         self.frame_offset = frame_offset;
         self.next_lsn = next_lsn;
         Ok(planned)
+    }
+
+    /// Plans the frames of one append, as [`Self::plan_payload_frames`] does, except that a
+    /// payload that does not fit completely into the rest of the active file starts at offset 0
+    /// of the next one. So a `CONTINUATION` chain always starts at the beginning of a file and no
+    /// file holds the end of one chain and the start of another. Without this, chains link one
+    /// file to the next, and as the oldest file a commit needs is pulled back to the start of a
+    /// chain, no file could ever be retired.
+    pub fn plan_append_frames(
+        &mut self,
+        term: u64,
+        record_count: u32,
+        payload_len: usize,
+    ) -> Result<Vec<PlannedWalFrame>, WalCodecError> {
+        let mut next = *self;
+        let mut plans = next.plan_payload_frames(term, record_count, payload_len)?;
+        if self.frame_offset != 0 && plans.last().is_some_and(|p| p.ctx.wal_gen != self.wal_gen) {
+            next = *self;
+            next.frame_offset = next.segment_size;
+            plans = next.plan_payload_frames(term, record_count, payload_len)?;
+        }
+        *self = next;
+        Ok(plans)
     }
 
     /// Plans and encodes `payload` into owned 4KB-aligned frame buffers.

@@ -500,7 +500,7 @@ impl<S: StorageIo> WalWriter<S> {
 
         let mut planned_cursor = self.cursor;
         let plans = planned_cursor
-            .plan_payload_frames(term, record_count, payload.len())
+            .plan_append_frames(term, record_count, payload.len())
             .map_err(QuorixError::from)?;
         let (Some(first), Some(last)) = (plans.first(), plans.last()) else {
             return Err(QuorixError::Internal {

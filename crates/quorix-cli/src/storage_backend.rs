@@ -186,7 +186,9 @@ fn encode_wal_batch_entries(
 /// Oldest WAL generation that has to be kept for a commit that covers every sequence number up to
 /// `covered_max_seq_no`: the first one holding a record above it, or the active generation when
 /// every appended record is covered, pulled back across any continuation chain spanning into a
-/// retained file so `min_wal_gen` always points to a file starting with a whole record.
+/// retained file so `min_wal_gen` always points to a file starting with a whole record. A writer
+/// starts a chain at the beginning of a file, so the pull-back ends there; only directories
+/// written before that hold chains that link several files.
 fn wal_floor_gen(
     wal_gen_max_seq: &BTreeMap<u64, i64>,
     wal_chain_end: &BTreeMap<u64, u64>,
@@ -5096,9 +5098,15 @@ mod tests {
         };
 
         // --- Generator 1: honest multi-crash sequences (up to 4 crashes in a row) ---
-        for seed in 0..8u64 {
+        let seeds: u64 = std::env::var("WAL_REAL_SEEDS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(8);
+        for seed in 0..seeds {
             let dir = temp_test_dir(&format!("wal-real-gen-{seed}"));
-            let key = ShardKey::whole(IndexUuid::from_bytes([0x30 + seed as u8; 16]));
+            let key = ShardKey::whole(IndexUuid::from_bytes(
+                [0x30_u8.wrapping_add(seed as u8); 16],
+            ));
             let mut oracle: BTreeMap<u64, (String, Bytes)> = BTreeMap::new();
             let mut next_seq = 0u64;
             let mut committed_max: i64 = -1;
@@ -5126,7 +5134,7 @@ mod tests {
 
             // Commit covering first doc only (forces wal_floor_gen to keep chain start files).
             let commit_target = if seed % 2 == 0 { 0 } else { next_seq - 1 };
-            flush_commit(&p, key, 10 + seed as u8, commit_target);
+            flush_commit(&p, key, 10_u8.wrapping_add(seed as u8), commit_target);
             committed_max = committed_max.max(commit_target as i64);
 
             // If we committed all, write a filler doc in a newer gen and commit again to retire past the chain.
@@ -5134,8 +5142,14 @@ mod tests {
                 let (id, src) = append_doc(&p, key, next_seq, 20 * 1024);
                 oracle.insert(next_seq, (id, src));
                 next_seq += 1;
-                flush_commit(&p, key, 40 + seed as u8, next_seq - 1);
+                flush_commit(&p, key, 40_u8.wrapping_add(seed as u8), next_seq - 1);
                 committed_max = (next_seq - 1) as i64;
+                // Everything is covered: at most the files of the last append stay.
+                let kept = active_wal_files(&p, key).len();
+                assert!(
+                    kept <= 3,
+                    "seed {seed}: {kept} WAL files after a full commit"
+                );
                 let (id2, src2) = append_doc(&p, key, next_seq, 64);
                 oracle.insert(next_seq, (id2, src2));
                 next_seq += 1;
@@ -5316,6 +5330,168 @@ mod tests {
         assert!(two_crashes_no_commit > 0);
         assert!(tail_with_orphan_frag > 0);
         assert!(recovery_crashes > 0);
+    }
+
+    /// Appends and commits through the real persistence with 16 KiB WAL files.
+    struct SmallWal {
+        dir: PathBuf,
+        key: ShardKey,
+        p: DiskNodePersistence,
+        next_seq: u64,
+    }
+
+    impl SmallWal {
+        const SEGMENT: u64 = 16 * 1024;
+
+        fn create(name: &str) -> Self {
+            let dir = temp_test_dir(name);
+            let key = ShardKey::whole(IndexUuid::from_bytes([0x5A; 16]));
+            let p = Self::persistence(&dir);
+            p.on_index_created("waltest", key).expect("create");
+            Self {
+                dir,
+                key,
+                p,
+                next_seq: 0,
+            }
+        }
+
+        fn persistence(dir: &Path) -> DiskNodePersistence {
+            DiskNodePersistence::new(
+                Arc::new(NativeStorageIo::default_new().expect("native io")),
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.to_path_buf()],
+                Self::SEGMENT,
+            )
+        }
+
+        fn append(&mut self, payload_len: usize) {
+            let entry = WalBatchEntry {
+                kind: WalOpKind::Index,
+                seq_no: self.next_seq,
+                primary_term: 1,
+                version: 1,
+                doc_id: format!("doc-{}", self.next_seq),
+                routing: None,
+                canonical_source: Bytes::from(vec![b'x'; payload_len]),
+            };
+            self.p
+                .on_wal_records_batch("waltest", self.key, 1, vec![entry])
+                .expect("append");
+            self.next_seq += 1;
+        }
+
+        /// A commit that covers everything appended.
+        fn commit(&self, seed: u8) {
+            let ulid = SegmentUlid::from_bytes([seed; 16]);
+            let mut writer = QsegWriter::new(ulid, 1).expect("qseg writer");
+            writer
+                .add_section(quorix_index::qseg::SectionKind::Postings, vec![seed; 4096])
+                .expect("section");
+            let (bytes, summary) = writer.into_bytes().expect("qseg bytes");
+            let len = bytes.len() as u64;
+            self.p
+                .on_segment_flushed(
+                    "waltest",
+                    self.key,
+                    ulid,
+                    1,
+                    &bytes,
+                    summary.file_xxh3_128,
+                    &[(ulid, 1, len, summary.file_xxh3_128)],
+                    self.next_seq - 1,
+                    1,
+                )
+                .expect("commit");
+        }
+
+        fn wal_dir(&self) -> PathBuf {
+            self.p.shard_dir_for("waltest", self.key).join("wal")
+        }
+
+        fn wal_files(&self) -> usize {
+            std::fs::read_dir(self.wal_dir())
+                .expect("wal dir")
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(quorix_storage::parse_wal_segment_filename)
+                        .is_some()
+                })
+                .count()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_appends_do_not_keep_wal_files_after_a_full_commit() {
+        let third = SmallWal::SEGMENT as usize / 3;
+        for factor in [6, 21, 50] {
+            let mut wal = SmallWal::create(&format!("wal-bound-{factor}"));
+            for round in 0..30_u8 {
+                for _ in 0..1 + usize::from(round % 3) {
+                    wal.append(third * factor / 10);
+                }
+                wal.commit(round);
+                // The files of the last append: at most two for these sizes.
+                let files = wal.wal_files();
+                assert!(
+                    files <= 2,
+                    "factor {factor}, round {round}: {files} WAL files"
+                );
+            }
+            wal.p.shutdown_all_wals().expect("stop");
+            let _ = std::fs::remove_dir_all(&wal.dir);
+        }
+    }
+
+    /// Earlier writers started an append in the rest of the active file, so chains linked one
+    /// file to the next. Such a log opens, and its files go once the writer has moved on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_log_of_linked_chains_opens_and_is_retired() {
+        let mut wal = SmallWal::create("wal-linked");
+        let shard_uuid = *wal.key.uuid.as_bytes();
+        wal.p.shutdown_all_wals().expect("stop");
+        let mut cursor = quorix_storage::WalWriteCursor::new(shard_uuid, 1, 1, SmallWal::SEGMENT)
+            .expect("cursor")
+            .with_max_frame_bytes(quorix_storage::WAL_BLOCK_SIZE)
+            .expect("frame size");
+        let mut files: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        for seq in 0..8_u64 {
+            let record = WalRecord::index(
+                SeqNo::new(seq).expect("seq"),
+                PrimaryTerm::new(1),
+                1,
+                None,
+                format!("doc-{seq}"),
+                vec![b'x'; 11 * 1024],
+            );
+            for frame in cursor.encode_records(1, &[record]).expect("encode") {
+                let file = files.entry(frame.plan.ctx.wal_gen).or_default();
+                let offset = frame.plan.ctx.frame_offset as usize;
+                file.resize(offset + frame.bytes.len(), 0);
+                file[offset..].copy_from_slice(&frame.bytes);
+            }
+        }
+        for (wal_gen, bytes) in &files {
+            let name = quorix_storage::wal_segment_filename(*wal_gen);
+            std::fs::write(wal.wal_dir().join(name), bytes).expect("write");
+        }
+        assert!(files.len() >= 5, "{}", files.len());
+
+        wal.p = SmallWal::persistence(&wal.dir);
+        let recovered = wal.p.recover_index("waltest", wal.key).expect("recover");
+        assert_eq!(recovered.wal_records.len(), 8);
+        wal.next_seq = 8;
+        for round in 0..3 {
+            wal.append(11 * 1024);
+            wal.commit(round);
+        }
+        let kept = wal.wal_files();
+        assert!(kept <= 2, "{kept} WAL files of the linked log are left");
+        wal.p.shutdown_all_wals().expect("stop");
+        let _ = std::fs::remove_dir_all(&wal.dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5898,33 +6074,35 @@ mod tests {
                                 }
                             }
                             let mut all_ok = waiters.len() == n;
-                            let mut min_start = u64::MAX;
-                            let mut max_end = 0u64;
-                            let mut max_s = i64::MIN;
+                            // Each receipt is noted on its own, as `note_wal_append` does: the
+                            // appends of a group need not share one batch.
+                            let mut done = Vec::with_capacity(n);
                             for (w, rec) in waiters.into_iter().zip(recs.into_iter()) {
                                 match w.wait().await {
-                                    Ok(r) => {
-                                        min_start = min_start.min(r.start_wal_gen);
-                                        max_end = max_end.max(r.end_wal_gen);
-                                        max_s = max_s.max(rec.seq_no.as_i64());
-                                        oracle.insert(rec.seq_no.as_i64() as u64, rec);
-                                    }
+                                    Ok(r) => done.push((r, rec)),
                                     Err(_) => all_ok = false,
                                 }
                             }
-                            if all_ok && max_s >= 0 {
-                                concurrent_coalesced_groups += 1;
-                                active_wal_gen = active_wal_gen.max(max_end);
-                                for g in min_start..=max_end {
+                            let acked = !done.is_empty();
+                            for (r, rec) in done {
+                                let seq = rec.seq_no.as_i64();
+                                active_wal_gen = active_wal_gen.max(r.end_wal_gen);
+                                for g in r.start_wal_gen..=r.end_wal_gen {
                                     let slot = wal_gen_max_seq.entry(g).or_insert(i64::MIN);
-                                    *slot = (*slot).max(max_s);
+                                    *slot = (*slot).max(seq);
                                 }
-                                if max_end > min_start {
-                                    let span = wal_chain_end.entry(min_start).or_insert(max_end);
-                                    *span = (*span).max(max_end);
+                                if r.end_wal_gen > r.start_wal_gen {
+                                    let span = wal_chain_end
+                                        .entry(r.start_wal_gen)
+                                        .or_insert(r.end_wal_gen);
+                                    *span = (*span).max(r.end_wal_gen);
                                     cross_file_chains += 1;
                                     saw_chain_this_seed = true;
                                 }
+                                oracle.insert(seq as u64, rec);
+                            }
+                            if all_ok && acked {
+                                concurrent_coalesced_groups += 1;
                             }
                         } else {
                             let len = match rng.gen_range_u64(3) {
@@ -6105,6 +6283,14 @@ mod tests {
                             .is_ok()
                         {
                             next_commit_gen += 1;
+                            if target == max_acked {
+                                // Everything is covered: at most the files of one append (up to
+                                // three of them) stay.
+                                assert!(
+                                    active_wal_gen.saturating_sub(floor) <= 2,
+                                    "seed {seed}: floor {floor} far below active {active_wal_gen}"
+                                );
+                            }
                             if target >= covered_max_seq {
                                 covered_max_seq = target;
                                 covered_min_wal_gen = covered_min_wal_gen.max(floor);
