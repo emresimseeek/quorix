@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `min_score` now filters aggregations and `hits.total` (including `size: 0`) as in OpenSearch 3.10.1 ([#203](https://github.com/emresimseeek/quorix/issues/203)).
 - `semantic` fields keep `*_semantic_info` when set to `null` or removed via `_update`, re-embed on `_update` when `skip_existing_embedding` is `false`, and return `400 mapper_parsing_exception` for invalid `skip_existing_embedding` values ([#194](https://github.com/emresimseeek/quorix/issues/194)).
 - Searches over remote clusters (`remote:index`) support `_shard_doc` sorting with point in time and `search_after` across multiple clusters and visit every document once with accurate totals, where OpenSearch 3.10.1 can lose documents at page boundaries ([#193](https://github.com/emresimseeek/quorix/issues/193)).
 - `GET /_search/point_in_time/_all` and `DELETE /_search/point_in_time/_all` now report and close mixed (local and remote) point-in-time contexts completely; purely remote contexts stay untouched, matching OpenSearch 3.10.1 ([#193](https://github.com/emresimseeek/quorix/issues/193)).
