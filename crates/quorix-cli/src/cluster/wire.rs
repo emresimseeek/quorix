@@ -25,6 +25,8 @@ pub const METHOD_HTTP: &str = "cluster.http";
 pub const METHOD_REPO_VERIFY: &str = "cluster.repo_verify";
 /// Asks a node whether it holds data for a shard, whether it is open, and its history id.
 pub const METHOD_SHARD_HISTORY: &str = "cluster.shard_history";
+/// Waits until a node's engine has applied a cluster state version (or timeout elapses).
+pub const METHOD_APPLIED_WAIT: &str = "cluster.applied_wait";
 
 /// Largest answer of a small control call.
 pub const MAX_CONTROL_ANSWER: usize = 4 * 1024 * 1024;
@@ -179,6 +181,29 @@ pub struct PingReply {
     /// Ephemeral report of primaries whose existing files are not open yet on this node.
     #[serde(default)]
     pub primary_open: Option<quorix_http::cluster_service::PrimaryOpenReport>,
+    /// Latest cluster state version applied by this node's engine.
+    #[serde(default)]
+    pub applied_state_version: Option<u64>,
+}
+
+/// Request of [`METHOD_APPLIED_WAIT`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppliedWaitRequest {
+    /// Target `ClusterState::state_version` that the receiver's engine must apply.
+    pub state_version: u64,
+    /// When nonzero, return as soon as the receiver's applied version strictly exceeds this
+    /// (so a waiter for an earlier version sharing the poll does not wait for a later one).
+    #[serde(default)]
+    pub after_version: u64,
+    /// Maximum wait in milliseconds (`0` returns immediately with current version).
+    pub timeout_ms: u64,
+}
+
+/// Answer of [`METHOD_APPLIED_WAIT`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppliedWaitReply {
+    /// Latest cluster state version applied by the receiver's engine.
+    pub applied_state_version: u64,
 }
 
 /// Request of [`METHOD_REPO_VERIFY`].

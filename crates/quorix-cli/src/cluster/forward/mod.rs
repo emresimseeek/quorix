@@ -170,10 +170,26 @@ impl ForwardingHandler {
                 };
             }
             let group = ctx.matched.route.operation_group;
-            if matches!(group, "indices.split" | "indices.shrink" | "indices.clone") {
-                return self.resize_cluster(ctx, group).await;
-            }
-            return self.inner.handle(ctx).await;
+            let method = ctx.method.as_str().to_owned();
+            let query = ctx.uri.query().map(str::to_owned);
+            let ack_limit = if self.core.has_cluster() && should_wait_ack(group, &method) {
+                match ack_timeout_checked(query.as_deref(), self.core.settings.manager_timeout) {
+                    Ok(limit) => Some(limit),
+                    Err(err) => return error_response(&err),
+                }
+            } else {
+                None
+            };
+            let response = if matches!(group, "indices.split" | "indices.shrink" | "indices.clone")
+            {
+                self.resize_cluster(ctx, group).await
+            } else {
+                self.inner.handle(ctx).await
+            };
+            return match ack_limit {
+                Some(limit) => self.finish_leader_ack(limit, response).await,
+                None => response,
+            };
         }
         // Only a node may ask for a step of a search or mark pre-routed writes.
         ctx.headers.remove(STEP_HEADER);
@@ -242,23 +258,36 @@ impl ForwardingHandler {
             return self.resize_cluster(ctx, group).await;
         }
         let query = ctx.uri.query().map(str::to_owned);
-        let deadline = Self::deadline(
+        let ack_limit =
+            match ack_timeout_checked(query.as_deref(), self.core.settings.manager_timeout) {
+                Ok(limit) => limit,
+                Err(err) => return error_response(&err),
+            };
+        let manager_deadline = Self::deadline(
             query.as_deref(),
             &["cluster_manager_timeout", "master_timeout"],
             self.core.settings.manager_timeout,
         );
-        let request = node_request(&ctx, Self::call_timeout(deadline));
+        let call_deadline = add_deadline(manager_deadline, ack_limit);
+        let request = node_request(&ctx, Self::call_timeout(call_deadline));
         let core = Arc::clone(&self.core);
         let outcome = self
-            .dispatch(&request, deadline, false, move |_, _| {
-                match core.leader_id() {
+            .dispatch_with_call_deadline(
+                &request,
+                manager_deadline,
+                call_deadline,
+                false,
+                move |_, _| match core.leader_id() {
                     Some(leader) => Choice::Node(leader),
                     None => Choice::Wait,
-                }
-            })
+                },
+            )
             .await;
         match outcome {
-            Outcome::Local => self.resize_cluster(ctx, group).await,
+            Outcome::Local => {
+                let response = self.resize_cluster(ctx, group).await;
+                self.finish_leader_ack(ack_limit, response).await
+            }
             Outcome::Remote(_, answer) => to_response(answer, None),
             Outcome::Failed(response) => response,
         }
@@ -623,6 +652,21 @@ impl ForwardingHandler {
         request: &NodeHttpRequest,
         deadline: Instant,
         read: bool,
+        choose: impl FnMut(&ClusterState, &[NodeId]) -> Choice,
+    ) -> Outcome {
+        self.dispatch_with_call_deadline(request, deadline, deadline, read, choose)
+            .await
+    }
+
+    /// Like [`Self::dispatch`], with a separate `call_deadline` for the node-to-node RPC so
+    /// waiting for follower acknowledgements after the commit is not cut off by the manager
+    /// discovery timeout.
+    async fn dispatch_with_call_deadline(
+        &self,
+        request: &NodeHttpRequest,
+        dispatch_deadline: Instant,
+        call_deadline: Instant,
+        read: bool,
         mut choose: impl FnMut(&ClusterState, &[NodeId]) -> Choice,
     ) -> Outcome {
         let mut tried: Vec<NodeId> = Vec::new();
@@ -633,7 +677,7 @@ impl ForwardingHandler {
                 Choice::Failed(response) => return Outcome::Failed(response),
                 Choice::Wait => {
                     tried.clear();
-                    if !self.wait_change(deadline).await {
+                    if !self.wait_change(dispatch_deadline).await {
                         return Outcome::Failed(Self::unavailable(
                             "no node can run the request now; the cluster has no node for it",
                         ));
@@ -645,25 +689,25 @@ impl ForwardingHandler {
                 if read {
                     return Outcome::Local;
                 }
-                self.core.wait_primaries_applied(deadline).await;
+                self.core.wait_primaries_applied(dispatch_deadline).await;
             }
             let mut call = request.clone();
-            call.timeout = Self::call_timeout(deadline);
+            call.timeout = Self::call_timeout(call_deadline);
             match call_node_http(&self.core, &node, call).await {
                 Ok(answer) if is_not_run(&answer) => {
-                    if !self.wait_change(deadline).await {
+                    if !self.wait_change(dispatch_deadline).await {
                         return Outcome::Remote(node, answer);
                     }
                 }
                 Ok(answer) => return Outcome::Remote(node, answer),
                 Err(err) if read => {
                     tried.push(node);
-                    if Instant::now() >= deadline {
+                    if Instant::now() >= dispatch_deadline {
                         return Outcome::Failed(error_response(&call_error(&err)));
                     }
                 }
                 Err(err) if !err.may_have_executed => {
-                    if !self.wait_change(deadline).await {
+                    if !self.wait_change(dispatch_deadline).await {
                         return Outcome::Failed(error_response(&call_error(&err)));
                     }
                 }
@@ -690,22 +734,81 @@ impl ForwardingHandler {
         ctx: HttpRequestContext,
         query: Option<&str>,
     ) -> Response<FullBytesBody> {
-        let deadline = Self::deadline(
+        let group = ctx.matched.route.operation_group;
+        let method = ctx.method.as_str().to_owned();
+        let track_ack = self.core.has_cluster() && should_wait_ack(group, &method);
+        let ack_limit = if track_ack {
+            match ack_timeout_checked(query, self.core.settings.manager_timeout) {
+                Ok(limit) => Some(limit),
+                Err(err) => return error_response(&err),
+            }
+        } else {
+            None
+        };
+        let manager_deadline = Self::deadline(
             query,
             &["cluster_manager_timeout", "master_timeout"],
             self.core.settings.manager_timeout,
         );
-        let request = node_request(&ctx, Self::call_timeout(deadline));
+        let call_deadline = ack_limit.map_or(manager_deadline, |limit| {
+            add_deadline(manager_deadline, limit)
+        });
+        let request = node_request(&ctx, Self::call_timeout(call_deadline));
         let core = Arc::clone(&self.core);
         let outcome = self
-            .dispatch(&request, deadline, false, move |_, _| {
-                match core.leader_id() {
+            .dispatch_with_call_deadline(
+                &request,
+                manager_deadline,
+                call_deadline,
+                false,
+                move |_, _| match core.leader_id() {
                     Some(leader) => Choice::Node(leader),
                     None => Choice::Wait,
-                }
-            })
+                },
+            )
             .await;
-        self.finish(ctx, outcome, None).await
+        match outcome {
+            Outcome::Local => {
+                let response = self.run_local(ctx, None).await;
+                match ack_limit {
+                    Some(limit) => self.finish_leader_ack(limit, response).await,
+                    None => response,
+                }
+            }
+            Outcome::Remote(_, answer) => to_response(answer, None),
+            Outcome::Failed(response) => response,
+        }
+    }
+
+    async fn finish_leader_ack(
+        &self,
+        timeout: Duration,
+        response: Response<FullBytesBody>,
+    ) -> Response<FullBytesBody> {
+        if !response.status().is_success() {
+            return response;
+        }
+        let (mut parts, body) = response.into_parts();
+        let bytes = body.into_bytes();
+        // Skip waiting when the handler itself reports `acknowledged: false` (e.g. dry-run rollover).
+        if !is_acknowledged_true(&bytes) {
+            return Response::from_parts(parts, FullBytesBody::new(bytes));
+        }
+        let target_version = self.core.state().state_version;
+        if self
+            .core
+            .wait_members_applied(target_version, timeout)
+            .await
+        {
+            return Response::from_parts(parts, FullBytesBody::new(bytes));
+        }
+        match set_acknowledged_false(&bytes) {
+            Some(rewritten) => {
+                parts.headers.remove("content-length");
+                Response::from_parts(parts, FullBytesBody::new(rewritten))
+            }
+            None => Response::from_parts(parts, FullBytesBody::new(bytes)),
+        }
     }
 
     async fn to_primary(
@@ -719,6 +822,15 @@ impl ForwardingHandler {
         let op = ctx.matched.route.operation_group;
         let query = ctx.uri.query().map(str::to_owned);
         let deadline = Self::deadline(query.as_deref(), &["timeout"], WRITE_TIMEOUT);
+        let ack_limit = if op == "indices.convert_shards" && self.core.has_cluster() {
+            match ack_timeout_checked(query.as_deref(), self.core.settings.manager_timeout) {
+                Ok(limit) => Some(limit),
+                Err(err) => return error_response(&err),
+            }
+        } else {
+            None
+        };
+        let call_deadline = ack_limit.map_or(deadline, |limit| add_deadline(deadline, limit));
         let query_pipeline = query_value(query.as_deref(), "pipeline");
         let require_alias =
             query_value(query.as_deref(), "require_alias").is_some_and(|v| v == "true");
@@ -758,7 +870,7 @@ impl ForwardingHandler {
                 .to_primary_split(ctx, target, query.as_deref(), deadline)
                 .await;
         }
-        let plain = node_request(&ctx, Self::call_timeout(deadline));
+        let plain = node_request(&ctx, Self::call_timeout(call_deadline));
         let mut request = plain.clone();
         let has_id = ctx.matched.param("id").is_some();
         let mut repeats = match ctx.matched.route.operation_group {
@@ -812,7 +924,7 @@ impl ForwardingHandler {
                 self.core.wait_primaries_applied(deadline).await;
             }
             let mut call = request.clone();
-            call.timeout = Self::call_timeout(deadline);
+            call.timeout = Self::call_timeout(call_deadline);
             match call_node_http(&self.core, &node, call).await {
                 Ok(answer) if is_not_run(&answer) => {
                     if !self.wait_change(deadline).await {
@@ -1293,13 +1405,25 @@ impl ForwardingHandler {
         deadline: Instant,
     ) -> Option<Response<FullBytesBody>> {
         let data_stream = resolve_template(state, name).is_some_and(|t| t.data_stream.is_some());
-        let path = if data_stream {
+        let carried_query = timeout_query(&base.path);
+        let ack_limit =
+            match ack_timeout_checked(carried_query.as_deref(), self.core.settings.manager_timeout)
+            {
+                Ok(limit) => limit,
+                Err(err) => return Some(error_response(&err)),
+            };
+        let call_deadline = add_deadline(deadline, ack_limit);
+        let mut path = if data_stream {
             format!("/_data_stream/{}", percent_encode(name))
         } else {
             format!("/{}", percent_encode(name))
         };
+        if let Some(q) = &carried_query {
+            path.push('?');
+            path.push_str(q);
+        }
         let mut request = base.clone();
-        request.timeout = Self::call_timeout(deadline);
+        request.timeout = Self::call_timeout(call_deadline);
         request.method = "PUT".to_owned();
         request.path = path;
         request.body = Default::default();
@@ -1311,7 +1435,7 @@ impl ForwardingHandler {
         });
         let core = Arc::clone(&self.core);
         let outcome = self
-            .dispatch(&request, deadline, false, move |_, _| {
+            .dispatch_with_call_deadline(&request, deadline, call_deadline, false, move |_, _| {
                 match core.leader_id() {
                     Some(leader) => Choice::Node(leader),
                     None => Choice::Wait,
@@ -3913,9 +4037,153 @@ fn classify_ensure_index_error(status: u16, body: &str) -> (bool, bool) {
     (exists, is_alias)
 }
 
+const ACK_GROUPS: &[&str] = &[
+    "indices.create",
+    "indices.delete",
+    "indices.put_mapping",
+    "indices.put_settings",
+    "indices.close",
+    "indices.open",
+    "indices.split",
+    "indices.shrink",
+    "indices.clone",
+    "indices.convert_shards",
+    "indices.update_aliases",
+    "indices.put_alias",
+    "indices.delete_alias",
+    "indices.put_index_template",
+    "indices.delete_index_template",
+    "indices.put_template",
+    "indices.delete_template",
+    "indices.create_data_stream",
+    "indices.delete_data_stream",
+    "indices.rollover",
+    "cluster.put_settings",
+    "cluster.put_component_template",
+    "cluster.delete_component_template",
+    "cluster.reroute",
+    "cluster.post_voting_config_exclusions",
+    "cluster.delete_voting_config_exclusions",
+    "cluster.put_decommission_awareness",
+    "cluster.delete_decommission_awareness",
+    "cluster.put_weighted_routing",
+    "cluster.delete_weighted_routing",
+    "ingest.put_pipeline",
+    "ingest.delete_pipeline",
+    "search_pipeline.put",
+    "search_pipeline.delete",
+    "put_script",
+    "delete_script",
+    "snapshot.create_repository",
+    "snapshot.delete_repository",
+    "snapshot.delete",
+    "snapshot.clone",
+    "replication.create_replication_rule",
+    "replication.delete_replication_rule",
+    "replication.start",
+    "replication.pause",
+    "replication.resume",
+    "replication.stop",
+    "replication.update_settings",
+    "wlm.create_query_group",
+    "wlm.update_query_group",
+    "wlm.delete_query_group",
+    "sql.settings",
+    "ppl.settings",
+];
+
+fn should_wait_ack(group: &str, method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD") && ACK_GROUPS.contains(&group)
+}
+
+fn add_deadline(base: Instant, extra: Duration) -> Instant {
+    base.checked_add(extra)
+        .unwrap_or_else(|| base + Duration::from_secs(86_400))
+}
+
+fn timeout_query(path_and_query: &str) -> Option<String> {
+    let (_, query) = path_and_query.split_once('?')?;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            matches!(
+                key,
+                "timeout" | "cluster_manager_timeout" | "master_timeout"
+            )
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("&"))
+}
+
+fn ack_timeout_checked(
+    query: Option<&str>,
+    default: Duration,
+) -> quorix_common::QuorixResult<Duration> {
+    match query_value(query, "timeout") {
+        Some(raw) if !raw.is_empty() => {
+            let decoded = percent_decode(raw);
+            // OpenSearch treats negative values (such as `-1`) as zero remaining ack wait in
+            // `ClusterManagerService.AckCountDownListener.onCommit`.
+            Ok(quorix_http::search_dsl::parse_timeout(&decoded)?.unwrap_or(Duration::ZERO))
+        }
+        _ => Ok(default),
+    }
+}
+
+fn is_acknowledged_true(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("acknowledged").and_then(serde_json::Value::as_bool))
+        == Some(true)
+}
+
+fn set_acknowledged_false(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let obj = val.as_object_mut()?;
+    if obj.get("acknowledged").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    obj.insert("acknowledged".to_owned(), serde_json::Value::Bool(false));
+    if obj
+        .get("shards_acknowledged")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        obj.insert(
+            "shards_acknowledged".to_owned(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    serde_json::to_vec(&val).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ack_groups_have_no_duplicates_and_cover_acknowledged_settings() {
+        let mut seen = std::collections::BTreeSet::new();
+        for group in ACK_GROUPS {
+            assert!(seen.insert(*group), "duplicate ACK_GROUPS entry: {group}");
+        }
+        for (group, method) in [
+            ("sql.settings", "PUT"),
+            ("ppl.settings", "PUT"),
+            ("indices.rollover", "POST"),
+            ("replication.create_replication_rule", "PUT"),
+            ("wlm.create_query_group", "POST"),
+        ] {
+            assert!(
+                should_wait_ack(group, method),
+                "{method} {group} must wait for ack"
+            );
+        }
+        assert!(is_acknowledged_true(br#"{"acknowledged":true}"#));
+        assert!(!is_acknowledged_true(br#"{"acknowledged":false}"#));
+        assert!(!is_acknowledged_true(br#"{}"#));
+    }
 
     #[test]
     fn the_indices_of_a_multi_request_come_from_its_body() {
