@@ -6,6 +6,7 @@ mod cluster_any_node;
 mod cluster_by_query_auth;
 mod cluster_convert;
 mod cluster_disk_watermarks;
+mod cluster_field_rules;
 mod cluster_filtered_alias;
 mod cluster_jobs;
 mod cluster_jobs_secure;
@@ -38,3 +39,5 @@ mod server_process;
 mod shard_units;
 mod snapshot_data;
 mod split_files;
+#[path = "../../../quorix-http/tests/it/twin_paths.rs"]
+mod twin_paths;

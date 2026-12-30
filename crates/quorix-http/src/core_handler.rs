@@ -1491,8 +1491,6 @@ fn refuse_remote_indices(expr: Option<&str>) -> QuorixResult<()> {
     }
 }
 
-pub(crate) use crate::highlight_hits::compute_highlights;
-
 fn lookup_field_mapping<'a>(
     meta: &'a quorix_common::IndexMetadata,
     path: &str,
@@ -1721,11 +1719,25 @@ fn validate_query_field_types(
     engine: &SingleNodeEngine,
     indices: &[String],
     query: &Query,
+    sec: &SecurityContext,
 ) -> QuorixResult<()> {
     for index in indices {
         if let Ok(meta) = engine.get_index_metadata(index) {
-            validate_query_against_meta(&meta, query)?;
-            crate::field_query_checks::check_field_queries(&meta, query)?;
+            let rules = crate::field_rules::FieldRules::for_index(engine, sec, index);
+            let visible = rules.visible_mapping_cow(&meta.mapping);
+            let owned;
+            let target = match visible {
+                std::borrow::Cow::Borrowed(_) => &meta,
+                std::borrow::Cow::Owned(mapping) => {
+                    owned = quorix_common::IndexMetadata {
+                        mapping,
+                        ..(*meta).clone()
+                    };
+                    &owned
+                }
+            };
+            validate_query_against_meta(target, query)?;
+            crate::field_query_checks::check_field_queries(target, query)?;
         }
     }
     Ok(())
@@ -1961,6 +1973,7 @@ pub(crate) fn apply_index_limits(
     parsed: &ParsedSearch,
     scroll: bool,
     request: &mut SearchRequest,
+    sec: &SecurityContext,
 ) -> QuorixResult<()> {
     let too_large = |what: String, setting: &str| QuorixError::IllegalArgument {
         reason: format!(
@@ -1985,9 +1998,9 @@ pub(crate) fn apply_index_limits(
         }
     }
     request.docvalue_fields =
-        crate::docvalue_wildcards::expand(engine, indices, &request.docvalue_fields);
-    crate::sort_unmapped::normalize_missing(engine, indices, &mut request.sort);
-    crate::sort_unmapped::check_unsigned_long_mix(engine, indices, &request.sort)?;
+        crate::docvalue_wildcards::expand(engine, indices, &request.docvalue_fields, sec);
+    crate::sort_unmapped::normalize_missing(engine, indices, &mut request.sort, sec);
+    crate::sort_unmapped::check_unsigned_long_mix(engine, indices, &request.sort, sec)?;
     let max_docvalue = engine.index_limit(
         indices,
         "max_docvalue_fields_search",
@@ -2009,7 +2022,7 @@ pub(crate) fn apply_index_limits(
         crate::search_limits::check_query(post_filter, &limits)?;
     }
     if !engine.allow_expensive_queries() {
-        let string_field = |field: &str| engine.field_kind(indices, field);
+        let string_field = |field: &str| engine.field_kind_sec(indices, field, sec);
         crate::search_limits::check_expensive(&request.query, &string_field)
             .map_err(QuorixError::query_creation_failed)?;
         if let Some(post_filter) = &parsed.post_filter {
@@ -2120,7 +2133,7 @@ pub(crate) fn apply_index_limits(
             other => other,
         });
     }
-    engine.validate_slice_field(indices, &slice.field)?;
+    engine.validate_slice_field(indices, &slice.field, sec)?;
     let query = std::mem::replace(&mut request.query, Query::match_none());
     request.query = Query::Bool(quorix_query::BoolQuery {
         must: vec![query],
@@ -2133,34 +2146,54 @@ pub(crate) fn apply_index_limits(
     Ok(())
 }
 
+pub(crate) fn is_collapse_field_masked(
+    scope: &SearchScope,
+    sec: &SecurityContext,
+    owner: usize,
+    field: &str,
+) -> bool {
+    let rules = crate::field_rules::FieldRules::for_scope_owner(scope, sec, owner);
+    if !rules.has_masking() && !rules.has_fls() {
+        return false;
+    }
+    let mapping = scope.snapshot.shards[owner].unscoped_mapping.load();
+    let concrete =
+        crate::engine::resolve_alias_with_rules(&mapping, field, Some(rules.as_security_context()))
+            .unwrap_or(field);
+    !rules.is_field_and_target_unmasked(field, concrete)
+}
+
 /// Checks the fields used by a request against the mappings of its indices.
 pub(crate) fn validate_search_fields(
     engine: &SingleNodeEngine,
     indices: &[String],
     parsed: &ParsedSearch,
     request: &SearchRequest,
+    sec: &SecurityContext,
 ) -> QuorixResult<()> {
     if let Some(aggs) = parsed.aggs.as_ref() {
-        engine.validate_agg_fielddata(indices, aggs)?;
+        engine.validate_agg_fielddata(indices, aggs, sec)?;
         crate::agg_formats::check_value_formats(engine, indices, aggs)?;
     }
-    validate_query_field_types(engine, indices, &request.query)?;
+    validate_query_field_types(engine, indices, &request.query, sec)?;
     if !parsed.range_checks.is_empty() {
         for index in indices {
             if let Ok(meta) = engine.get_index_metadata(index) {
-                crate::range_strict::check(&meta, &parsed.range_checks)?;
+                let rules = crate::field_rules::FieldRules::for_index(engine, sec, index);
+                let visible = rules.visible_mapping(&meta.mapping);
+                crate::range_strict::check(&visible, &parsed.range_checks)?;
             }
         }
     }
-    engine.validate_sort_specs(indices, &request.sort, &parsed.unmapped_sort_fields)?;
+    engine.validate_sort_specs(indices, &request.sort, &parsed.unmapped_sort_fields, sec)?;
     if let Some(collapse) = &parsed.collapse {
-        engine.validate_collapse_field(indices, &collapse.field)?;
+        engine.validate_collapse_field(indices, &collapse.field, sec)?;
     }
-    engine.validate_docvalue_fields(indices, &request.docvalue_fields)?;
+    engine.validate_docvalue_fields(indices, &request.docvalue_fields, sec)?;
     if request.derived.is_empty() {
-        engine.validate_script_fields(indices, &request.script_fields)?;
+        engine.validate_script_fields(indices, &request.script_fields, sec)?;
     }
-    crate::inner_hits::validate_inner_hits(engine, indices, &request.query)?;
+    crate::inner_hits::validate_inner_hits(engine, indices, &request.query, sec)?;
     if !request.rescore.is_empty() && !quorix_search::sort::is_fast_score_only_sort(&request.sort) {
         return Err(QuorixError::IllegalArgument {
             reason: "Cannot use [sort] option in conjunction with [rescore].".to_owned(),
@@ -2184,6 +2217,7 @@ pub(crate) fn allow_partial_results(
 /// Checks the request against every index alone, the way every shard checks it before it runs:
 /// fields, sorts, limits. Returns the positions of the indices that pass; the others are
 /// returned as failures. Fails when every index fails or when a failure is not allowed.
+#[allow(clippy::too_many_arguments)]
 fn check_indices_with_scope(
     engine: &SingleNodeEngine,
     indices: &[String],
@@ -2192,9 +2226,10 @@ fn check_indices_with_scope(
     request: &SearchRequest,
     scroll: bool,
     allow_partial: bool,
+    sec: &SecurityContext,
 ) -> QuorixResult<(Vec<usize>, Vec<quorix_common::ShardSearchFailure>)> {
     let (kept, failures) =
-        probe_indices_with_scope(engine, indices, scope, parsed, request, scroll)?;
+        probe_indices_with_scope(engine, indices, scope, parsed, request, scroll, sec)?;
     if !failures.is_empty() && (kept.is_empty() || !allow_partial) {
         let total = scope
             .filter(|s| s.has_unit_groups())
@@ -2212,6 +2247,7 @@ fn probe_indices_with_scope(
     parsed: &ParsedSearch,
     request: &SearchRequest,
     scroll: bool,
+    sec: &SecurityContext,
 ) -> QuorixResult<(Vec<usize>, Vec<quorix_common::ShardSearchFailure>)> {
     let mut kept = Vec::with_capacity(indices.len());
     let mut failures = Vec::new();
@@ -2222,8 +2258,8 @@ fn probe_indices_with_scope(
         if let Some(fields) = engine.index_default_fields(one) {
             crate::search_limits::fill_default_fields(&mut probe.query, &fields);
         }
-        let checked = validate_search_fields(engine, one, parsed, &probe)
-            .and_then(|()| apply_index_limits(engine, one, parsed, scroll, &mut probe));
+        let checked = validate_search_fields(engine, one, parsed, &probe, sec)
+            .and_then(|()| apply_index_limits(engine, one, parsed, scroll, &mut probe, sec));
         match checked {
             Ok(()) => kept.push(position),
             Err(err @ (QuorixError::Unauthorized { .. } | QuorixError::Forbidden { .. })) => {
@@ -2672,6 +2708,14 @@ impl SearchRun<'_> {
                 parsed: &parsed,
                 ..*self
             };
+            if (0..self.scope.snapshot.shards.len())
+                .any(|owner| is_collapse_field_masked(self.scope, self.sec, owner, &collapse.field))
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "collapse with inner_hits is not supported on a masked field"
+                        .to_owned(),
+                });
+            }
             for (hit, extras) in result.response.hits.iter().zip(&mut result.hit_extras) {
                 let value = hit
                     .fields
@@ -2679,13 +2723,13 @@ impl SearchRun<'_> {
                     .and_then(|values| values.first())
                     .and_then(|v| serde_json::to_value(v).ok())
                     .filter(|v| !v.is_null());
-                let in_group = match value {
+                let json_clause = match value {
                     Some(value) => serde_json::json!({"match": {&collapse.field: value}}),
                     None => serde_json::json!({
                         "bool": {"must_not": [{"exists": {"field": &collapse.field}}]}
                     }),
                 };
-                let in_group = quorix_query::parse_query_dsl(&in_group.to_string())?;
+                let in_group = quorix_query::parse_query_dsl(&json_clause.to_string())?;
                 // Without a query the hits of a group have no score.
                 let (must, filter) = if self.parsed.has_query {
                     (vec![request.query.clone()], vec![in_group])
@@ -3581,7 +3625,7 @@ fn run_search_as_with_filters(
         let mut refused = Vec::new();
         for index in &scope.indices {
             let one = std::slice::from_ref(index);
-            let kind = |field: &str| engine.field_kind(one, field);
+            let kind = |field: &str| engine.field_kind_sec(one, field, sec);
             if let Some(err) = scope.filters_for(index).iter().find_map(|filter| {
                 let filter = quorix_query::parse_query_dsl(filter).ok()?;
                 crate::search_limits::check_expensive(&filter, &kind).err()
@@ -3603,6 +3647,7 @@ fn run_search_as_with_filters(
             &parsed,
             &request,
             scroll.is_some(),
+            sec,
         )?
     } else {
         check_indices_with_scope(
@@ -3613,6 +3658,7 @@ fn run_search_as_with_filters(
             &request,
             scroll.is_some(),
             allow_partial,
+            sec,
         )?
     };
     let (open_scope, scope) = if kept.len() == total_indices {
@@ -3630,6 +3676,7 @@ fn run_search_as_with_filters(
         &parsed,
         scroll.is_some(),
         &mut request,
+        sec,
     )?;
 
     if let Some(step) = step {
@@ -3723,9 +3770,7 @@ fn run_search_as_with_filters(
         && rollup.body.is_none()
         && parsed.sltr_queries.is_empty()
         && parsed.ltr_log_specs.is_empty()
-        && sec.dls.is_unrestricted()
-        && sec.fls.is_unrestricted()
-        && sec.masking.is_empty();
+        && crate::field_rules::allows_request_cache(sec);
     let request_cache_key = if request_cache_eligible {
         engine
             .request_cache_snapshot(&scope)
@@ -3908,7 +3953,7 @@ fn run_search_as_with_filters(
         *json = inject_top_hits_index_in_aggregations(json, tree, only_index)?;
         if typed_keys {
             *json = apply_typed_keys_to_aggregations(json, tree, &|field| {
-                engine.field_or_flat_leaf_type_for_targets(&scope.indices, field)
+                engine.field_or_flat_leaf_type_for_targets_sec(&scope.indices, field, sec)
             })?;
         }
         // OpenSearch only emits `terminated_early: true` on `size: 0` agg queries whose count

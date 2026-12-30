@@ -599,8 +599,11 @@ fn build_index_cache(
     query: &quorix_query::Query,
     index: &str,
     has_wildcards: bool,
+    scope: Option<&SearchScope>,
     sec: &SecurityContext,
 ) -> IndexCache {
+    let rules =
+        crate::field_rules::FieldRules::for_scope_index_or_engine(scope, engine, sec, index);
     let analyzers = engine.analyzers_for_index(index);
     let meta = engine.get_index_metadata(index).ok();
     let limit = engine.index_limit(
@@ -632,7 +635,11 @@ fn build_index_cache(
 
     for field in expanded.fields.keys() {
         let cfg = expanded.resolve_for_field(field);
-        let accessible = sec.can_access_field_unmasked(field);
+        let located = meta_ref.and_then(|m| locate(m, field));
+        let path = located
+            .as_ref()
+            .map_or(field.as_str(), |l| l.source_path.as_str());
+        let accessible = rules.is_field_and_target_unmasked(field, path);
         let is_semantic = cfg.highlight_type == HighlightType::Semantic;
         if accessible && !is_semantic {
             has_accessible_non_semantic = true;
@@ -640,10 +647,6 @@ fn build_index_cache(
                 has_fvh = true;
             }
         }
-        let located = meta_ref.and_then(|m| locate(m, field));
-        let path = located
-            .as_ref()
-            .map_or(field.as_str(), |l| l.source_path.as_str());
         let (is_copy_to, path_indices) = if accessible && !is_semantic {
             if let Some(sources) = copied.get(path) {
                 let idxs = sources
@@ -801,17 +804,6 @@ fn check_and_cut_values<'a>(
     Ok(texts)
 }
 
-pub(crate) fn compute_highlights(
-    engine: &SingleNodeEngine,
-    request: &quorix_query::HighlightRequest,
-    query: &quorix_query::Query,
-    hits: &[quorix_search::SearchHitDocument],
-    extra_sources: &[Map<String, Value>],
-    sec: &SecurityContext,
-) -> QuorixResult<Vec<Option<Map<String, Value>>>> {
-    compute_highlights_in_scope(engine, request, query, hits, extra_sources, None, sec)
-}
-
 pub(crate) fn compute_highlights_in_scope(
     engine: &SingleNodeEngine,
     request: &quorix_query::HighlightRequest,
@@ -829,7 +821,15 @@ pub(crate) fn compute_highlights_in_scope(
         let cache_idx = match caches.iter().position(|c| c.index == hit.index) {
             Some(i) => i,
             None => {
-                let c = build_index_cache(engine, request, query, &hit.index, has_wildcards, sec);
+                let c = build_index_cache(
+                    engine,
+                    request,
+                    query,
+                    &hit.index,
+                    has_wildcards,
+                    scope,
+                    sec,
+                );
                 caches.push(c);
                 caches.len() - 1
             }

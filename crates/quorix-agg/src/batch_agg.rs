@@ -27,7 +27,7 @@ use quorix_query::{
 };
 
 use crate::ast::{
-    AggKind, AggResult, AggSpec, AggTree, BucketKey, CardinalitySpec,
+    AggKind, AggResult, AggSpec, AggTree, AsString, BucketKey, CardinalitySpec,
     DEFAULT_FILTERS_OTHER_BUCKET_KEY, DateBound, DateHistogramBucket, DateHistogramResult,
     DateHistogramSpec, DateRangeBucket, DateRangeResult, DateRangeSpec, FieldMetricSpec,
     FiltersInput, FiltersResult, FiltersSpec, HistogramBucket, HistogramResult, HistogramSpec,
@@ -1696,6 +1696,9 @@ fn try_plan_node(
                 || !owners_all_same(segments, ctx)
                 || is_range_field_any(segments, &ts.field, sec)
                 || has_masked_field_any(segments, &ts.field, sec)
+                // Zero buckets then list the `missing` value also when no document lacks the
+                // field, which only the path below does.
+                || (ts.missing.is_some() && ts.min_doc_count == 0)
             {
                 return Ok(None);
             }
@@ -3860,7 +3863,12 @@ fn finalize_node(
                     min_as_string: format_stats_value(min, fmt, render),
                     max_as_string: format_stats_value(max, fmt, render),
                     avg_as_string: format_stats_value(avg, fmt, render),
-                    sum_as_string: format_stats_value(Some(sum), fmt, render),
+                    // Without a value only a `format` of the request writes the zero.
+                    sum_as_string: if count > 0 {
+                        format_stats_value(Some(sum), fmt, render)
+                    } else {
+                        crate::ast::format_optional_value(Some(0.0), fmt).map(AsString::from)
+                    },
                 }),
             ))
         }

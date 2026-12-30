@@ -228,20 +228,87 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Backend roles of the user, `None` when the request carries no user.
-type Owner = Option<Vec<String>>;
-
-fn owner_of(sec: &SecurityContext) -> Owner {
-    (sec.access.is_some() || !sec.principal.username.is_empty())
-        .then(|| sec.principal.backend_roles.clone())
+/// Identity and effective access captured when an async search is submitted.
+#[derive(Debug, Clone)]
+struct OwnerInfo {
+    username: String,
+    tenant: quorix_common::Tenant,
+    backend_roles: Vec<String>,
+    /// Concrete index names (or missing/remote target names) covered at submit time.
+    targets: Vec<String>,
+    /// Effective index rules for each target in `targets` at submit time.
+    rules: Vec<quorix_common::IndexRules>,
+    /// Whether the submitter's policy had any DLS/FLS/masking rules (used when `targets` is empty).
+    has_any_rules: bool,
 }
 
-/// `UserAuthUtils#isUserValid`: the caller must hold every backend role of the starter.
-fn is_user_valid(current: &Owner, original: &Owner) -> bool {
-    match (current, original) {
-        (Some(current), Some(original)) => original.iter().all(|role| current.contains(role)),
-        _ => true,
+type Owner = Option<OwnerInfo>;
+
+fn owner_of(engine: &SingleNodeEngine, sec: &SecurityContext, expr: Option<&str>) -> Owner {
+    if sec.access.is_none() && sec.principal.username.is_empty() {
+        return None;
     }
+    let resolved = engine.access_targets(expr).unwrap_or_default();
+    let mut targets = Vec::with_capacity(resolved.len());
+    let mut rules = Vec::with_capacity(resolved.len());
+    for names in resolved {
+        let Some(concrete) = names.first().cloned() else {
+            continue;
+        };
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        rules.push(crate::field_rules::effective_rules(sec, &refs));
+        targets.push(concrete);
+    }
+    let has_any_rules = sec.access.is_some() && !crate::field_rules::is_unrestricted(sec);
+    Some(OwnerInfo {
+        username: sec.principal.username.clone(),
+        tenant: sec.tenant.clone(),
+        backend_roles: sec.principal.backend_roles.clone(),
+        targets,
+        rules,
+        has_any_rules,
+    })
+}
+
+/// Allows access when the caller is the original `(username, tenant)` or holds every backend role
+/// of the starter, AND still has `SEARCH` permission and identical effective rules on every
+/// target index (re-resolved against current cluster state).
+fn is_user_valid(
+    current_sec: &SecurityContext,
+    original: &Owner,
+    mut resolve_names: impl FnMut(&str) -> Vec<String>,
+) -> bool {
+    let Some(orig) = original else {
+        return true;
+    };
+    if current_sec.access.is_none() && current_sec.principal.username.is_empty() {
+        return true;
+    }
+    let same_user =
+        current_sec.principal.username == orig.username && current_sec.tenant == orig.tenant;
+    if !same_user
+        && !orig
+            .backend_roles
+            .iter()
+            .all(|role| current_sec.principal.backend_roles.contains(role))
+    {
+        return false;
+    }
+    if orig.targets.is_empty() {
+        let cur_has_any_rules =
+            current_sec.access.is_some() && !crate::field_rules::is_unrestricted(current_sec);
+        return orig.has_any_rules == cur_has_any_rules
+            && current_sec.allows_index(crate::access::SEARCH, &["*"]);
+    }
+    orig.targets
+        .iter()
+        .zip(&orig.rules)
+        .all(|(concrete, orig_rules)| {
+            let names = resolve_names(concrete);
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            current_sec.allows_index(crate::access::SEARCH, &refs)
+                && crate::field_rules::effective_rules(current_sec, &refs) == *orig_rules
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,10 +637,11 @@ impl AsyncSearchStore {
     fn lookup(
         &self,
         id: &str,
-        owner: &Owner,
+        caller: &SecurityContext,
         keep_alive: Option<TimeValue>,
         limits: &Limits,
         now: i64,
+        resolve_names: impl FnMut(&str) -> Vec<String>,
     ) -> QuorixResult<(View, Option<Done>)> {
         let mut inner = self.lock();
         if let Some(keep_alive) = keep_alive {
@@ -581,7 +649,7 @@ impl AsyncSearchStore {
         }
         inner.sweep(now, limits);
         let entry = inner.entries.get_mut(id).ok_or_else(|| not_found(id))?;
-        if !is_user_valid(owner, &entry.owner) {
+        if !is_user_valid(caller, &entry.owner, resolve_names) {
             return Err(not_found(id));
         }
         if let Some(keep_alive) = keep_alive {
@@ -613,11 +681,18 @@ impl AsyncSearchStore {
     }
 
     /// Deletes a search; a running one stops counting and its result is dropped.
-    fn delete(&self, id: &str, owner: &Owner, limits: &Limits, now: i64) -> QuorixResult<()> {
+    fn delete(
+        &self,
+        id: &str,
+        caller: &SecurityContext,
+        limits: &Limits,
+        now: i64,
+        resolve_names: impl FnMut(&str) -> Vec<String>,
+    ) -> QuorixResult<()> {
         let mut inner = self.lock();
         inner.sweep(now, limits);
         let entry = inner.entries.get(id).ok_or_else(|| not_found(id))?;
-        if !is_user_valid(owner, &entry.owner) {
+        if !is_user_valid(caller, &entry.owner, resolve_names) {
             return Err(not_found(id));
         }
         inner.remove(id, true);
@@ -823,7 +898,7 @@ where
     limits.check_keep_alive(keep_alive)?;
     limits.check_wait(wait)?;
 
-    let owner = owner_of(&ctx.security_context);
+    let owner = owner_of(engine, &ctx.security_context, expr.as_deref());
     let (running, mut done) = engine.async_searches.register(
         NewSearch {
             owner,
@@ -874,15 +949,17 @@ pub(crate) async fn get(
     let wait = optional_time(params, "wait_for_completion_timeout")?;
     let keep_alive = optional_time(params, "keep_alive")?;
     let limits = Limits::read(engine);
-    let owner = owner_of(&ctx.security_context);
-    let (view, done) =
-        match engine
-            .async_searches
-            .lookup(&id, &owner, keep_alive, &limits, now_ms())
-        {
-            Ok(found) => found,
-            Err(err) => return answer_missing(err),
-        };
+    let (view, done) = match engine.async_searches.lookup(
+        &id,
+        &ctx.security_context,
+        keep_alive,
+        &limits,
+        now_ms(),
+        |index| engine.access_names(index),
+    ) {
+        Ok(found) => found,
+        Err(err) => return answer_missing(err),
+    };
     if let (Some(wait), Some(mut done)) = (wait, done)
         && let Some(finished) = wait_for_final(&mut done, wait).await
     {
@@ -898,8 +975,13 @@ pub(crate) fn delete(
 ) -> QuorixResult<Resp> {
     let id = ctx.matched.param("id").unwrap_or_default();
     let limits = Limits::read(engine);
-    let owner = owner_of(&ctx.security_context);
-    if let Err(err) = engine.async_searches.delete(id, &owner, &limits, now_ms()) {
+    if let Err(err) =
+        engine
+            .async_searches
+            .delete(id, &ctx.security_context, &limits, now_ms(), |index| {
+                engine.access_names(index)
+            })
+    {
         return answer_missing(err);
     }
     Ok(json_response(
@@ -1031,20 +1113,70 @@ mod tests {
 
     #[test]
     fn only_a_user_with_the_roles_of_the_starter_may_read() {
-        let admin = Some(vec!["a".to_owned(), "b".to_owned()]);
-        let starter = Some(vec!["a".to_owned()]);
-        assert!(is_user_valid(&admin, &starter));
-        assert!(!is_user_valid(&starter, &admin));
-        assert!(is_user_valid(&None, &admin));
+        let user = |name: &str, roles: &[&str]| {
+            SecurityContext::new(
+                quorix_common::Principal::new(name)
+                    .with_backend_roles(roles.iter().map(|r| (*r).to_owned()).collect()),
+                quorix_common::Tenant::Global,
+                1,
+            )
+        };
+        let admin = user("admin", &["a", "b"]);
+        let starter_ctx = user("starter", &["a"]);
+        let starter = Some(OwnerInfo {
+            username: "starter".to_owned(),
+            tenant: quorix_common::Tenant::Global,
+            backend_roles: vec!["a".to_owned()],
+            targets: vec!["logs".to_owned()],
+            rules: vec![quorix_common::IndexRules::default()],
+            has_any_rules: false,
+        });
+        let admin_owner = Some(OwnerInfo {
+            username: "admin".to_owned(),
+            tenant: quorix_common::Tenant::Global,
+            backend_roles: vec!["a".to_owned(), "b".to_owned()],
+            targets: vec!["logs".to_owned()],
+            rules: vec![quorix_common::IndexRules::default()],
+            has_any_rules: false,
+        });
+        let resolve = |idx: &str| vec![idx.to_owned()];
+        assert!(is_user_valid(&admin, &starter, resolve));
+        assert!(!is_user_valid(&starter_ctx, &admin_owner, resolve));
+        assert!(is_user_valid(
+            &SecurityContext::unrestricted(),
+            &admin_owner,
+            resolve
+        ));
+        let mut tightened = user("starter", &["a"]);
+        tightened.fls = quorix_common::FlsPolicy::Exclude(vec!["secret".to_owned()]);
+        assert!(!is_user_valid(&tightened, &starter, resolve));
     }
 
     #[test]
     fn lifecycle_counts_and_hides_results_of_others() {
         let store = AsyncSearchStore::default();
         let limits = limits();
-        let owner = Some(vec!["team".to_owned()]);
+        let owner = Some(OwnerInfo {
+            username: "alice".to_owned(),
+            tenant: quorix_common::Tenant::Global,
+            backend_roles: vec!["team".to_owned()],
+            targets: vec!["logs".to_owned()],
+            rules: vec![quorix_common::IndexRules::default()],
+            has_any_rules: false,
+        });
+        let alice = SecurityContext::new(
+            quorix_common::Principal::new("alice").with_backend_roles(vec!["team".to_owned()]),
+            quorix_common::Tenant::Global,
+            1,
+        );
+        let stranger = SecurityContext::new(
+            quorix_common::Principal::new("bob").with_backend_roles(vec!["other".to_owned()]),
+            quorix_common::Tenant::Global,
+            1,
+        );
+        let resolve = |idx: &str| vec![idx.to_owned()];
         let (view, done) = store
-            .register(new_search(owner.clone(), true), &limits, 1_000)
+            .register(new_search(owner, true), &limits, 1_000)
             .unwrap();
         let id = view.id.clone().unwrap();
         let (_, _second) = store
@@ -1060,16 +1192,25 @@ mod tests {
         let finished = done.borrow().clone().unwrap();
         assert_eq!(finished.state, State::Persisting);
 
-        let (stored, _) = store.lookup(&id, &owner, None, &limits, 3_000).unwrap();
+        let (stored, _) = store
+            .lookup(&id, &alice, None, &limits, 3_000, resolve)
+            .unwrap();
         assert_eq!(stored.state, State::StoreResident);
-        let stranger = Some(vec!["other".to_owned()]);
         assert!(matches!(
-            store.lookup(&id, &stranger, None, &limits, 3_000),
+            store.lookup(&id, &stranger, None, &limits, 3_000, resolve),
             Err(QuorixError::ResourceNotFound { .. })
         ));
-        assert!(store.delete(&id, &stranger, &limits, 3_000).is_err());
-        store.delete(&id, &owner, &limits, 3_000).unwrap();
-        assert!(store.lookup(&id, &owner, None, &limits, 3_000).is_err());
+        assert!(
+            store
+                .delete(&id, &stranger, &limits, 3_000, resolve)
+                .is_err()
+        );
+        store.delete(&id, &alice, &limits, 3_000, resolve).unwrap();
+        assert!(
+            store
+                .lookup(&id, &alice, None, &limits, 3_000, resolve)
+                .is_err()
+        );
 
         let c = store.counters();
         assert_eq!(
@@ -1082,11 +1223,17 @@ mod tests {
     fn expired_results_are_released() {
         let store = AsyncSearchStore::default();
         let limits = limits();
+        let anon = SecurityContext::unrestricted();
+        let resolve = |idx: &str| vec![idx.to_owned()];
         let (view, _done) = store.register(new_search(None, true), &limits, 0).unwrap();
         let id = view.id.unwrap();
         store.complete(&id, Ok(vec![b'x'; 10]), &limits, 10);
         assert_eq!(store.lock().stored_bytes, 10);
-        assert!(store.lookup(&id, &None, None, &limits, 86_400_001).is_err());
+        assert!(
+            store
+                .lookup(&id, &anon, None, &limits, 86_400_001, resolve)
+                .is_err()
+        );
         assert_eq!(store.lock().stored_bytes, 0);
     }
 }

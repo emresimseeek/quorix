@@ -220,9 +220,9 @@ pub(crate) fn wrap_in_path(path: &str, object: &[u8]) -> Vec<u8> {
     let mut wrapped = Vec::with_capacity(path.len() * 2 + object.len() + 8);
     let mut count = 0;
     for part in path.split('.') {
-        wrapped.extend_from_slice(b"{\"");
-        wrapped.extend_from_slice(part.as_bytes());
-        wrapped.extend_from_slice(b"\":");
+        wrapped.push(b'{');
+        quorix_query::source_hydrate::write_json_string(part, &mut wrapped);
+        wrapped.push(b':');
         count += 1;
     }
     wrapped.extend_from_slice(object);
@@ -247,5 +247,12 @@ mod tests {
         // `include_in_root` of the outer level takes the copies of the inner one along.
         assert!(reaches_root(&[(false, true), (true, false)]));
         assert!(!reaches_root(&[(false, true), (false, false)]));
+    }
+
+    #[test]
+    fn wrap_in_path_escapes_special_characters() {
+        let wrapped = super::wrap_in_path("a\"b\\c.d", br#"{"k":1}"#);
+        let parsed: serde_json::Value = serde_json::from_slice(&wrapped).expect("valid json");
+        assert_eq!(parsed["a\"b\\c"]["d"]["k"], 1);
     }
 }

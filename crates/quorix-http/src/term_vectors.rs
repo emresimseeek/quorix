@@ -335,7 +335,7 @@ fn source_values(value: &Value, path: &[&str], out: &mut Vec<String>) {
 
 /// Removes every value of a document that the user may not read as it is, so that it cannot
 /// show up in a multi-field or in the target of a `copy_to`.
-fn drop_hidden(path: &str, value: &mut Value, sec: &SecurityContext) {
+fn drop_hidden(path: &str, value: &mut Value, rules: &crate::field_rules::FieldRules<'_>) {
     match value {
         Value::Object(object) => object.retain(|name, child| {
             let path = if path.is_empty() {
@@ -343,19 +343,19 @@ fn drop_hidden(path: &str, value: &mut Value, sec: &SecurityContext) {
             } else {
                 format!("{path}.{name}")
             };
-            keep_visible(&path, child, sec)
+            keep_visible(&path, child, rules)
         }),
-        Value::Array(items) => items.retain_mut(|item| keep_visible(path, item, sec)),
+        Value::Array(items) => items.retain_mut(|item| keep_visible(path, item, rules)),
         _ => {}
     }
 }
 
-fn keep_visible(path: &str, value: &mut Value, sec: &SecurityContext) -> bool {
+fn keep_visible(path: &str, value: &mut Value, rules: &crate::field_rules::FieldRules<'_>) -> bool {
     if matches!(value, Value::Object(_) | Value::Array(_)) {
-        drop_hidden(path, value, sec);
+        drop_hidden(path, value, rules);
         true
     } else {
-        sec.can_access_field_unmasked(path)
+        rules.is_unmasked(path)
     }
 }
 
@@ -808,10 +808,11 @@ impl SingleNodeEngine {
                 routing.as_deref(),
             )?
         };
-        let sec = self.index_security(sec, &shard.name);
-        let limited = !sec.hides_nothing();
+        let rules = crate::field_rules::FieldRules::for_index(self, sec, &shard.name);
+        let limited = !rules.hides_nothing();
         // Field rules alone, without the rights of a user, only choose the fields of the answer.
-        let by_segments = limited && (sec.access.is_some() || sec.has_dls());
+        let by_segments = limited && (sec.access.is_some() || rules.has_dls());
+        let sec = rules.as_security_context();
         let meta = {
             let state = Self::lock(&shard);
             crate::indices_ops::check_read_allowed(&state.metadata)?;
@@ -833,7 +834,7 @@ impl SingleNodeEngine {
             crate::routing_ops::check_read(&meta, id, routing.as_deref())?;
             // Rules are applied to segments: a user with rules sees refreshed documents only.
             let doc = if by_segments {
-                self.get_limited_doc_with_routing(&shard.name, id, routing.as_deref(), &sec)?
+                self.get_limited_doc_with_routing(&shard.name, id, routing.as_deref(), sec)?
             } else {
                 let mut state = Self::lock(&shard);
                 // The hidden fields are dropped below; the whole source is never handed out.
@@ -869,7 +870,7 @@ impl SingleNodeEngine {
         };
         result.found = true;
 
-        let mapping = shard.mapping_snapshot.load_full();
+        let mapping = shard.unscoped_mapping.load_full();
         let mut source: Value =
             serde_json::from_slice(&source).map_err(|e| QuorixError::MapperParsing {
                 reason: format!("failed to parse: {e}"),
@@ -877,7 +878,7 @@ impl SingleNodeEngine {
                 caused_by: None,
             })?;
         if limited {
-            drop_hidden("", &mut source, &sec);
+            drop_hidden("", &mut source, &rules);
         }
         let mut doc = TvDoc {
             source,
@@ -886,7 +887,7 @@ impl SingleNodeEngine {
             indexed: None,
         };
         let analyzers = self.analyzers_for_index(&shard.name);
-        let fields = answer_fields(req, &mapping, &sec);
+        let fields = answer_fields(req, &mapping, &rules);
         let mut vectors: Vec<(Plan<'_>, BTreeMap<String, Vec<Tok>>)> = Vec::new();
         for field in &fields {
             let plans = plans_of(req, field, &analyzers)?;
@@ -908,10 +909,10 @@ impl SingleNodeEngine {
             Vec::new()
         } else {
             let scope = Arc::new(self.open_targets(std::slice::from_ref(&shard.name))?);
-            let (scope, sec) = self.limit_scope(scope, &sec)?;
+            let (scope, seg_sec) = self.limit_scope(scope, sec)?;
             let segments = &scope.snapshot.segments;
             if by_segments {
-                visible_statistics(segments, &sec, &meta, &mapping, &vectors)?
+                visible_statistics(segments, &seg_sec, &rules, &meta, &mapping, &vectors)?
             } else {
                 vectors
                     .iter()
@@ -920,7 +921,7 @@ impl SingleNodeEngine {
                         if plan.field.mapping.field_type == FieldType::FlatObject {
                             return Ok(Counted::default());
                         }
-                        dictionary_statistics(segments, &sec, &plan.field.name, terms.keys())
+                        dictionary_statistics(segments, &seg_sec, &plan.field.name, terms.keys())
                     })
                     .collect::<QuorixResult<_>>()?
             }
@@ -941,7 +942,7 @@ impl SingleNodeEngine {
 fn answer_fields<'a>(
     req: &TermVectorsRequest,
     mapping: &'a IndexMapping,
-    sec: &SecurityContext,
+    rules: &crate::field_rules::FieldRules<'_>,
 ) -> Vec<TvField<'a>> {
     let mut fields = tv_fields(mapping);
     if let Some(wanted) = &req.fields {
@@ -963,9 +964,9 @@ fn answer_fields<'a>(
     }
     // Hidden and masked fields have no term vectors, neither under the name of a sub-field.
     fields.retain(|field| {
-        sec.can_access_field_unmasked(&field.name)
-            && sec.can_access_field_unmasked(&field.values_of)
-            && sec.can_access_field_unmasked(&field.source_path)
+        rules.is_unmasked(&field.name)
+            && rules.is_unmasked(&field.values_of)
+            && rules.is_unmasked(&field.source_path)
     });
     fields.sort_by(|a, b| a.name.cmp(&b.name));
     fields
@@ -1021,20 +1022,25 @@ fn plans_of<'a>(
 fn visible_statistics(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    rules: &crate::field_rules::FieldRules<'_>,
     meta: &IndexMetadata,
     mapping: &IndexMapping,
     vectors: &[(Plan<'_>, BTreeMap<String, Vec<Tok>>)],
 ) -> QuorixResult<Vec<Counted>> {
     let mut counted: Vec<Counted> = vectors.iter().map(|_| Counted::default()).collect();
     for segment in segments {
-        let ids: Vec<u32> = (0..segment.effective_live_docs(sec).max_doc()).collect();
+        let bj = segment.block_join(sec);
+        let root_parents = bj.as_ref().and_then(|bj| bj.parent_bitset(0));
+        let ids: Vec<u32> = (0..segment.effective_live_docs(sec).max_doc())
+            .filter(|&doc_id| root_parents.as_ref().is_none_or(|pb| pb.is_parent(doc_id)))
+            .collect();
         for ids in ids.chunks(COUNT_BATCH) {
             let sources = block_on_ready(segment.fetch_stored_sources(ids, sec))?;
             for source in sources.into_iter().flatten() {
                 let Ok(mut source) = serde_json::from_slice::<Value>(&source) else {
                     continue;
                 };
-                drop_hidden("", &mut source, sec);
+                drop_hidden("", &mut source, rules);
                 let mut doc = TvDoc {
                     source,
                     meta,

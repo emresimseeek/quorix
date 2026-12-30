@@ -105,6 +105,7 @@ pub use executor::{
     execute_aggs_without_documents, format_aggregations_json, format_aggregations_json_with_meta,
     needs_index_names,
 };
+pub use field_names::AGGREGATION_TYPES;
 pub use geo_buckets::{
     encode_geohash, encode_geohex, encode_geotile, execute_geo_distance_agg,
     execute_geohash_grid_agg, execute_geohex_grid_agg, execute_geotile_grid_agg,

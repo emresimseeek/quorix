@@ -88,6 +88,7 @@ mod exists_expand;
 mod fetch_fields;
 mod field_defaults;
 mod field_query_checks;
+pub(crate) mod field_rules;
 pub mod filter_path;
 mod flat_object_aggs;
 pub mod handshake;

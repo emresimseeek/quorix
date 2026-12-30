@@ -192,7 +192,7 @@ impl Node {
                 join_text(join, query.resolved.is_some(), (1, None), inner)
             }
             Self::Other { text, .. } => text.clone(),
-            Self::Hidden => "restricted field (suppressed by security policy)".to_owned(),
+            Self::Hidden => "MatchNoDocsQuery(\"User requested \"match_none\" query.\")".to_owned(),
         }
     }
 

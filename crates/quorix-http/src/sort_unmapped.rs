@@ -119,6 +119,7 @@ pub(crate) fn normalize_missing(
     engine: &crate::engine::SingleNodeEngine,
     indices: &[String],
     sort: &mut [quorix_search::SortSpec],
+    sec: &quorix_common::SecurityContext,
 ) {
     for spec in sort {
         let quorix_search::SortField::Field(name) = &spec.field else {
@@ -127,7 +128,7 @@ pub(crate) fn normalize_missing(
         let quorix_search::SortMissing::Custom(missing) = &mut spec.missing else {
             continue;
         };
-        let mapped = engine.field_type_for_targets(indices, name);
+        let mapped = engine.field_type_for_targets_sec(indices, name, sec);
         let type_name = match (&mapped, &spec.unmapped_type) {
             (Some(kind), _) => kind.as_str().to_owned(),
             (None, Some(t)) => t.clone(),
@@ -173,6 +174,7 @@ pub(crate) fn check_unsigned_long_mix(
     engine: &crate::engine::SingleNodeEngine,
     indices: &[String],
     sort: &[quorix_search::SortSpec],
+    sec: &quorix_common::SecurityContext,
 ) -> QuorixResult<()> {
     if indices.len() < 2 {
         return Ok(());
@@ -183,7 +185,7 @@ pub(crate) fn check_unsigned_long_mix(
         };
         let types: Vec<Option<quorix_common::FieldType>> = indices
             .iter()
-            .map(|index| engine.field_type_for_targets(std::slice::from_ref(index), name))
+            .map(|index| engine.field_type_for_targets_sec(std::slice::from_ref(index), name, sec))
             .collect();
         let mapped: Vec<quorix_common::FieldType> = types.into_iter().flatten().collect();
         let unsigned = mapped.contains(&quorix_common::FieldType::UnsignedLong);

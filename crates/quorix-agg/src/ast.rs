@@ -1740,6 +1740,10 @@ pub struct TopSortSpec {
     /// largest of a descending one when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<SortMode>,
+    /// The mapping of a searched index has the field. The segments do not tell this for a field
+    /// that no document holds.
+    #[serde(skip)]
+    pub mapped: bool,
 }
 
 impl TopSortSpec {
@@ -1751,6 +1755,7 @@ impl TopSortSpec {
             order,
             missing: None,
             mode: None,
+            mapped: false,
         }
     }
 

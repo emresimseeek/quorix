@@ -2681,7 +2681,7 @@ pub(crate) struct IndexShard {
         allow(dead_code)
     )]
     pub(crate) created_at_ms: u64,
-    pub(crate) mapping_snapshot: quorix_index::arc_swap::ArcSwap<IndexMapping>,
+    pub(crate) unscoped_mapping: quorix_index::arc_swap::ArcSwap<IndexMapping>,
     pub(crate) metadata_snapshot: quorix_index::arc_swap::ArcSwap<IndexMetadata>,
     /// Thread-safe shard DWPT pool with per-slot locks; accessed outside `state` for concurrent
     /// multi-core `_bulk` indexing.
@@ -3181,6 +3181,30 @@ pub struct SearchScope {
     pub(crate) shard_bases: BTreeMap<String, u32>,
     /// Full searched shard list per split index when a query contains `slice`.
     pub(crate) slice_shards: BTreeMap<String, Vec<u32>>,
+}
+
+impl SearchScope {
+    /// Rules for the target at `owner`, or `fallback` when the scope has no per-index rules.
+    pub(crate) fn rules_for<'a>(
+        &'a self,
+        owner: usize,
+        fallback: &'a SecurityContext,
+    ) -> &'a SecurityContext {
+        self.snapshot.rules.get(owner).map_or(fallback, Arc::as_ref)
+    }
+
+    /// Rules for the index named `index`, or `fallback` when the scope has no per-index rules.
+    pub(crate) fn rules_for_index<'a>(
+        &'a self,
+        index: &str,
+        fallback: &'a SecurityContext,
+    ) -> &'a SecurityContext {
+        self.indices
+            .iter()
+            .position(|name| name == index)
+            .and_then(|owner| self.snapshot.rules.get(owner))
+            .map_or(fallback, Arc::as_ref)
+    }
 }
 
 thread_local! {
@@ -6383,7 +6407,7 @@ impl SingleNodeEngine {
         }
         if !scope.snapshot.shards.is_empty()
             && scope.snapshot.shards.iter().all(|shard| {
-                let mapping = shard.mapping_snapshot.load();
+                let mapping = shard.unscoped_mapping.load();
                 !crate::semantic::query_needs_model_for_mapping(query, &mapping)
             })
         {
@@ -6391,7 +6415,7 @@ impl SingleNodeEngine {
         }
         if self.embedding_provider().is_some() {
             let needs_dense = scope.snapshot.shards.iter().any(|shard| {
-                let mapping = shard.mapping_snapshot.load();
+                let mapping = shard.unscoped_mapping.load();
                 crate::semantic::query_needs_dense_embedding_for_mapping(query, &mapping)
             });
             if needs_dense || scope.snapshot.shards.is_empty() {
@@ -6403,7 +6427,7 @@ impl SingleNodeEngine {
             .shards
             .iter()
             .find_map(|shard| {
-                let mapping = shard.mapping_snapshot.load();
+                let mapping = shard.unscoped_mapping.load();
                 crate::semantic::first_neural_model_id(query, Some(&mapping))
             })
             .or_else(|| crate::semantic::first_neural_model_id(query, None));
@@ -6720,7 +6744,7 @@ impl SingleNodeEngine {
             .snapshot
             .shards
             .iter()
-            .any(|shard| mapping_has_nested_fields(&shard.mapping_snapshot.load()))
+            .any(|shard| mapping_has_nested_fields(&shard.unscoped_mapping.load()))
     }
 
     pub(crate) fn shard_for_doc(
@@ -7447,7 +7471,7 @@ impl SingleNodeEngine {
             .is_some_and(|value| value.eq_ignore_ascii_case("async"));
         let search_idle_after_ms = effective_search_idle_after_ms(&metadata.settings);
         let gc_deletes_ms = effective_gc_deletes_ms(&metadata.settings);
-        let mapping_snapshot = quorix_index::arc_swap::ArcSwap::from_pointee(
+        let unscoped_mapping = quorix_index::arc_swap::ArcSwap::from_pointee(
             quorix_index::mapping_with_normalizer_filters(
                 &metadata.mapping,
                 &metadata.settings.extra,
@@ -7477,7 +7501,7 @@ impl SingleNodeEngine {
             uuid,
             key,
             created_at_ms: self.clock.now_unix_ms(),
-            mapping_snapshot,
+            unscoped_mapping,
             metadata_snapshot: quorix_index::arc_swap::ArcSwap::from(Arc::clone(&metadata)),
             pool,
             registry: RwLock::new(registry),
@@ -8896,7 +8920,7 @@ impl SingleNodeEngine {
             Ordering::Release,
         );
         shard
-            .mapping_snapshot
+            .unscoped_mapping
             .store(Arc::new(quorix_index::mapping_with_normalizer_filters(
                 &metadata.mapping,
                 &metadata.settings.extra,
@@ -9148,6 +9172,7 @@ impl SingleNodeEngine {
         &self,
         index: Option<&str>,
         request: &AnalyzeRequest,
+        sec: &SecurityContext,
     ) -> QuorixResult<AnalyzeResponse> {
         if let Some(name) = index {
             let meta = self.index_metadata_from_state(name)?;
@@ -9169,8 +9194,10 @@ impl SingleNodeEngine {
                 && effective.filter.is_none()
                 && effective.char_filter.is_none()
             {
-                let analyzer_name = meta
-                    .mapping
+                let rules = crate::field_rules::FieldRules::for_index(self, sec, &meta.name);
+                let visible = rules.visible_mapping(&meta.mapping);
+                let analyzer_name = visible
+                    .as_mapping()
                     .get_field_path(field)
                     .map(|fm| {
                         fm.analyzer.clone().unwrap_or_else(|| {
@@ -11915,7 +11942,7 @@ impl SingleNodeEngine {
         }
         let metadata = units[0].metadata_snapshot.load_full();
         self.check_write_allowed(&metadata)?;
-        let mapping = units[0].mapping_snapshot.load_full();
+        let mapping = units[0].unscoped_mapping.load_full();
         // These indices answer to rules the sequential path checks per item.
         if crate::join_field::join_field(&mapping).is_some()
             || crate::doc_checks::is_append_only(&metadata.settings)
@@ -11930,7 +11957,7 @@ impl SingleNodeEngine {
         let unit_count = self.unit_count_for(&metadata);
         let mut out = Vec::with_capacity(units.len());
         for shard in units {
-            let unit_mapping = shard.mapping_snapshot.load_full();
+            let unit_mapping = shard.unscoped_mapping.load_full();
             let registry = shard
                 .registry
                 .read()
@@ -14300,7 +14327,7 @@ impl SingleNodeEngine {
             .map(|((raw, depth, _, _), fvec)| (raw.as_slice(), *depth, fvec.as_slice()))
             .collect();
         let stored_buf: Option<Bytes> = {
-            let m = shard.mapping_snapshot.load();
+            let m = shard.unscoped_mapping.load();
             if m.source_includes.is_empty() && m.source_excludes.is_empty() {
                 None
             } else {
@@ -15882,6 +15909,19 @@ impl SingleNodeEngine {
         self.get_doc_with_routing(index, id, None, realtime, refresh, sec)
     }
 
+    /// Real-time (or refreshed-only) document fetch after verifying `indices:data/read/get`.
+    pub(crate) fn get_doc_for_read(
+        &self,
+        index: &str,
+        id: &str,
+        realtime: bool,
+        refresh: bool,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<DocSnapshot>> {
+        crate::access::check_expression(self, sec, index, &[crate::access::GET])?;
+        self.get_doc_with_security(index, id, realtime, refresh, sec)
+    }
+
     /// Real-time (or refreshed-only) document fetch routed to the shard unit of `(id, routing)`.
     pub fn get_doc_with_routing(
         &self,
@@ -15895,7 +15935,7 @@ impl SingleNodeEngine {
         let started = std::time::Instant::now();
         let shard = self.shard_for_doc(index, id, routing)?;
         let sec = self.index_security(sec, &shard.name);
-        let limited = sec.access.is_some() && !sec.hides_nothing();
+        let limited = sec.access.is_some() && !crate::field_rules::hides_nothing_raw(&sec);
         let (doc, needs_compaction) = {
             // Acquire `refresh_lock` before `shard.state` so `GET ?refresh=true` never starts a
             // second cut while another refresh is between `cut()` and `finish_refresh_at_cut()`.
@@ -16636,7 +16676,7 @@ impl SingleNodeEngine {
             }
         }
         let per_target_queries: &[Query] = &resolved_queries;
-        let can_cache = !sec.has_dls() && !sec.has_fls() && !sec.has_masking();
+        let can_cache = crate::field_rules::can_cache_filter(sec);
         let query_keys: Vec<Option<String>> = per_target_queries
             .iter()
             .zip(&non_cacheable)
@@ -16956,7 +16996,7 @@ impl SingleNodeEngine {
         if !filters.is_empty() {
             req.query = wrap_query_with_alias_filters(&request.query, filters)?;
         }
-        let loaded = shard.mapping_snapshot.load();
+        let loaded = shard.unscoped_mapping.load();
         // Derived fields are indexed as the type of their values.
         let mut derived = extract_mapped_derived_fields(&loaded);
         derived.extend(
@@ -16975,7 +17015,8 @@ impl SingleNodeEngine {
         };
         req.query = self.resolve_terms_lookups(&req.query, sec)?;
         crate::search_after_dates::convert_date_search_after(&mut req, &mapping);
-        req.query = rewrite_query_for_index(&req.query, &mapping)?;
+        let rules = scope.rules_for(position, sec);
+        req.query = rewrite_query_for_index_with_rules(&req.query, &mapping, Some(rules))?;
         self.rewrite_index_field(scope, position, &mut req.query, sec)?;
         if let Some(meta) = self.store.current_state().index_by_name(name)
             && meta.settings.number_of_shards > 1
@@ -16994,10 +17035,11 @@ impl SingleNodeEngine {
             );
         }
         if scope.segment_range(position).is_empty() {
-            check_values_against_mapping(&req.query, &mapping, sec)?;
+            check_values_against_mapping(&req.query, &mapping, rules)?;
         }
         for clause in &mut req.rescore {
-            clause.query = rewrite_query_for_index(&clause.query, &mapping)?;
+            clause.query =
+                rewrite_query_for_index_with_rules(&clause.query, &mapping, Some(rules))?;
             self.rewrite_index_field(scope, position, &mut clause.query, sec)?;
         }
         if let Some((_, boost)) = request.index_boosts.iter().find(|(index, _)| index == name)
@@ -17014,7 +17056,7 @@ impl SingleNodeEngine {
         }
         for spec in &mut req.sort {
             if let quorix_search::SortField::Field(name) = &mut spec.field {
-                let target = resolve_field_alias(&mapping, name)?;
+                let target = resolve_alias_with_rules(&mapping, name, Some(rules))?;
                 if target != name.as_str() {
                     *name = target.to_owned();
                 }
@@ -17023,7 +17065,7 @@ impl SingleNodeEngine {
         annotate_scaled_float_sorts(&mut req.sort, &mapping);
         convert_sort_missing(&mut req.sort, &mapping);
         if let Some(field) = &mut req.collapse {
-            *field = resolve_field_alias(&mapping, field)?.to_owned();
+            *field = resolve_alias_with_rules(&mapping, field, Some(rules))?.to_owned();
         }
         Ok(req)
     }
@@ -17102,14 +17144,18 @@ impl SingleNodeEngine {
                 .snapshot
                 .shards
                 .get(target)
-                .map(|s| s.mapping_snapshot.load());
+                .map(|s| s.unscoped_mapping.load());
+            let target_rules = crate::field_rules::FieldRules::for_scope_owner(scope, sec, target);
+            let target_visible = target_mapping
+                .as_deref()
+                .map(|m| target_rules.visible_mapping_cow(m));
             let target_analyzers = scope
                 .indices
                 .get(target)
                 .map(|n| self.analyzers_for_index(n));
             req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                 &req.query,
-                target_mapping.as_deref().map(|v| &**v),
+                target_visible.as_deref(),
                 target_analyzers.as_deref(),
                 target == 0,
             )?;
@@ -17117,7 +17163,7 @@ impl SingleNodeEngine {
             for clause in &mut req.rescore {
                 clause.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                     &clause.query,
-                    target_mapping.as_deref().map(|v| &**v),
+                    target_visible.as_deref(),
                     target_analyzers.as_deref(),
                     false,
                 )?;
@@ -17144,7 +17190,7 @@ impl SingleNodeEngine {
                         self.request_for_target(scope, target, &pf_req, &analyzers, sec)?;
                     pf_target.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                         &pf_target.query,
-                        target_mapping.as_deref().map(|v| &**v),
+                        target_visible.as_deref(),
                         target_analyzers.as_deref(),
                         false,
                     )?;
@@ -17426,14 +17472,19 @@ impl SingleNodeEngine {
                     .snapshot
                     .shards
                     .get(target)
-                    .map(|s| s.mapping_snapshot.load());
+                    .map(|s| s.unscoped_mapping.load());
+                let target_rules =
+                    crate::field_rules::FieldRules::for_scope_owner(scope, sec, target);
+                let target_visible = target_mapping
+                    .as_deref()
+                    .map(|m| target_rules.visible_mapping_cow(m));
                 let target_analyzers = scope
                     .indices
                     .get(target)
                     .map(|n| self.analyzers_for_index(n));
                 req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                     &req.query,
-                    target_mapping.as_deref().map(|v| &**v),
+                    target_visible.as_deref(),
                     target_analyzers.as_deref(),
                     target == 0,
                 )?;
@@ -17505,6 +17556,7 @@ impl SingleNodeEngine {
                     },
                 )?;
             }
+            let rules = scope.rules_for(target, sec);
             for ((pos, seg_idx, doc_id), score) in entries.into_iter().zip(scores) {
                 out[pos] = Some(quorix_search::explain_document(
                     &plan,
@@ -17512,7 +17564,7 @@ impl SingleNodeEngine {
                     doc_id,
                     score,
                     None,
-                    sec,
+                    rules,
                     &analyzers,
                 ));
             }
@@ -17619,10 +17671,15 @@ impl SingleNodeEngine {
                 .snapshot
                 .shards
                 .get(position)
-                .map(|s| s.mapping_snapshot.load());
+                .map(|s| s.unscoped_mapping.load());
+            let target_rules =
+                crate::field_rules::FieldRules::for_scope_owner(&scope, sec, position);
+            let target_visible = target_mapping
+                .as_deref()
+                .map(|m| target_rules.visible_mapping_cow(m));
             req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                 &req.query,
-                target_mapping.as_deref().map(|v| &**v),
+                target_visible.as_deref(),
                 scope
                     .indices
                     .get(position)
@@ -17960,7 +18017,7 @@ impl SingleNodeEngine {
                 matches,
                 score_of,
             )?;
-            let declared = declared_fields(shards, sec);
+            let declared = declared_fields(self, scope, shards, sec);
             let declared = (!declared.is_empty()).then_some(&declared);
             return quorix_agg::finalize(partial, tree, Some(breakers), declared);
         }
@@ -18068,7 +18125,7 @@ impl SingleNodeEngine {
                     sec,
                     Some(&breakers),
                     &resolved.indices,
-                    &declared_fields(shards, sec),
+                    &declared_fields(self, scope, shards, sec),
                 )?
             } else if all_match_all && !resolved.has_any_filter() && request.min_score.is_none() {
                 for segment in segments {
@@ -18218,7 +18275,7 @@ impl SingleNodeEngine {
                     sec,
                     Some(&breakers),
                     &resolved.indices,
-                    &declared_fields(shards, sec),
+                    &declared_fields(self, scope, shards, sec),
                 )?
             } else if all_match_all
                 && !resolved.has_any_filter()
@@ -18693,6 +18750,12 @@ impl SingleNodeEngine {
         if !any_exceeded {
             return Ok(None);
         }
+        let nested_paths: Vec<Arc<[Vec<String>]>> = scope
+            .snapshot
+            .shards
+            .iter()
+            .map(|shard| crate::user_scope::fallback_nested_paths(&shard.unscoped_mapping.load()))
+            .collect();
         let capped_segments: Vec<Arc<dyn SegmentReader>> = readers
             .iter()
             .zip(owners)
@@ -18709,11 +18772,14 @@ impl SingleNodeEngine {
                     raw_query_json: r#"{"match_all":{}}"#.to_owned(),
                     has_user_substitution: true,
                 };
-                Arc::new(quorix_search::RestrictedSegment::new(
-                    reader,
-                    Arc::new(rule),
-                    allowed,
-                )) as Arc<dyn SegmentReader>
+                let fallback = nested_paths
+                    .get(owner)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::from([]));
+                Arc::new(
+                    quorix_search::RestrictedSegment::new(reader, Arc::new(rule), allowed)
+                        .with_fallback_nested_paths(fallback),
+                ) as Arc<dyn SegmentReader>
             })
             .collect();
         Ok(Some(SearchScope {
@@ -18764,19 +18830,23 @@ impl SingleNodeEngine {
                 continue;
             };
             if target_queries[target].is_none() {
-                let mapping = shard.mapping_snapshot.load();
+                let mapping = shard.unscoped_mapping.load();
                 let target_analyzers = scope
                     .indices
                     .get(target)
                     .map(|n| self.analyzers_for_index(n));
                 let mut prepared = Vec::with_capacity(named_queries.len());
+                let rules = scope.rules_for(target, sec);
+                let visible =
+                    crate::field_rules::FieldRules::from_resolved(rules).visible_mapping(&mapping);
                 for (name, query) in named_queries {
                     let query = self.resolve_terms_lookups(query, sec)?;
-                    let mut query = rewrite_query_for_index(&query, &mapping)?;
+                    let mut query =
+                        rewrite_query_for_index_with_rules(&query, &mapping, Some(rules))?;
                     self.rewrite_index_field(scope, target, &mut query, sec)?;
                     let query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                         &query,
-                        Some(&mapping),
+                        Some(visible.as_mapping()),
                         target_analyzers.as_deref(),
                         false,
                     )?;
@@ -18889,13 +18959,6 @@ impl SingleNodeEngine {
             .collect();
         let targets = &scope.indices;
         let analyzers = self.analyzers_for_targets(targets);
-        let is_masked = |field: &str| {
-            scope
-                .snapshot
-                .rules
-                .iter()
-                .any(|rules| rules.masking_rule_for(field).is_some())
-        };
         let (response, failures) = if scope.has_unit_groups() {
             let mut responses = Vec::with_capacity(scope.snapshot.units.len());
             let mut unit_failures = Vec::new();
@@ -18903,6 +18966,12 @@ impl SingleNodeEngine {
                 let unit_name = scope.indices[unit.target].clone();
                 let segs = &scope.snapshot.segments[unit.segments.clone()];
                 let unit_labels = vec![unit_name.clone(); segs.len()];
+                let rules =
+                    crate::field_rules::FieldRules::for_scope_owner(scope, sec, unit.target);
+                let unit_meta = self.index_metadata_from_state(&unit_name).ok();
+                let visible = unit_meta
+                    .as_deref()
+                    .map(|meta| rules.visible_mapping(&meta.mapping));
                 let mut part = quorix_search::execute_search_suggest(
                     request,
                     segs,
@@ -18910,11 +18979,16 @@ impl SingleNodeEngine {
                     &analyzers,
                     sec,
                     &|field| {
-                        self.field_type_for_targets(std::slice::from_ref(&unit_name), field)
-                            .is_some()
-                            && !is_masked(field)
+                        let mapped = visible.as_ref().map_or_else(
+                            || {
+                                self.field_type_for_targets(std::slice::from_ref(&unit_name), field)
+                                    .is_some()
+                            },
+                            |v| v.as_mapping().get_field_path(field).is_some(),
+                        );
+                        mapped && rules.is_unmasked(field)
                     },
-                    &|index, field| self.completion_field_of_index(index, field),
+                    &|index, field| self.completion_field_of_index_sec(index, field, sec),
                     &|field| {
                         self.search_analyzer_for_targets(std::slice::from_ref(&unit_name), field)
                     },
@@ -18946,6 +19020,60 @@ impl SingleNodeEngine {
                 quorix_search::merge_suggest_responses(request, responses),
                 unit_failures,
             )
+        } else if !scope.snapshot.rules.is_empty() && targets.len() > 1 {
+            let mut responses = Vec::with_capacity(targets.len());
+            let mut all_failures = Vec::new();
+            for (owner, index_name) in targets.iter().enumerate() {
+                let segs: Vec<Arc<dyn SegmentReader>> = scope
+                    .snapshot
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| scope.snapshot.owners.get(*idx).copied() == Some(owner))
+                    .map(|(_, seg)| Arc::clone(seg))
+                    .collect();
+                if segs.is_empty() {
+                    continue;
+                }
+                let unit_labels = vec![index_name.clone(); segs.len()];
+                let rules = crate::field_rules::FieldRules::for_scope_owner(scope, sec, owner);
+                let idx_meta = self.index_metadata_from_state(index_name).ok();
+                let visible = idx_meta
+                    .as_deref()
+                    .map(|meta| rules.visible_mapping(&meta.mapping));
+                let mut part = quorix_search::execute_search_suggest(
+                    request,
+                    &segs,
+                    &unit_labels,
+                    &analyzers,
+                    sec,
+                    &|field| {
+                        let mapped = visible.as_ref().map_or_else(
+                            || {
+                                self.field_type_for_targets(std::slice::from_ref(index_name), field)
+                                    .is_some()
+                            },
+                            |v| v.as_mapping().get_field_path(field).is_some(),
+                        );
+                        mapped && rules.is_unmasked(field)
+                    },
+                    &|index, field| self.completion_field_of_index_sec(index, field, sec),
+                    &|field| {
+                        self.search_analyzer_for_targets(std::slice::from_ref(index_name), field)
+                    },
+                )
+                .map_err(|e| self.suggest_shard_failure(std::slice::from_ref(index_name), e))?;
+                all_failures.extend(
+                    std::mem::take(&mut part.shard_failures)
+                        .into_iter()
+                        .map(|(index, cause)| self.shard_failure(&index, cause)),
+                );
+                responses.push(part);
+            }
+            (
+                quorix_search::merge_suggest_responses(request, responses),
+                all_failures,
+            )
         } else {
             let resp = quorix_search::execute_search_suggest(
                 request,
@@ -18953,8 +19081,25 @@ impl SingleNodeEngine {
                 &labels,
                 &analyzers,
                 sec,
-                &|field| self.field_type_for_targets(targets, field).is_some() && !is_masked(field),
-                &|index, field| self.completion_field_of_index(index, field),
+                &|field| {
+                    targets.iter().enumerate().any(|(owner, index_name)| {
+                        let rules =
+                            crate::field_rules::FieldRules::for_scope_owner(scope, sec, owner);
+                        if !rules.is_unmasked(field) {
+                            return false;
+                        }
+                        self.index_metadata_from_state(index_name)
+                            .ok()
+                            .is_some_and(|meta| {
+                                rules
+                                    .visible_mapping(&meta.mapping)
+                                    .as_mapping()
+                                    .get_field_path(field)
+                                    .is_some()
+                            })
+                    })
+                },
+                &|index, field| self.completion_field_of_index_sec(index, field, sec),
                 &|field| self.search_analyzer_for_targets(targets, field),
             )
             .map_err(|e| self.suggest_shard_failure(targets, e))?;
@@ -19110,8 +19255,10 @@ impl SingleNodeEngine {
             source,
             sec,
             &|field| {
-                let mut rules = scope.snapshot.rules.iter();
-                rules.any(|rules| rules.masking_rule_for(field).is_some())
+                (0..scope.indices.len()).any(|owner| {
+                    !crate::field_rules::FieldRules::for_scope_owner(scope, sec, owner)
+                        .is_unmasked(field)
+                })
             },
         )
     }
@@ -19135,8 +19282,12 @@ impl SingleNodeEngine {
             labels,
             &analyzers,
             sec,
-            &|field| self.field_type_for_targets(targets, field).is_some() && !is_masked(field),
-            &|index, field| self.completion_field_of_index(index, field),
+            &|field| {
+                self.field_type_for_targets_sec(targets, field, sec)
+                    .is_some()
+                    && !is_masked(field)
+            },
+            &|index, field| self.completion_field_of_index_sec(index, field, sec),
             &|field| self.search_analyzer_for_targets(targets, field),
         )
         .map_err(|e| self.suggest_shard_failure(targets, e))?;
@@ -19362,23 +19513,30 @@ impl SingleNodeEngine {
         self.search_contexts.remove_all_pits_with_attachments()
     }
 
-    /// Type of `field` in one index, looking through field aliases.
-    fn resolved_field_type(&self, index: &str, field: &str) -> Option<FieldType> {
-        let meta = self.index_metadata_from_state(index).ok()?;
-        let target = resolve_field_alias(&meta.mapping, field).ok()?;
-        Some(meta.mapping.get_field_path(target)?.field_type)
-    }
-
     /// Rejects a `collapse` field whose type OpenSearch cannot collapse on: only keywords and
     /// integral numbers are accepted, a `scaled_float` is not.
-    pub fn validate_collapse_field(&self, targets: &[String], field: &str) -> QuorixResult<()> {
+    pub fn validate_collapse_field(
+        &self,
+        targets: &[String],
+        field: &str,
+        sec: &SecurityContext,
+    ) -> QuorixResult<()> {
         let mut mapped = targets.is_empty();
         let metadata = matches!(
             field,
             "_id" | "_index" | "_routing" | "_seq_no" | "_version" | "_ignored" | "_field_names"
         );
         for target in targets {
-            let resolved = self.resolved_field_type(target, field);
+            let rules = crate::field_rules::FieldRules::for_index(self, sec, target);
+            let resolved = self
+                .index_metadata_from_state(target)
+                .ok()
+                .and_then(|meta| {
+                    let visible = rules.visible_mapping(&meta.mapping);
+                    let vm = visible.as_mapping();
+                    let concrete = resolve_field_alias(vm, field).ok()?;
+                    Some(vm.get_field_path(concrete)?.field_type)
+                });
             // An object has no type of its own to collapse on, a metadata field a wrong one.
             let Some(field_type) = resolved
                 .filter(|t| !matches!(t, FieldType::Object | FieldType::Nested))
@@ -19440,6 +19598,7 @@ impl SingleNodeEngine {
         targets: &[String],
         sort: &[quorix_search::SortSpec],
         unmapped_ok: &std::collections::BTreeSet<String>,
+        sec: &SecurityContext,
     ) -> QuorixResult<()> {
         if sort.is_empty() {
             return Ok(());
@@ -19475,6 +19634,10 @@ impl SingleNodeEngine {
                     }
                     let mut found = false;
                     for idx in targets {
+                        let rules = crate::field_rules::FieldRules::for_index(self, sec, idx);
+                        if !rules.is_allowed(&geo.field) {
+                            continue;
+                        }
                         let Ok(shard) = self.shard(idx) else {
                             continue;
                         };
@@ -19510,11 +19673,14 @@ impl SingleNodeEngine {
                     let mut mapped: Option<FieldType> = None;
                     let mut fielddata = false;
                     for idx in targets {
+                        let rules = crate::field_rules::FieldRules::for_index(self, sec, idx);
                         let Ok(shard) = self.shard(idx) else {
                             continue;
                         };
                         let state = Self::lock(&shard);
-                        if let Some(field) = state.metadata.mapping.get_field_path(name) {
+                        let visible = rules.visible_mapping(&state.metadata.mapping);
+                        let vm = visible.as_mapping();
+                        if let Some(field) = vm.get_field_path(name) {
                             // An object has no values to sort on: it counts as unmapped.
                             if matches!(field.field_type, FieldType::Object | FieldType::Nested) {
                                 continue;
@@ -19541,8 +19707,8 @@ impl SingleNodeEngine {
                             break;
                         }
                         // A path below a `flat_object` is a keyword leaf of it.
-                        if quorix_index::is_flat_object_ancestor(&state.metadata.mapping, name)
-                            .is_some()
+                        if quorix_index::is_flat_object_ancestor(vm, name).is_some()
+                            && rules.is_allowed(name)
                         {
                             mapped = Some(FieldType::Keyword);
                             break;
@@ -19568,10 +19734,12 @@ impl SingleNodeEngine {
                         && let Some(nested) = &spec.nested
                     {
                         let is_nested = targets.iter().any(|idx| {
+                            let rules = crate::field_rules::FieldRules::for_index(self, sec, idx);
                             self.shard(idx).is_ok_and(|shard| {
-                                Self::lock(&shard)
-                                    .metadata
-                                    .mapping
+                                let state = Self::lock(&shard);
+                                rules
+                                    .visible_mapping(&state.metadata.mapping)
+                                    .as_mapping()
                                     .get_field_path(&nested.path)
                                     .is_some_and(|f| f.field_type == FieldType::Nested)
                             })
@@ -19694,12 +19862,21 @@ impl SingleNodeEngine {
         &self,
         targets: &[String],
         fields: &[quorix_search::DocValueFieldSpec],
+        sec: &SecurityContext,
     ) -> QuorixResult<()> {
         for spec in fields {
             if spec.field == "_routing" {
                 return Err(crate::routing_ops::fielddata_error());
             }
             if spec.field.contains('*') {
+                continue;
+            }
+            if !targets.is_empty()
+                && targets.iter().all(|idx| {
+                    !crate::field_rules::FieldRules::for_index(self, sec, idx)
+                        .is_allowed(&spec.field)
+                })
+            {
                 continue;
             }
             if spec.field == "_seq_no"
@@ -19713,7 +19890,7 @@ impl SingleNodeEngine {
                         .to_owned(),
                 });
             }
-            let Some(ft) = self.field_type_for_targets(targets, &spec.field) else {
+            let Some(ft) = self.field_type_for_targets_sec(targets, &spec.field, sec) else {
                 continue;
             };
             if matches!(ft, FieldType::Date | FieldType::DateNanos)
@@ -19776,17 +19953,31 @@ impl SingleNodeEngine {
     }
 
     /// Documents can be split into slices by `_id` and by numeric fields with doc values.
-    pub fn validate_slice_field(&self, targets: &[String], field: &str) -> QuorixResult<()> {
+    pub fn validate_slice_field(
+        &self,
+        targets: &[String],
+        field: &str,
+        sec: &SecurityContext,
+    ) -> QuorixResult<()> {
         if field == "_id" {
             return Ok(());
         }
         for target in targets {
-            let Some(field_type) = self.resolved_field_type(target, field) else {
+            let rules = crate::field_rules::FieldRules::for_index(self, sec, target);
+            let mapped = self.shard(target).ok().and_then(|shard| {
+                let state = Self::lock(&shard);
+                rules
+                    .visible_mapping(&state.metadata.mapping)
+                    .as_mapping()
+                    .get_field_path(field)
+                    .map(|f| (f.field_type, f.doc_values))
+            });
+            let Some((field_type, doc_values)) = mapped else {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!("field {field} not found"),
                 });
             };
-            if !matches!(
+            let numeric = matches!(
                 field_type,
                 FieldType::Long
                     | FieldType::Integer
@@ -19800,7 +19991,8 @@ impl SingleNodeEngine {
                     | FieldType::Date
                     | FieldType::DateNanos
                     | FieldType::Boolean
-            ) {
+            );
+            if !numeric || !doc_values {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!("cannot load numeric doc values on {field}"),
                 });
@@ -19815,6 +20007,7 @@ impl SingleNodeEngine {
         &self,
         targets: &[String],
         script_fields: &std::collections::BTreeMap<String, quorix_query::ScriptSpec>,
+        sec: &SecurityContext,
     ) -> QuorixResult<()> {
         if script_fields.is_empty() {
             return Ok(());
@@ -19823,7 +20016,7 @@ impl SingleNodeEngine {
             if field.starts_with('_') || field.contains('*') {
                 continue;
             }
-            let reason = match self.field_or_flat_leaf_type_for_targets(targets, &field) {
+            let reason = match self.field_or_flat_leaf_type_for_targets_sec(targets, &field, sec) {
                 None => format!("No field found for [{field}] in mapping"),
                 Some(FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType)
                     if !self.fielddata_enabled_for_targets(targets, &field) =>
@@ -19857,10 +20050,14 @@ impl SingleNodeEngine {
         &self,
         targets: &[String],
         aggs: &quorix_agg::AggTree,
+        sec: &SecurityContext,
     ) -> QuorixResult<()> {
         for idx in targets {
             if let Ok(shard) = self.shard(idx) {
-                crate::flat_object_aggs::check(&Self::lock(&shard).metadata.mapping, aggs)?;
+                let rules = crate::field_rules::FieldRules::for_index(self, sec, idx);
+                let mapping = Self::lock(&shard).metadata.mapping.clone();
+                let visible = rules.visible_mapping_cow(&mapping);
+                crate::flat_object_aggs::check(&visible, aggs)?;
             }
         }
         let mut fields = Vec::new();
@@ -19873,6 +20070,10 @@ impl SingleNodeEngine {
         for (field, agg) in restricted {
             let root = field.split('.').next().unwrap_or(&field);
             for idx in targets {
+                let rules = crate::field_rules::FieldRules::for_index(self, sec, idx);
+                if !rules.is_allowed(&field) {
+                    continue;
+                }
                 let Ok(shard) = self.shard(idx) else {
                     continue;
                 };
@@ -19901,6 +20102,10 @@ impl SingleNodeEngine {
         collect_global_ordinal_fields(aggs, &mut global_ordinal_fields);
         for field in fields {
             for idx in targets {
+                let rules = crate::field_rules::FieldRules::for_index(self, sec, idx);
+                if !rules.is_allowed(&field) {
+                    continue;
+                }
                 let Ok(shard) = self.shard(idx) else {
                     continue;
                 };
@@ -19991,6 +20196,50 @@ impl SingleNodeEngine {
         })
     }
 
+    /// Like [`Self::field_or_flat_leaf_type_for_targets`], filtered through each target index's
+    /// [`crate::field_rules::FieldRules`] and [`crate::field_rules::VisibleMapping`].
+    pub fn field_or_flat_leaf_type_for_targets_sec(
+        &self,
+        targets: &[String],
+        field: &str,
+        sec: &SecurityContext,
+    ) -> Option<FieldType> {
+        if let Some(found) = self.field_type_for_targets_sec(targets, field, sec) {
+            return Some(found);
+        }
+        let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
+        targets.iter().find_map(|name| {
+            let rules = crate::field_rules::FieldRules::for_index(self, sec, name);
+            let shard = indices.get(name)?.first()?;
+            let state = Self::lock(shard);
+            let visible = rules.visible_mapping(&state.metadata.mapping);
+            quorix_index::is_flat_object_ancestor(visible.as_mapping(), field)
+                .map(|_| FieldType::Keyword)
+        })
+    }
+
+    /// Looks up the mapping type of `field` in the first target index where `field` is visible to
+    /// `sec`.
+    #[must_use]
+    pub fn field_type_for_targets_sec(
+        &self,
+        targets: &[String],
+        field: &str,
+        sec: &SecurityContext,
+    ) -> Option<FieldType> {
+        for name in targets {
+            let rules = crate::field_rules::FieldRules::for_index(self, sec, name);
+            let Ok(meta) = self.index_metadata_from_state(name) else {
+                continue;
+            };
+            let visible = rules.visible_mapping(&meta.mapping);
+            if let Some(fm) = visible.as_mapping().get_field_path(field) {
+                return Some(fm.field_type);
+            }
+        }
+        None
+    }
+
     /// Looks up the mapping type of `field` in the first target index that maps it.
     #[must_use]
     pub fn field_type_for_targets(&self, targets: &[String], field: &str) -> Option<FieldType> {
@@ -20059,6 +20308,26 @@ impl SingleNodeEngine {
             phase,
             failure: Box::new(self.shard_failure(&index, *failure.cause)),
         }
+    }
+
+    /// Security-scoped variant of [`Self::completion_field_of_index`]: hides fields excluded by
+    /// FLS or masked on `index`.
+    fn completion_field_of_index_sec(
+        &self,
+        index: &str,
+        field: &str,
+        sec: &SecurityContext,
+    ) -> quorix_search::CompletionFieldLookup {
+        let rules = crate::field_rules::FieldRules::for_index(self, sec, index);
+        if !rules.is_unmasked(field) {
+            return quorix_search::CompletionFieldLookup::Unmapped;
+        }
+        if let Ok(meta) = self.index_metadata_from_state(index)
+            && !rules.is_visible_in_mapping(&meta.mapping, field)
+        {
+            return quorix_search::CompletionFieldLookup::Unmapped;
+        }
+        self.completion_field_of_index(index, field)
     }
 
     /// What `field` is in `index`, with the mapping facts a completion lookup needs.
@@ -20158,11 +20427,11 @@ impl SingleNodeEngine {
                     crate::search_limits::check_query(&request.query, &limits)?;
                     if !allow_expensive {
                         let index = std::slice::from_ref(&shard.name);
-                        let string_field = |field: &str| self.field_kind(index, field);
+                        let string_field = |field: &str| self.field_kind_sec(index, field, sec);
                         crate::search_limits::check_expensive(&request.query, &string_field)
                             .map_err(QuorixError::query_creation_failed)?;
                     }
-                    let mapping = shard.mapping_snapshot.load();
+                    let mapping = shard.unscoped_mapping.load();
                     let mut req = request.clone();
                     if !allow_expensive {
                         crate::search_limits::forbid_expensive_query_strings(&mut req.query);
@@ -20173,11 +20442,13 @@ impl SingleNodeEngine {
                             req.query = wrap_query_with_alias_filters(&req.query, filters)?;
                         }
                     }
+                    let rules = scope.rules_for(position, sec);
                     req.query = self.resolve_terms_lookups(&req.query, sec)?;
-                    req.query = rewrite_query_for_index(&req.query, &mapping)?;
+                    req.query =
+                        rewrite_query_for_index_with_rules(&req.query, &mapping, Some(rules))?;
                     self.rewrite_index_field(scope, position, &mut req.query, sec)?;
                     if scope.segment_range(position).is_empty() {
-                        check_values_against_mapping(&req.query, &mapping, sec)?;
+                        check_values_against_mapping(&req.query, &mapping, rules)?;
                     }
                     req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                         &req.query,
@@ -22593,16 +22864,33 @@ fn rewrite_agg_tree_scaled(
     Ok(out)
 }
 
+/// Tells each sort of a `top_hits` whether `mapping` has its field.
+fn mark_mapped_sort_fields(tree: &mut quorix_agg::AggTree, mapping: &IndexMapping) {
+    for spec in tree.aggs.values_mut() {
+        if let quorix_agg::AggKind::Metric(quorix_agg::MetricAggSpec::TopHits(hits)) =
+            &mut spec.kind
+        {
+            for sort in &mut hits.sort {
+                sort.mapped |= lookup_mapping_field(mapping, &sort.field).is_some()
+                    || below_flat_object(mapping, &sort.field);
+            }
+        }
+        mark_mapped_sort_fields(&mut spec.sub_aggs, mapping);
+    }
+}
+
 /// Column kinds of the date and boolean fields of the targets, for aggregations over indices
-/// without a document. Fields that `sec` hides stay unknown.
+/// without a document. Fields that the user cannot see stay unknown.
 fn declared_fields(
+    _engine: &SingleNodeEngine,
+    scope: &SearchScope,
     shards: &[Arc<IndexShard>],
     sec: &SecurityContext,
 ) -> quorix_agg::DeclaredFields {
     fn walk(
         prefix: &str,
         fields: &BTreeMap<String, FieldMapping>,
-        sec: &SecurityContext,
+        rules: &crate::field_rules::FieldRules<'_>,
         out: &mut quorix_agg::DeclaredFields,
     ) {
         for (name, field) in fields {
@@ -22615,17 +22903,18 @@ fn declared_fields(
                 _ => None,
             };
             if let Some(kind) = kind
-                && sec.is_field_allowed(&path)
+                && rules.is_allowed(&path)
             {
                 let format = quorix_index::field_date_format(field).map(str::to_owned);
                 out.entry(path.clone()).or_insert((kind, format));
             }
-            walk(&format!("{path}."), &field.sub_fields, sec, out);
+            walk(&format!("{path}."), &field.sub_fields, rules, out);
         }
     }
     let mut out = quorix_agg::DeclaredFields::new();
-    for shard in shards {
-        walk("", &shard.mapping_snapshot.load().fields, sec, &mut out);
+    for (owner, shard) in shards.iter().enumerate() {
+        let rules = crate::field_rules::FieldRules::for_scope_owner(scope, sec, owner);
+        walk("", &shard.unscoped_mapping.load().fields, &rules, &mut out);
     }
     out
 }
@@ -22666,7 +22955,7 @@ fn check_agg_field_type(
     spec: &quorix_agg::AggSpec,
     mapping: &IndexMapping,
     derived: &BTreeMap<String, quorix_index::DerivedFieldSpec>,
-    sec: &SecurityContext,
+    rules: &crate::field_rules::FieldRules<'_>,
 ) -> QuorixResult<()> {
     use FieldType as T;
     use quorix_agg::{AggKind, MetricAggSpec};
@@ -22718,8 +23007,7 @@ fn check_agg_field_type(
         }
         _ => return Ok(()),
     };
-    if !spec.value_sources.is_empty() || derived.contains_key(field) || !sec.is_field_allowed(field)
-    {
+    if !spec.value_sources.is_empty() || derived.contains_key(field) || !rules.is_allowed(field) {
         return Ok(());
     }
     let Some(field_mapping) = lookup_mapping_field(mapping, field) else {
@@ -22788,7 +23076,7 @@ fn check_aggs_against_mapping(
     tree: &quorix_agg::AggTree,
     mapping: &IndexMapping,
     derived: &BTreeMap<String, quorix_index::DerivedFieldSpec>,
-    sec: &SecurityContext,
+    rules: &crate::field_rules::FieldRules<'_>,
 ) -> QuorixResult<()> {
     use quorix_agg::{AggKind, MetricAggSpec};
     for (_, spec) in tree.iter() {
@@ -22813,7 +23101,7 @@ fn check_aggs_against_mapping(
         };
         if let Some((agg, field, false)) = metric
             && !derived.contains_key(field)
-            && sec.is_field_allowed(field)
+            && rules.is_allowed(field)
             && let Some(kind) = lookup_mapping_field(mapping, field).map(|f| f.field_type)
         {
             use FieldType as T;
@@ -22849,7 +23137,7 @@ fn check_aggs_against_mapping(
                 });
             }
         }
-        check_agg_field_type(spec, mapping, derived, sec)?;
+        check_agg_field_type(spec, mapping, derived, rules)?;
         if let AggKind::Metric(MetricAggSpec::TopHits(hits)) = &spec.kind {
             check_top_hits_modes(hits, mapping)?;
         }
@@ -22884,7 +23172,7 @@ fn check_aggs_against_mapping(
                 reason: "[variable_width_histogram] cannot be nested inside an aggregation that collects more than a single bucket.".to_owned(),
             });
         }
-        check_aggs_against_mapping(&spec.sub_aggs, mapping, derived, sec)?;
+        check_aggs_against_mapping(&spec.sub_aggs, mapping, derived, rules)?;
     }
     Ok(())
 }
@@ -22904,20 +23192,51 @@ fn check_values_against_mapping(
     mapping: &IndexMapping,
     sec: &SecurityContext,
 ) -> QuorixResult<()> {
+    let rules = crate::field_rules::FieldRules::from_resolved(sec);
     quorix_query::reject_unfit_values(query, &|field| {
-        if !sec.is_field_allowed(field) {
+        if !rules.is_allowed(field) {
             return None;
         }
         lookup_mapping_field(mapping, field).map(|f| f.field_type.as_str().to_owned())
     })
 }
 
+/// Resolves `field` through `mapping`'s aliases only when `rules` allows unmasked access to
+/// `field`, leaving restricted aliases intact so segment readers enforce their rules.
+pub(crate) fn resolve_alias_with_rules<'a>(
+    mapping: &'a IndexMapping,
+    field: &'a str,
+    rules: Option<&SecurityContext>,
+) -> QuorixResult<&'a str> {
+    let target = resolve_field_alias(mapping, field)?;
+    if target != field
+        && rules.is_some_and(|r| {
+            let fr = crate::field_rules::FieldRules::from_resolved(r);
+            !fr.is_field_and_target_unmasked(field, target)
+        })
+    {
+        return Ok(field);
+    }
+    Ok(target)
+}
+
 pub(crate) fn rewrite_query_for_index(
     query: &quorix_query::Query,
     mapping: &IndexMapping,
 ) -> QuorixResult<quorix_query::Query> {
-    let aliased = rewrite_query_aliases(query, mapping)?;
-    let rewritten = rewrite_scaled_and_root_nested(&aliased, mapping, false)?;
+    rewrite_query_for_index_with_rules(query, mapping, None)
+}
+
+pub(crate) fn rewrite_query_for_index_with_rules(
+    query: &quorix_query::Query,
+    mapping: &IndexMapping,
+    rules: Option<&SecurityContext>,
+) -> QuorixResult<quorix_query::Query> {
+    let aliased = rewrite_query_aliases(query, mapping, rules)?;
+    let visible = rules
+        .map(|r| crate::field_rules::FieldRules::from_resolved(r).visible_mapping_cow(mapping));
+    let check_mapping = visible.as_deref().unwrap_or(mapping);
+    let rewritten = rewrite_scaled_and_root_nested(&aliased, check_mapping, false)?;
     if mapping_has_nested_fields(mapping) {
         let root_filter = quorix_query::Query::Term(quorix_query::TermQuery {
             doc_freq: None,
@@ -22951,6 +23270,7 @@ fn rank_feature_fielddata_error(kind: FieldType) -> QuorixError {
 fn rewrite_query_aliases(
     query: &quorix_query::Query,
     mapping: &IndexMapping,
+    rules: Option<&SecurityContext>,
 ) -> QuorixResult<quorix_query::Query> {
     use quorix_query::Query;
     let resolve = |field: &str| -> QuorixResult<String> {
@@ -22958,7 +23278,7 @@ fn rewrite_query_aliases(
         if field == "_routing" {
             return Ok(crate::join_field::ROUTING_FIELD.to_owned());
         }
-        resolve_field_alias(mapping, field).map(str::to_owned)
+        resolve_alias_with_rules(mapping, field, rules).map(str::to_owned)
     };
     let resolve_field_spec = |spec: &str| -> QuorixResult<String> {
         if let Some((pat, boost)) = spec.rsplit_once('^') {
@@ -22986,11 +23306,11 @@ fn rewrite_query_aliases(
         }
         Query::ScriptScore(q) => {
             let mut out = q.clone();
-            out.query = Box::new(rewrite_query_aliases(&q.query, mapping)?);
+            out.query = Box::new(rewrite_query_aliases(&q.query, mapping, rules)?);
             Query::ScriptScore(out)
         }
         Query::Sltr(q) => {
-            Query::Sltr(q.try_map_queries(|inner| rewrite_query_aliases(inner, mapping))?)
+            Query::Sltr(q.try_map_queries(|inner| rewrite_query_aliases(inner, mapping, rules))?)
         }
         Query::Term(q) => {
             let mut out = q.clone();
@@ -23003,17 +23323,24 @@ fn rewrite_query_aliases(
             Query::Terms(out)
         }
         Query::Exists(q) => {
-            if let Some(expanded) = crate::exists_expand::expand(q, mapping)? {
+            let unrestricted = SecurityContext::unrestricted();
+            let resolved_sec = rules.unwrap_or(&unrestricted);
+            let visible = crate::field_rules::FieldRules::from_resolved(resolved_sec)
+                .visible_mapping(mapping);
+            if let Some(expanded) = crate::exists_expand::expand(q, &visible)? {
                 return Ok(expanded);
             }
             let mut out = q.clone();
             out.field = resolve(&q.field)?;
-            out.is_leaf = mapping.get_field_path(&out.field).is_some_and(|field| {
-                !matches!(
-                    field.field_type,
-                    FieldType::Object | FieldType::Nested | FieldType::FlatObject
-                )
-            });
+            out.is_leaf = visible
+                .as_mapping()
+                .get_field_path(&out.field)
+                .is_some_and(|field| {
+                    !matches!(
+                        field.field_type,
+                        FieldType::Object | FieldType::Nested | FieldType::FlatObject
+                    )
+                });
             Query::Exists(out)
         }
         Query::Prefix(q) => {
@@ -23121,34 +23448,34 @@ fn rewrite_query_aliases(
             out.must = q
                 .must
                 .iter()
-                .map(|c| rewrite_query_aliases(c, mapping))
+                .map(|c| rewrite_query_aliases(c, mapping, rules))
                 .collect::<QuorixResult<_>>()?;
             out.filter = q
                 .filter
                 .iter()
-                .map(|c| rewrite_query_aliases(c, mapping))
+                .map(|c| rewrite_query_aliases(c, mapping, rules))
                 .collect::<QuorixResult<_>>()?;
             out.should = q
                 .should
                 .iter()
-                .map(|c| rewrite_query_aliases(c, mapping))
+                .map(|c| rewrite_query_aliases(c, mapping, rules))
                 .collect::<QuorixResult<_>>()?;
             out.must_not = q
                 .must_not
                 .iter()
-                .map(|c| rewrite_query_aliases(c, mapping))
+                .map(|c| rewrite_query_aliases(c, mapping, rules))
                 .collect::<QuorixResult<_>>()?;
             Query::Bool(out)
         }
         Query::ConstantScore(q) => {
             let mut out = q.clone();
-            out.filter = Box::new(rewrite_query_aliases(&q.filter, mapping)?);
+            out.filter = Box::new(rewrite_query_aliases(&q.filter, mapping, rules)?);
             Query::ConstantScore(out)
         }
         Query::Boosting(q) => {
             let mut out = q.clone();
-            out.positive = Box::new(rewrite_query_aliases(&q.positive, mapping)?);
-            out.negative = Box::new(rewrite_query_aliases(&q.negative, mapping)?);
+            out.positive = Box::new(rewrite_query_aliases(&q.positive, mapping, rules)?);
+            out.negative = Box::new(rewrite_query_aliases(&q.negative, mapping, rules)?);
             Query::Boosting(out)
         }
         Query::DisMax(q) => {
@@ -23156,13 +23483,13 @@ fn rewrite_query_aliases(
             out.queries = q
                 .queries
                 .iter()
-                .map(|c| rewrite_query_aliases(c, mapping))
+                .map(|c| rewrite_query_aliases(c, mapping, rules))
                 .collect::<QuorixResult<_>>()?;
             Query::DisMax(out)
         }
         Query::FunctionScore(q) => {
             let mut out = q.clone();
-            out.query = Box::new(rewrite_query_aliases(&q.query, mapping)?);
+            out.query = Box::new(rewrite_query_aliases(&q.query, mapping, rules)?);
             Query::FunctionScore(out)
         }
         Query::Intervals(q) => {
@@ -23213,7 +23540,7 @@ fn rewrite_query_aliases(
         }
         Query::Pinned(q) => {
             let mut out = q.clone();
-            out.organic = Box::new(rewrite_query_aliases(&q.organic, mapping)?);
+            out.organic = Box::new(rewrite_query_aliases(&q.organic, mapping, rules)?);
             Query::Pinned(out)
         }
         Query::DistanceFeature(q) => {
@@ -23233,17 +23560,17 @@ fn rewrite_query_aliases(
         }
         Query::Nested(q) => {
             let mut out = q.clone();
-            out.query = Box::new(rewrite_query_aliases(&q.query, mapping)?);
+            out.query = Box::new(rewrite_query_aliases(&q.query, mapping, rules)?);
             Query::Nested(out)
         }
         Query::HasChild(q) => {
             let mut out = q.clone();
-            *out.query = rewrite_query_aliases(&q.query, mapping)?;
+            *out.query = rewrite_query_aliases(&q.query, mapping, rules)?;
             crate::join_field::resolve_has_child(mapping, &out)?
         }
         Query::HasParent(q) => {
             let mut out = q.clone();
-            *out.query = rewrite_query_aliases(&q.query, mapping)?;
+            *out.query = rewrite_query_aliases(&q.query, mapping, rules)?;
             crate::join_field::resolve_has_parent(mapping, &out)?
         }
         Query::ParentId(q) => crate::join_field::resolve_parent_id(mapping, q)?,
@@ -23251,7 +23578,7 @@ fn rewrite_query_aliases(
             let mut out = q.clone();
             out.field = resolve(&q.field)?;
             if let Some(filter) = q.filter.as_deref() {
-                out.filter = Some(Box::new(rewrite_query_aliases(filter, mapping)?));
+                out.filter = Some(Box::new(rewrite_query_aliases(filter, mapping, rules)?));
             }
             Query::Knn(out)
         }
@@ -23265,7 +23592,7 @@ fn rewrite_query_aliases(
             let mut out = q.clone();
             out.field = resolve(&q.field)?;
             if let Some(filter) = q.filter.as_deref() {
-                out.filter = Some(Box::new(rewrite_query_aliases(filter, mapping)?));
+                out.filter = Some(Box::new(rewrite_query_aliases(filter, mapping, rules)?));
             }
             Query::Neural(out)
         }
@@ -23275,10 +23602,10 @@ fn rewrite_query_aliases(
             out.queries = q
                 .queries
                 .iter()
-                .map(|sub| rewrite_query_aliases(sub, mapping))
+                .map(|sub| rewrite_query_aliases(sub, mapping, rules))
                 .collect::<QuorixResult<Vec<_>>>()?;
             if let Some(filter) = q.filter.as_deref() {
-                out.filter = Some(Box::new(rewrite_query_aliases(filter, mapping)?));
+                out.filter = Some(Box::new(rewrite_query_aliases(filter, mapping, rules)?));
             }
             Query::Hybrid(out)
         }

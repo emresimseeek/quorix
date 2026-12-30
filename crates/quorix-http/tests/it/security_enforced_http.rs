@@ -692,7 +692,7 @@ async fn term_vectors_and_suggesters_follow_the_rules_of_a_user() {
             r#"{"mappings":{"properties":{
                 "text":{"type":"text"},"dept":{"type":"keyword"},"mail":{"type":"keyword"},
                 "secret":{"type":"text","copy_to":"all","fields":{"raw":{"type":"keyword"}}},
-                "all":{"type":"text"}}}}"#,
+                "all":{"type":"text","store":true}}}}"#,
         )
         .await;
     for (id, text, dept) in [(1, "open word", "eng"), (2, "open hidden word", "ops")] {
@@ -752,6 +752,34 @@ async fn term_vectors_and_suggesters_follow_the_rules_of_a_user() {
     assert_eq!(
         answer["term_vectors"]["text"]["terms"]["hidden"]["doc_freq"], 0,
         "{answer}"
+    );
+    assert!(!answer.to_string().contains("classified"), "{answer}");
+
+    // Masked text fields must not have their mask placeholder copied into `copy_to` statistics.
+    server.add_user(
+        "masked_tv",
+        json!({
+            "cluster_permissions": ["cluster_composite_ops"],
+            "index_permissions": [{
+                "index_patterns": ["notes"],
+                "masked_fields": ["secret::redact"],
+                "allowed_actions": ["read"],
+            }],
+        }),
+    );
+    let (status, answer) = server
+        .call(
+            "masked_tv",
+            "POST",
+            "/notes/_termvectors/1",
+            r#"{"fields":["all"],"term_statistics":true,"field_statistics":true}"#,
+        )
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let all_terms = &answer["term_vectors"]["all"]["terms"];
+    assert!(
+        all_terms.get("redacted").is_none(),
+        "mask placeholder shows up in copy_to term_vectors statistics: {answer}"
     );
     assert!(!answer.to_string().contains("classified"), "{answer}");
 

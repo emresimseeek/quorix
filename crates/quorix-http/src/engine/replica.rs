@@ -1402,7 +1402,7 @@ impl SingleNodeEngine {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             (
-                shard.mapping_snapshot.load_full(),
+                shard.unscoped_mapping.load_full(),
                 state.metadata.settings.clone(),
                 registry,
             )

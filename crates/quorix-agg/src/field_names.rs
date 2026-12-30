@@ -25,7 +25,8 @@ pub(crate) const FIELD_SORT: &[&str] = &[
 ];
 
 /// Names of every aggregation OpenSearch registers; candidates of an unknown aggregation type.
-pub(crate) const AGGREGATION_TYPES: &[&str] = &[
+/// Names of all aggregation types recognized by the parser.
+pub const AGGREGATION_TYPES: &[&str] = &[
     "adjacency_matrix",
     "auto_date_histogram",
     "avg",
@@ -49,6 +50,7 @@ pub(crate) const AGGREGATION_TYPES: &[&str] = &[
     "geo_centroid",
     "geo_distance",
     "geohash_grid",
+    "geohex_grid",
     "geotile_grid",
     "global",
     "histogram",
@@ -83,6 +85,7 @@ pub(crate) const AGGREGATION_TYPES: &[&str] = &[
     "sum_bucket",
     "terms",
     "top_hits",
+    "top_metrics",
     "value_count",
     "variable_width_histogram",
     "weighted_avg",

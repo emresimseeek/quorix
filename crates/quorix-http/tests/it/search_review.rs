@@ -381,3 +381,137 @@ async fn search_shards_follow_the_slice_of_the_body() {
     assert_eq!(value["shards"].as_array().map(Vec::len), Some(2), "{value}");
     node.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_slice_needs_the_doc_values_of_its_field() {
+    let node = node().await;
+    let (status, _) = node
+        .call(
+            "PUT",
+            "/unsliceable",
+            r#"{"mappings":{"properties":{"n":{"type":"long","doc_values":false}}}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    node.call("PUT", "/unsliceable/_doc/1?refresh=true", r#"{"n":1}"#)
+        .await;
+    let (status, value) = node
+        .call(
+            "POST",
+            "/unsliceable/_search?scroll=1m",
+            r#"{"slice":{"id":0,"max":2,"field":"n"}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert!(
+        value
+            .to_string()
+            .contains("cannot load numeric doc values on n"),
+        "{value}"
+    );
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn zero_buckets_list_the_missing_value_also_below_a_bucket() {
+    let node = node().await;
+    node.call(
+        "PUT",
+        "/zero",
+        r#"{"mappings":{"properties":{"g":{"type":"keyword"},"k":{"type":"keyword"}}}}"#,
+    )
+    .await;
+    node.call("PUT", "/zero/_doc/1?refresh=true", r#"{"g":"a","k":"x"}"#)
+        .await;
+    let (_, value) = node
+        .call(
+            "POST",
+            "/zero/_search",
+            r#"{"size":0,"aggs":{"g":{"terms":{"field":"g"},"aggs":{
+                "k":{"terms":{"field":"k","min_doc_count":0,"missing":"none","size":100},
+                "aggs":{"m":{"max":{"field":"absent"}}}}}}}}"#,
+        )
+        .await;
+    let buckets = &value["aggregations"]["g"]["buckets"][0]["k"]["buckets"];
+    assert_eq!(buckets[1]["key"], "none", "{value}");
+    assert_eq!(buckets[1]["doc_count"], 0, "{value}");
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn top_hits_sorts_on_a_mapped_field_that_no_document_holds() {
+    let node = node().await;
+    let mapped = r#"{"mappings":{"properties":{"g":{"type":"keyword"},"n":{"type":"long"},
+        "o":{"properties":{"k":{"type":"keyword"}}}}}}"#;
+    node.call("PUT", "/holds_none", mapped).await;
+    node.call("PUT", "/holds_none_too", mapped).await;
+    node.call(
+        "PUT",
+        "/lacks",
+        r#"{"mappings":{"properties":{"g":{"type":"keyword"}}}}"#,
+    )
+    .await;
+    for index in ["holds_none", "holds_none_too", "lacks"] {
+        let path = format!("/{index}/_doc/1?refresh=true");
+        node.call("PUT", &path, r#"{"g":"a"}"#).await;
+    }
+    for targets in [
+        "holds_none",
+        "holds_none,lacks",
+        "holds_none,holds_none_too",
+    ] {
+        for field in ["n", "o.k"] {
+            let top = format!(r#"{{"top_hits":{{"sort":[{{"{field}":"asc"}}]}}}}"#);
+            for aggs in [
+                format!(r#"{{"h":{top}}}"#),
+                format!(r#"{{"t":{{"terms":{{"field":"g"}},"aggs":{{"h":{top}}}}}}}"#),
+            ] {
+                let body = format!(r#"{{"size":0,"aggs":{aggs}}}"#);
+                let path = format!("/{targets}/_search");
+                let (status, value) = node.call("POST", &path, &body).await;
+                assert_eq!(status, StatusCode::OK, "{targets} {body}: {value}");
+            }
+        }
+    }
+    let (status, value) = node
+        .call(
+            "POST",
+            "/lacks/_search",
+            r#"{"size":0,"aggs":{"h":{"top_hits":{"sort":[{"n":"asc"}]}}}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_empty_bucket_below_a_bucket_writes_no_text_for_its_stats() {
+    let node = node().await;
+    node.call(
+        "PUT",
+        "/gaps",
+        r#"{"mappings":{"properties":{"g":{"type":"keyword"},"d":{"type":"date"}}}}"#,
+    )
+    .await;
+    node.call("PUT", "/gaps/_doc/1?refresh=true", r#"{"g":"a"}"#)
+        .await;
+    node.call(
+        "PUT",
+        "/gaps/_doc/2?refresh=true",
+        r#"{"g":"b","d":"2024-01-01"}"#,
+    )
+    .await;
+    let (_, value) = node
+        .call(
+            "POST",
+            "/gaps/_search",
+            r#"{"size":0,"aggs":{"g":{"terms":{"field":"g","size":100},"aggs":{
+                "r":{"filters":{"filters":{"none":{"term":{"g":"b"}}}},
+                "aggs":{"s":{"stats":{"field":"d"}}}}}}}}"#,
+        )
+        .await;
+    let stats = &value["aggregations"]["g"]["buckets"][0]["r"]["buckets"]["none"]["s"];
+    assert_eq!(stats["count"], 0, "{value}");
+    assert!(stats.get("sum_as_string").is_none(), "{value}");
+    node.shutdown().await;
+}

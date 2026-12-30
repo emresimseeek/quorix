@@ -98,6 +98,10 @@ Vector search:
 
 Searches and aggregations:
 
+- A `top_hits` sort on a mapped field that no document holds sorts the documents as missing, instead of answering `400`.
+- Field rules and masking are applied in one place on every read path: an index with rules answers like one that does not
+  hold the hidden fields and holds the masked values. `collapse` with `inner_hits` on a masked field answers `400`.
+- `slice` on a numeric field with `doc_values: false` answers `400` as OpenSearch does, instead of returning all documents.
 - `min_score` filters aggregations and the total number of hits too ([#203](https://github.com/emresimseeek/quorix/issues/203)).
 - A document that holds the same `keyword` or `ip` value twice counts it once in `value_count`, `terms`, sorting and scripts.
   Segments from before count it twice until they are merged ([#221](https://github.com/emresimseeek/quorix/issues/221)).
@@ -1079,8 +1083,12 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
 - Fields of the type `semantic`: `fixed_char_length` snaps to the next UTF-8 character boundary when `char_limit` lands inside a surrogate pair (for example emoji), whereas OpenSearch 3.10.1 splits unpaired UTF-16 surrogates. With `skip_existing_embedding: true`, the embedding is reused when the node handling the request holds a copy of the document.
 - Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after` and `_shard_doc`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)). `_shard_doc` visits every document once across clusters, where OpenSearch 3.10.1 can lose documents at page boundaries; as in OpenSearch 3.10.1, `GET/DELETE /_search/point_in_time/_all` handles local and mixed contexts only. An idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive; ask for a `scroll` time that is longer than one cluster can deliver alone, or use a point in time with `search_after`.
+- On a mapped field that no document of a shard has a value for, a numeric sort returns `null` in `sort` where OpenSearch returns the
+  value that stands for a missing one, and `significant_terms` leaves out `doc_count` and `bg_count`
+  ([#241](https://github.com/emresimseeek/quorix/issues/241)).
 - Targets of `_split`, `_shrink` or `_clone` that 1.1.2 or older left unfinished stay blocked for reads and writes; delete them and
   run the operation again.
+- With field rules or masking, `collapse` with `inner_hits` on a masked field answers `400`.
 - Error texts differ in places while status and error type are the same. Some faulty requests that OpenSearch answers with
   HTTP 500 get HTTP 400.
 - Scores, distances and the text of `explain` can differ in the last digit.

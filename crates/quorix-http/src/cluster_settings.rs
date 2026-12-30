@@ -1188,6 +1188,26 @@ impl SingleNodeEngine {
     }
 
     /// What `field` is in the first of the `targets` that maps it.
+    pub(crate) fn field_kind_sec(
+        &self,
+        targets: &[String],
+        field: &str,
+        sec: &quorix_common::SecurityContext,
+    ) -> crate::search_limits::FieldKind {
+        use crate::search_limits::FieldKind;
+        for index in targets {
+            let Ok(meta) = self.index_metadata_from_state(index) else {
+                continue;
+            };
+            let rules = crate::field_rules::FieldRules::for_index(self, sec, index);
+            let visible = rules.visible_mapping(&meta.mapping);
+            if visible.as_mapping().get_field_path(field).is_some() {
+                return self.field_kind(std::slice::from_ref(index), field);
+            }
+        }
+        FieldKind::Other
+    }
+
     pub(crate) fn field_kind(
         &self,
         targets: &[String],

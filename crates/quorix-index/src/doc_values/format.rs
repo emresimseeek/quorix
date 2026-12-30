@@ -438,6 +438,17 @@ pub enum DocValuesError {
         /// Underlying OS error description.
         reason: String,
     },
+    /// Circuit breaker refused memory for a derived doc-values structure.
+    CircuitBreaking {
+        /// Diagnostic message matching `circuit_breaking_exception`.
+        reason: String,
+        /// Requested bytes that tripped the breaker.
+        bytes_wanted: u64,
+        /// Configured breaker limit in bytes.
+        bytes_limit: u64,
+        /// Optional durability (`"TRANSIENT"` or `"PERMANENT"`).
+        durability: Option<String>,
+    },
 }
 
 impl fmt::Display for DocValuesError {
@@ -565,6 +576,7 @@ impl fmt::Display for DocValuesError {
                 "TABLE_DICT ordinal {ordinal} out of bounds for dict_len={dict_len} in block {block_idx}"
             ),
             Self::Io { reason } => write!(f, "doc_values I/O error: {reason}"),
+            Self::CircuitBreaking { reason, .. } => write!(f, "{reason}"),
         }
     }
 }
@@ -596,6 +608,17 @@ impl From<DocValuesError> for QuorixError {
             DocValuesError::Io { reason } => Self::Io {
                 reason,
                 caused_by: None,
+            },
+            DocValuesError::CircuitBreaking {
+                reason,
+                bytes_wanted,
+                bytes_limit,
+                durability,
+            } => Self::CircuitBreaking {
+                reason,
+                bytes_wanted,
+                bytes_limit,
+                durability,
             },
             other => Self::StorageCorruption {
                 reason: other.to_string(),

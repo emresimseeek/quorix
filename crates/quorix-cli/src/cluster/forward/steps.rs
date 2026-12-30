@@ -546,6 +546,16 @@ impl ForwardingHandler {
         nested: bool,
         sec: Option<&quorix_common::SecurityContext>,
     ) -> Option<Result<Rendered, Failed>> {
+        if !nested
+            && plan.has_collapse_inner_hits()
+            && plan.collapse_field_is_masked(&self.engine, names, sec)
+        {
+            return Some(Err(error_body(
+                400,
+                "illegal_argument_exception",
+                "collapse with inner_hits is not supported on a masked field",
+            )));
+        }
         let started = Instant::now();
         let stats = self.engine.request_stats();
         let phase = |phase: Phase| (!nested).then(|| stats.begin(Some(phase)));
@@ -880,7 +890,16 @@ impl ForwardingHandler {
             None => (merge_in_order(&plan.merge, names, &answered), None),
         };
         if let Err(error) = self
-            .reduced(base, search, plan, names, &mut answered, &mut out, deadline)
+            .reduced(
+                base,
+                search,
+                plan,
+                names,
+                &mut answered,
+                &mut out,
+                deadline,
+                sec,
+            )
             .await
         {
             self.close_scrolls(base, &answered).await;
@@ -973,13 +992,14 @@ impl ForwardingHandler {
         answered: &mut [Answered],
         out: &mut Rendered,
         deadline: Instant,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<(), Failed> {
         let Some(aggs) = &plan.aggs else {
             return Ok(());
         };
         let kept = kept_agg_indices(names, answered, &out.failures);
         let replies = answered.iter_mut().filter_map(|a| a.reply.aggs.take());
-        match self.reduce_aggs(aggs, &kept, replies.collect()).await {
+        match self.reduce_aggs(aggs, &kept, replies.collect(), sec).await {
             Ok(json) => {
                 let mut aggregations = Some(json);
                 plan.repair_rollup(&mut aggregations);
@@ -1080,10 +1100,14 @@ impl ForwardingHandler {
         plan: &AggsPlan,
         names: &[String],
         replies: Vec<AggsReply>,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<String, Failed> {
         let engine = Arc::clone(&self.engine);
         let (plan, names) = (plan.clone(), names.to_vec());
-        let work = move || aggs_over_nodes::reduce(&engine, &plan, &names, replies);
+        let sec = sec
+            .cloned()
+            .unwrap_or_else(quorix_common::SecurityContext::unrestricted);
+        let work = move || aggs_over_nodes::reduce(&engine, &plan, &names, replies, &sec);
         tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
             let reason = "the aggregations could not be reduced";
             Err(error_body(500, "exception", reason))
@@ -1704,10 +1728,11 @@ impl ForwardingHandler {
         for (hit, value) in hits.iter_mut().zip(groups) {
             let mut members = Vec::with_capacity(plan.inner.len());
             for inner in &plan.inner {
+                let body = plan.inner_body(inner, value);
                 let search = Search {
                     expr: search.expr.clone(),
                     params: params.clone(),
-                    body: plan.inner_body(inner, value),
+                    body,
                 };
                 let unsupported = || {
                     error_body(

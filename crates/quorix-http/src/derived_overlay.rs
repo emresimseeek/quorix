@@ -175,7 +175,7 @@ const SLOT_WIDTH: u32 = 1 << 16;
 struct Slot {
     name: String,
     spec: DerivedFieldSpec,
-    overlay: OnceLock<Option<Arc<QsegSegmentReader>>>,
+    overlay: OnceLock<Option<Arc<dyn SegmentReader>>>,
 }
 
 /// A segment whose derived fields are real fields.
@@ -186,6 +186,8 @@ pub(crate) struct DerivedOverlaySegment {
     by_name: BTreeMap<String, usize>,
     analyzers: Arc<AnalyzerRegistry>,
     index_name: String,
+    /// Per-index field and masking rules (without DLS, already enforced by `inner`).
+    rules: Option<Arc<SecurityContext>>,
 }
 
 impl DerivedOverlaySegment {
@@ -195,6 +197,7 @@ impl DerivedOverlaySegment {
         specs: &BTreeMap<String, DerivedFieldSpec>,
         analyzers: Arc<AnalyzerRegistry>,
         index_name: &str,
+        rules: Option<Arc<SecurityContext>>,
     ) -> Arc<dyn SegmentReader> {
         if specs.is_empty() {
             return inner;
@@ -202,10 +205,25 @@ impl DerivedOverlaySegment {
         let mut slots = Vec::with_capacity(specs.len());
         let mut by_name = BTreeMap::new();
         for (name, spec) in specs {
+            if let Some(rules) = rules.as_deref() {
+                let rules = crate::field_rules::FieldRules::from_resolved(rules);
+                let visible = if spec.field_type == DerivedFieldType::Object {
+                    rules.allows_object_or_descendant(name)
+                } else {
+                    rules.is_allowed(name)
+                };
+                if !visible {
+                    continue;
+                }
+            }
             let mut names = BTreeSet::new();
             collect_names(name, &typed_field(name, spec), &mut names);
             for field in names {
-                by_name.insert(field, slots.len());
+                if rules.as_deref().is_none_or(|r| {
+                    crate::field_rules::FieldRules::from_resolved(r).is_allowed(&field)
+                }) {
+                    by_name.insert(field, slots.len());
+                }
             }
             slots.push(Slot {
                 name: name.clone(),
@@ -213,16 +231,20 @@ impl DerivedOverlaySegment {
                 overlay: OnceLock::new(),
             });
         }
+        if slots.is_empty() {
+            return inner;
+        }
         Arc::new(Self {
             inner,
             slots,
             by_name,
             analyzers,
             index_name: index_name.to_owned(),
+            rules,
         })
     }
 
-    fn overlay(&self, slot: usize, sec: &SecurityContext) -> Option<&Arc<QsegSegmentReader>> {
+    fn overlay(&self, slot: usize, sec: &SecurityContext) -> Option<&Arc<dyn SegmentReader>> {
         let entry = self.slots.get(slot)?;
         entry
             .overlay
@@ -234,7 +256,7 @@ impl DerivedOverlaySegment {
         &self,
         slot: &Slot,
         sec: &SecurityContext,
-    ) -> Result<Arc<QsegSegmentReader>, QuorixError> {
+    ) -> Result<Arc<dyn SegmentReader>, QuorixError> {
         let token = InternalSystemPrivilege::acquire_audited_internal("derived_field_overlay");
         let max_doc = self.inner.doc_count_internal(&token);
         if max_doc > MAX_DERIVED_DOCS {
@@ -370,11 +392,26 @@ impl DerivedOverlaySegment {
                 reason: "derived segment is missing".to_owned(),
                 caused_by: None,
             })?;
-        Ok(Arc::new(QsegSegmentReader::from_qseg(qseg, None, None)?))
+        let reader = QsegSegmentReader::from_qseg(qseg, None, None)?;
+        if let Some(rules) = &self.rules {
+            let field_rules = Arc::new(
+                rules
+                    .as_ref()
+                    .clone()
+                    .with_dls(quorix_common::DlsFilter::Unrestricted),
+            );
+            Ok(Arc::new(quorix_search::RestrictedSegment::new(
+                &reader,
+                field_rules,
+                None,
+            )))
+        } else {
+            Ok(Arc::new(reader))
+        }
     }
 
     /// The segment and local field id of a derived field id.
-    fn route(&self, field_id: FieldId) -> Option<(&Arc<QsegSegmentReader>, FieldId)> {
+    fn route(&self, field_id: FieldId) -> Option<(&Arc<dyn SegmentReader>, FieldId)> {
         let raw = field_id.as_u32();
         if raw < FIELD_ID_OFFSET {
             return None;
@@ -646,11 +683,21 @@ impl crate::engine::SingleNodeEngine {
         let raw = scope.snapshot.as_ref();
         let mut per_target: Vec<Option<Arc<BTreeMap<String, DerivedFieldSpec>>>> =
             Vec::with_capacity(raw.shards.len());
-        for shard in &raw.shards {
+        for (owner, shard) in raw.shards.iter().enumerate() {
             let mut specs =
-                crate::engine::extract_mapped_derived_fields(&shard.mapping_snapshot.load());
+                crate::engine::extract_mapped_derived_fields(&shard.unscoped_mapping.load());
             for (name, spec) in request_derived {
                 specs.insert(name.clone(), spec.clone());
+            }
+            if let Some(rules) = raw.rules.get(owner) {
+                let rules = crate::field_rules::FieldRules::from_resolved(rules);
+                specs.retain(|name, spec| {
+                    if spec.field_type == DerivedFieldType::Object {
+                        rules.allows_object_or_descendant(name)
+                    } else {
+                        rules.is_allowed(name)
+                    }
+                });
             }
             per_target.push((!specs.is_empty()).then(|| Arc::new(specs)));
         }
@@ -672,6 +719,7 @@ impl crate::engine::SingleNodeEngine {
                     specs,
                     Arc::clone(&analyzers[owner]),
                     &scope.indices[owner],
+                    raw.rules.get(owner).cloned(),
                 ),
                 _ => Arc::clone(segment),
             })
@@ -694,12 +742,13 @@ impl crate::engine::SingleNodeEngine {
 
 type HitValues = BTreeMap<String, Vec<quorix_search::FieldValue>>;
 
-/// An `object` is emitted as JSON text: replaces it by the values of the properties that
-/// `patterns` ask for (`name.property`).
+/// An `object` is emitted as JSON text: projects it under `rules` when the object itself is
+/// requested, and replaces or augments it with the properties that `patterns` ask for.
 fn expand_object_values(
     values: &mut HitValues,
     specs: &BTreeMap<String, DerivedFieldSpec>,
     patterns: &[&str],
+    rules: &crate::field_rules::FieldRules<'_>,
 ) {
     use quorix_search::FieldValue;
     /// A string that dynamic date detection reads as a date is written in the object's `format`.
@@ -741,12 +790,9 @@ fn expand_object_values(
         let Some(found) = values.get(&name).cloned() else {
             continue;
         };
-        if !patterns
+        let wants_root = patterns
             .iter()
-            .any(|p| crate::fetch_fields::simple_match(p, &name))
-        {
-            values.remove(&name);
-        }
+            .any(|p| crate::fetch_fields::simple_match(p, &name));
         let object = found.iter().find_map(|v| match v {
             FieldValue::Keyword(raw) => serde_json::Deserializer::from_str(raw)
                 .into_iter::<serde_json::Value>()
@@ -755,6 +801,25 @@ fn expand_object_values(
                 .filter(serde_json::Value::is_object),
             _ => None,
         });
+        if !wants_root {
+            values.remove(&name);
+        } else if let Some(ref obj) = object
+            && (!rules.is_allowed(&name)
+                || rules.masking_rule_for(&name).is_some()
+                || rules.may_hide_or_mask_descendant(&name))
+        {
+            match project_derived_object(&name, obj, rules) {
+                Some(projected) => {
+                    values.insert(
+                        name.clone(),
+                        vec![FieldValue::Keyword(projected.to_string())],
+                    );
+                }
+                None => {
+                    values.remove(&name);
+                }
+            }
+        }
         let Some(object) = object else {
             continue;
         };
@@ -800,20 +865,30 @@ fn derived_values(
         if let (Some(&index), Some(segment)) = found
             && let Some(shard) = scope.snapshot.shards.get(index)
         {
+            let rules = crate::field_rules::FieldRules::for_scope_owner(scope, sec, index);
             let (specs, wanted) = per_shard.entry(index).or_insert_with(|| {
                 let mut specs =
-                    crate::engine::extract_mapped_derived_fields(&shard.mapping_snapshot.load());
+                    crate::engine::extract_mapped_derived_fields(&shard.unscoped_mapping.load());
                 specs.extend(request_derived.iter().map(|(k, v)| (k.clone(), v.clone())));
                 let wanted = specs
-                    .keys()
-                    .filter(|name| {
-                        patterns.iter().any(|p| {
-                            crate::fetch_fields::simple_match(p, name)
-                                || p.strip_prefix(name.as_str())
-                                    .is_some_and(|rest| rest.starts_with('.'))
-                        })
+                    .iter()
+                    .filter(|(name, spec)| {
+                        let visible = if spec.field_type == DerivedFieldType::Object {
+                            rules.allows_object_or_descendant(name)
+                        } else {
+                            rules.is_allowed(name)
+                        };
+                        visible
+                            && (expand_objects
+                                || spec.field_type == DerivedFieldType::Object
+                                || rules.is_unmasked(name))
+                            && patterns.iter().any(|p| {
+                                crate::fetch_fields::simple_match(p, name)
+                                    || p.strip_prefix(name.as_str())
+                                        .is_some_and(|rest| rest.starts_with('.'))
+                            })
                     })
-                    .cloned()
+                    .map(|(name, _)| name.clone())
                     .collect();
                 (specs, wanted)
             });
@@ -827,7 +902,14 @@ fn derived_values(
                     &mut values,
                 )?;
                 if expand_objects {
-                    expand_object_values(&mut values, specs, patterns);
+                    expand_object_values(&mut values, specs, patterns, &rules);
+                    values.retain(|name, _| {
+                        rules.is_allowed(name)
+                            || specs.get(name).is_some_and(|spec| {
+                                spec.field_type == DerivedFieldType::Object
+                                    && rules.allows_object_or_descendant(name)
+                            })
+                    });
                 }
                 for (name, found) in &mut values {
                     if specs
@@ -881,6 +963,67 @@ fn derived_values(
                         }
                     }
                 }
+                if expand_objects {
+                    for (name, found) in &mut values {
+                        if specs
+                            .get(name)
+                            .is_some_and(|spec| spec.field_type == DerivedFieldType::Object)
+                        {
+                            continue;
+                        }
+                        if let Some(rule) = rules.masking_rule_for(name) {
+                            let mask =
+                                quorix_search::source_filter::doc_value_mask(&rule.algorithm);
+                            *found = found
+                                .iter()
+                                .filter_map(|v| match (mask.as_deref(), v) {
+                                    (Some(f), quorix_search::FieldValue::Keyword(s)) => {
+                                        Some(quorix_search::FieldValue::Keyword(
+                                            String::from_utf8_lossy(&f(s.as_bytes())).into_owned(),
+                                        ))
+                                    }
+                                    (Some(f), quorix_search::FieldValue::I64(i)) => {
+                                        Some(quorix_search::FieldValue::Keyword(
+                                            String::from_utf8_lossy(&f(i.to_string().as_bytes()))
+                                                .into_owned(),
+                                        ))
+                                    }
+                                    (Some(f), quorix_search::FieldValue::F64(n)) => {
+                                        Some(quorix_search::FieldValue::Keyword(
+                                            String::from_utf8_lossy(&f(n.to_string().as_bytes()))
+                                                .into_owned(),
+                                        ))
+                                    }
+                                    (Some(f), quorix_search::FieldValue::Bool(b)) => {
+                                        Some(quorix_search::FieldValue::Keyword(
+                                            String::from_utf8_lossy(&f(b.to_string().as_bytes()))
+                                                .into_owned(),
+                                        ))
+                                    }
+                                    (Some(f), quorix_search::FieldValue::Map(entries)) => {
+                                        let lat = entries.iter().find(|(k, _)| k == "lat");
+                                        let lon = entries.iter().find(|(k, _)| k == "lon");
+                                        match (lat, lon) {
+                                            (
+                                                Some((_, quorix_search::FieldValue::F64(la))),
+                                                Some((_, quorix_search::FieldValue::F64(lo))),
+                                            ) => {
+                                                let text = format!("{la},{lo}");
+                                                Some(quorix_search::FieldValue::Keyword(
+                                                    String::from_utf8_lossy(&f(text.as_bytes()))
+                                                        .into_owned(),
+                                                ))
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                        }
+                    }
+                    values.retain(|_, found| !found.is_empty());
+                }
             }
         }
         out.push(values);
@@ -925,7 +1068,15 @@ pub(crate) fn highlight_sources(
     Ok(
         derived_values(scope, &patterns, request_derived, hits, false, sec)?
             .into_iter()
-            .map(|found| {
+            .zip(hits)
+            .map(|(found, hit)| {
+                let rules = scope
+                    .indices
+                    .iter()
+                    .position(|n| n == &hit.index)
+                    .map(|owner| {
+                        crate::field_rules::FieldRules::for_scope_owner(scope, sec, owner)
+                    });
                 found
                     .into_iter()
                     .filter_map(|(name, values)| {
@@ -942,6 +1093,12 @@ pub(crate) fn highlight_sources(
                                 }
                                 _ => None,
                             })?;
+                            let object = match rules.as_ref() {
+                                Some(r) if r.has_fls() || r.has_masking() => {
+                                    project_derived_object(&name, &object, r)?
+                                }
+                                _ => object,
+                            };
                             return Some((name, object));
                         }
                         let texts: Vec<serde_json::Value> = values
@@ -959,4 +1116,28 @@ pub(crate) fn highlight_sources(
             })
             .collect(),
     )
+}
+
+/// Projects a derived `object` value under `rules` using `SourceProjector` at root field `name`.
+fn project_derived_object(
+    name: &str,
+    object: &serde_json::Value,
+    rules: &crate::field_rules::FieldRules<'_>,
+) -> Option<serde_json::Value> {
+    let mut wrapped = serde_json::Map::new();
+    wrapped.insert(name.to_owned(), object.clone());
+    let raw = serde_json::to_vec(&serde_json::Value::Object(wrapped)).ok()?;
+    let projector = quorix_search::source_filter::SourceProjector::compile(
+        &quorix_search::SourceFilter::All,
+        rules.as_security_context(),
+    )
+    .ok()?;
+    let projected = projector.project(&Bytes::from(raw)).ok()??;
+    let parsed: serde_json::Value = serde_json::from_slice(&projected).ok()?;
+    let val = parsed.get(name)?.clone();
+    if val.as_object().is_some_and(serde_json::Map::is_empty) {
+        None
+    } else {
+        Some(val)
+    }
 }

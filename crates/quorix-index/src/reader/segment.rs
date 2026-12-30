@@ -156,6 +156,12 @@ pub trait SegmentReader: Send + Sync {
         0
     }
 
+    /// Returns `false` when this segment applies per-user rules and must neither read nor write
+    /// caches shared across users.
+    fn allows_shared_caches(&self) -> bool {
+        true
+    }
+
     /// Unique instance id of this segment reader (shared across `try_with_live_docs` clones),
     /// used to scope and release cache entries when the reader drops. `0` means untracked.
     fn cache_id(&self) -> u64 {
@@ -295,6 +301,19 @@ pub trait SegmentReader: Send + Sync {
         _sec: &SecurityContext,
     ) -> Option<EarlyTermScanResult> {
         None
+    }
+
+    /// Marks live documents in `[base_doc, base_doc + 1024)` that contain a value for `field_id`
+    /// when value-bearing section readers are hidden by masking. Returns `true` when answered.
+    fn fill_field_presence_window(
+        &self,
+        _field_id: FieldId,
+        _base_doc: u32,
+        _active_mask: &[u64; quorix_common::SELECTION_MASK_WORDS],
+        _out_mask: &mut [u64; quorix_common::SELECTION_MASK_WORDS],
+        _sec: &SecurityContext,
+    ) -> QuorixResult<bool> {
+        Ok(false)
     }
 }
 
@@ -1574,6 +1593,7 @@ pub struct QsegSegmentReader {
     live_docs: Option<Arc<LiveDocs>>,
     dls_provider: Option<Arc<dyn DlsBitsetProvider>>,
     dls_cache: Arc<DlsBitsetCache>,
+    masked_dicts: Arc<crate::reader::MaskedDictCache>,
 }
 
 impl fmt::Debug for QsegSegmentReader {
@@ -1633,6 +1653,7 @@ impl QsegSegmentReader {
         if self.inner.qseg.source_path().is_none() {
             heap.saturating_add(self.inner.qseg.file_len())
         } else {
+            heap = heap.saturating_add(self.masked_dicts.approx_bytes() as u64);
             heap
         }
     }
@@ -1766,6 +1787,7 @@ impl QsegSegmentReader {
             live_docs,
             dls_provider,
             dls_cache: Arc::new(DlsBitsetCache::new()),
+            masked_dicts: Arc::new(crate::reader::MaskedDictCache::new()),
         })
     }
 
@@ -1804,6 +1826,7 @@ impl QsegSegmentReader {
             live_docs,
             dls_provider,
             dls_cache: Arc::new(DlsBitsetCache::new()),
+            masked_dicts: Arc::new(crate::reader::MaskedDictCache::new()),
         })
     }
 
@@ -1822,6 +1845,7 @@ impl QsegSegmentReader {
             live_docs,
             dls_provider: self.dls_provider.clone(),
             dls_cache: Arc::clone(&self.dls_cache),
+            masked_dicts: Arc::new(crate::reader::MaskedDictCache::new()),
         })
     }
 
@@ -1970,7 +1994,14 @@ impl QsegSegmentReader {
             live_docs: self.live_docs.clone(),
             dls_provider,
             dls_cache: Arc::new(DlsBitsetCache::new()),
+            masked_dicts: Arc::clone(&self.masked_dicts),
         }
+    }
+
+    /// Segment-side cache for masked keyword ordinal dictionaries, dropped with this snapshot.
+    #[must_use]
+    pub fn masked_dict_cache(&self) -> Arc<crate::reader::MaskedDictCache> {
+        Arc::clone(&self.masked_dicts)
     }
 
     /// Heap bytes held by the digested stored-fields compression dictionary.
@@ -2091,6 +2122,24 @@ impl QsegSegmentReader {
         ))
     }
 
+    fn is_entry_allowed(entry: &FieldInfoEntry, sec: &SecurityContext) -> bool {
+        sec.is_field_allowed(&entry.name)
+            && !(entry.field_type == "flat_object" && sec.fls_may_hide_descendant(&entry.name))
+    }
+
+    /// Returns `true` when `field_name` is a mapped alias on this segment.
+    #[must_use]
+    pub fn is_field_alias(&self, field_name: &str) -> bool {
+        !self.inner.field_id_by_name.contains_key(field_name)
+            && self.inner.field_aliases.load().contains_key(field_name)
+    }
+
+    /// Returns the names of all field aliases registered on this segment.
+    #[must_use]
+    pub fn field_alias_names(&self) -> Vec<String> {
+        self.inner.field_aliases.load().keys().cloned().collect()
+    }
+
     fn is_field_id_allowed(&self, field_id: FieldId, sec: &SecurityContext) -> bool {
         if !sec.has_fls() {
             return true;
@@ -2104,7 +2153,7 @@ impl QsegSegmentReader {
         protos
             .fields
             .get(idx)
-            .is_some_and(|entry| sec.is_field_allowed(&entry.name))
+            .is_some_and(|entry| Self::is_entry_allowed(entry, sec))
     }
 
     fn resolve_dls_bitset(&self, sec: &SecurityContext) -> Option<ResolvedDlsBitset<'_>> {
@@ -2428,15 +2477,15 @@ impl SegmentReader for QsegSegmentReader {
         }
         let &idx = self.inner.field_info_by_id.get(&field_id.as_u32())?;
         let entry = self.inner.field_infos.as_ref()?.fields.get(idx)?;
-        sec.is_field_allowed(&entry.name).then_some(entry)
+        Self::is_entry_allowed(entry, sec).then_some(entry)
     }
 
     fn field_id_by_name(&self, field_name: &str, sec: &SecurityContext) -> Option<FieldId> {
         if !sec.is_field_allowed(field_name) {
             return None;
         }
-        if let Some(fid) = self.inner.field_id_by_name.get(field_name) {
-            return Some(*fid);
+        if let Some(&fid) = self.inner.field_id_by_name.get(field_name) {
+            return self.is_field_id_allowed(fid, sec).then_some(fid);
         }
         if field_name == "_seq_no" && self.inner.has_id_index {
             return Some(SEQ_NO_FIELD_ID);
@@ -2446,7 +2495,8 @@ impl SegmentReader for QsegSegmentReader {
         if !sec.is_field_allowed(target) {
             return None;
         }
-        self.inner.field_id_by_name.get(target.as_str()).copied()
+        let fid = self.inner.field_id_by_name.get(target.as_str()).copied()?;
+        self.is_field_id_allowed(fid, sec).then_some(fid)
     }
 
     fn random_score_salt(&self) -> i32 {
@@ -2533,7 +2583,7 @@ impl SegmentReader for QsegSegmentReader {
             .iter()
             .filter(|entry| {
                 !crate::mapping::is_hidden_text_subfield(&entry.name)
-                    && sec.is_field_allowed(&entry.name)
+                    && Self::is_entry_allowed(entry, sec)
             })
             .map(|entry| entry.name.clone())
             .collect()

@@ -200,20 +200,22 @@ pub(crate) fn index_has_semantic_fields(state: &ClusterState, index: &str) -> bo
         .is_some_and(|meta| mapping_has_semantic_fields(&meta.mapping))
 }
 
-/// Returns `Some(FlsPolicy::Exclude(...))` hiding every `*_semantic_info` field whose source
-/// `semantic` field is not allowed by `sec`.
+/// Returns `Some(FlsPolicy::Exclude(...))` hiding every `semantic` field and its generated
+/// `*_semantic_info` field whenever the source `semantic` field is disallowed or masked by `sec`.
 #[must_use]
 pub(crate) fn semantic_fls_policy(
     mapping: &IndexMapping,
     sec: &SecurityContext,
 ) -> Option<FlsPolicy> {
-    if !sec.has_fls() || !mapping_has_semantic_fields(mapping) {
+    let rules = crate::field_rules::FieldRules::from_resolved(sec);
+    if (!rules.has_fls() && !rules.has_masking()) || !mapping_has_semantic_fields(mapping) {
         return None;
     }
     let mut excluded = Vec::new();
     for (field_path, info_path) in collect_semantic_info_paths(mapping) {
-        if !sec.is_field_allowed(&field_path) {
+        if !rules.is_unmasked(&field_path) {
             excluded.push(info_path);
+            excluded.push(field_path);
         }
     }
     (!excluded.is_empty()).then_some(FlsPolicy::Exclude(excluded))
@@ -2170,8 +2172,8 @@ fn run_semantic_sub_batch<'a>(
         let mut failed = false;
         for (spec_idx, spec) in specs.iter().enumerate() {
             let can_reuse_for_caller = caller_sec.is_none_or(|s| {
-                s.can_access_field_unmasked(&spec.mapping_path)
-                    && s.can_access_field_unmasked(&spec.info_full_path)
+                let rules = crate::field_rules::FieldRules::from_resolved(s);
+                rules.is_field_and_target_unmasked(&spec.mapping_path, &spec.info_full_path)
             });
             path_buf.clear();
             let mut ctx = DocWorkCtx {

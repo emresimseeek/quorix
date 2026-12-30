@@ -750,7 +750,7 @@ fn authorize_remote_targets_with_rules(
             let full = format!("{}:{}", target.config.alias, pattern);
             sec.check_index(action, &[full.as_str()])?;
             if reject_rules
-                && (!sec.for_index(&[full.as_str()]).hides_nothing()
+                && (!crate::field_rules::are_names_rules_free(sec, &[full.as_str()])
                     || sec.has_rules_overlapping(&full))
             {
                 return Err(QuorixError::Forbidden {

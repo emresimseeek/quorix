@@ -1,0 +1,14 @@
+disallowed-methods = [
+    { path = "quorix_common::security::SecurityContext::is_field_allowed", reason = "use crate::field_rules::FieldRules instead" },
+    { path = "quorix_common::security::SecurityContext::can_access_field_unmasked", reason = "use crate::field_rules::FieldRules instead" },
+    { path = "quorix_common::security::SecurityContext::masking_rule_for", reason = "use crate::field_rules::FieldRules instead" },
+    { path = "quorix_common::security::SecurityContext::for_index", reason = "use crate::field_rules::FieldRules::for_index instead" },
+    { path = "quorix_common::security::SecurityContext::hides_nothing", reason = "use crate::field_rules::FieldRules instead" },
+    { path = "quorix_common::security::SecurityContext::fls_may_hide_descendant", reason = "use crate::field_rules::FieldRules instead" },
+    { path = "quorix_common::security::SecurityContext::may_mask_descendant", reason = "use crate::field_rules::FieldRules instead" },
+    { path = "quorix_common::security::SecurityContext::has_fls", reason = "use crate::field_rules::FieldRules instead" },
+    { path = "quorix_common::security::SecurityContext::has_masking", reason = "use crate::field_rules::FieldRules instead" },
+    { path = "quorix_common::security::SecurityContext::is_unrestricted", reason = "use crate::field_rules instead" },
+    { path = "quorix_common::security::SecurityContext::enforced_by_segments", reason = "use crate::field_rules::enforced_by_segments instead" },
+    { path = "quorix_common::security::SecurityContext::without_rules", reason = "use crate::field_rules::without_rules instead" },
+]

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use quorix_common::{FieldType, IndexMapping, QuorixError, QuorixResult, SecurityContext};
-use quorix_index::{SegmentReader, resolve_field_alias};
+use quorix_index::SegmentReader;
 use quorix_query::{
     Bm25Params, InnerHitDef, InnerHitKind, PreparedInnerHit, PreparedShardPlan, Query,
     QueryExecOptions, TotalHits, TotalHitsRelation, extract_inner_hit_defs, query_has_inner_hits,
@@ -21,10 +21,11 @@ use quorix_search::{
 };
 use serde_json::{Map, Value};
 
-use crate::core_handler::{compute_highlights, hit_request};
+use crate::core_handler::hit_request;
 use crate::engine::{
     EngineSearchResult, SearchScope, SingleNodeEngine, annotate_scaled_float_sorts,
-    convert_sort_missing, lookup_mapping_field, rewrite_query_for_index,
+    convert_sort_missing, lookup_mapping_field, resolve_alias_with_rules,
+    rewrite_query_for_index_with_rules,
 };
 use crate::search_dsl::{ParsedSearch, parse_inner_hits_body, write_hits};
 
@@ -55,6 +56,7 @@ pub(crate) fn validate_inner_hits(
     engine: &SingleNodeEngine,
     indices: &[String],
     query: &Query,
+    sec: &SecurityContext,
 ) -> QuorixResult<()> {
     if !query_has_inner_hits(query) {
         return Ok(());
@@ -63,10 +65,15 @@ pub(crate) fn validate_inner_hits(
     let defs = extract_inner_hit_defs(query)?;
     for_each_def(&defs, &mut |def| {
         let parsed = parse_definition(def, max)?;
-        engine.validate_sort_specs(indices, &parsed.request.sort, &parsed.unmapped_sort_fields)?;
-        engine.validate_docvalue_fields(indices, &parsed.request.docvalue_fields)?;
+        engine.validate_sort_specs(
+            indices,
+            &parsed.request.sort,
+            &parsed.unmapped_sort_fields,
+            sec,
+        )?;
+        engine.validate_docvalue_fields(indices, &parsed.request.docvalue_fields, sec)?;
         if parsed.request.derived.is_empty() {
-            engine.validate_script_fields(indices, &parsed.request.script_fields)?;
+            engine.validate_script_fields(indices, &parsed.request.script_fields, sec)?;
         }
         Ok(())
     })
@@ -301,7 +308,10 @@ impl<'a> Run<'a> {
                 .collect(),
         };
 
+        let rules = self.scope.rules_for_index(self.index, self.sec);
         let mut request = hit_request(&parsed);
+        request.keep_full_source |=
+            crate::stored_hit_fields::wants_values(request.stored_fields.as_deref());
         request.query = def.query.clone();
         request.index_name = self.index.to_owned();
         // Sorting by score alone is the default order; `collapse` changes nothing about what an
@@ -325,7 +335,7 @@ impl<'a> Run<'a> {
         }
         for spec in &mut request.sort {
             if let quorix_search::SortField::Field(name) = &mut spec.field {
-                let target = resolve_field_alias(self.mapping, name)?;
+                let target = resolve_alias_with_rules(self.mapping, name, Some(rules))?;
                 if target != name.as_str() {
                     *name = target.to_owned();
                 }
@@ -338,7 +348,7 @@ impl<'a> Run<'a> {
         let mut ranked = rank_inner_docs(segments, &request, &docs, self.analyzers, self.sec)?;
         let total = ranked.len() as u64;
         if let Some(field) = &collapse {
-            let target = resolve_field_alias(self.mapping, field)?;
+            let target = resolve_alias_with_rules(self.mapping, field, Some(rules))?;
             ranked = quorix_search::keep_first_per_value(ranked, segments, target, self.sec)?;
         }
         let sorted = !request.sort.is_empty();
@@ -485,8 +495,15 @@ impl<'a> Run<'a> {
             }
         }
         if let Some(highlight) = &parsed.highlight {
-            let highlights =
-                compute_highlights(self.engine, highlight, &def.query, &hits, &[], self.sec)?;
+            let highlights = crate::highlight_hits::compute_highlights_in_scope(
+                self.engine,
+                highlight,
+                &def.query,
+                &hits,
+                &[],
+                Some(self.scope),
+                self.sec,
+            )?;
             for (slot, extra) in extras.iter_mut().zip(highlights) {
                 if let Some(extra) = extra {
                     slot.get_or_insert_with(Map::new).extend(extra);
@@ -532,12 +549,24 @@ impl<'a> Run<'a> {
             .iter()
             .map(|h: &SearchHitDocument| h.index.clone())
             .collect();
+        if let Some(names) = request.stored_fields.as_deref()
+            && crate::stored_hit_fields::wants_values(Some(names))
+        {
+            crate::stored_hit_fields::populate(self.scope, names, &mut result)?;
+        }
         if !parsed.fetch_fields.is_empty() {
             let skip = request.derived.keys().map(String::as_str).collect();
             crate::fetch_fields::populate(
                 self.scope,
                 &parsed.fetch_fields,
                 &skip,
+                &mut result,
+                self.sec,
+            )?;
+            crate::derived_overlay::populate_fields(
+                self.scope,
+                &parsed.fetch_fields,
+                &request.derived,
                 &mut result,
                 self.sec,
             )?;
@@ -597,7 +626,7 @@ impl SingleNodeEngine {
             else {
                 continue;
             };
-            let mapping = shard.mapping_snapshot.load();
+            let mapping = shard.unscoped_mapping.load();
             let resolved_query = result
                 .resolved_unit_queries
                 .get(group_idx)
@@ -606,7 +635,9 @@ impl SingleNodeEngine {
             let source_query = if let Some(rq) = resolved_query {
                 rq
             } else {
-                let mut rewritten = rewrite_query_for_index(query, &mapping)?;
+                let rules = scope.rules_for(target, sec);
+                let mut rewritten =
+                    rewrite_query_for_index_with_rules(query, &mapping, Some(rules))?;
                 self.rewrite_index_field(scope, target, &mut rewritten, sec)?;
                 let range = scope.group_segment_range(group_idx);
                 let readers: Vec<&dyn SegmentReader> = scope.snapshot.segments[range]

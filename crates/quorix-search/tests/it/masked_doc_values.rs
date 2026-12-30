@@ -191,3 +191,156 @@ fn terms_buckets_of_a_masked_field_merge_equal_masked_values() {
         "[REDACTED]"
     );
 }
+
+#[test]
+fn multi_valued_masked_keyword_orders_and_deduplicates_in_scoped_doc_values() {
+    let cards = FieldId::new(4);
+    let mut qseg = QsegWriter::new(SegmentUlid::from_bytes([0x5B; 16]), 2).expect("writer");
+    qseg.add_field_infos(&FieldInfosProto {
+        schema_version: 1,
+        fields: vec![FieldInfoEntry {
+            field_id: 4,
+            name: "cards".to_owned(),
+            field_type: "keyword".to_owned(),
+            doc_values: true,
+            ..Default::default()
+        }],
+    })
+    .expect("field infos");
+    let mut dv = DocValuesSectionWriter::new(2).expect("doc values");
+    let doc0 = [b"4111-2222".as_slice(), b"5555-6666".as_slice()];
+    let doc1 = [b"9999-0000".as_slice()];
+    dv.add_sorted_keyword_multi_column(cards, &[doc0.as_slice(), doc1.as_slice()])
+        .expect("cards");
+    dv.write_to_qseg(&mut qseg).expect("write dv");
+    let (bytes, _) = qseg.into_bytes().expect("bytes");
+    let raw =
+        QsegSegmentReader::from_qseg(Arc::new(QsegReader::open_bytes(bytes).unwrap()), None, None)
+            .expect("segment");
+    let sec = SecurityContext::unrestricted();
+
+    // SHA-256 flips lexical order: sha256("5555-6666") < sha256("4111-2222").
+    let sha_rules = Arc::new(
+        SecurityContext::new(Principal::new("u"), Tenant::Global, 1)
+            .with_masking_rule(FieldMaskingRule::new("cards", MaskingAlgorithm::Sha256Hash)),
+    );
+    let sha_seg = RestrictedSegment::new(&raw, sha_rules, None);
+    let sha_dv = sha_seg.doc_values(cards, &sec).expect("sha dv");
+    let terms = sha_dv.doc_terms(0).expect("doc_terms");
+    assert_eq!(terms.len(), 2);
+    assert!(terms[0] < terms[1], "masked terms must be sorted ascending");
+    assert!(
+        terms[0].starts_with(b"0c22"),
+        "expected sha256(5555-6666) first, got {:?}",
+        String::from_utf8_lossy(&terms[0])
+    );
+    let mut ords = Vec::new();
+    sha_dv.doc_ordinals(0, &mut ords).expect("doc_ordinals");
+    assert_eq!(ords.len(), 2);
+    assert!(ords[0] < ords[1]);
+    let mut decoded = Vec::new();
+    assert!(
+        sha_dv
+            .decode_ord_into(ords[0], &mut decoded)
+            .expect("decode")
+    );
+    assert_eq!(decoded, terms[0]);
+    assert!(
+        sha_dv
+            .decode_dict_ord_into(ords[0], &mut decoded)
+            .expect("decode_dict")
+    );
+    assert_eq!(decoded, terms[0]);
+    let mut visited = Vec::new();
+    let mask = [u64::MAX; 16];
+    sha_dv
+        .for_each_batch_1024_ordinals(0, &mask, |d, o| visited.push((d, o)))
+        .expect("batch");
+    let d0: Vec<u32> = visited
+        .iter()
+        .filter(|(d, _)| *d == 0)
+        .map(|(_, o)| *o)
+        .collect();
+    assert_eq!(d0, ords);
+
+    // Redact collapses distinct raw values into a single masked ordinal and value.
+    let redact_rules = Arc::new(
+        SecurityContext::new(Principal::new("u"), Tenant::Global, 1)
+            .with_masking_rule(FieldMaskingRule::new("cards", MaskingAlgorithm::Redact)),
+    );
+    let red_seg = RestrictedSegment::new(&raw, redact_rules, None);
+    let red_dv = red_seg.doc_values(cards, &sec).expect("redact dv");
+    assert_eq!(red_dv.doc_terms(0).unwrap(), vec![b"[REDACTED]".to_vec()]);
+    red_dv.doc_ordinals(0, &mut ords).unwrap();
+    assert_eq!(ords.len(), 1, "duplicate masked ordinals must deduplicate");
+    visited.clear();
+    red_dv
+        .for_each_batch_1024_ordinals(0, &mask, |d, o| visited.push((d, o)))
+        .unwrap();
+    assert_eq!(visited.len(), 2, "one entry per live doc");
+    assert_eq!(visited[0].1, visited[1].1);
+    assert_eq!(red_dv.term_count().unwrap(), None);
+    assert_eq!(red_dv.lookup_term(b"4111-2222").unwrap(), None);
+}
+
+#[test]
+fn fetch_inner_hits_projects_source_for_script_fields() {
+    use quorix_common::FlsPolicy;
+    use quorix_query::{AnalyzerRegistry, Query, ScriptSpec};
+    use quorix_search::{FieldValue, SearchRequest, SortCandidate, fetch_inner_hits};
+    use std::collections::BTreeMap;
+
+    let raw = segment();
+    let segments: Vec<Arc<dyn SegmentReader>> = vec![Arc::new(raw)];
+    let sec = SecurityContext::new(Principal::new("u"), Tenant::Global, 1)
+        .with_fls(FlsPolicy::Exclude(vec!["email".to_owned()]))
+        .with_masking_rule(FieldMaskingRule::new("city", MaskingAlgorithm::Redact));
+    let mut script_fields = BTreeMap::new();
+    script_fields.insert(
+        "city_seen".to_owned(),
+        ScriptSpec {
+            lang: "painless".to_owned(),
+            source: "params._source.city".to_owned(),
+            params: BTreeMap::new(),
+        },
+    );
+    script_fields.insert(
+        "has_email".to_owned(),
+        ScriptSpec {
+            lang: "painless".to_owned(),
+            source: "params._source.containsKey('email')".to_owned(),
+            params: BTreeMap::new(),
+        },
+    );
+    let mut request = SearchRequest::new(
+        "idx",
+        Query::MatchAll(quorix_query::MatchAllQuery { boost: 1.0 }),
+    );
+    request.script_fields = script_fields;
+    let winners = vec![SortCandidate {
+        segment_index: 0,
+        doc_id: 0,
+        score: 1.0,
+        sort_keys: Vec::new(),
+        rescore_trace: None,
+    }];
+    let hits = fetch_inner_hits(
+        &segments,
+        &request,
+        winners,
+        None,
+        None,
+        &AnalyzerRegistry::with_builtins(),
+        &sec,
+    )
+    .expect("fetch_inner_hits");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].fields.get("city_seen"),
+        Some(&vec![FieldValue::Keyword("[REDACTED]".to_owned())])
+    );
+    assert_eq!(
+        hits[0].fields.get("has_email"),
+        Some(&vec![FieldValue::Bool(false)])
+    );
+}

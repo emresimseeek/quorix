@@ -59,6 +59,7 @@ pub use typed_lower::{
     reject_unfit_values,
 };
 
+pub use dsl::parser::QUERY_NAMES;
 pub use quorix_analysis::AnalyzerRegistry;
 pub use suggest_tokens::{
     ShingleShape, SuggestToken, analyze_suggest_tokens, analyzer_shingle_shape,

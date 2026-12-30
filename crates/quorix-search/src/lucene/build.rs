@@ -727,15 +727,23 @@ impl<'a> Fields<'a> {
     /// Whether the query reads a field that the user must not see. Clauses are looked at one by
     /// one; a script has no parts that could be shown without the rest.
     fn hides(&self, query: &Query) -> bool {
+        let is_flat_object = |name: &str| {
+            self.mapping
+                .and_then(|m| m.get_field_path(name))
+                .is_some_and(|f| f.field_type == quorix_common::FieldType::FlatObject)
+        };
         let hidden = |field: &str| {
             let name = field.split('^').next().unwrap_or(field);
             // `join#parent` holds the ids that the field `join` names.
             let base = name.split('#').next().unwrap_or(name);
             !name.is_empty()
                 && !name.contains('*')
-                && [name, base]
-                    .iter()
-                    .any(|name| !self.sec.can_access_field_unmasked(name))
+                && [name, base].iter().any(|n| {
+                    !self.sec.can_access_field_unmasked(n)
+                        || (is_flat_object(n)
+                            && (self.sec.fls_may_hide_descendant(n)
+                                || self.sec.may_mask_descendant(n)))
+                })
         };
         let script = |script: &quorix_query::ScriptSpec| {
             quorix_query::script_exec::script_field_refs(script)

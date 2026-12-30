@@ -183,7 +183,7 @@ fn hydrate_raw_slice(
         col: None,
         caused_by: None,
     })?;
-    hydrate_lazy_value(&lazy, arena, security, mask_fn, path_buf)
+    hydrate_lazy_value(&lazy, arena, security, mask_fn, None, path_buf)
 }
 
 fn hydrate_lazy_value(
@@ -191,12 +191,23 @@ fn hydrate_lazy_value(
     arena: &mut ScriptArena,
     security: Option<&SecurityContext>,
     mask_fn: Option<&MaskValueFn<'_>>,
+    active_mask: Option<&FieldMaskingRule>,
     path_buf: &mut String,
 ) -> QuorixResult<DefValue> {
     match lazy.get_type() {
         JsonType::Null => Ok(DefValue::null()),
-        JsonType::Boolean => Ok(DefValue::from_bool(lazy.as_bool().unwrap_or(false))),
+        JsonType::Boolean => match active_mask {
+            Some(rule) => arena
+                .alloc_str(&apply_mask(rule, lazy, mask_fn))
+                .map_err(map_arena_err),
+            None => Ok(DefValue::from_bool(lazy.as_bool().unwrap_or(false))),
+        },
         JsonType::Number => {
+            if let Some(rule) = active_mask {
+                return arena
+                    .alloc_str(&apply_mask(rule, lazy, mask_fn))
+                    .map_err(map_arena_err);
+            }
             if let Some(i) = lazy.as_i64() {
                 Ok(DefValue::from_i64(i))
             } else if let Some(u) = lazy.as_u64() {
@@ -212,6 +223,11 @@ fn hydrate_lazy_value(
             }
         }
         JsonType::String => {
+            if let Some(rule) = active_mask {
+                return arena
+                    .alloc_str(&apply_mask(rule, lazy, mask_fn))
+                    .map_err(map_arena_err);
+            }
             let s = lazy.as_str().unwrap_or("");
             arena.alloc_str(s).map_err(map_arena_err)
         }
@@ -229,7 +245,27 @@ fn hydrate_lazy_value(
                     col: None,
                     caused_by: None,
                 })?;
-                let dv = hydrate_lazy_value(&item, arena, security, mask_fn, path_buf)?;
+                if matches!(item.get_type(), JsonType::Object | JsonType::Array)
+                    && let Some(sec) = security
+                    && !sec.is_field_allowed(path_buf.as_str())
+                    && !could_have_allowed_descendant(sec, path_buf.as_str())
+                {
+                    continue;
+                }
+                let dv =
+                    hydrate_lazy_value(&item, arena, security, mask_fn, active_mask, path_buf)?;
+                if matches!(item.get_type(), JsonType::Object)
+                    && let Some(sec) = security
+                    && !sec.is_field_allowed(path_buf.as_str())
+                {
+                    let len = dv
+                        .as_chunk_ref()
+                        .and_then(|h| arena.map_len(h))
+                        .unwrap_or(0);
+                    if len == 0 {
+                        continue;
+                    }
+                }
                 arena.list_push(handle, dv).map_err(map_arena_err)?;
             }
             Ok(list)
@@ -257,21 +293,29 @@ fn hydrate_lazy_value(
                 }
                 path_buf.push_str(key_str);
 
+                let mut next_mask = active_mask;
                 if let Some(sec) = security {
-                    // Check masking rule first if allowed; skip denied leaf/subtree unless
-                    // an FLS include rule might match a descendant inside an object.
-                    let is_obj = val_lazy.get_type() == JsonType::Object;
+                    let kind = val_lazy.get_type();
+                    let is_container = matches!(kind, JsonType::Object | JsonType::Array);
                     if !sec.is_field_allowed(path_buf.as_str()) {
-                        if !is_obj || !could_have_allowed_descendant(sec, path_buf.as_str()) {
+                        if !is_container || !could_have_allowed_descendant(sec, path_buf.as_str()) {
                             continue;
                         }
-                        // Recurse into object so allowed nested fields can be retained.
-                        let child_dv =
-                            hydrate_lazy_value(&val_lazy, arena, security, mask_fn, path_buf)?;
-                        let child_len = child_dv
-                            .as_chunk_ref()
-                            .and_then(|h| arena.map_len(h))
-                            .unwrap_or(0);
+                        let child_mask = sec.masking_rule_for(path_buf.as_str()).or(active_mask);
+                        let child_dv = hydrate_lazy_value(
+                            &val_lazy, arena, security, mask_fn, child_mask, path_buf,
+                        )?;
+                        let child_len = if kind == JsonType::Object {
+                            child_dv
+                                .as_chunk_ref()
+                                .and_then(|h| arena.map_len(h))
+                                .unwrap_or(0)
+                        } else {
+                            child_dv
+                                .as_chunk_ref()
+                                .and_then(|h| arena.list_len(h))
+                                .unwrap_or(0)
+                        };
                         if child_len > 0 {
                             let key_dv = arena.alloc_str(key_str).map_err(map_arena_err)?;
                             arena
@@ -281,18 +325,11 @@ fn hydrate_lazy_value(
                         continue;
                     }
 
-                    if let Some(rule) = sec.masking_rule_for(path_buf.as_str()) {
-                        let masked = apply_mask(rule, &val_lazy, mask_fn);
-                        let key_dv = arena.alloc_str(key_str).map_err(map_arena_err)?;
-                        let val_dv = arena.alloc_str(&masked).map_err(map_arena_err)?;
-                        arena
-                            .map_insert(handle, key_dv, val_dv)
-                            .map_err(map_arena_err)?;
-                        continue;
-                    }
+                    next_mask = sec.masking_rule_for(path_buf.as_str()).or(active_mask);
                 }
 
-                let val_dv = hydrate_lazy_value(&val_lazy, arena, security, mask_fn, path_buf)?;
+                let val_dv =
+                    hydrate_lazy_value(&val_lazy, arena, security, mask_fn, next_mask, path_buf)?;
                 let key_dv = arena.alloc_str(key_str).map_err(map_arena_err)?;
                 arena
                     .map_insert(handle, key_dv, val_dv)
@@ -473,5 +510,33 @@ pub fn write_json_string(s: &str, out: &mut Vec<u8>) {
 fn map_arena_err(err: impl std::fmt::Display) -> QuorixError {
     QuorixError::IllegalArgument {
         reason: format!("painless arena error during _source hydration: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quorix_common::FlsPolicy;
+
+    #[test]
+    fn hydrate_handles_array_include_and_masking_shapes() {
+        let raw =
+            br#"{"pay":[{"who":"alice","iban":"DE111","cards":["4111-2222",null],"note":null}]}"#;
+        let sec = SecurityContext::unrestricted()
+            .with_fls(FlsPolicy::Include(vec![
+                "pay.who".into(),
+                "pay.cards".into(),
+                "pay.note".into(),
+            ]))
+            .with_masking_rule(FieldMaskingRule::new("pay.cards", MaskingAlgorithm::Redact))
+            .with_masking_rule(FieldMaskingRule::new("pay.note", MaskingAlgorithm::Redact));
+        let mut arena = ScriptArena::new(64).expect("arena");
+        let dv = hydrate_json_bytes_to_arena(raw, &mut arena, Some(&sec), None).expect("hydrate");
+        let mut out = Vec::new();
+        write_def_value_json(dv, &arena, &mut out);
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            r#"{"pay":[{"who":"alice","cards":["[REDACTED]",null],"note":null}]}"#
+        );
     }
 }

@@ -1380,6 +1380,34 @@ fn extract_dv_column_window(
                         col_buf[rel as usize] = SortValue::Keyword(s);
                     }
                 });
+            } else if dv.term_count()?.is_none() {
+                // Masked columns hide ordinal order, so compare the masked term bytes directly.
+                let mut best_terms: [Option<Vec<u8>>; MICRO_BATCH_DOCS] =
+                    std::array::from_fn(|_| None);
+                dv.for_each_batch_1024_ordinals(base_doc, words, |doc_id, ord| {
+                    let rel = (doc_id - base_doc) as usize;
+                    let Ok(Some(term_bytes)) = dv.get_term_owned(ord) else {
+                        return;
+                    };
+                    let replace = match &best_terms[rel] {
+                        None => true,
+                        Some(cur) => match mode {
+                            SortMode::Min => term_bytes < *cur,
+                            SortMode::Max | SortMode::Sum | SortMode::Avg | SortMode::Median => {
+                                term_bytes > *cur
+                            }
+                        },
+                    };
+                    if replace {
+                        best_terms[rel] = Some(term_bytes);
+                    }
+                })?;
+                active_mask.for_each_active(|rel| {
+                    if let Some(term_bytes) = best_terms[rel as usize].take() {
+                        let s = String::from_utf8_lossy(&term_bytes).into_owned();
+                        col_buf[rel as usize] = SortValue::Keyword(s);
+                    }
+                });
             } else {
                 let mut best_ords = [u32::MAX; MICRO_BATCH_DOCS];
                 dv.for_each_batch_1024_ordinals(base_doc, words, |doc_id, ord| {
@@ -1425,6 +1453,29 @@ pub fn extract_script_fields(
     sec: &SecurityContext,
     out: &mut BTreeMap<String, Vec<FieldValue>>,
 ) -> QuorixResult<()> {
+    extract_script_fields_with_source_sec(
+        segment,
+        doc_id,
+        score,
+        script_fields,
+        source_bytes,
+        sec,
+        sec,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_script_fields_with_source_sec(
+    segment: &dyn SegmentReader,
+    doc_id: u32,
+    score: f32,
+    script_fields: &BTreeMap<String, quorix_query::ScriptSpec>,
+    source_bytes: Option<&[u8]>,
+    sec: &SecurityContext,
+    source_sec: &SecurityContext,
+    out: &mut BTreeMap<String, Vec<FieldValue>>,
+) -> QuorixResult<()> {
     for (name, spec) in script_fields {
         let mut compiled = quorix_query::CompiledSearchScript::compile(
             spec,
@@ -1435,8 +1486,13 @@ pub fn extract_script_fields(
         if !bridge.load_doc(doc_id) {
             continue;
         }
-        let val =
-            compiled.eval_value_on_bridge_with_source(&bridge, sec, score, None, source_bytes)?;
+        let val = compiled.eval_value_on_bridge_with_source(
+            &bridge,
+            source_sec,
+            score,
+            None,
+            source_bytes,
+        )?;
         let values = script_value_to_field_values(val);
         if !values.is_empty() {
             out.insert(name.clone(), values);
@@ -1643,22 +1699,10 @@ pub fn extract_docvalue_fields(
                     }
                 }
                 ColumnKind::SortedKeyword => {
-                    let base_doc = doc_id & !((MICRO_BATCH_DOCS as u32) - 1);
-                    let rel = (doc_id - base_doc) as usize;
-                    let mut mask = SelectionMask::new_empty();
-                    mask.set(rel);
-                    let mut ords = Vec::new();
-                    dv.for_each_batch_1024_ordinals(base_doc, mask.as_words(), |_d, ord| {
-                        ords.push(ord);
-                    })?;
-                    ords.sort_unstable();
-                    ords.dedup();
-                    for ord in ords {
-                        if let Some(term_bytes) = dv.get_term_owned(ord)? {
-                            vals.push(FieldValue::Keyword(
-                                String::from_utf8_lossy(&term_bytes).into_owned(),
-                            ));
-                        }
+                    for term_bytes in dv.doc_terms(doc_id)? {
+                        vals.push(FieldValue::Keyword(
+                            String::from_utf8_lossy(&term_bytes).into_owned(),
+                        ));
                     }
                 }
             }

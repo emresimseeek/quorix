@@ -611,18 +611,21 @@ fn discover_unit_schema(
     engine: &SingleNodeEngine,
     index: &str,
     scope: &SearchScope,
-    sec: &SecurityContext,
+    seg_sec: &SecurityContext,
+    rules: &crate::field_rules::FieldRules<'_>,
     multi_value_fields: &BTreeSet<String>,
 ) -> SchemaRef {
-    let seg_schema = discover_schema(&scope.snapshot.segments, sec, multi_value_fields);
+    let seg_schema = discover_schema(&scope.snapshot.segments, seg_sec, multi_value_fields);
     let state = engine.store.current_state();
     let Some(meta) = state.index_by_name(index) else {
         return seg_schema;
     };
-    let visible = engine.visible_mapping(sec, meta);
+    let visible = engine.visible_mapping(rules.as_security_context(), meta);
     let mut fields: BTreeMap<String, (DataType, Option<String>)> = BTreeMap::new();
     for field in seg_schema.fields() {
-        if field.name() == SCORE_COLUMN_NAME || !sec.is_field_allowed(field.name()) {
+        if field.name() == SCORE_COLUMN_NAME
+            || !rules.is_visible_in_mapping(&meta.mapping, field.name())
+        {
             continue;
         }
         fields.insert(
@@ -633,14 +636,22 @@ fn discover_unit_schema(
             ),
         );
     }
-    collect_mapping_fields("", &visible.fields, sec, multi_value_fields, &mut fields);
+    collect_mapping_fields(
+        "",
+        &visible.fields,
+        &meta.mapping,
+        rules,
+        multi_value_fields,
+        &mut fields,
+    );
     build_ordered_schema(fields, false)
 }
 
 fn collect_mapping_fields(
     parent: &str,
     map: &BTreeMap<String, FieldMapping>,
-    sec: &SecurityContext,
+    full_mapping: &quorix_common::metadata::IndexMapping,
+    rules: &crate::field_rules::FieldRules<'_>,
     multi_value_fields: &BTreeSet<String>,
     out: &mut BTreeMap<String, (DataType, Option<String>)>,
 ) {
@@ -651,7 +662,14 @@ fn collect_mapping_fields(
             format!("{parent}.{name}")
         };
         if !mapping.sub_fields.is_empty() {
-            collect_mapping_fields(&path, &mapping.sub_fields, sec, multi_value_fields, out);
+            collect_mapping_fields(
+                &path,
+                &mapping.sub_fields,
+                full_mapping,
+                rules,
+                multi_value_fields,
+                out,
+            );
         }
         if matches!(
             mapping.field_type,
@@ -661,7 +679,7 @@ fn collect_mapping_fields(
         }
         if path == SCORE_COLUMN_NAME
             || path == INDEX_COLUMN_NAME
-            || !sec.is_field_allowed(&path)
+            || !rules.is_visible_in_mapping(full_mapping, &path)
             || out.contains_key(&path)
         {
             continue;
@@ -764,8 +782,16 @@ async fn handle_schema_step(
             serde_json::from_slice(&body).map_err(|e| QuorixError::IllegalArgument {
                 reason: format!("invalid schema step body: {e}"),
             })?;
+        let rules = crate::field_rules::FieldRules::for_index(&eng, &sec, &req.index);
         let (scope, sec) = open_unit_scope(&eng, &req.index, req.shard, req.split, &sec)?;
-        let schema = discover_unit_schema(&eng, &req.index, &scope, &sec, &req.multi_value_fields);
+        let schema = discover_unit_schema(
+            &eng,
+            &req.index,
+            &scope,
+            &sec,
+            &rules,
+            &req.multi_value_fields,
+        );
         let ipc = encode_ipc_page(&schema, None)?;
         Ok(ipc_response(ipc, None, true))
     })
@@ -784,17 +810,22 @@ async fn handle_open_step(
             serde_json::from_slice(&body).map_err(|e| QuorixError::IllegalArgument {
                 reason: format!("invalid open step body: {e}"),
             })?;
+        let rules = crate::field_rules::FieldRules::for_index(&eng, &sec, &req.index);
         let (scope, sec) = open_unit_scope(&eng, &req.index, req.shard, req.split, &sec)?;
-        let full_schema =
-            discover_unit_schema(&eng, &req.index, &scope, &sec, &req.multi_value_fields);
+        let full_schema = discover_unit_schema(
+            &eng,
+            &req.index,
+            &scope,
+            &sec,
+            &rules,
+            &req.multi_value_fields,
+        );
         // Filter requested columns through FLS again so disallowed fields are never projected.
         let allowed_columns: Vec<String> = req
             .columns
             .iter()
             .filter(|name| {
-                *name == SCORE_COLUMN_NAME
-                    || *name == INDEX_COLUMN_NAME
-                    || sec.is_field_allowed(name)
+                *name == SCORE_COLUMN_NAME || *name == INDEX_COLUMN_NAME || rules.is_allowed(name)
             })
             .cloned()
             .collect();
@@ -1223,9 +1254,15 @@ pub(crate) fn local_table_with_schema(
         ..ResolvedTarget::default()
     };
     let (scope, scoped_sec) = engine.open_sql_tables(&resolved, sec)?;
-    // Field rules belong to an index; the context of the whole request allows no field at all.
-    let index_sec = engine.index_security(sec, name);
-    let schema = discover_unit_schema(engine, name, &scope, &index_sec, multi_value_fields);
+    let rules = crate::field_rules::FieldRules::for_index(engine, sec, name);
+    let schema = discover_unit_schema(
+        engine,
+        name,
+        &scope,
+        &scoped_sec,
+        &rules,
+        multi_value_fields,
+    );
     Ok((scope.snapshot.segments.clone(), scoped_sec, schema))
 }
 
@@ -1522,6 +1559,11 @@ impl RemoteUnitSource for ClusterUnitSource {
                 let sec_owned = self.sec.clone();
                 let breakers = Arc::clone(&self.breakers);
                 let local_res = run_on_search_pool(&self.engine, move || {
+                    let rules = crate::field_rules::FieldRules::for_index(
+                        &eng,
+                        &sec_owned,
+                        &unit_owned.index,
+                    );
                     let (scope, sec) = open_unit_scope(
                         &eng,
                         &unit_owned.index,
@@ -1534,6 +1576,7 @@ impl RemoteUnitSource for ClusterUnitSource {
                         &unit_owned.index,
                         &scope,
                         &sec,
+                        &rules,
                         &req_owned.multi_value_fields,
                     );
                     let projected_schema =
@@ -1831,6 +1874,7 @@ async fn discover_remote_table_schema(
                 let sec_owned = sec.clone();
                 let mv_owned = multi_value_fields.clone();
                 let schema = run_on_search_pool(engine, move || {
+                    let rules = crate::field_rules::FieldRules::for_index(&eng, &sec_owned, &index);
                     let (scope, scoped_sec) =
                         open_unit_scope(&eng, &index, shard, split, &sec_owned)?;
                     Ok(discover_unit_schema(
@@ -1838,6 +1882,7 @@ async fn discover_remote_table_schema(
                         &index,
                         &scope,
                         &scoped_sec,
+                        &rules,
                         &mv_owned,
                     ))
                 })

@@ -1898,7 +1898,7 @@ impl SingleNodeEngine {
         let mut out = BTreeMap::new();
         for name in targets {
             let meta = self.get_index_metadata(name)?;
-            let sec = self.index_security(sec, name);
+            let rules = crate::field_rules::FieldRules::for_index(self, sec, name);
             let mut flat = BTreeMap::new();
             collect_flat_fields("", &meta.mapping.fields, &mut flat);
             let mut index_fields = BTreeMap::new();
@@ -1906,7 +1906,7 @@ impl SingleNodeEngine {
                 if !fm.sub_fields.is_empty() && matches!(fm.field_type, FieldType::Nested) {
                     continue;
                 }
-                if !sec.is_field_allowed(&path) {
+                if !rules.is_visible_in_mapping(&meta.mapping, &path) {
                     continue;
                 }
                 if matches_any_glob(&path, field_patterns) {
@@ -1940,7 +1940,7 @@ impl SingleNodeEngine {
 
         // Metadata fields (present on every index and visible to everyone).
         for (field, ftype, searchable, aggregatable) in build_metadata_fields() {
-            let hidden = sec.access.is_none() && !sec.is_field_allowed(field);
+            let hidden = crate::field_rules::is_metadata_field_hidden(sec, field);
             // Without an index there is nothing to describe.
             if all_indices.is_empty() || hidden || !matches_any_glob(field, field_patterns) {
                 continue;
@@ -1966,7 +1966,7 @@ impl SingleNodeEngine {
 
         for name in targets {
             let meta = self.get_index_metadata(name)?;
-            let sec = self.index_security(sec, name);
+            let rules = crate::field_rules::FieldRules::for_index(self, sec, name);
             let mut flat = BTreeMap::new();
             collect_flat_fields("", &meta.mapping.fields, &mut flat);
             let mut nested_parents_to_add: BTreeMap<String, &'static str> = BTreeMap::new();
@@ -1989,7 +1989,9 @@ impl SingleNodeEngine {
                 }
             }
             for (path, fm) in flat {
-                if !sec.is_field_allowed(&path) || !matches_any_glob(&path, field_patterns) {
+                if !rules.is_visible_in_mapping(&meta.mapping, &path)
+                    || !matches_any_glob(&path, field_patterns)
+                {
                     continue;
                 }
                 // OpenSearch includes ancestor `nested` and `object` fields whenever a child
@@ -1999,7 +2001,7 @@ impl SingleNodeEngine {
                     let parent = &rest[..dot];
                     if let Some(pfm) = meta.mapping.get_field_path(parent)
                         && matches!(pfm.field_type, FieldType::Nested | FieldType::Object)
-                        && sec.is_field_allowed(parent)
+                        && rules.allows_object_or_descendant(parent)
                         && !inside_disabled_objects(&meta.mapping, parent)
                     {
                         let kind = if pfm.field_type == FieldType::Nested {
@@ -2237,13 +2239,15 @@ impl SingleNodeEngine {
         let expensive_errors: Vec<Option<String>> = targets
             .iter()
             .map(|idx| {
+                let rules = crate::field_rules::FieldRules::for_index(self, sec, idx);
                 let meta = self
                     .shard(idx)
                     .ok()
                     .map(|shard| Arc::clone(&Self::lock(&shard).metadata));
                 let registry = self.analyzers_for_index(idx);
                 if let Some(meta) = meta.as_deref()
-                    && let Err(err) = crate::validate_query::check_against_mapping(meta, &query)
+                    && let Err(err) =
+                        crate::validate_query::check_against_mapping(meta, &query, &rules)
                 {
                     return Some(crate::validate_query::exception_text(&err));
                 }
@@ -2267,7 +2271,7 @@ impl SingleNodeEngine {
                     return None;
                 }
                 let index = std::slice::from_ref(idx);
-                let string_field = |f: &str| self.field_kind(index, f);
+                let string_field = |f: &str| self.field_kind_sec(index, f, sec);
                 let mut probe = query.clone();
                 crate::search_limits::forbid_expensive_query_strings(&mut probe);
                 crate::search_limits::check_expensive(&probe, &string_field)
@@ -2290,6 +2294,8 @@ impl SingleNodeEngine {
                 .zip(&shard_counts)
                 .zip(&target_units)
             {
+                let rules = crate::field_rules::FieldRules::for_index(self, sec, idx);
+                let idx_sec = rules.as_security_context();
                 let meta = self
                     .shard(idx)
                     .ok()
@@ -2314,12 +2320,17 @@ impl SingleNodeEngine {
                                     .collect();
                                 let mut unit_query = query.clone();
                                 if let Some(scope) = &scope {
-                                    let _ =
-                                        self.rewrite_index_field(scope, 0, &mut unit_query, sec);
+                                    let _ = self.rewrite_index_field(
+                                        scope,
+                                        0,
+                                        &mut unit_query,
+                                        idx_sec,
+                                    );
                                 }
-                                let unit_query = crate::engine::rewrite_query_for_index(
+                                let unit_query = crate::engine::rewrite_query_for_index_with_rules(
                                     &unit_query,
                                     &meta.mapping,
+                                    Some(idx_sec),
                                 )
                                 .unwrap_or(unit_query);
                                 let unit_query =
@@ -2334,7 +2345,7 @@ impl SingleNodeEngine {
                                     &unit_query,
                                     &meta.mapping,
                                     &segments,
-                                    sec,
+                                    idx_sec,
                                     &registry,
                                 )
                             }
@@ -2362,10 +2373,14 @@ impl SingleNodeEngine {
                         let mut query = query.clone();
                         if let Some(scope) = &scope {
                             // A failure shows when the query runs.
-                            let _ = self.rewrite_index_field(scope, 0, &mut query, sec);
+                            let _ = self.rewrite_index_field(scope, 0, &mut query, idx_sec);
                         }
-                        let query = crate::engine::rewrite_query_for_index(&query, &meta.mapping)
-                            .unwrap_or(query);
+                        let query = crate::engine::rewrite_query_for_index_with_rules(
+                            &query,
+                            &meta.mapping,
+                            Some(idx_sec),
+                        )
+                        .unwrap_or(query);
                         let query = quorix_search::rewrite_neural_sparse_queries_with_analyzers(
                             &query,
                             Some(&registry),
@@ -2377,7 +2392,7 @@ impl SingleNodeEngine {
                             &query,
                             &meta.mapping,
                             &segments,
-                            sec,
+                            idx_sec,
                             &registry,
                         )
                     }
@@ -2447,7 +2462,7 @@ impl SingleNodeEngine {
             })?;
         if !self.allow_expensive_queries() {
             let index = std::slice::from_ref(&shard.name);
-            let string_field = |f: &str| self.field_kind(index, f);
+            let string_field = |f: &str| self.field_kind_sec(index, f, sec);
             crate::search_limits::check_expensive(&query, &string_field)
                 .map_err(QuorixError::query_creation_failed)?;
             crate::search_limits::forbid_expensive_query_strings(&mut query);
@@ -2481,12 +2496,16 @@ impl SingleNodeEngine {
         };
 
         let analyzers = self.analyzers_for_index(&meta.name);
+        let rules = scope.rules_for(0, sec);
         // The query a search of this index runs.
         self.rewrite_index_field(&scope, 0, &mut query, sec)?;
-        let query = crate::engine::rewrite_query_for_index(&query, &meta.mapping)?;
+        let query =
+            crate::engine::rewrite_query_for_index_with_rules(&query, &meta.mapping, Some(rules))?;
+        let visible =
+            crate::field_rules::FieldRules::from_resolved(rules).visible_mapping(&meta.mapping);
         let query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
             &query,
-            Some(&meta.mapping),
+            Some(visible.as_mapping()),
             Some(&analyzers),
             false,
         )?;
@@ -2521,13 +2540,14 @@ impl SingleNodeEngine {
             sec,
             cancel,
         )?;
+        let visible = self.visible_mapping(rules, &meta);
         let explanation = quorix_search::explain_document(
             &plan,
             readers[seg_idx].as_ref(),
             doc_id,
             scored.first().copied().flatten(),
-            Some(&meta.mapping),
-            sec,
+            Some(&visible),
+            rules,
             &analyzers,
         );
         let matched = scored.first().is_some_and(Option::is_some);

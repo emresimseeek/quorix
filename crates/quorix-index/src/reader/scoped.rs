@@ -3,11 +3,13 @@
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use hashbrown::HashTable;
 use quorix_common::{
-    BitsetView, EffectiveLiveDocs, FieldId, FixedBitset, ParentBitset, QuorixError, QuorixResult,
-    SELECTION_MASK_DOCS, SELECTION_MASK_WORDS, SecurityContext,
+    BitsetView, BreakerKind, CircuitBreakerRegistry, EffectiveLiveDocs, FieldId, FixedBitset,
+    MemoryReservation, ParentBitset, QuorixError, QuorixResult, SELECTION_MASK_DOCS,
+    SELECTION_MASK_WORDS, SecurityContext,
 };
 use quorix_storage::{AlignedBufPool, RandomReadWrite};
 use quorix_vector::{
@@ -1991,6 +1993,376 @@ pub struct ScopedDocValues<'a> {
     nanos_as_millis: bool,
     /// Replaces every keyword value this view hands out (field masking).
     value_mask: Option<ValueMask>,
+    /// Lazy masked-byte ordinal table built on first ordinal access when `value_mask` is set.
+    masked_dict: OnceLock<Arc<MaskedDict>>,
+    /// Canonical key of `value_mask` used with `segment_masked_dicts` / `request_masked_dicts`.
+    masked_dict_key: Option<String>,
+    /// Segment-scoped cache shared across non-DLS requests on the same segment snapshot.
+    segment_masked_dicts: Option<Arc<MaskedDictCache>>,
+    /// Request-scoped cache used when DLS is active so ordinal counts never cross users.
+    request_masked_dicts: Option<Arc<MaskedDictCache>>,
+    /// Optional circuit breaker registry charged before building a [`MaskedDict`].
+    breakers: Option<CircuitBreakerRegistry>,
+}
+
+/// Flat-arena masked ordinal dictionary built for one `(segment, field, mask)` combination.
+pub struct MaskedDict {
+    /// Indexed by raw ordinal; `u32::MAX` for ordinals not referenced by any live document.
+    raw_to_masked: Vec<u32>,
+    /// Concatenated distinct masked terms in strictly ascending byte order.
+    arena: Vec<u8>,
+    /// Byte offsets into `arena`; length is `term_count + 1`.
+    offsets: Vec<u64>,
+    /// Fielddata breaker reservation held for the lifetime of this dictionary.
+    _reservation: Option<MemoryReservation>,
+}
+
+impl std::fmt::Debug for MaskedDict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaskedDict")
+            .field("raw_ords", &self.raw_to_masked.len())
+            .field("unique_terms", &self.term_count())
+            .field("arena_bytes", &self.arena.len())
+            .finish()
+    }
+}
+
+impl MaskedDict {
+    #[inline]
+    fn term_count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn term(&self, ord: u32) -> Option<&[u8]> {
+        let idx = ord as usize;
+        let start = *self.offsets.get(idx)? as usize;
+        let end = *self.offsets.get(idx + 1)? as usize;
+        self.arena.get(start..end)
+    }
+
+    /// Approximate heap bytes retained by this dictionary.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.raw_to_masked
+            .len()
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(self.arena.len())
+            .saturating_add(
+                self.offsets
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+    }
+}
+
+type MaskedDictKey = (FieldId, String);
+type MaskedDictSlot = Arc<Mutex<Option<Arc<MaskedDict>>>>;
+
+/// Segment-side cache storing [`MaskedDict`] instances keyed by `(FieldId, mask_key)`.
+///
+/// Allocates nothing until a masked keyword column actually builds an ordinal dictionary, and
+/// drops all cached dictionaries (and their circuit-breaker reservations) with the segment.
+#[derive(Debug, Default)]
+pub struct MaskedDictCache {
+    entries: OnceLock<Mutex<hashbrown::HashMap<MaskedDictKey, MaskedDictSlot>>>,
+}
+
+impl MaskedDictCache {
+    /// Creates an empty, zero-allocation cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: OnceLock::new(),
+        }
+    }
+
+    /// Approximate retained bytes across all cached dictionaries.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let Some(map) = self.entries.get() else {
+            return 0;
+        };
+        let Ok(guard) = map.lock() else {
+            return 0;
+        };
+        guard
+            .values()
+            .filter_map(|slot| {
+                slot.lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|d| d.approx_bytes()))
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Returns the cached dictionary for `key`, or runs `build` once per key (never caching errors).
+    fn get_or_build(
+        &self,
+        key: MaskedDictKey,
+        build: impl FnOnce() -> Result<MaskedDict, DocValuesError>,
+    ) -> Result<Arc<MaskedDict>, DocValuesError> {
+        let map = self.entries.get_or_init(Mutex::default);
+        let slot = {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                guard
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(Mutex::new(None))),
+            )
+        };
+        let mut cell = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cell.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build()?);
+        *cell = Some(Arc::clone(&built));
+        Ok(built)
+    }
+}
+
+fn to_dv_breaker_err(err: QuorixError) -> DocValuesError {
+    match err {
+        QuorixError::CircuitBreaking {
+            reason,
+            bytes_wanted,
+            bytes_limit,
+            durability,
+        } => DocValuesError::CircuitBreaking {
+            reason,
+            bytes_wanted,
+            bytes_limit,
+            durability,
+        },
+        other => DocValuesError::Io {
+            reason: other.to_string(),
+        },
+    }
+}
+
+struct MaskedDictBreaker {
+    reservation: Option<MemoryReservation>,
+    charged: u64,
+}
+
+impl MaskedDictBreaker {
+    fn reserve(
+        breakers: Option<&CircuitBreakerRegistry>,
+        initial_bytes: u64,
+    ) -> Result<Self, DocValuesError> {
+        let Some(breakers) = breakers else {
+            return Ok(Self {
+                reservation: None,
+                charged: 0,
+            });
+        };
+        if initial_bytes == 0 {
+            return Ok(Self {
+                reservation: Some(
+                    breakers
+                        .reserve(BreakerKind::Fielddata, 0)
+                        .map_err(to_dv_breaker_err)?,
+                ),
+                charged: 0,
+            });
+        }
+        let res = breakers
+            .reserve(BreakerKind::Fielddata, initial_bytes)
+            .map_err(to_dv_breaker_err)?;
+        Ok(Self {
+            reservation: Some(res),
+            charged: initial_bytes,
+        })
+    }
+
+    fn ensure(&mut self, needed_bytes: u64) -> Result<(), DocValuesError> {
+        const CHUNK: u64 = 1024 * 1024;
+        if needed_bytes <= self.charged {
+            return Ok(());
+        }
+        let Some(res) = self.reservation.as_mut() else {
+            return Ok(());
+        };
+        let delta = (needed_bytes - self.charged).max(CHUNK);
+        res.grow(delta).map_err(to_dv_breaker_err)?;
+        self.charged = self.charged.saturating_add(delta);
+        Ok(())
+    }
+
+    fn finish(mut self, retained_bytes: u64) -> Option<MemoryReservation> {
+        let mut res = self.reservation.take()?;
+        if self.charged > retained_bytes {
+            res.shrink(self.charged - retained_bytes);
+        }
+        Some(res)
+    }
+}
+
+fn build_masked_dict(
+    kw: &SortedKeywordColumnReader<'_>,
+    live_docs: &EffectiveLiveDocs<'_>,
+    mask: &ValueMask,
+    breakers: Option<&CircuitBreakerRegistry>,
+) -> Result<MaskedDict, DocValuesError> {
+    let term_count = kw.term_count() as usize;
+    if term_count == 0 {
+        return Ok(MaskedDict {
+            raw_to_masked: Vec::new(),
+            arena: Vec::new(),
+            offsets: vec![0],
+            _reservation: None,
+        });
+    }
+    let words = term_count.div_ceil(64);
+    let mut live_bits = vec![0u64; words];
+    let live_count = if matches!(live_docs, EffectiveLiveDocs::AllLive { .. }) {
+        live_bits.fill(u64::MAX);
+        if let Some(last) = live_bits.last_mut() {
+            let rem = term_count & 63;
+            if rem != 0 {
+                *last = (1u64 << rem) - 1;
+            }
+        }
+        term_count
+    } else {
+        let limit = kw.doc_count().min(live_docs.max_doc());
+        let mut base_doc = 0u32;
+        let mut seen = 0usize;
+        while base_doc < limit {
+            let mut eff = [0u64; SELECTION_MASK_WORDS];
+            if live_docs.fill_selection_mask_1024(base_doc, &mut eff) > 0 {
+                kw.for_each_batch_1024_ordinals(base_doc, &eff, |_doc, ord| {
+                    let idx = ord as usize;
+                    if let Some(w) = live_bits.get_mut(idx >> 6) {
+                        let bit = 1u64 << (idx & 63);
+                        if (*w & bit) == 0 {
+                            *w |= bit;
+                            seen += 1;
+                        }
+                    }
+                })?;
+            }
+            let Some(next) = base_doc.checked_add(SELECTION_MASK_DOCS) else {
+                break;
+            };
+            base_doc = next;
+        }
+        seen
+    };
+
+    if live_count == 0 {
+        return Ok(MaskedDict {
+            raw_to_masked: Vec::new(),
+            arena: Vec::new(),
+            offsets: vec![0],
+            _reservation: None,
+        });
+    }
+
+    // Reserve working memory against the fielddata breaker before allocating the dictionary.
+    let initial_unique = live_count.min(4096);
+    let raw_map_bytes = term_count.saturating_mul(std::mem::size_of::<u32>()) as u64;
+    let initial_bytes = raw_map_bytes
+        .saturating_add(words.saturating_mul(8) as u64)
+        .saturating_add(initial_unique.saturating_mul(24) as u64);
+    let mut accounting = MaskedDictBreaker::reserve(breakers, initial_bytes)?;
+
+    let mut raw_to_temp = vec![u32::MAX; term_count];
+    let mut temp_arena: Vec<u8> = Vec::with_capacity(initial_unique.saturating_mul(16));
+    let mut temp_offsets: Vec<u64> = Vec::with_capacity(initial_unique + 1);
+    temp_offsets.push(0);
+    let mut unique_table: HashTable<u32> = HashTable::with_capacity(initial_unique);
+    let mut unique_hashes: Vec<u64> = Vec::with_capacity(initial_unique);
+
+    let mut raw_buf = Vec::new();
+    for (word_idx, mut word) in live_bits.into_iter().enumerate() {
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            let raw_ord = (word_idx << 6) + bit;
+            kw.dict().decode_ord_into(raw_ord as u32, &mut raw_buf)?;
+            let masked = mask(&raw_buf);
+            let hash = xxhash_rust::xxh3::xxh3_64(&masked);
+            let temp_id = if let Some(&existing) = unique_table.find(hash, |&id| {
+                let s = temp_offsets[id as usize] as usize;
+                let e = temp_offsets[id as usize + 1] as usize;
+                temp_arena[s..e] == masked[..]
+            }) {
+                existing
+            } else {
+                let id = u32::try_from(unique_hashes.len()).map_err(|_| {
+                    DocValuesError::LayoutOverflow {
+                        reason: "masked dictionary exceeded u32::MAX unique terms",
+                    }
+                })?;
+                let next_end = temp_arena.len().saturating_add(masked.len());
+                let needed =
+                    raw_map_bytes
+                        .saturating_add(next_end as u64)
+                        .saturating_add(
+                            temp_offsets.len().saturating_add(1).saturating_mul(8) as u64
+                        )
+                        .saturating_add(
+                            unique_hashes.len().saturating_add(1).saturating_mul(16) as u64
+                        );
+                accounting.ensure(needed)?;
+                temp_arena.extend_from_slice(&masked);
+                temp_offsets.push(temp_arena.len() as u64);
+                unique_hashes.push(hash);
+                let table_hashes = &unique_hashes;
+                unique_table.insert_unique(hash, id, |&other| table_hashes[other as usize]);
+                id
+            };
+            raw_to_temp[raw_ord] = temp_id;
+        }
+    }
+
+    let unique_count = unique_hashes.len();
+    drop(unique_table);
+    drop(unique_hashes);
+
+    // Sort unique ids by their masked byte slices and pack them into the final flat arena.
+    let mut order: Vec<u32> = (0..unique_count as u32).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let sa = temp_offsets[a as usize] as usize;
+        let ea = temp_offsets[a as usize + 1] as usize;
+        let sb = temp_offsets[b as usize] as usize;
+        let eb = temp_offsets[b as usize + 1] as usize;
+        temp_arena[sa..ea].cmp(&temp_arena[sb..eb])
+    });
+
+    let retained_bytes = raw_map_bytes
+        .saturating_add(temp_arena.len() as u64)
+        .saturating_add(unique_count.saturating_add(1).saturating_mul(8) as u64);
+    accounting.ensure(retained_bytes)?;
+
+    let mut arena = Vec::with_capacity(temp_arena.len());
+    let mut offsets = Vec::with_capacity(unique_count + 1);
+    offsets.push(0);
+    let mut temp_to_sorted = vec![0u32; unique_count];
+    for (sorted_ord, temp_id) in order.into_iter().enumerate() {
+        let s = temp_offsets[temp_id as usize] as usize;
+        let e = temp_offsets[temp_id as usize + 1] as usize;
+        arena.extend_from_slice(&temp_arena[s..e]);
+        offsets.push(arena.len() as u64);
+        temp_to_sorted[temp_id as usize] = sorted_ord as u32;
+    }
+    drop(temp_arena);
+    drop(temp_offsets);
+
+    for slot in &mut raw_to_temp {
+        if *slot != u32::MAX {
+            *slot = temp_to_sorted[*slot as usize];
+        }
+    }
+
+    let reservation = accounting.finish(retained_bytes);
+    Ok(MaskedDict {
+        raw_to_masked: raw_to_temp,
+        arena,
+        offsets,
+        _reservation: reservation,
+    })
 }
 
 /// Rewrites a keyword value before it leaves a [`ScopedDocValues`].
@@ -2010,6 +2382,11 @@ impl<'a> ScopedDocValues<'a> {
             scale: None,
             nanos_as_millis: false,
             value_mask: None,
+            masked_dict: OnceLock::new(),
+            masked_dict_key: None,
+            segment_masked_dicts: None,
+            request_masked_dicts: None,
+            breakers: None,
         }
     }
 
@@ -2026,6 +2403,11 @@ impl<'a> ScopedDocValues<'a> {
             scale: None,
             nanos_as_millis: false,
             value_mask: None,
+            masked_dict: OnceLock::new(),
+            masked_dict_key: None,
+            segment_masked_dicts: None,
+            request_masked_dicts: None,
+            breakers: None,
         }
     }
 
@@ -2048,19 +2430,76 @@ impl<'a> ScopedDocValues<'a> {
         self
     }
 
-    /// Makes a keyword column hand out `mask(value)` instead of the stored value. Ordinals keep
-    /// the order of the stored values; a term cannot be looked up by its stored text.
+    /// Makes a keyword column hand out `mask(value)` instead of the stored value. Ordinals are
+    /// remapped to the ascending, deduplicated order of the masked bytes; a term cannot be looked
+    /// up by its stored text.
     #[must_use]
     pub fn with_value_mask(mut self, mask: ValueMask) -> Self {
         self.value_mask = Some(mask);
+        self.masked_dict = OnceLock::new();
+        self.masked_dict_key = None;
+        self.segment_masked_dicts = None;
+        self.request_masked_dicts = None;
+        self.breakers = None;
         self
     }
 
-    /// Returns `true` when field masking rewrites keyword values read through this view.
-    #[inline]
+    /// Variant of [`Self::with_value_mask`] that caches the built [`MaskedDict`] beside the
+    /// segment (for non-DLS views) or per request (when DLS is active) and charges its memory
+    /// against `breakers` before building.
     #[must_use]
-    pub const fn is_masked(&self) -> bool {
-        self.value_mask.is_some()
+    pub fn with_value_mask_cached(
+        mut self,
+        mask: ValueMask,
+        mask_key: String,
+        segment_cache: Arc<MaskedDictCache>,
+        request_cache: Arc<MaskedDictCache>,
+        breakers: Option<CircuitBreakerRegistry>,
+    ) -> Self {
+        self.value_mask = Some(mask);
+        self.masked_dict = OnceLock::new();
+        self.masked_dict_key = Some(mask_key);
+        self.segment_masked_dicts = Some(segment_cache);
+        self.request_masked_dicts = Some(request_cache);
+        self.breakers = breakers;
+        self
+    }
+
+    fn masked_dict(
+        &self,
+        kw: &SortedKeywordColumnReader<'_>,
+        mask: &ValueMask,
+    ) -> Result<&MaskedDict, DocValuesError> {
+        if let Some(dict) = self.masked_dict.get() {
+            return Ok(dict.as_ref());
+        }
+        let built = if let Some(mask_key) = &self.masked_dict_key {
+            let cache = if self.dls_active {
+                self.request_masked_dicts.as_deref()
+            } else {
+                self.segment_masked_dicts.as_deref()
+            };
+            if let Some(cache) = cache {
+                cache.get_or_build((self.field_id(), mask_key.clone()), || {
+                    build_masked_dict(kw, &self.live_docs, mask, self.breakers.as_ref())
+                })?
+            } else {
+                Arc::new(build_masked_dict(
+                    kw,
+                    &self.live_docs,
+                    mask,
+                    self.breakers.as_ref(),
+                )?)
+            }
+        } else {
+            Arc::new(build_masked_dict(
+                kw,
+                &self.live_docs,
+                mask,
+                self.breakers.as_ref(),
+            )?)
+        };
+        Ok(self.masked_dict.get_or_init(|| built).as_ref())
     }
 
     fn masked(&self, mut value: Vec<u8>) -> Vec<u8> {
@@ -2747,6 +3186,12 @@ impl<'a> ScopedDocValues<'a> {
         )
     }
 
+    /// Returns `true` when this column applies a field masking function.
+    #[must_use]
+    pub const fn is_masked(&self) -> bool {
+        self.value_mask.is_some()
+    }
+
     /// Returns the raw sorted-keyword dictionary `term_count` only when DLS is inactive.
     pub fn term_count(&self) -> Result<Option<u32>, DocValuesError> {
         let kw = self.as_sorted_keyword()?;
@@ -2754,17 +3199,49 @@ impl<'a> ScopedDocValues<'a> {
         Ok((!self.dls_active && self.value_mask.is_none()).then_some(kw.term_count()))
     }
 
-    /// Writes all ordinals for `doc_id` into `out` (cleared/empty if excluded).
+    /// Number of ordinals a `terms` aggregation can walk, to count them densely and to list the
+    /// terms without documents: like [`Self::term_count`], but for a masked column the number of
+    /// masked values that live documents hold. `None` under a document rule.
+    pub fn dictionary_len(&self) -> Result<Option<u32>, DocValuesError> {
+        let kw = self.as_sorted_keyword()?;
+        if self.dls_active {
+            return Ok(None);
+        }
+        let Some(mask) = &self.value_mask else {
+            return Ok(Some(kw.term_count()));
+        };
+        let len = self.masked_dict(kw, mask)?.term_count();
+        // Never more than the raw dictionary has.
+        Ok(u32::try_from(len).ok())
+    }
+
+    /// Writes all ordinals for `doc_id` into `out` (cleared/empty if excluded). When a value
+    /// mask is set, ordinals are sorted by masked bytes and deduplicated.
     pub fn doc_ordinals(&self, doc_id: u32, out: &mut Vec<u32>) -> Result<(), DocValuesError> {
         let kw = self.as_sorted_keyword()?;
         out.clear();
         if !self.live_docs.is_live(doc_id) {
             return Ok(());
         }
-        kw.doc_ordinals(doc_id, out)
+        kw.doc_ordinals(doc_id, out)?;
+        if let Some(mask) = &self.value_mask {
+            let dict = self.masked_dict(kw, mask)?;
+            for ord in out.iter_mut() {
+                *ord = dict
+                    .raw_to_masked
+                    .get(*ord as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+            }
+            out.retain(|&o| o != u32::MAX);
+            out.sort_unstable();
+            out.dedup();
+        }
+        Ok(())
     }
 
-    /// Resolves and returns all keyword byte strings for `doc_id` (empty if excluded).
+    /// Resolves and returns all keyword byte strings for `doc_id` (empty if excluded). When a
+    /// value mask is set, terms are sorted by masked bytes and deduplicated.
     pub fn doc_terms(&self, doc_id: u32) -> Result<Vec<Vec<u8>>, DocValuesError> {
         let kw = self.as_sorted_keyword()?;
         if !self.live_docs.is_live(doc_id) {
@@ -2775,6 +3252,10 @@ impl<'a> ScopedDocValues<'a> {
         let mut terms = Vec::with_capacity(ords.len());
         for ord in ords {
             terms.push(self.masked(kw.dict().get_term_owned(ord)?));
+        }
+        if self.value_mask.is_some() {
+            terms.sort_unstable();
+            terms.dedup();
         }
         Ok(terms)
     }
@@ -2789,20 +3270,56 @@ impl<'a> ScopedDocValues<'a> {
     ) -> Result<u32, DocValuesError> {
         let kw = self.as_sorted_keyword()?;
         let (eff_mask, _) = intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
-        kw.extract_ordinals_batch_1024(base_doc, &eff_mask, out_presence, out_ords)
+        let count = kw.extract_ordinals_batch_1024(base_doc, &eff_mask, out_presence, out_ords)?;
+        if let Some(mask) = &self.value_mask {
+            let dict = self.masked_dict(kw, mask)?;
+            for (word, &bits) in out_presence.iter().enumerate() {
+                let mut w = bits;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let slot = (word << 6) + bit;
+                    out_ords[slot] = dict
+                        .raw_to_masked
+                        .get(out_ords[slot] as usize)
+                        .copied()
+                        .unwrap_or(u32::MAX);
+                }
+            }
+        }
+        Ok(count)
     }
 
-    /// Visits every live, present `(doc_id, ord)` pair in `[base_doc, base_doc + 1024)`.
+    /// Visits every live, present `(doc_id, ord)` pair in `[base_doc, base_doc + 1024)`. When a
+    /// value mask is set, each document's ordinals are emitted sorted by masked bytes and
+    /// deduplicated.
     pub fn for_each_batch_1024_ordinals(
         &self,
         base_doc: u32,
         caller_mask: &[u64; SELECTION_MASK_WORDS],
-        visitor: impl FnMut(u32, u32),
+        mut visitor: impl FnMut(u32, u32),
     ) -> Result<(), DocValuesError> {
         let kw = self.as_sorted_keyword()?;
         let (eff_mask, active) =
             intersect_effective_mask_1024(&self.live_docs, base_doc, caller_mask);
         if active == 0 {
+            return Ok(());
+        }
+        if let Some(mask) = &self.value_mask {
+            let dict = self.masked_dict(kw, mask)?;
+            let mut pairs: Vec<(u32, u32)> = Vec::new();
+            kw.for_each_batch_1024_ordinals(base_doc, &eff_mask, |doc_id, raw_ord| {
+                if let Some(&mapped) = dict.raw_to_masked.get(raw_ord as usize)
+                    && mapped != u32::MAX
+                {
+                    pairs.push((doc_id, mapped));
+                }
+            })?;
+            pairs.sort_unstable();
+            pairs.dedup();
+            for (doc_id, ord) in pairs {
+                visitor(doc_id, ord);
+            }
             return Ok(());
         }
         kw.for_each_batch_1024_ordinals(base_doc, &eff_mask, visitor)
@@ -2829,6 +3346,20 @@ impl<'a> ScopedDocValues<'a> {
     /// DLS-permitted document (always checks when deletions or DLS are active).
     pub fn decode_ord_into(&self, ord: u32, out: &mut Vec<u8>) -> Result<bool, DocValuesError> {
         let kw = self.as_sorted_keyword()?;
+        if let Some(mask) = &self.value_mask {
+            let dict = self.masked_dict(kw, mask)?;
+            match dict.term(ord) {
+                Some(bytes) => {
+                    out.clear();
+                    out.extend_from_slice(bytes);
+                    return Ok(true);
+                }
+                None => {
+                    out.clear();
+                    return Ok(false);
+                }
+            }
+        }
         if ord >= kw.term_count() {
             out.clear();
             return Ok(false);
@@ -2838,27 +3369,21 @@ impl<'a> ScopedDocValues<'a> {
             return Ok(false);
         }
         kw.dict().decode_ord_into(ord, out)?;
-        self.mask_in_place(out);
         Ok(true)
-    }
-
-    fn mask_in_place(&self, out: &mut Vec<u8>) {
-        if let Some(mask) = &self.value_mask {
-            *out = mask(out);
-        }
     }
 
     /// Decodes a dictionary term at `ord` into `out` for `min_doc_count: 0` aggregations.
     ///
-    /// When DLS is active (`self.dls_active`), this fails closed to [`Self::decode_ord_into`] so
-    /// terms belonging only to DLS-denied documents are never disclosed. When DLS is inactive,
-    /// dictionary terms from deleted-only documents are included to match OpenSearch 3.10.1.
+    /// When DLS or value masking is active, this fails closed to [`Self::decode_ord_into`] so
+    /// terms belonging only to DLS-denied documents or raw dictionary positions are never disclosed.
+    /// When neither is active, dictionary terms from deleted-only documents are included to match
+    /// OpenSearch 3.10.1.
     pub fn decode_dict_ord_into(
         &self,
         ord: u32,
         out: &mut Vec<u8>,
     ) -> Result<bool, DocValuesError> {
-        if self.dls_active {
+        if self.dls_active || self.value_mask.is_some() {
             return self.decode_ord_into(ord, out);
         }
         let kw = self.as_sorted_keyword()?;
@@ -2867,22 +3392,23 @@ impl<'a> ScopedDocValues<'a> {
             return Ok(false);
         }
         kw.dict().decode_ord_into(ord, out)?;
-        self.mask_in_place(out);
         Ok(true)
     }
 
     /// Returns an owned copy of the term at `ord` if visible under `live_docs`.
     pub fn get_term_owned(&self, ord: u32) -> Result<Option<Vec<u8>>, DocValuesError> {
         let kw = self.as_sorted_keyword()?;
+        if let Some(mask) = &self.value_mask {
+            let dict = self.masked_dict(kw, mask)?;
+            return Ok(dict.term(ord).map(<[u8]>::to_vec));
+        }
         if ord >= kw.term_count() {
             return Ok(None);
         }
         if !ord_is_live(kw, ord, &self.live_docs)? {
             return Ok(None);
         }
-        kw.dict()
-            .get_term_owned(ord)
-            .map(|term| Some(self.masked(term)))
+        kw.dict().get_term_owned(ord).map(Some)
     }
 
     /// Returns all packed `geo_point` `(lat, lon)` values for `doc_id` stored as `NumericU64`

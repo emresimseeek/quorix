@@ -16,7 +16,7 @@ type Matcher<'a> = &'a dyn Fn(&str, bool) -> QuorixResult<bool>;
 /// Lowers a `query_string` or `simple_query_string` that names `_index`.
 type Lowerer<'a> = &'a dyn Fn(&Query) -> Option<Query>;
 /// Looks up the document an item of a `more_like_this` query refers to.
-type Fetcher<'a> = &'a dyn Fn(&MltDocRef) -> MoreLikeThisLike;
+type Fetcher<'a> = &'a dyn Fn(&MltDocRef) -> QuorixResult<MoreLikeThisLike>;
 
 /// OpenSearch `query_string` drops unsupported pattern/fuzzy clauses on `_id` and `_index`
 /// leniently instead of failing the query; do so before `lowered` escapes `QueryString`.
@@ -139,7 +139,7 @@ impl Rewriter<'_> {
             }
             Query::SimpleQueryString(q) if names_field(&q.fields) => self.lowered(query)?,
             Query::MultiMatch(q) if names_field(&q.fields) => self.lowered(query)?,
-            Query::MoreLikeThis(q) => self.more_like_this(q),
+            Query::MoreLikeThis(q) => self.more_like_this(q)?,
             Query::Bool(q) => {
                 let must = self.many(&q.must)?;
                 let filter = self.many(&q.filter)?;
@@ -275,27 +275,30 @@ impl Rewriter<'_> {
         })
     }
 
-    fn more_like_this(&self, q: &MoreLikeThisQuery) -> Option<Query> {
+    fn more_like_this(&self, q: &MoreLikeThisQuery) -> QuorixResult<Option<Query>> {
         let needs_lookup = |item: &MoreLikeThisLike| {
             matches!(item, MoreLikeThisLike::Doc(doc)
                 if doc.index.is_some() || doc.version.is_some() || self.several_indices)
         };
         if !q.like.iter().chain(&q.unlike).any(needs_lookup) {
-            return None;
+            return Ok(None);
         }
-        let resolve = |items: &[MoreLikeThisLike]| -> Vec<MoreLikeThisLike> {
-            items
-                .iter()
-                .map(|item| match item {
-                    MoreLikeThisLike::Doc(doc) if needs_lookup(item) => (self.fetch)(doc),
-                    other => other.clone(),
-                })
-                .collect()
+        let resolve = |items: &[MoreLikeThisLike]| -> QuorixResult<Vec<MoreLikeThisLike>> {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    MoreLikeThisLike::Doc(doc) if needs_lookup(item) => {
+                        out.push((self.fetch)(doc)?);
+                    }
+                    other => out.push(other.clone()),
+                }
+            }
+            Ok(out)
         };
         let mut out = q.clone();
-        out.like = resolve(&q.like);
-        out.unlike = resolve(&q.unlike);
-        Some(Query::MoreLikeThis(out))
+        out.like = resolve(&q.like)?;
+        out.unlike = resolve(&q.unlike)?;
+        Ok(Some(Query::MoreLikeThis(out)))
     }
 
     /// The query string lowered to its clauses, and those rewritten.
@@ -362,44 +365,60 @@ impl SingleNodeEngine {
 
     /// Reads the document a `more_like_this` item refers to, in the index the item names or
     /// else in `searched`. A missing index or document, or a different version, leaves the item
-    /// without a source, as OpenSearch skips a term vector request that fails.
+    /// without a source, as OpenSearch skips a term vector request that fails. Authorization
+    /// failures are propagated.
     fn fetch_like_item(
         &self,
         doc: &MltDocRef,
         searched: &str,
         sec: &SecurityContext,
-    ) -> MoreLikeThisLike {
-        let source = (|| {
-            let target = match doc.index.as_deref() {
-                None => searched.to_owned(),
-                Some(name) => {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-                    let expression =
-                        crate::index_date_math::resolve_expression(name, now_ms).ok()?;
-                    let state = self.store.current_state();
-                    let resolved = resolve_targets(
-                        &state,
-                        Some(&expression),
-                        TargetOptions {
-                            ignore_unavailable: true,
-                            allow_no_indices: true,
-                        },
-                    )
-                    .ok()?;
-                    match resolved.indices.as_slice() {
-                        [only] => only.clone(),
-                        _ => return None,
+    ) -> QuorixResult<MoreLikeThisLike> {
+        let target = match doc.index.as_deref() {
+            None => searched.to_owned(),
+            Some(name) => {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                let Ok(expression) = crate::index_date_math::resolve_expression(name, now_ms)
+                else {
+                    return Ok(MoreLikeThisLike::Fetched {
+                        id: doc.id.clone(),
+                        source: None,
+                    });
+                };
+                let state = self.store.current_state();
+                let Ok(resolved) = resolve_targets(
+                    &state,
+                    Some(&expression),
+                    TargetOptions {
+                        ignore_unavailable: true,
+                        allow_no_indices: true,
+                    },
+                ) else {
+                    return Ok(MoreLikeThisLike::Fetched {
+                        id: doc.id.clone(),
+                        source: None,
+                    });
+                };
+                match resolved.indices.as_slice() {
+                    [only] => only.clone(),
+                    _ => {
+                        return Ok(MoreLikeThisLike::Fetched {
+                            id: doc.id.clone(),
+                            source: None,
+                        });
                     }
                 }
-            };
-            if !self.may_search(sec, &target) {
-                return None;
             }
-            let found = self
-                .get_doc_with_security(&target, &doc.id, true, false, sec)
-                .ok()??;
+        };
+        let found = if target == searched {
+            crate::access::check_expression(self, sec, &target, &[crate::access::SEARCH])?;
+            self.get_doc_with_security(&target, &doc.id, true, false, sec)?
+        } else {
+            self.get_doc_for_read(&target, &doc.id, true, false, sec)?
+        };
+        let source = (|| {
+            let found = found?;
             if doc
                 .version
                 .is_some_and(|v| !u64::try_from(v).is_ok_and(|v| v == found.version))
@@ -419,10 +438,10 @@ impl SingleNodeEngine {
             }
             Some(String::from_utf8_lossy(&found.source).into_owned())
         })();
-        MoreLikeThisLike::Fetched {
+        Ok(MoreLikeThisLike::Fetched {
             id: doc.id.clone(),
             source,
-        }
+        })
     }
 
     /// Replaces the queries on `_index` in `query` by what they match in the index at `position`
@@ -525,7 +544,7 @@ mod tests {
             query,
             &matches,
             &|_| None,
-            &|doc| MoreLikeThisLike::Doc(doc.clone()),
+            &|doc| Ok(MoreLikeThisLike::Doc(doc.clone())),
             false,
         )
         .unwrap()

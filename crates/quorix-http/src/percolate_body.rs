@@ -89,6 +89,8 @@ pub(crate) struct PercolateClauseMatches {
     pub single_doc: bool,
     /// Raw JSON bytes of each percolated document when highlighting is requested.
     pub documents: Vec<Vec<u8>>,
+    /// Source index when the document was read via `index` + `id`; `None` for inline documents.
+    pub doc_index: Option<String>,
     /// Matched `(index, id)` -> `(sorted 0-based document slots, optional parsed query)`.
     pub hits: BTreeMap<(String, String), (Vec<usize>, Option<Query>)>,
 }
@@ -125,13 +127,24 @@ impl PercolateMatches {
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {
             let analyzers = engine.analyzers_for_index(&hit.index);
-            let ctx = quorix_query::HighlightContext::without_segment(&analyzers, sec);
             let mut merged = Map::new();
             let key = (hit.index.clone(), hit.id.clone());
             for clause in &self.clauses {
                 let Some((slots, Some(query))) = clause.hits.get(&key) else {
                     continue;
                 };
+                // Inline documents belong to the caller; fetched documents follow their source
+                // index's field and masking rules.
+                let doc_rules = clause
+                    .doc_index
+                    .as_deref()
+                    .map(|src_idx| crate::field_rules::FieldRules::for_index(engine, sec, src_idx));
+                let unrestricted = SecurityContext::unrestricted();
+                let hl_sec = doc_rules.as_ref().map_or(
+                    &unrestricted,
+                    crate::field_rules::FieldRules::as_security_context,
+                );
+                let ctx = quorix_query::HighlightContext::without_segment(&analyzers, hl_sec);
                 for &slot in slots {
                     let Some(bytes) = clause.documents.get(slot) else {
                         continue;
@@ -141,6 +154,9 @@ impl PercolateMatches {
                     };
                     let mut extracted: BTreeMap<String, Vec<String>> = BTreeMap::new();
                     for field in request.fields.keys() {
+                        if doc_rules.as_ref().is_some_and(|r| !r.is_unmasked(field)) {
+                            continue;
+                        }
                         if let Some(value) = at_path(&source, field) {
                             let mut texts = Vec::new();
                             collect_highlight_strings(value, &mut texts);
@@ -285,7 +301,7 @@ impl SingleNodeEngine {
         &self,
         spec: &Map<String, Value>,
         sec: &SecurityContext,
-    ) -> QuorixResult<Vec<Vec<u8>>> {
+    ) -> QuorixResult<(Vec<Vec<u8>>, Option<String>)> {
         let mut documents: Vec<&Value> = Vec::new();
         if let Some(one) = spec.get("document") {
             documents.push(one);
@@ -303,7 +319,7 @@ impl SingleNodeEngine {
             .map(|d| serde_json::to_vec(d).unwrap_or_default())
             .collect();
         if !out.is_empty() {
-            return Ok(out);
+            return Ok((out, None));
         }
         let (Some(Value::String(index)), Some(Value::String(id))) =
             (spec.get("index"), spec.get("id"))
@@ -317,7 +333,7 @@ impl SingleNodeEngine {
                 caused_by: None,
             });
         };
-        let fetched = self.get_doc_with_security(index, id, true, false, sec)?;
+        let fetched = self.get_doc_for_read(index, id, true, false, sec)?;
         let Some(fetched) = fetched else {
             return Err(QuorixError::ResourceNotFound {
                 resource_type: "document".to_owned(),
@@ -326,7 +342,7 @@ impl SingleNodeEngine {
             });
         };
         out.push(fetched.source.to_vec());
-        Ok(out)
+        Ok((out, Some(index.clone())))
     }
 
     /// The query that stands in for one `percolate` clause and its matched document slots.
@@ -342,12 +358,21 @@ impl SingleNodeEngine {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let suffix = spec.get("name").and_then(Value::as_str).unwrap_or(field);
-        let documents = self.percolate_documents(spec, sec)?;
+        let (documents, doc_index) = self.percolate_documents(spec, sec)?;
         let single_doc = documents.len() == 1;
         let mut parsed = Vec::with_capacity(documents.len());
         for bytes in &documents {
             parsed.push(PercolatorDocument::from_json_bytes(bytes)?);
         }
+        let eval_sec: SecurityContext = match doc_index.as_deref() {
+            Some(src_idx) => {
+                let mut r =
+                    crate::field_rules::FieldRules::for_index(self, sec, src_idx).into_owned();
+                r.dls = quorix_common::DlsFilter::Unrestricted;
+                r
+            }
+            None => SecurityContext::unrestricted(),
+        };
         let mut clauses: Vec<Value> = Vec::new();
         let mut clause_hits: BTreeMap<(String, String), (Vec<usize>, Option<Query>)> =
             BTreeMap::new();
@@ -356,9 +381,14 @@ impl SingleNodeEngine {
             let Ok(shard) = self.shard(index) else {
                 continue;
             };
+            let rules = crate::field_rules::FieldRules::for_index(self, sec, index);
             let mut types = Vec::new();
+            // Only of mapped fields the user sees: a hidden one is treated like an unknown field.
+            let mut normalizers = BTreeMap::new();
             {
-                let mapping = shard.mapping_snapshot.load();
+                let raw_mapping = shard.unscoped_mapping.load();
+                let visible = rules.visible_mapping(&raw_mapping);
+                let mapping = visible.as_mapping();
                 match mapping.get_field_path(field) {
                     Some(f) if f.field_type == FieldType::Percolator => {}
                     Some(f) => {
@@ -374,14 +404,15 @@ impl SingleNodeEngine {
                 }
                 found_field = true;
                 collect_types("", &mapping.fields, &mut types);
+                normalizers.clone_from(&*shard.readers.keyword_normalizers());
+                normalizers.retain(|name, _| mapping.get_field_path(name).is_some());
             }
             let mut stored = PercolatorIndex::new();
             for (name, kind) in types {
                 stored.register_field_type(name, kind);
             }
-            let normalizers = shard.readers.keyword_normalizers();
             if !normalizers.is_empty() {
-                stored.register_keyword_normalizers((*normalizers).clone());
+                stored.register_keyword_normalizers(normalizers);
             }
             let analyzers = self.analyzers_for_targets(std::slice::from_ref(index));
             let mut request =
@@ -417,7 +448,7 @@ impl SingleNodeEngine {
             }
             let mut best: BTreeMap<String, f32> = BTreeMap::new();
             for (slot, document) in parsed.iter().enumerate() {
-                for matched in stored.percolate(document, &analyzers, sec)? {
+                for matched in stored.percolate(document, &analyzers, &eval_sec)? {
                     let score = best.entry(matched.id.clone()).or_insert(matched.score);
                     *score = score.max(matched.score);
                     let entry = clause_hits
@@ -475,6 +506,7 @@ impl SingleNodeEngine {
                 } else {
                     Vec::new()
                 },
+                doc_index,
                 hits: clause_hits,
             },
         ))

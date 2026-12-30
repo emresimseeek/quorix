@@ -221,10 +221,10 @@ pub use quorix_vector::{
     VectorError as KnnVectorError, default_knn_index_thread_qty, parse_knn_memory_limit,
 };
 pub use reader::{
-    DlsBitsetProvider, MemoryColumn, OverlayColumn, OverlaySegment, QsegSegmentReader,
-    ScopedBkdNdReader, ScopedBkdReader, ScopedDenseBitset, ScopedDocValues, ScopedIdIndex,
-    ScopedIdIndexIter, ScopedPositions, ScopedPositionsReader, ScopedPostingCursor, ScopedPostings,
-    ScopedSparsePostingCursor, ScopedStarTree, ScopedTermDict, ScopedTermDictIter,
+    DlsBitsetProvider, MaskedDict, MaskedDictCache, MemoryColumn, OverlayColumn, OverlaySegment,
+    QsegSegmentReader, ScopedBkdNdReader, ScopedBkdReader, ScopedDenseBitset, ScopedDocValues,
+    ScopedIdIndex, ScopedIdIndexIter, ScopedPositions, ScopedPositionsReader, ScopedPostingCursor,
+    ScopedPostings, ScopedSparsePostingCursor, ScopedStarTree, ScopedTermDict, ScopedTermDictIter,
     ScopedVectorReader, SegmentReader, ShardReaderManager, ShardReaderPinSet, ShardReaderSnapshot,
     SnapshotGuard, SnapshotSegment, ValueMask,
 };

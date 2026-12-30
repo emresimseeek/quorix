@@ -244,7 +244,7 @@ pub fn populate_ltr_logs(
         let Some(shard) = scope.snapshot.shards.get(target) else {
             continue;
         };
-        let mapping = shard.mapping_snapshot.load();
+        let mapping = shard.unscoped_mapping.load();
         let range = scope.group_segment_range(group_idx);
         let seg_refs: Vec<&dyn quorix_index::SegmentReader> = scope.snapshot.segments
             [range.clone()]
@@ -255,15 +255,21 @@ pub fn populate_ltr_logs(
             .iter()
             .map(|&(_, segment, doc_id)| (segment - range.start, doc_id))
             .collect();
+        let rules = crate::field_rules::FieldRules::for_scope_owner(scope, sec, target);
         for (logger_name, sltr, missing_as_zero) in &resolved {
             let breakers = engine.breaker_registry();
             let rewritten = sltr.try_map_queries(|fq| {
                 let fq = engine.resolve_terms_lookups(fq, sec)?;
-                let mut fq = crate::engine::rewrite_query_for_index(&fq, &mapping)?;
+                let mut fq = crate::engine::rewrite_query_for_index_with_rules(
+                    &fq,
+                    &mapping,
+                    Some(rules.as_security_context()),
+                )?;
                 engine.rewrite_index_field(scope, target, &mut fq, sec)?;
+                let visible = rules.visible_mapping(&mapping);
                 let fq = engine.rewrite_neural_for_search_with_mapping_and_analyzers(
                     &fq,
-                    Some(&mapping),
+                    Some(visible.as_mapping()),
                     Some(&analyzers),
                     false,
                 )?;
@@ -388,7 +394,10 @@ mod imp {
             .chain(sec.principal.backend_roles.iter())
             .map(|r| r.to_ascii_lowercase())
             .collect();
-        if roles.is_empty() && sec.is_unrestricted() && sec.principal.username.is_empty() {
+        if roles.is_empty()
+            && crate::field_rules::is_unrestricted(sec)
+            && sec.principal.username.is_empty()
+        {
             return Ok(());
         }
         let allowed = [

@@ -931,6 +931,43 @@ impl Plan {
         );
         serde_json::to_vec(&body).unwrap_or_default()
     }
+
+    /// Returns `true` when this search requests `collapse` with `inner_hits`.
+    pub fn has_collapse_inner_hits(&self) -> bool {
+        self.field.is_some() && !self.inner.is_empty()
+    }
+
+    /// Returns `true` when the collapse field (or its alias target) carries a masking rule on any
+    /// index in `names`.
+    pub fn collapse_field_is_masked(
+        &self,
+        engine: &SingleNodeEngine,
+        names: &[String],
+        sec: Option<&quorix_common::SecurityContext>,
+    ) -> bool {
+        let Some(sec) = sec else {
+            return false;
+        };
+        let Some(field) = self.field.as_deref() else {
+            return false;
+        };
+        names.iter().any(|name| {
+            let rules = crate::field_rules::FieldRules::for_index(engine, sec, name);
+            if !rules.has_masking() && !rules.has_fls() {
+                return false;
+            }
+            let target = engine
+                .index_metadata_from_state(name)
+                .ok()
+                .and_then(|meta| {
+                    meta.mapping
+                        .get_field_path(field)
+                        .and_then(|f| f.alias_path.clone())
+                });
+            let concrete = target.as_deref().unwrap_or(field);
+            !rules.is_field_and_target_unmasked(field, concrete)
+        })
+    }
 }
 
 /// Builds the search request body for expanding one collapsed group value (`null` matches docs
@@ -1235,7 +1272,12 @@ fn plan_at(
         None if quorix_query::contains_hybrid(&request.query) => return None,
         None => None,
     };
-    crate::sort_unmapped::normalize_missing(engine, indices, &mut request.sort);
+    crate::sort_unmapped::normalize_missing(
+        engine,
+        indices,
+        &mut request.sort,
+        &quorix_common::SecurityContext::unrestricted(),
+    );
     let (field, inner) = match &parsed.collapse {
         Some(collapse) => match inner_searches(raw) {
             Some(inner) => (Some(collapse.field.clone()), inner),

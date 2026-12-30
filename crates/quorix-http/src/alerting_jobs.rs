@@ -962,7 +962,7 @@ mod tests {
                 .map(String::as_str),
             Some("sales")
         );
-        let narrowed = resolved.for_index(&["logs-1"]);
+        let narrowed = crate::field_rules::effective_rules(&resolved, &["logs-1"]);
         let dls = format!("{:?}", narrowed.dls);
         assert!(dls.contains("sales"), "dls={dls}");
 

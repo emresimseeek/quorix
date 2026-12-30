@@ -5,6 +5,7 @@
 
 #![deny(unsafe_code)]
 
+pub use quorix_agg;
 pub use quorix_painless;
 pub use quorix_query;
 
@@ -56,8 +57,8 @@ pub use by_query::{
 pub use collapse::keep_first_per_value;
 pub use coordinator::{
     Candidate, DocRef, HybridSubqueryHit, InnerDoc, LocalSearchCoordinator, QueryAnswer,
-    QueryState, SearchGroup, collapse_group, fetch_inner_hits, push_hybrid_filters,
-    rank_inner_docs, unscale_candidates, unwrap_hybrid_query,
+    QueryState, SearchGroup, collapse_group, collapse_group_for_doc, fetch_inner_hits,
+    push_hybrid_filters, rank_inner_docs, unscale_candidates, unwrap_hybrid_query,
 };
 pub use derived::{
     DerivedQueryResult, DerivedStatsAgg, agg_derived_histogram, agg_derived_stats,
