@@ -171,6 +171,27 @@ pub fn encode_ping_request(
     }
 }
 
+/// Ephemeral per-volume disk space report cached by a node's background probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSample {
+    /// Every distinct `path.data` volume on the node.
+    pub volumes: Vec<quorix_common::VolumeDiskSpace>,
+    /// Age of this cached reading in milliseconds on the reporting node's monotonic clock.
+    #[serde(default)]
+    pub age_ms: u64,
+}
+
+/// Ephemeral rounded store size of one local shard copy reported in [`PingReply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardSizeEntry {
+    /// Target index uuid.
+    pub index_uuid: quorix_common::IndexUuid,
+    /// Shard unit (`0` for a whole index).
+    pub shard: u32,
+    /// Store size in bytes, rounded up to [`quorix_common::SHARD_SIZE_ROUNDING_BYTES`].
+    pub bytes: u64,
+}
+
 /// Answer of [`METHOD_PING`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PingReply {
@@ -184,6 +205,12 @@ pub struct PingReply {
     /// Latest cluster state version applied by this node's engine.
     #[serde(default)]
     pub applied_state_version: Option<u64>,
+    /// Cached per-volume disk usage of this node's `path.data` volumes (never probed on ping).
+    #[serde(default)]
+    pub disk: Option<DiskSample>,
+    /// Ephemeral rounded store sizes for shard copies open on this node.
+    #[serde(default)]
+    pub shard_sizes: Option<Vec<ShardSizeEntry>>,
 }
 
 /// Request of [`METHOD_APPLIED_WAIT`].

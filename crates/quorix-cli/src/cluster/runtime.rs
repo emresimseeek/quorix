@@ -50,7 +50,8 @@ impl ClusterRuntime {
         let tasks = vec![
             state_loop::spawn(Arc::clone(&core), engine, listeners, rx.clone()),
             leader::spawn(Arc::clone(&core), rx.clone()),
-            discovery::spawn(Arc::clone(&core), rx),
+            discovery::spawn(Arc::clone(&core), rx.clone()),
+            core.spawn_disk_probe(rx),
         ];
         Self { core, stop, tasks }
     }

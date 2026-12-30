@@ -87,6 +87,9 @@ impl RaftDeltaReply {
             QuorixError::ServiceUnavailable { .. } => {
                 ("service_unavailable".to_owned(), None, None)
             }
+            QuorixError::ClusterBlock { index, .. } => {
+                ("cluster_block".to_owned(), index.clone(), None)
+            }
             _ => ("internal".to_owned(), None, None),
         };
         Self::Err {
@@ -145,6 +148,10 @@ impl RaftDeltaReply {
                         "service_unavailable" => {
                             Err(QuorixError::ServiceUnavailable { reason: message })
                         }
+                        "cluster_block" => Err(QuorixError::ClusterBlock {
+                            reason: message,
+                            index: resource,
+                        }),
                         _ => Err(QuorixError::Internal {
                             reason: message,
                             caused_by: None,

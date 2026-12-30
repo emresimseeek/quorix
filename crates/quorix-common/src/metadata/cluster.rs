@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 use super::allocation_rules::{
     ALLOW_REBALANCE, AUTO_EXPAND, AllocationSettings, AllowRebalance, BALANCE_INDEX,
     BALANCE_PREFER_PRIMARY, BALANCE_SHARD, BALANCE_THRESHOLD, CLUSTER_ENABLE, CLUSTER_PER_NODE,
-    CLUSTER_PRIMARIES_PER_NODE, CLUSTER_REBALANCE_ENABLE, CONCURRENT_REBALANCE, Enable, FilterSet,
+    CLUSTER_PRIMARIES_PER_NODE, CLUSTER_REBALANCE_ENABLE, CONCURRENT_REBALANCE,
+    DISK_ENABLE_FOR_SINGLE_DATA_NODE, DISK_THRESHOLD_ENABLED, DiskUsageLevel, Enable, FilterSet,
     INDEX_ENABLE, INDEX_PER_NODE, INDEX_PRIMARIES_PER_NODE, INDEX_REBALANCE_ENABLE, NodeFacts,
-    RebalanceEnable, auto_expand_replicas, int_setting, lookup, parse_allow_rebalance,
-    parse_enable, parse_rebalance_enable,
+    RebalanceEnable, auto_expand_replicas, disk_usage_map, int_setting, lookup,
+    parse_allow_rebalance, parse_enable, parse_rebalance_enable,
 };
 use super::legacy_placement::LegacyPlacement;
 use super::state::{
@@ -486,6 +487,10 @@ struct Rules {
     threshold: f64,
     /// Whether to prioritize spreading primary copies evenly (`balance.prefer_primary`).
     prefer_primary: bool,
+    /// Whether disk watermark allocation/relocation decisions are active (`disk.threshold_enabled`).
+    disk_enabled: bool,
+    /// Whether disk watermark allocation decisions apply on a single data node.
+    disk_enable_single: bool,
 }
 
 impl Rules {
@@ -506,6 +511,10 @@ impl Rules {
             .float(BALANCE_THRESHOLD)
             .unwrap_or(DEFAULT_BALANCE_THRESHOLD);
         let prefer_primary = settings.bool(BALANCE_PREFER_PRIMARY).unwrap_or(false);
+        let disk_enabled = settings.bool(DISK_THRESHOLD_ENABLED).unwrap_or(true);
+        let disk_enable_single = settings
+            .bool(DISK_ENABLE_FOR_SINGLE_DATA_NODE)
+            .unwrap_or(false);
         Self {
             strict,
             weighted_balance,
@@ -529,7 +538,14 @@ impl Rules {
             theta1,
             threshold,
             prefer_primary,
+            disk_enabled,
+            disk_enable_single,
         }
+    }
+
+    /// Whether disk watermark allocation and relocation decisions apply to this cluster.
+    fn disk_active(&self) -> bool {
+        self.weighted_balance && self.disk_enabled && (self.strict || self.disk_enable_single)
     }
 
     /// Minimum weight difference that guarantees a strictly improving, non-oscillating move.
@@ -580,6 +596,8 @@ pub(crate) struct Placement<'a> {
     index_primary_shards: BTreeMap<IndexUuid, BTreeMap<NodeId, i64>>,
     /// Per-index copy counts on each node, maintained only for split indices.
     index_copies: BTreeMap<IndexUuid, BTreeMap<NodeId, i64>>,
+    /// Committed disk watermark levels per node (empty before v6 or when disabled).
+    disk_levels: BTreeMap<NodeId, DiskUsageLevel>,
     #[cfg(test)]
     steps: PlanSteps,
 }
@@ -625,12 +643,13 @@ fn bump_index(
 }
 
 impl<'a> Placement<'a> {
-    pub(crate) fn new(
+    pub(crate) fn new_with_disk(
         settings: &AllocationSettings,
         nodes: &'a BTreeMap<NodeId, Arc<ClusterNode>>,
         order: &'a [NodeId],
         indices: &CoarseMap<IndexUuid, Arc<IndexMetadata>>,
         placement_version: u32,
+        disk_levels: BTreeMap<NodeId, DiskUsageLevel>,
     ) -> Self {
         let strict = nodes.values().filter(|n| n.is_data()).count() >= 2;
         let weighted_balance = placement_version >= INDEX_BALANCE_PLACEMENT_VERSION;
@@ -651,6 +670,7 @@ impl<'a> Placement<'a> {
             index_shards: BTreeMap::new(),
             index_primary_shards: BTreeMap::new(),
             index_copies: BTreeMap::new(),
+            disk_levels,
             #[cfg(test)]
             steps: PlanSteps::default(),
         };
@@ -817,11 +837,33 @@ impl<'a> Placement<'a> {
         )
     }
 
-    /// Whether the node may hold a copy of the index: present, a data node and, with two data
-    /// nodes or more, allowed by the filters and the limits.
+    /// Committed disk watermark level for `node`; unknown usage counts as [`DiskUsageLevel::Normal`].
+    fn disk_level(&self, node: &NodeId) -> DiskUsageLevel {
+        if !self.rules.disk_active() {
+            return DiskUsageLevel::Normal;
+        }
+        self.disk_levels
+            .get(node)
+            .copied()
+            .unwrap_or(DiskUsageLevel::Normal)
+    }
+
+    /// Whether the node may hold a copy of the index: present, a data node, allowed by disk
+    /// watermarks, and, with two data nodes or more, allowed by the filters and the limits.
     fn passes(&self, s: &Subject, node: &NodeId, primary: bool) -> bool {
+        self.passes_with(s, node, primary, false)
+    }
+
+    /// Same as [`Self::passes`], allowing OpenSearch's `skipLowThresholdChecks` for a freshly
+    /// created empty primary (allowed above `low`, still refused above `high`).
+    fn passes_with(&self, s: &Subject, node: &NodeId, primary: bool, skip_low_disk: bool) -> bool {
         if !self.present_data(node) {
             return false;
+        }
+        match self.disk_level(node) {
+            DiskUsageLevel::High | DiskUsageLevel::FloodStage => return false,
+            DiskUsageLevel::Low if !skip_low_disk => return false,
+            DiskUsageLevel::Normal | DiskUsageLevel::Low => {}
         }
         if !self.rules.strict {
             return true;
@@ -954,6 +996,7 @@ impl<'a> Placement<'a> {
         &self,
         s: &Subject,
         candidates: impl Iterator<Item = &'n NodeId>,
+        skip_low_disk: bool,
     ) -> Option<NodeId> {
         if !self.rules.weighted_balance {
             return self.pick_by(
@@ -965,13 +1008,13 @@ impl<'a> Placement<'a> {
         if self.rules.prefer_primary {
             self.pick_by(
                 candidates,
-                |n| self.passes(s, n, true),
+                |n| self.passes_with(s, n, true, skip_low_disk),
                 |n| (self.primary_weight_key(s, n), self.weight_key(s, n)),
             )
         } else {
             self.pick_by(
                 candidates,
-                |n| self.passes(s, n, true),
+                |n| self.passes_with(s, n, true, skip_low_disk),
                 |n| (self.index_primary_count(s, n), count(&self.primaries, n)),
             )
         }
@@ -980,23 +1023,33 @@ impl<'a> Placement<'a> {
     /// Allowed node with the lowest balance weight (or fewest total copies before version 6) that
     /// is not in `wanted`.
     fn least_loaded(&self, s: &Subject, wanted: &[NodeId], primary: bool) -> Option<NodeId> {
+        self.least_loaded_with(s, wanted, primary, false)
+    }
+
+    fn least_loaded_with(
+        &self,
+        s: &Subject,
+        wanted: &[NodeId],
+        primary: bool,
+        skip_low_disk: bool,
+    ) -> Option<NodeId> {
         if !self.rules.weighted_balance {
             return self.pick_by(
                 self.order.iter().filter(|n| !wanted.contains(n)),
-                |n| self.passes(s, n, primary),
+                |n| self.passes_with(s, n, primary, skip_low_disk),
                 |n| count(&self.copies, n),
             );
         }
         if primary && self.rules.prefer_primary {
             self.pick_by(
                 self.order.iter().filter(|n| !wanted.contains(n)),
-                |n| self.passes(s, n, primary),
+                |n| self.passes_with(s, n, primary, skip_low_disk),
                 |n| (self.primary_weight_key(s, n), self.weight_key(s, n)),
             )
         } else {
             self.pick_by(
                 self.order.iter().filter(|n| !wanted.contains(n)),
-                |n| self.passes(s, n, primary),
+                |n| self.passes_with(s, n, primary, skip_low_disk),
                 |n| self.weight_key(s, n),
             )
         }
@@ -1043,13 +1096,36 @@ impl<'a> Placement<'a> {
     }
 
     /// Adds the least loaded allowed nodes until `want_n` places are chosen.
-    fn fill(&self, s: &Subject, wanted: &mut Vec<NodeId>, want_n: usize) {
+    /// For a freshly created empty primary (`fresh_empty_primary`), OpenSearch's
+    /// `skipLowThresholdChecks` permits placing that primary above the low watermark (still
+    /// refusing high/flood-stage).
+    fn fill_with(
+        &self,
+        s: &Subject,
+        wanted: &mut Vec<NodeId>,
+        want_n: usize,
+        fresh_empty_primary: bool,
+    ) {
         while wanted.len() < want_n {
-            match self.least_loaded(s, wanted, false) {
+            let allow_low_fallback = fresh_empty_primary && wanted.is_empty();
+            // Prefer nodes below the low watermark; only place a fresh empty primary on a Low node
+            // when no Normal node is eligible (OpenSearch's `skipLowThresholdChecks`).
+            let node = self
+                .least_loaded_with(s, wanted, allow_low_fallback, false)
+                .or_else(|| {
+                    allow_low_fallback
+                        .then(|| self.least_loaded_with(s, wanted, true, true))
+                        .flatten()
+                });
+            match node {
                 Some(node) => wanted.push(node),
                 None => break,
             }
         }
+    }
+
+    fn fill(&self, s: &Subject, wanted: &mut Vec<NodeId>, want_n: usize) {
+        self.fill_with(s, wanted, want_n, false);
     }
 
     /// Moves a place off a node that the filters do not allow any more.
@@ -1088,7 +1164,7 @@ impl<'a> Placement<'a> {
             self.counted_wanted(cur, s.stored_replicas).into_owned()
         };
         self.shrink(s, &mut wanted, want_n, cur);
-        self.fill(s, &mut wanted, want_n);
+        self.fill_with(s, &mut wanted, want_n, fresh && cur.primary.is_none());
         let mut next = cur.clone();
         next.wanted = wanted;
         if !fresh {
@@ -1098,7 +1174,7 @@ impl<'a> Placement<'a> {
         if next.primary.is_none() {
             let pick = if fresh {
                 if self.allocation_enabled(s, true, true) {
-                    self.pick_fresh_primary(s, next.wanted.iter())
+                    self.pick_fresh_primary(s, next.wanted.iter(), true)
                 } else {
                     None
                 }
@@ -1646,10 +1722,13 @@ impl<'a> Placement<'a> {
     /// Moves copies to lower the weighted total + per-index imbalance until no move exceeds the
     /// configured threshold, as far as `cluster_concurrent_rebalance` and the other settings allow.
     /// A unit moves at most once per run.
+    ///
+    /// High-watermark evacuations are intentionally NOT run here because `Placement` has no
+    /// ephemeral shard sizes; the leader plans them with per-shard sizes and commits `MoveCopy`.
     pub(crate) fn rebalance(&mut self, work: &mut [Work]) {
         let limit = usize::try_from(self.rules.concurrent).unwrap_or(usize::MAX);
         let mut moving = work.iter().filter(|w| w.alloc.is_moving()).count();
-        if moving >= limit || !self.rebalance_allowed(work) {
+        if moving >= limit {
             return;
         }
         let order: &'a [NodeId] = self.order;
@@ -1673,12 +1752,20 @@ impl<'a> Placement<'a> {
             }
         }
         if !self.rules.weighted_balance {
+            if !self.rebalance_allowed(work) {
+                return;
+            }
             self.rebalance_legacy(work, &nodes, &held, moving, limit);
             return;
         }
         let min_diff = self.rules.move_threshold();
         let mut moved = vec![false; work.len()];
         let mut started = 0usize;
+
+        if !self.rebalance_allowed(work) {
+            return;
+        }
+
         while moving < limit && started < MAX_MOVES_PER_RUN {
             let mut sources: Vec<(i64, usize, &NodeId)> = nodes
                 .iter()
@@ -2298,12 +2385,21 @@ impl ClusterState {
         order: &'a [NodeId],
         indices: &CoarseMap<IndexUuid, Arc<IndexMetadata>>,
     ) -> Placement<'a> {
-        Placement::new(
+        let levels = if self.placement_version >= INDEX_BALANCE_PLACEMENT_VERSION {
+            disk_usage_map(self)
+                .into_iter()
+                .map(|(id, usage)| (id, usage.level))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        Placement::new_with_disk(
             &AllocationSettings::from_state(self),
             nodes,
             order,
             indices,
             self.placement_version,
+            levels,
         )
     }
 
@@ -3862,6 +3958,104 @@ fn same_but_placement(
                     ..(**y).clone()
                 }
         })
+}
+
+/// Reusable placement session that builds [`Placement`] once per planning round and keeps live
+/// copy/primary/move accounting updated as moves are accepted.
+pub struct MovePlanner<'a> {
+    state: &'a ClusterState,
+    placement: Placement<'a>,
+    overrides: BTreeMap<(IndexUuid, u32), IndexAllocation>,
+    build_count: usize,
+}
+
+impl<'a> MovePlanner<'a> {
+    /// Builds a [`MovePlanner`] from `state` (`Placement` is constructed exactly once).
+    #[must_use]
+    pub fn new(state: &'a ClusterState) -> Self {
+        let placement = state.placement(&state.nodes, &state.data_order, &state.indices);
+        Self {
+            state,
+            placement,
+            overrides: BTreeMap::new(),
+            build_count: 1,
+        }
+    }
+
+    /// Number of times [`Placement`] was constructed for this planner (`1`).
+    #[must_use]
+    pub const fn build_count(&self) -> usize {
+        self.build_count
+    }
+
+    /// Checks whether moving `(index_uuid, shard)` from `from_node` to `to_node` is allowed and,
+    /// when `apply` is `true`, accounts the accepted move immediately so subsequent checks in the
+    /// same round see updated shard/primary/move counts without rebuilding `Placement`.
+    pub fn check_and_maybe_apply(
+        &mut self,
+        index_uuid: IndexUuid,
+        shard: u32,
+        from_node: &NodeId,
+        to_node: &NodeId,
+        apply: bool,
+    ) -> bool {
+        let Some(meta) = self.state.indices.get(&index_uuid) else {
+            return false;
+        };
+        let key = (index_uuid, shard);
+        let alloc = match self.overrides.get(&key) {
+            Some(a) => a,
+            None => match meta.unit_allocation(shard) {
+                Some(a) => a,
+                None => return false,
+            },
+        };
+        if alloc.is_converting() || alloc.is_moving() || !alloc.wanted.contains(from_node) {
+            return false;
+        }
+        let subject = self.placement.subject_of_unit(meta, shard);
+        match self
+            .placement
+            .move_copy(&subject, alloc, from_node, to_node)
+        {
+            Ok(next) => {
+                if apply {
+                    self.overrides.insert(key, next);
+                } else {
+                    // Revert accounting when performing a pure dry-run check.
+                    self.placement.account(
+                        &subject,
+                        &next.wanted,
+                        next.primary.as_ref(),
+                        &next.moves,
+                        -1,
+                    );
+                    let old = self
+                        .placement
+                        .counted_wanted(alloc, subject.stored_replicas)
+                        .into_owned();
+                    self.placement
+                        .account(&subject, &old, alloc.primary.as_ref(), &alloc.moves, 1);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Checks whether moving a copy of `(index_uuid, shard)` from `from_node` to `to_node` is
+/// permitted by the current placement rules, filters, limits, and disk watermarks.
+#[must_use]
+pub fn can_move_unit_copy(
+    state: &ClusterState,
+    index_uuid: IndexUuid,
+    shard: u32,
+    from_node: &NodeId,
+    to_node: &NodeId,
+) -> bool {
+    let mut planner = MovePlanner::new(state);
+    planner.check_and_maybe_apply(index_uuid, shard, from_node, to_node, false)
 }
 
 fn unknown_node(node_id: &NodeId) -> QuorixError {

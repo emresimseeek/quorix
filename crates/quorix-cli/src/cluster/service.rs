@@ -219,6 +219,10 @@ impl ClusterService for CoreClusterService {
         hook(index.to_owned(), on_progress)
     }
 
+    fn local_disk_volumes(&self) -> Option<Vec<quorix_common::VolumeDiskSpace>> {
+        self.core.cached_disk_volumes()
+    }
+
     fn shard_history(
         &self,
         node: &NodeId,
@@ -413,10 +417,22 @@ pub fn register_shard_history(core: &Arc<ClusterCore>, engine: Arc<quorix_http::
         .register(METHOD_SHARD_HISTORY, Arc::new(Handler { engine }));
 }
 
-/// Wires this node's live unopened-primary check into `core` so ping replies carry it.
+/// Wires this node's live unopened-primary and shard-size checks into `core` so ping replies carry them.
 pub fn register_open_report(core: &Arc<ClusterCore>, engine: Arc<quorix_http::SingleNodeEngine>) {
+    let open_engine = Arc::clone(&engine);
     let _ = core
         .local_unopened_hook
-        .set(Arc::new(move || engine.unopened_primaries()));
+        .set(Arc::new(move || open_engine.unopened_primaries()));
+    let _ = core.local_shard_sizes_hook.set(Arc::new(move || {
+        engine
+            .local_shard_sizes()
+            .into_iter()
+            .map(|(index_uuid, shard, bytes)| super::wire::ShardSizeEntry {
+                index_uuid,
+                shard,
+                bytes,
+            })
+            .collect()
+    }));
     let _ = core.local_open_report();
 }

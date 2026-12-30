@@ -188,6 +188,8 @@ async fn dispatch(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
                 cluster_uuid: core.cluster_uuid_text(),
                 primary_open: Some(core.scan_local_open_report()),
                 applied_state_version: Some(core.applied_state_version()),
+                disk: core.cached_disk_sample(),
+                shard_sizes: core.cached_shard_sizes(),
             };
             reply_json(&call.respond, &reply).await
         }
@@ -325,6 +327,18 @@ async fn apply_delta(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(
     // Shared custom-state documents must be mutated on the leader itself by forwarding the HTTP
     // request, never sent as finished snapshots from another node (including deposed 1.0.8/1.1.0
     // leaders). Returning non-transient 409 prevents retry loops and avoids HTTP 500 mapping.
+    if matches!(&delta, ClusterStateDelta::SetTransientClusterSetting { .. }) {
+        let err = QuorixError::VersionConflict {
+            index: "cluster_settings".to_owned(),
+            index_uuid: None,
+            shard: None,
+            reason: format!(
+                "refusing peer transient setting delta from [{}]",
+                peer.node_id
+            ),
+        };
+        return Err(NodeCallError::from_quorix(&err, false));
+    }
     if let ClusterStateDelta::PutCustom { kind, id, .. }
     | ClusterStateDelta::DeleteCustom { kind, id } = &delta
         && quorix_common::is_leader_only_custom_kind(kind)

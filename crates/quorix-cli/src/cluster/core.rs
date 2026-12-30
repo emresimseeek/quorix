@@ -94,6 +94,16 @@ pub type ConvertHook = Arc<
 pub type LocalUnopenedHook =
     Arc<dyn Fn() -> std::collections::BTreeMap<IndexUuid, Vec<u32>> + Send + Sync>;
 
+/// Hook returning per-volume disk usage for this node's `path.data` directories (overridden in
+/// tests). Returns `None` if any path cannot be probed.
+pub type DiskProbeHook = Arc<dyn Fn() -> Option<Vec<quorix_common::VolumeDiskSpace>> + Send + Sync>;
+
+/// Hook returning monotonic milliseconds for disk sample staleness checks (overridden in tests).
+pub type ClockHook = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Hook returning rounded per-shard store sizes for copies open on this node.
+pub type LocalShardSizesHook = Arc<dyn Fn() -> Vec<super::wire::ShardSizeEntry> + Send + Sync>;
+
 /// Everything a clustered node runs with.
 pub struct ClusterCore {
     /// Settings of the node.
@@ -122,6 +132,23 @@ pub struct ClusterCore {
     pub convert_hook: OnceLock<ConvertHook>,
     /// Returns this node's currently unopened primary units; registered at startup.
     pub local_unopened_hook: OnceLock<LocalUnopenedHook>,
+    /// Returns rounded per-shard store sizes for open local copies; registered at startup.
+    pub local_shard_sizes_hook: OnceLock<LocalShardSizesHook>,
+    /// Optional shard-size probe override (used by tests; checked before `local_shard_sizes_hook`).
+    shard_sizes_probe: OnceLock<LocalShardSizesHook>,
+    /// Optional disk usage probe override (used by tests to avoid host disk dependence).
+    disk_probe: OnceLock<DiskProbeHook>,
+    /// Optional monotonic clock override (used by tests to control staleness without sleeping).
+    clock_hook: OnceLock<ClockHook>,
+    /// Process start instant used by the default monotonic clock.
+    start_instant: std::time::Instant,
+    /// Cached background disk probe result `(volumes, sampled_at_ms)`. Never populated in ping.
+    cached_disk: std::sync::Mutex<Option<(Vec<quorix_common::VolumeDiskSpace>, u64)>>,
+    /// Cached background shard-size snapshot populated alongside the disk probe (ping takes no
+    /// shard lock).
+    cached_shard_sizes: std::sync::Mutex<Option<Vec<super::wire::ShardSizeEntry>>>,
+    /// Ensures at most one `spawn_blocking` disk probe runs at a time.
+    disk_probe_running: AtomicBool,
     /// Ephemeral primary-open reports per node id (shared over `METHOD_PING`).
     primary_open: std::sync::Mutex<
         std::collections::BTreeMap<NodeId, quorix_http::cluster_service::PrimaryOpenReport>,
@@ -333,6 +360,14 @@ impl ClusterCore {
             local_http: OnceLock::new(),
             convert_hook: OnceLock::new(),
             local_unopened_hook: OnceLock::new(),
+            local_shard_sizes_hook: OnceLock::new(),
+            shard_sizes_probe: OnceLock::new(),
+            disk_probe: OnceLock::new(),
+            clock_hook: OnceLock::new(),
+            start_instant: std::time::Instant::now(),
+            cached_disk: std::sync::Mutex::new(None),
+            cached_shard_sizes: std::sync::Mutex::new(None),
+            disk_probe_running: AtomicBool::new(false),
             primary_open: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             primary_open_seq: std::sync::atomic::AtomicU64::new(0),
             local_open_dirty: std::sync::atomic::AtomicBool::new(true),
@@ -496,6 +531,180 @@ impl ClusterCore {
             map.insert(self.node_id.clone(), mine);
         }
         map
+    }
+
+    /// Monotonic timestamp in milliseconds (uses the injected test clock when installed).
+    #[must_use]
+    pub fn clock_now_ms(&self) -> u64 {
+        if let Some(hook) = self.clock_hook.get() {
+            return hook();
+        }
+        u64::try_from(self.start_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Overrides the monotonic clock used for disk sample age/staleness (used by tests).
+    pub fn set_clock_hook(&self, hook: ClockHook) {
+        let _ = self.clock_hook.set(hook);
+    }
+
+    /// Overrides how this node probes its disk volumes (used by tests).
+    pub fn set_disk_probe(&self, hook: DiskProbeHook) {
+        let _ = self.disk_probe.set(hook);
+    }
+
+    /// Overrides how this node reports rounded per-shard store sizes (used by tests).
+    pub fn set_shard_sizes_probe(&self, hook: LocalShardSizesHook) {
+        let _ = self.shard_sizes_probe.set(hook);
+    }
+
+    /// Returns rounded per-shard store sizes for open local copies, if wired.
+    #[must_use]
+    pub fn local_shard_sizes(&self) -> Option<Vec<super::wire::ShardSizeEntry>> {
+        if let Some(hook) = self.shard_sizes_probe.get() {
+            return Some(hook());
+        }
+        self.local_shard_sizes_hook.get().map(|hook| hook())
+    }
+
+    /// Returns the last background-snapshotted per-shard store sizes without taking any shard
+    /// lock (used by `METHOD_PING` and the leader loop).
+    #[must_use]
+    pub fn cached_shard_sizes(&self) -> Option<Vec<super::wire::ShardSizeEntry>> {
+        self.cached_shard_sizes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn probe_disk_volumes(&self) -> Option<Vec<quorix_common::VolumeDiskSpace>> {
+        if let Some(hook) = self.disk_probe.get() {
+            return hook();
+        }
+        quorix_storage::sample_volume_disk_spaces(&self.path_data).map(|vols| {
+            vols.into_iter()
+                .map(|s| quorix_common::VolumeDiskSpace {
+                    device_id: s.device_id,
+                    total_bytes: s.total_bytes,
+                    available_bytes: s.available_bytes,
+                })
+                .collect()
+        })
+    }
+
+    /// Returns the last cached disk sample with its age without performing any I/O.
+    #[must_use]
+    pub fn cached_disk_sample(&self) -> Option<super::wire::DiskSample> {
+        let guard = self.cached_disk.lock().unwrap_or_else(|p| p.into_inner());
+        let (volumes, sampled_at_ms) = guard.as_ref()?;
+        Some(super::wire::DiskSample {
+            volumes: volumes.clone(),
+            age_ms: self.clock_now_ms().saturating_sub(*sampled_at_ms),
+        })
+    }
+
+    /// Returns the last cached volumes if still within `3 * disk_check_interval`, else `None`.
+    #[must_use]
+    pub fn cached_disk_volumes(&self) -> Option<Vec<quorix_common::VolumeDiskSpace>> {
+        let sample = self.cached_disk_sample()?;
+        let max_age_ms =
+            u64::try_from(self.settings.disk_check_interval.as_millis()).unwrap_or(u64::MAX);
+        (sample.age_ms <= max_age_ms.saturating_mul(3) && !sample.volumes.is_empty())
+            .then_some(sample.volumes)
+    }
+
+    /// Starts one background `spawn_blocking` disk probe if none is already running.
+    /// A stuck filesystem volume never blocks ping or spawns unbounded blocking threads.
+    pub fn trigger_disk_probe(self: &Arc<Self>) {
+        if self
+            .disk_probe_running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let core = Arc::clone(self);
+        drop(tokio::task::spawn_blocking(move || {
+            let result = core.probe_disk_volumes();
+            let now_ms = core.clock_now_ms();
+            let mut guard = core.cached_disk.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = result.filter(|v| !v.is_empty()).map(|v| (v, now_ms));
+            drop(guard);
+            let sizes = core.local_shard_sizes();
+            *core
+                .cached_shard_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = sizes;
+            core.disk_probe_running
+                .store(false, std::sync::atomic::Ordering::Release);
+        }));
+    }
+
+    /// Runs one disk probe and updates the cache before returning (used by tests and startup).
+    pub async fn refresh_disk_now(self: &Arc<Self>) {
+        if self
+            .disk_probe_running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let core = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            let result = core.probe_disk_volumes();
+            let now_ms = core.clock_now_ms();
+            let mut guard = core.cached_disk.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = result.filter(|v| !v.is_empty()).map(|v| (v, now_ms));
+            drop(guard);
+            let sizes = core.local_shard_sizes();
+            *core
+                .cached_shard_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = sizes;
+            core.disk_probe_running
+                .store(false, std::sync::atomic::Ordering::Release);
+        })
+        .await;
+    }
+
+    /// Periodically triggers background disk probes until `shutdown` flips to `true`.
+    pub fn spawn_disk_probe(
+        self: &Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let core = Arc::clone(self);
+        let interval = core.settings.disk_check_interval;
+        tokio::spawn(async move {
+            core.trigger_disk_probe();
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume the immediate first tick since we already triggered above.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if core.is_shutting_down() {
+                            break;
+                        }
+                        core.trigger_disk_probe();
+                    }
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
     }
 
     /// Watch receiver ticked whenever any node's primary-open report changes.

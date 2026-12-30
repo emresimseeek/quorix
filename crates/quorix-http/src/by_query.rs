@@ -4132,7 +4132,12 @@ impl Run {
             let kept = id.clone();
             // Best effort: a failure to write the index does not change the result.
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = crate::tasks_index::store(&engine, &kept, &finished);
+                if let Err(err) = crate::tasks_index::store(&engine, &kept, &finished) {
+                    eprintln!(
+                        "quorix: warning: failed to store task result [{kept}] in [{}]: {err}",
+                        crate::tasks_index::TASK_INDEX
+                    );
+                }
                 for old in evicted {
                     crate::tasks_index::remove(&engine, &old);
                 }

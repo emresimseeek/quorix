@@ -2611,6 +2611,23 @@ pub enum ClusterStateDelta {
         /// Document identifier within the kind.
         id: String,
     },
+    /// Atomically sets or removes a single key in `custom["cluster_settings"]["transient"]`
+    /// without overwriting concurrent updates to other keys. Requires placement version 6.
+    SetTransientClusterSetting {
+        /// Setting key (for example `cluster.blocks.create_index`).
+        key: String,
+        /// JSON-encoded value to store, or `None` to remove the key from transient settings.
+        value: Option<String>,
+    },
+    /// Atomically applies per-key persistent and transient cluster setting updates in a single
+    /// state machine transition, validating shard limits and merged disk watermarks inside apply.
+    /// Requires placement version 6.
+    UpdateClusterSettings {
+        /// Per-key persistent updates (`Some(json)` sets, `None` removes).
+        persistent: Vec<(String, Option<String>)>,
+        /// Per-key transient updates (`Some(json)` sets, `None` removes).
+        transient: Vec<(String, Option<String>)>,
+    },
     /// Names the cluster: replaces the nil uuid a new replicated state starts with. The same uuid
     /// again changes nothing; another one is refused, a cluster never changes its uuid.
     SetClusterUuid {
@@ -2884,6 +2901,8 @@ impl ClusterStateDelta {
             Self::DeleteIngestPipeline { .. } => "DeleteIngestPipeline",
             Self::PutCustom { .. } => "PutCustom",
             Self::DeleteCustom { .. } => "DeleteCustom",
+            Self::SetTransientClusterSetting { .. } => "SetTransientClusterSetting",
+            Self::UpdateClusterSettings { .. } => "UpdateClusterSettings",
             Self::SetClusterUuid { .. } => "SetClusterUuid",
             Self::NodeJoined { .. } => "NodeJoined",
             Self::NodeLeft { .. } => "NodeLeft",
@@ -2958,7 +2977,18 @@ impl ClusterStateDelta {
             | Self::DeleteDataStream { .. } => true,
             Self::PutCustom { kind, .. } | Self::DeleteCustom { kind, .. } => {
                 kind == "cluster_settings"
+                    || kind == super::allocation_rules::DISK_USAGE_CUSTOM_KIND
             }
+            Self::SetTransientClusterSetting { key, .. } => {
+                key != super::allocation_rules::CLUSTER_CREATE_INDEX_BLOCK
+            }
+            Self::UpdateClusterSettings {
+                persistent,
+                transient,
+            } => persistent
+                .iter()
+                .chain(transient.iter())
+                .any(|(k, _)| k != super::allocation_rules::CLUSTER_CREATE_INDEX_BLOCK),
             _ => false,
         }
     }
@@ -3216,6 +3246,13 @@ impl ClusterState {
                 self.apply_put_custom(kind, id, value)
             }
             ClusterStateDelta::DeleteCustom { kind, id } => self.apply_delete_custom(kind, id),
+            ClusterStateDelta::SetTransientClusterSetting { key, value } => {
+                self.apply_set_transient_cluster_setting(key, value)
+            }
+            ClusterStateDelta::UpdateClusterSettings {
+                persistent,
+                transient,
+            } => self.apply_update_cluster_settings(persistent, transient),
             ClusterStateDelta::NodeJoined { node } => self.apply_node_joined(node),
             ClusterStateDelta::NodeLeft { node_id } => self.apply_node_left(node_id),
             ClusterStateDelta::SetClusterUuid { cluster_uuid } => {
@@ -3389,6 +3426,15 @@ impl ClusterState {
                 reason: format!("index [{name}/{existing_uuid}] already exists"),
             });
         }
+        if self.placement_version >= super::cluster::INDEX_BALANCE_PLACEMENT_VERSION
+            && super::allocation_rules::cluster_create_index_block(self).0
+        {
+            return Err(QuorixError::ClusterBlock {
+                reason: "blocked by: [FORBIDDEN/10/cluster create-index blocked (api)];".to_owned(),
+                index: None,
+            });
+        }
+
         if self.aliases.contains_key(&name) {
             return Err(QuorixError::InvalidIndexName {
                 reason: format!("Invalid index name [{name}], already exists as alias"),
@@ -5419,6 +5465,139 @@ impl ClusterState {
         let mut next = (*self.custom).clone();
         next.remove(&key);
         self.custom_transition(next, ClusterStateDelta::DeleteCustom { kind, id })
+    }
+
+    fn apply_set_transient_cluster_setting(
+        &self,
+        key: String,
+        value: Option<String>,
+    ) -> QuorixResult<StateTransition> {
+        if self.placement_version < super::cluster::INDEX_BALANCE_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "SetTransientClusterSetting requires placement version [{}], current is [{}]",
+                    super::cluster::INDEX_BALANCE_PLACEMENT_VERSION,
+                    self.placement_version
+                ),
+            });
+        }
+        let custom_k = custom_key("cluster_settings", "transient");
+        let mut settings: BTreeMap<String, String> = self
+            .custom
+            .get(&custom_k)
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let changed = match &value {
+            Some(v) => settings.insert(key.clone(), v.clone()).as_deref() != Some(v.as_str()),
+            None => settings.remove(&key).is_some(),
+        };
+        if !changed {
+            return Ok(
+                self.unchanged_transition(ClusterStateDelta::AdvanceSecurityEpoch {
+                    new_epoch: None,
+                }),
+            );
+        }
+        let mut next = (*self.custom).clone();
+        if settings.is_empty() {
+            next.remove(&custom_k);
+        } else {
+            let encoded =
+                serde_json::to_string(&settings).map_err(|err| QuorixError::IllegalArgument {
+                    reason: format!("cannot encode transient cluster settings: {err}"),
+                })?;
+            next.insert(custom_k, Arc::new(encoded));
+        }
+        self.custom_transition(
+            next,
+            ClusterStateDelta::SetTransientClusterSetting { key, value },
+        )
+    }
+
+    fn apply_update_cluster_settings(
+        &self,
+        persistent_ops: Vec<(String, Option<String>)>,
+        transient_ops: Vec<(String, Option<String>)>,
+    ) -> QuorixResult<StateTransition> {
+        if self.placement_version < super::cluster::INDEX_BALANCE_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "UpdateClusterSettings requires placement version [{}], current is [{}]",
+                    super::cluster::INDEX_BALANCE_PLACEMENT_VERSION,
+                    self.placement_version
+                ),
+            });
+        }
+        let p_key = custom_key("cluster_settings", "persistent");
+        let t_key = custom_key("cluster_settings", "transient");
+        let parse = |k: &str| -> BTreeMap<String, String> {
+            self.custom
+                .get(k)
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default()
+        };
+        let mut next_p = parse(&p_key);
+        let mut next_t = parse(&t_key);
+        let mut p_changed = false;
+        let mut t_changed = false;
+        for (k, v) in &persistent_ops {
+            let changed = match v {
+                Some(val) => next_p.insert(k.clone(), val.clone()).as_deref() != Some(val.as_str()),
+                None => next_p.remove(k).is_some(),
+            };
+            p_changed |= changed;
+        }
+        for (k, v) in &transient_ops {
+            let changed = match v {
+                Some(val) => next_t.insert(k.clone(), val.clone()).as_deref() != Some(val.as_str()),
+                None => next_t.remove(k).is_some(),
+            };
+            t_changed |= changed;
+        }
+        let wm_keys = [
+            super::allocation_rules::DISK_WATERMARK_LOW,
+            super::allocation_rules::DISK_WATERMARK_HIGH,
+            super::allocation_rules::DISK_WATERMARK_FLOOD_STAGE,
+        ];
+        let wm_touched = persistent_ops
+            .iter()
+            .chain(transient_ops.iter())
+            .any(|(k, _)| wm_keys.contains(&k.as_str()));
+        super::allocation_rules::validate_cluster_settings_maps(&next_p, &next_t, wm_touched)
+            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+        if !p_changed && !t_changed {
+            return Ok(
+                self.unchanged_transition(ClusterStateDelta::AdvanceSecurityEpoch {
+                    new_epoch: None,
+                }),
+            );
+        }
+        let mut next = (*self.custom).clone();
+        if p_changed {
+            let encoded =
+                serde_json::to_string(&next_p).map_err(|err| QuorixError::IllegalArgument {
+                    reason: format!("cannot encode persistent cluster settings: {err}"),
+                })?;
+            next.insert(p_key, Arc::new(encoded));
+        }
+        if t_changed {
+            if next_t.is_empty() {
+                next.remove(&t_key);
+            } else {
+                let encoded =
+                    serde_json::to_string(&next_t).map_err(|err| QuorixError::IllegalArgument {
+                        reason: format!("cannot encode transient cluster settings: {err}"),
+                    })?;
+                next.insert(t_key, Arc::new(encoded));
+            }
+        }
+        self.custom_transition(
+            next,
+            ClusterStateDelta::UpdateClusterSettings {
+                persistent: persistent_ops,
+                transient: transient_ops,
+            },
+        )
     }
 
     fn custom_transition(

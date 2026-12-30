@@ -448,6 +448,13 @@ fn check_by_key(key: &str, text: &str) -> QuorixResult<()> {
         "cluster.routing.rebalance.enable" => {
             check_enum("rebalance", &["none", "primaries", "replicas", "all"], text)
         }
+        quorix_common::DISK_WATERMARK_LOW
+        | quorix_common::DISK_WATERMARK_HIGH
+        | quorix_common::DISK_WATERMARK_FLOOD_STAGE => {
+            quorix_common::DiskWatermarkValue::parse(key, text)
+                .map(|_| ())
+                .map_err(illegal)
+        }
         "search_backpressure.mode" => match text.trim() {
             "disabled" | "monitor_only" | "enforced" => Ok(()),
             other => Err(illegal(format!("Invalid SearchBackpressureMode: {other}"))),
@@ -675,6 +682,36 @@ fn check_shard_limits(scope: &BTreeMap<String, String>) -> QuorixResult<()> {
     Ok(())
 }
 
+/// Validates the merged (transient over persistent, defaulting unset keys) disk watermarks
+/// whenever any watermark key is touched by `persistent` or `transient` updates (including
+/// setting a key to `null`).
+fn check_merged_watermarks(
+    merged: &ClusterSettings,
+    persistent: &[(String, Option<String>)],
+    transient: &[(String, Option<String>)],
+) -> QuorixResult<()> {
+    let wm_keys = [
+        quorix_common::DISK_WATERMARK_LOW,
+        quorix_common::DISK_WATERMARK_HIGH,
+        quorix_common::DISK_WATERMARK_FLOOD_STAGE,
+    ];
+    let touched = persistent
+        .iter()
+        .chain(transient.iter())
+        .any(|(k, _)| wm_keys.contains(&k.as_str()));
+    if !touched {
+        return Ok(());
+    }
+    let low = stored_text(merged, quorix_common::DISK_WATERMARK_LOW)
+        .unwrap_or_else(|| quorix_common::DEFAULT_DISK_WATERMARK_LOW.to_owned());
+    let high = stored_text(merged, quorix_common::DISK_WATERMARK_HIGH)
+        .unwrap_or_else(|| quorix_common::DEFAULT_DISK_WATERMARK_HIGH.to_owned());
+    let flood = stored_text(merged, quorix_common::DISK_WATERMARK_FLOOD_STAGE)
+        .unwrap_or_else(|| quorix_common::DEFAULT_DISK_WATERMARK_FLOOD_STAGE.to_owned());
+    quorix_common::DiskWatermarks::parse(&low, &high, &flood).map_err(illegal)?;
+    Ok(())
+}
+
 /// What a settings update changed.
 pub struct SettingsUpdate {
     /// The settings after the update.
@@ -852,30 +889,73 @@ impl SingleNodeEngine {
         };
         check_shard_limits(&next.persistent)?;
         check_shard_limits(&next.transient)?;
-        use crate::durable_state::{
-            CLUSTER_SETTINGS_PERSISTENT_ID, CLUSTER_SETTINGS_TRANSIENT_ID, KIND_CLUSTER_SETTINGS,
-            cluster_settings_to_json,
-        };
-        if next.persistent != base_persistent {
-            self.persist_custom(
-                KIND_CLUSTER_SETTINGS,
-                CLUSTER_SETTINGS_PERSISTENT_ID,
-                cluster_settings_to_json(&next.persistent),
-            )?;
-        }
-        if next.transient != base_transient {
-            if next.transient.is_empty() {
-                self.remove_custom(KIND_CLUSTER_SETTINGS, CLUSTER_SETTINGS_TRANSIENT_ID)?;
-            } else {
+        check_merged_watermarks(&next, persistent, transient)?;
+        let mut next_settings = next;
+        if state.placement_version >= quorix_common::INDEX_BALANCE_PLACEMENT_VERSION {
+            let diff_ops = |base: &BTreeMap<String, String>,
+                            changes: &BTreeMap<String, String>,
+                            target: &BTreeMap<String, String>| {
+                let mut ops: Vec<(String, Option<String>)> = Vec::new();
+                for k in base.keys() {
+                    if !target.contains_key(k) {
+                        ops.push((k.clone(), None));
+                    }
+                }
+                for (k, v) in changes {
+                    ops.push((k.clone(), Some(v.clone())));
+                }
+                ops
+            };
+            let p_ops = diff_ops(
+                &base_persistent,
+                &persistent_changes,
+                &next_settings.persistent,
+            );
+            let t_ops = diff_ops(
+                &base_transient,
+                &transient_changes,
+                &next_settings.transient,
+            );
+            if !p_ops.is_empty() || !t_ops.is_empty() {
+                self.store.apply_delta_sync(
+                    quorix_common::ClusterStateDelta::UpdateClusterSettings {
+                        persistent: p_ops,
+                        transient: t_ops,
+                    },
+                )?;
+                let committed = self.store.current_state();
+                let (cp, ct) = crate::state_follow::settings_in_state(&committed)?;
+                next_settings = ClusterSettings {
+                    persistent: cp,
+                    transient: ct,
+                };
+            }
+        } else {
+            use crate::durable_state::{
+                CLUSTER_SETTINGS_PERSISTENT_ID, CLUSTER_SETTINGS_TRANSIENT_ID,
+                KIND_CLUSTER_SETTINGS, cluster_settings_to_json,
+            };
+            if next_settings.persistent != base_persistent {
                 self.persist_custom(
                     KIND_CLUSTER_SETTINGS,
-                    CLUSTER_SETTINGS_TRANSIENT_ID,
-                    cluster_settings_to_json(&next.transient),
+                    CLUSTER_SETTINGS_PERSISTENT_ID,
+                    cluster_settings_to_json(&next_settings.persistent),
                 )?;
+            }
+            if next_settings.transient != base_transient {
+                if next_settings.transient.is_empty() {
+                    self.remove_custom(KIND_CLUSTER_SETTINGS, CLUSTER_SETTINGS_TRANSIENT_ID)?;
+                } else {
+                    self.persist_custom(
+                        KIND_CLUSTER_SETTINGS,
+                        CLUSTER_SETTINGS_TRANSIENT_ID,
+                        cluster_settings_to_json(&next_settings.transient),
+                    )?;
+                }
             }
         }
         Ok(SettingsUpdate {
-            settings: next,
+            settings: next_settings,
             persistent: persistent_changes,
             transient: transient_changes,
         })

@@ -6230,3 +6230,274 @@ fn random_clusters_with_limits_enable_and_inflight_moves_stay_valid() {
         assert_eq!(again.indices, state.indices, "case {case}: not stable");
     }
 }
+
+fn set_disk_usage(state: &ClusterState, node: &str, total: u64, avail: u64) -> ClusterState {
+    let watermarks = crate::DiskWatermarks::from_settings(
+        &super::allocation_rules::AllocationSettings::from_state(state),
+    );
+    let level = watermarks.classify(total, avail);
+    let usage = crate::NodeDiskUsage {
+        total_bytes: total,
+        available_bytes: avail,
+        level,
+    };
+    step(
+        state,
+        ClusterStateDelta::PutCustom {
+            kind: crate::DISK_USAGE_CUSTOM_KIND.to_owned(),
+            id: node.to_owned(),
+            value: serde_json::to_string(&usage).expect("encode usage"),
+        },
+    )
+}
+
+#[test]
+fn disk_watermarks_low_allows_empty_primary_high_moves_and_unknown_has_space() {
+    // Low on `a` and `b` (86% used), Normal on `c` (unknown usage = has space).
+    let mut state = nodes_up_v6(&["a", "b", "c"]);
+    state = set_disk_usage(&state, "a", 100, 14);
+    state = set_disk_usage(&state, "b", 100, 14);
+    let uuid = IndexUuid::from_bytes([110; 16]);
+    state = step(
+        &state,
+        ClusterStateDelta::CreateIndex {
+            uuid,
+            name: "dw-low".to_owned(),
+            settings: IndexSettings::new(1, 1),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    // Primary lands on unknown (Normal) node `c`; replica is refused on Low nodes `a` and `b`.
+    let alloc = &state.indices[&uuid].allocation;
+    assert_eq!(alloc.primary, Some(nid("c")));
+    assert_eq!(alloc.wanted, vec![nid("c")]);
+
+    // When ALL nodes are Low, a freshly created empty primary IS still allowed (skipLowThresholdChecks),
+    // while its replica is refused.
+    let mut all_low = nodes_up_v6(&["a", "b"]);
+    all_low = set_disk_usage(&all_low, "a", 100, 14);
+    all_low = set_disk_usage(&all_low, "b", 100, 14);
+    let empty_p = IndexUuid::from_bytes([111; 16]);
+    all_low = step(
+        &all_low,
+        ClusterStateDelta::CreateIndex {
+            uuid: empty_p,
+            name: "dw-empty-p".to_owned(),
+            settings: IndexSettings::new(1, 1),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    assert!(all_low.indices[&empty_p].allocation.primary.is_some());
+    assert_eq!(all_low.indices[&empty_p].allocation.wanted.len(), 1);
+
+    // High on `a` (91% used): Placement itself does NOT emit a size-blind evacuation move (the
+    // leader plans high-watermark moves using ephemeral shard sizes and commits `MoveCopy`).
+    let mut high_state = nodes_up_v6(&["a", "b", "c"]);
+    let h_idx = insert_settled_split_index(&mut high_state, 112, "dw-high", &[("a", &["b"])]);
+    high_state = set_disk_usage(&high_state, "a", 100, 9);
+    high_state = set_disk_usage(&high_state, "b", 100, 50);
+    high_state = set_disk_usage(&high_state, "c", 100, 50);
+    assert!(
+        high_state.indices[&h_idx].allocation.moves.is_empty(),
+        "Placement must not move copies without shard sizes"
+    );
+    assert!(crate::can_move_unit_copy(
+        &high_state,
+        h_idx,
+        0,
+        &nid("a"),
+        &nid("c")
+    ));
+    assert!(!crate::can_move_unit_copy(
+        &high_state,
+        h_idx,
+        0,
+        &nid("b"),
+        &nid("a")
+    ));
+
+    // Mixed version (one member still on 5): cluster stays on 5; disk_usage, create_index block,
+    // SetTransientClusterSetting, and UpdateClusterSettings must have no effect / be refused.
+    let mut v5 = empty();
+    v5.placement_version = RESIZE_OWNER_PLACEMENT_VERSION;
+    for name in ["a", "b"] {
+        let mut n = node(name, true);
+        n.placement_version = if name == "a" {
+            INDEX_BALANCE_PLACEMENT_VERSION
+        } else {
+            RESIZE_OWNER_PLACEMENT_VERSION
+        };
+        v5 = step(&v5, ClusterStateDelta::NodeJoined { node: n });
+    }
+    assert_eq!(v5.placement_version, RESIZE_OWNER_PLACEMENT_VERSION);
+    assert!(
+        v5.apply_delta_pure(ClusterStateDelta::SetTransientClusterSetting {
+            key: crate::CLUSTER_CREATE_INDEX_BLOCK.to_owned(),
+            value: Some("\"true\"".to_owned()),
+        })
+        .is_err(),
+        "SetTransientClusterSetting must be refused below placement version 6"
+    );
+    assert!(
+        v5.apply_delta_pure(ClusterStateDelta::UpdateClusterSettings {
+            persistent: vec![(
+                "cluster.routing.allocation.disk.watermark.low".to_owned(),
+                Some("\"80%\"".to_owned()),
+            )],
+            transient: Vec::new(),
+        })
+        .is_err(),
+        "UpdateClusterSettings must be refused below placement version 6"
+    );
+    v5 = set_disk_usage(&v5, "a", 100, 1);
+    v5 = set_disk_usage(&v5, "b", 100, 1);
+    let v5_idx = IndexUuid::from_bytes([114; 16]);
+    v5 = step(
+        &v5,
+        ClusterStateDelta::CreateIndex {
+            uuid: v5_idx,
+            name: "v5-ignores-disk".to_owned(),
+            settings: IndexSettings::new(1, 1),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    assert_eq!(v5.indices[&v5_idx].allocation.wanted.len(), 2);
+
+    // Point 3: UpdateClusterSettings preserves concurrent transient keys set by monitor and
+    // validates merged persistent + transient watermarks inside apply.
+    let v6 = nodes_up_v6(&["a", "b"]);
+    let with_block = v6
+        .apply_delta_pure(ClusterStateDelta::SetTransientClusterSetting {
+            key: crate::CLUSTER_CREATE_INDEX_BLOCK.to_owned(),
+            value: Some("\"true\"".to_owned()),
+        })
+        .expect("set block")
+        .next_state;
+    let updated = with_block
+        .apply_delta_pure(ClusterStateDelta::UpdateClusterSettings {
+            persistent: vec![(
+                "cluster.routing.allocation.disk.watermark.low".to_owned(),
+                Some("\"80%\"".to_owned()),
+            )],
+            transient: vec![(
+                "cluster.routing.allocation.balance.shard".to_owned(),
+                Some("\"0.40\"".to_owned()),
+            )],
+        })
+        .expect("update settings")
+        .next_state;
+    assert!(
+        crate::transient_create_index_block(&updated),
+        "concurrent transient create_index block must be preserved"
+    );
+    assert!(
+        updated
+            .apply_delta_pure(ClusterStateDelta::UpdateClusterSettings {
+                persistent: Vec::new(),
+                transient: vec![(
+                    "cluster.routing.allocation.disk.watermark.high".to_owned(),
+                    Some("\"70%\"".to_owned()),
+                )],
+            })
+            .is_err(),
+        "cross-scope invalid watermark must be rejected inside apply"
+    );
+
+    // All nodes at High: fresh empty primary is refused (UNASSIGNED).
+    let mut all_high = nodes_up_v6(&["a", "b"]);
+    all_high = set_disk_usage(&all_high, "a", 100, 9);
+    all_high = set_disk_usage(&all_high, "b", 100, 9);
+    let blocked_p = IndexUuid::from_bytes([113; 16]);
+    all_high = step(
+        &all_high,
+        ClusterStateDelta::CreateIndex {
+            uuid: blocked_p,
+            name: "dw-high-p".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    assert_eq!(all_high.indices[&blocked_p].allocation.primary, None);
+
+    // `disk.threshold_enabled: false` disables watermark decisions.
+    let disabled = put_settings(
+        &all_high,
+        r#"{"cluster.routing.allocation.disk.threshold_enabled":"false"}"#,
+    );
+    assert!(disabled.indices[&blocked_p].allocation.primary.is_some());
+
+    // Single data node ignores disk watermarks when enable_for_single_data_node=false, enforces when true.
+    let mut single = nodes_up_v6(&["a"]);
+    single = set_disk_usage(&single, "a", 100, 9);
+    let s1 = IndexUuid::from_bytes([114; 16]);
+    single = step(
+        &single,
+        ClusterStateDelta::CreateIndex {
+            uuid: s1,
+            name: "dw-single-off".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    assert_eq!(single.indices[&s1].allocation.primary, Some(nid("a")));
+    let single_on = put_settings(
+        &single,
+        r#"{"cluster.routing.allocation.disk.watermark.enable_for_single_data_node":"true"}"#,
+    );
+    let s2 = IndexUuid::from_bytes([115; 16]);
+    let single_on = step(
+        &single_on,
+        ClusterStateDelta::CreateIndex {
+            uuid: s2,
+            name: "dw-single-on".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    assert_eq!(single_on.indices[&s2].allocation.primary, None);
+
+    // `cluster.blocks.create_index: true` blocks index creation with ClusterBlock.
+    let blocked_create = put_settings(&state, r#"{"cluster.blocks.create_index":"true"}"#);
+    let err = blocked_create
+        .apply_delta_pure(ClusterStateDelta::CreateIndex {
+            uuid: IndexUuid::from_bytes([116; 16]),
+            name: "dw-blocked-create".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect_err("cluster.blocks.create_index must refuse new index");
+    assert_eq!(err.status_code(), 403);
+    assert!(err.to_string().contains("cluster create-index blocked"));
+
+    // Pre-v6 ignores disk_usage records completely.
+    let mut v5 = nodes_up_version(&["a", "b"], RESIZE_OWNER_PLACEMENT_VERSION);
+    v5 = set_disk_usage(&v5, "a", 100, 9);
+    v5 = set_disk_usage(&v5, "b", 100, 9);
+    let v5_idx = IndexUuid::from_bytes([117; 16]);
+    v5 = step(
+        &v5,
+        ClusterStateDelta::CreateIndex {
+            uuid: v5_idx,
+            name: "dw-v5".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    assert!(v5.indices[&v5_idx].allocation.primary.is_some());
+}
