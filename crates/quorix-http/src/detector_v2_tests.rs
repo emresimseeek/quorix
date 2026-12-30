@@ -1,12 +1,10 @@
 //! Tests for issue #172 v2: paged `composite` replay parity, strict `_mget`, corrupt checkpoint
 //! handling, `create_only` results, best-effort checkpointing, pre-allocation breaker, historical
-//! interruption, guarded orphan sweep, 1.1.1 identity migration, seeded random-fault reopen, and
-//! an `#[ignore]` 1,000-entity release measurement.
+//! interruption, guarded orphan sweep, 1.1.1 identity migration, and seeded random-fault reopen.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use quorix_common::{
     BoxFuture, BreakerLimits, CircuitBreakerRegistry, ClusterStateDelta, IndexMapping,
@@ -1309,55 +1307,6 @@ fn ad_v2_seeded_random_faults_and_real_reopen_match_clean_run() {
             "mismatch at {id}"
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// Measurement: 1,000 entities (--release -- --ignored --nocapture)
-// ---------------------------------------------------------------------------
-#[test]
-#[ignore]
-fn ad_v2_measure_1000_entities() {
-    let store = new_store();
-    let engine = open_engine(
-        &store,
-        Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
-    );
-    create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().expect("ad").clone();
-    ad.create_detector(make_detector("d-1k", "d-1k", vec!["host"], 4, None))
-        .unwrap();
-    ad.start_detector("d-1k", None).unwrap();
-    let anchor = ad.get_detector("d-1k").unwrap().enabled_time_ms.unwrap();
-    for w in 0..41u64 {
-        let ts = anchor + w * MINUTE_MS + 1000;
-        for e in 0..1000usize {
-            index_metric(
-                &engine,
-                &format!("w{w}-e{e}"),
-                json!({"@timestamp": ts, "host": format!("h{e:04}"), "cpu": (e % 10) as f64 + w as f64 * 0.1, "mem": 50.0}),
-            );
-        }
-    }
-    engine.refresh_index("metrics").unwrap();
-    engine.plugin_registry().persist_all_plugin_state().unwrap();
-
-    // Measure 1st cold window (triggers replay of 40 windows for all 1,000 entities + 1,000 local result writes).
-    let snap = ad.realtime_job_snapshots()[0].clone();
-    let t0 = Instant::now();
-    assert!(run_realtime(&engine, &ad, &snap, anchor + 41 * MINUTE_MS));
-    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let tracked = ad.detector_tracked_bytes("d-1k").unwrap_or(0);
-    let cps = ad.collect_due_checkpoints(Some("d-1k"), 1, 0, anchor + 41 * MINUTE_MS, true);
-    let cp_bytes = cps.first().map_or(0, |c| c.model_bytes.len());
-    let cp_b64 = cp_bytes.div_ceil(3) * 4;
-    let t1 = Instant::now();
-    let snap2 = ad.realtime_job_snapshots()[0].clone();
-    assert!(run_realtime(&engine, &ad, &snap2, anchor + 42 * MINUTE_MS));
-    let hot_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "MEASURE 1000 entities: tracked_bytes={tracked} ({:.2} MiB) cp_bytes={cp_bytes} cp_b64={cp_b64} cold_window_ms={cold_ms:.1} hot_window_ms={hot_ms:.1}",
-        tracked as f64 / (1024.0 * 1024.0)
-    );
 }
 
 // ---------------------------------------------------------------------------

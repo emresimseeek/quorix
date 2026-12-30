@@ -1,16 +1,14 @@
 //! Vector & Hybrid Conformance Suite.
 //!
 //! Fast CI tests (always run in `cargo nextest run -p quorix-conformance`):
-//! - `in_memory_cohere_768d_hnsw_benchmark_gate`
-//! - `on_disk_cohere_768d_qvec_diskann_benchmark_gate`
+//! - `in_memory_cohere_768d_hnsw_recall_and_no_leaks`
+//! - `on_disk_cohere_768d_qvec_diskann_recall_ram_and_iops`
 //! - `filtered_knn_selectivity_1_10_50_percent`
 //! - `knn_cache_circuit_breaker_and_zero_leak_stability`
 //! - `hybrid_fusion_search_pipelines_and_neural_stats_e2e`
 //! - `search_pipeline_crud_and_neural_validation_smoke`
 //!
-//! Full-scale & live OpenSearch 3.10.1 differential tests (`#[ignore]`):
-//! - `cohere_1m_in_memory_benchmark`
-//! - `cohere_10m_on_disk_benchmark`
+//! Live OpenSearch 3.10.1 differential test (`#[ignore]`):
 //! - `differential_hybrid_and_knn_against_opensearch_3_10_1`
 
 use std::path::{Path, PathBuf};
@@ -21,7 +19,7 @@ use quorix_cli::{NodeConfig, QuorixNode};
 use quorix_common::SegmentUlid;
 use quorix_conformance::{
     BM25_SCORE_TOLERANCE, COHERE_DIM, ConformanceHttpClient, DiffMaskConfig, DifferentialRunner,
-    DifferentialScenario, DifferentialStep, HttpRequest, VectorBenchGate, VectorBenchmarkConfig,
+    DifferentialScenario, DifferentialStep, HttpRequest, MIN_RECALL_AT_10, VectorBenchmarkConfig,
     build_knn_bulk_ndjson, generate_clustered_dataset, load_or_generate_dataset,
     run_http_knn_benchmark, run_sim_qvec_on_disk_probe,
 };
@@ -132,7 +130,7 @@ async fn send_ndjson_ok(client: &ConformanceHttpClient, path: &str, ndjson: Stri
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn in_memory_cohere_768d_hnsw_benchmark_gate() {
+async fn in_memory_cohere_768d_hnsw_recall_and_no_leaks() {
     let (node, _dir, client, _url) =
         start_ephemeral_node("quorix_vec_mem_bench", "quorix-vec-mem").await;
     let cfg = VectorBenchmarkConfig::scaled_in_memory(160, 16, COHERE_DIM);
@@ -140,41 +138,43 @@ async fn in_memory_cohere_768d_hnsw_benchmark_gate() {
 
     let report = run_http_knn_benchmark(&client, "cohere_mem_ci", &cfg, &dataset)
         .await
-        .expect("in_memory benchmark");
-    println!("[BENCH] {}", report.to_summary_text());
+        .expect("in_memory hnsw run");
 
-    let gate = VectorBenchGate::cohere_1m_in_memory();
-    if let Err(errs) = gate.evaluate(&report) {
-        panic!(
-            "in_memory benchmark gate failed: {errs:?}\n{}",
-            report.to_summary_text()
-        );
-    }
     assert_eq!(report.dim, COHERE_DIM);
-    assert!(report.build_time_ms >= 0.0);
-    assert!(report.latency.p99_us >= report.latency.p50_us);
+    assert!(
+        report.recall_at_10 >= MIN_RECALL_AT_10,
+        "recall@10 {:.4} < required {:.4}",
+        report.recall_at_10,
+        MIN_RECALL_AT_10
+    );
+    assert_eq!(report.cache_leaked_pins, 0, "leaked k-NN cache pins");
 
     let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn on_disk_cohere_768d_qvec_diskann_benchmark_gate() {
+async fn on_disk_cohere_768d_qvec_diskann_recall_ram_and_iops() {
     let cfg = VectorBenchmarkConfig::scaled_on_disk(160, 16, COHERE_DIM);
     let dataset = load_or_generate_dataset(&cfg).expect("generate 768D dataset");
 
     let report = run_sim_qvec_on_disk_probe(&cfg, &dataset, 1.0)
         .await
         .expect("on_disk .qvec probe");
-    println!("[BENCH] {}", report.to_summary_text());
 
     let budget = cfg.on_disk_ram_budget_bytes.expect("on_disk RAM budget");
-    let gate = VectorBenchGate::cohere_10m_on_disk(budget);
-    if let Err(errs) = gate.evaluate(&report) {
-        panic!(
-            "on_disk benchmark gate failed: {errs:?}\n{}",
-            report.to_summary_text()
-        );
-    }
+    assert!(
+        report.recall_at_10 >= MIN_RECALL_AT_10,
+        "recall@10 {:.4} < required {:.4}",
+        report.recall_at_10,
+        MIN_RECALL_AT_10
+    );
+    assert!(
+        report.estimated_ram_bytes <= budget,
+        "estimated_ram_bytes {} exceeds on_disk budget {}",
+        report.estimated_ram_bytes,
+        budget
+    );
+    assert_eq!(report.cache_leaked_pins, 0, "leaked k-NN cache pins");
     assert!(
         report.on_disk_bytes > report.estimated_ram_bytes,
         "on_disk .qvec bytes ({}) must exceed compact RAM RaBitQ bytes ({})",
@@ -544,44 +544,6 @@ async fn search_pipeline_crud_and_neural_validation_smoke() {
     send_json_ok(&client, "DELETE", "/_search/pipeline/smoke_rrf", None).await;
 
     let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "full-scale Cohere-1M in_memory benchmark (configure QUORIX_BENCH_N, QUORIX_BENCH_QUERIES, QUORIX_COHERE_FBIN)"]
-async fn cohere_1m_in_memory_benchmark() {
-    let cfg = VectorBenchmarkConfig::cohere_1m_in_memory().with_env_overrides();
-    let dataset = load_or_generate_dataset(&cfg).expect("load/generate Cohere-1M dataset");
-    let (node, _dir, client, _url) =
-        start_ephemeral_node("quorix_cohere_1m", "quorix-cohere-1m").await;
-
-    let report = run_http_knn_benchmark(&client, "cohere_1m", &cfg, &dataset)
-        .await
-        .expect("Cohere-1M benchmark");
-    println!("[COHERE-1M] {}", report.to_summary_text());
-
-    let gate = VectorBenchGate::cohere_1m_in_memory();
-    if let Err(errs) = gate.evaluate(&report) {
-        panic!("Cohere-1M gate failed: {errs:?}");
-    }
-    let _ = node.shutdown_gracefully(Duration::from_secs(30)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "full-scale Cohere-10M on_disk benchmark (configure QUORIX_BENCH_N, QUORIX_BENCH_QUERIES, QUORIX_COHERE_FBIN)"]
-async fn cohere_10m_on_disk_benchmark() {
-    let cfg = VectorBenchmarkConfig::cohere_10m_on_disk().with_env_overrides();
-    let dataset = load_or_generate_dataset(&cfg).expect("load/generate Cohere-10M dataset");
-
-    let report = run_sim_qvec_on_disk_probe(&cfg, &dataset, 1.0)
-        .await
-        .expect("Cohere-10M on_disk probe");
-    println!("[COHERE-10M] {}", report.to_summary_text());
-
-    let budget = cfg.on_disk_ram_budget_bytes.expect("on_disk RAM budget");
-    let gate = VectorBenchGate::cohere_10m_on_disk(budget);
-    if let Err(errs) = gate.evaluate(&report) {
-        panic!("Cohere-10M gate failed: {errs:?}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

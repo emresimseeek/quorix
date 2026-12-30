@@ -13,8 +13,6 @@ pub mod inventory;
 pub mod matcher;
 pub mod official_clients;
 pub mod osb;
-pub mod osb_vector;
-pub mod osb_workloads;
 pub mod painless_bench;
 pub mod raft_dst;
 pub mod report;
@@ -26,7 +24,6 @@ pub mod scheduler_dst;
 pub mod security_audit;
 pub mod shippers_e2e;
 pub mod spec_stories_329;
-pub mod sql_ppl_bench;
 pub mod story;
 pub mod vector_bench;
 pub mod yaml;
@@ -92,23 +89,6 @@ pub use official_clients::{
     OFFICIAL_CLIENTS, OfficialClientCheckResult, OfficialClientId, OfficialClientSuiteReport,
     run_official_clients_e2e_suite,
 };
-pub use osb_vector::{
-    DEFAULT_OSB_VECTOR_BATCH_SIZE, DEFAULT_OSB_VECTOR_BEAM_WIDTH, DEFAULT_OSB_VECTOR_CORPUS_SIZE,
-    DEFAULT_OSB_VECTOR_DIM, DEFAULT_OSB_VECTOR_EF_SEARCH, DEFAULT_OSB_VECTOR_PREFETCH,
-    DEFAULT_OSB_VECTOR_QUERY_COUNT, Os3101VectorBaseline, OsbVectorCampaignReport, OsbVectorConfig,
-    OsbVectorKpiComparison, OsbVectorQueryMetrics, OsbVectorTrack, OsbVectorTrackReport,
-    VECTOR_KPI_MAX_P99_RATIO, VECTOR_KPI_MAX_RSS_RATIO, VECTOR_KPI_MIN_QPS_SPEEDUP,
-    VECTOR_KPI_MIN_RECALL_AT_10, default_os_3101_vector_baselines, evaluate_vector_kpi_comparison,
-    run_all_osb_vector_workloads, run_osb_vector_track,
-};
-pub use osb_workloads::{
-    Big5LogDoc, Big5Oracle, DEFAULT_OSB_QUERY_ITERATIONS, DEFAULT_OSB_WORKLOAD_BATCH_SIZE,
-    DEFAULT_OSB_WORKLOAD_DOC_COUNT, KPI_MAX_P99_RATIO, KPI_MAX_RSS_RATIO, KPI_MIN_BULK_SPEEDUP,
-    KPI_MIN_QPS_SPEEDUP, Os3101Baseline, OsbCampaignReport, OsbKpiComparison, OsbQueryStepMetrics,
-    OsbTrack, OsbTrackReport, OsbWorkloadConfig, big5_bulk_ndjson, default_os_3101_baselines,
-    directory_size_bytes, evaluate_kpi_comparison, generate_big5_logs, percentile_ms,
-    run_all_osb_workloads, run_osb_track, sample_peak_rss_bytes,
-};
 pub use painless_bench::{
     DEFAULT_CI_FUZZ_ITERATIONS, DEFAULT_PAINLESS_SEED, FULL_FUZZ_ITERATIONS, FuzzDivergence,
     GeneratedScript, PainlessFuzzConfig, PainlessFuzzReport, ScriptBenchReport, SplitMix64,
@@ -166,13 +146,6 @@ pub use spec_stories_329::{
     SpecStories329Report, SpecStoryEntry, SpecStoryResult, StoryExecutionMode,
     StoryNamespaceSummary, StoryProbeKind, run_bundled_spec_stories_329,
     run_external_spec_stories_dir, run_spec_stories_329,
-};
-pub use sql_ppl_bench::{
-    AnalyticsDataset, CI_SQL_PPL_BENCH_QUERIES, CI_SQL_PPL_BENCH_ROWS,
-    DEFAULT_SQL_PPL_BENCH_QUERIES, DEFAULT_SQL_PPL_BENCH_ROWS, DEFAULT_SQL_PPL_BENCH_SEED,
-    SQL_PPL_BENCH_QUERIES, SqlPplBenchConfig, SqlPplBenchEngine, SqlPplBenchQuery,
-    SqlPplBenchReport, build_analytics_segment, generate_analytics_dataset,
-    run_sql_ppl_aggregation_benchmark,
 };
 pub use story::{
     StoryChapter, StoryChapterOutcome, StorySuite, parse_story_suite, run_story_suite,

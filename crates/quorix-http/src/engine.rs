@@ -2359,6 +2359,10 @@ pub(crate) struct SegmentEntry {
     /// `del_gen` of the live docs that the last successful commit persisted in a `.del` file
     /// (`0` when none did). The live docs are dirty while their generation differs.
     pub(crate) persisted_del_gen: u64,
+    /// Last persisted `LiveDocs` snapshot kept only while `live_docs_dirty()` is true and a
+    /// prior durable snapshot exists, so a merge that cannot yet persist newer dirty deletes
+    /// still carries and persists the already-durable deletes before retiring the source.
+    pub(crate) persisted_live_docs: Option<Arc<LiveDocs>>,
 }
 
 impl SegmentEntry {
@@ -2371,6 +2375,24 @@ impl SegmentEntry {
     /// up to `durable_seq_floor` that are in flushed segments, so a commit may write them.
     fn live_docs_persistable(&self, durable_seq_floor: i64) -> bool {
         self.live_docs_dirty() && self.del_max_seq <= durable_seq_floor
+    }
+
+    /// The live docs already made durable by a commit (or carried from a retired source's
+    /// durable snapshot), if any.
+    fn durable_live_docs(&self) -> Option<&LiveDocs> {
+        if !self.live_docs_dirty() {
+            self.reader.live_docs().map(Arc::as_ref)
+        } else {
+            self.persisted_live_docs.as_deref()
+        }
+    }
+
+    /// `true` when `persisted_live_docs` holds a durable carried prefix that has not yet been
+    /// committed on this segment (for example after a merge commit failed with `BeforeCommit`).
+    fn has_uncommitted_durable_live_docs(&self) -> bool {
+        self.persisted_live_docs
+            .as_deref()
+            .is_some_and(|d| d.del_gen() > self.persisted_del_gen)
     }
 }
 
@@ -7536,6 +7558,7 @@ impl SingleNodeEngine {
                     del_floor: i64::MAX,
                     del_max_seq: i64::MIN,
                     persisted_del_gen,
+                    persisted_live_docs: None,
                 });
             }
             if let Some(orphan) = live_docs.keys().next() {
@@ -7601,6 +7624,7 @@ impl SingleNodeEngine {
                     del_floor: i64::MAX,
                     del_max_seq: i64::MIN,
                     persisted_del_gen: 0,
+                    persisted_live_docs: None,
                 });
             }
             shard.readers.publish(readers_snapshot);
@@ -7661,6 +7685,9 @@ impl SingleNodeEngine {
             }
             if deleted_any {
                 live.advance_del_gen().map_err(internal)?;
+                if entry.persisted_del_gen > 0 && entry.persisted_live_docs.is_none() {
+                    entry.persisted_live_docs = entry.reader.live_docs().cloned();
+                }
                 entry.reader = Arc::new(entry.reader.try_with_live_docs(Some(Arc::new(live)))?);
                 entry.del_floor = entry.del_floor.min(min_seq_no);
                 entry.del_max_seq = entry.del_max_seq.max(max_seq_no);
@@ -9400,13 +9427,17 @@ impl SingleNodeEngine {
             return Ok(Vec::new());
         }
         let mut files: Vec<Arc<LiveDocs>> = Vec::new();
-        for entry in state
-            .segments
-            .iter()
-            .filter(|s| s.live_docs_persistable(durable_seq_floor))
-        {
-            if let Some(live) = entry.reader.live_docs() {
-                files.push(Arc::clone(live));
+        for entry in &state.segments {
+            if entry.live_docs_persistable(durable_seq_floor) {
+                if let Some(live) = entry.reader.live_docs() {
+                    files.push(Arc::clone(live));
+                }
+            } else if entry.has_uncommitted_durable_live_docs()
+                && let Some(durable) = entry.persisted_live_docs.as_ref()
+            {
+                // The full bitmap still holds deletes above `durable_seq_floor`, so re-stage the
+                // durable carried prefix so a commit following a failed merge never drops it.
+                files.push(Arc::clone(durable));
             }
         }
         if files.is_empty() {
@@ -9434,12 +9465,35 @@ impl SingleNodeEngine {
             state.last_live_docs_commit = Instant::now();
         }
         for (ulid, del_gen) in persisted {
+            if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == *ulid) {
+                if entry.reader.del_gen() == *del_gen {
+                    entry.persisted_del_gen = *del_gen;
+                    entry.persisted_live_docs = None;
+                    entry.del_floor = i64::MAX;
+                    entry.del_max_seq = i64::MIN;
+                } else if *del_gen > entry.persisted_del_gen {
+                    // A merge persisted a durable carried prefix while newer dirty deletes remain
+                    // in memory at a higher `del_gen`.
+                    entry.persisted_del_gen = *del_gen;
+                }
+            }
+        }
+    }
+
+    /// Saves the live-docs snapshots exposed by a manifest whose `atomic_rename` succeeded even
+    /// though `fsync_dir` failed. Leaves `persisted_del_gen`, `del_floor`, and `del_max_seq`
+    /// unchanged so the next commit still re-persists and syncs them, while keeping the exposed
+    /// snapshot intact if a later unpersistable delete or merge arrives first.
+    fn record_visible_live_docs(state: &mut ShardState, persisted: &[(SegmentUlid, u64)]) {
+        for (ulid, del_gen) in persisted {
             if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == *ulid)
                 && entry.reader.del_gen() == *del_gen
+                && entry
+                    .persisted_live_docs
+                    .as_deref()
+                    .is_none_or(|d| d.del_gen() < *del_gen)
             {
-                entry.persisted_del_gen = *del_gen;
-                entry.del_floor = i64::MAX;
-                entry.del_max_seq = i64::MIN;
+                entry.persisted_live_docs = entry.reader.live_docs().cloned();
             }
         }
     }
@@ -9830,6 +9884,7 @@ impl SingleNodeEngine {
                 del_floor: i64::MAX,
                 del_max_seq: i64::MIN,
                 persisted_del_gen: 0,
+                persisted_live_docs: None,
             });
             state.registered_flushes.insert(*ulid);
             added_flushes.push((*ulid, (qseg_bytes_len, file_xxh3_128), had_meta));
@@ -9844,7 +9899,14 @@ impl SingleNodeEngine {
         // published yet, so the old ones stay visible until the next refresh.
         let tombstones = vmap.drain_tombstones_through(cut_generation);
         let mut applied_tombstones: Vec<quorix_index::TombstoneRef> = Vec::new();
-        let mut prev_readers: Vec<(SegmentUlid, Arc<QsegSegmentReader>, i64, i64)> = Vec::new();
+        struct PrevSegmentState {
+            ulid: SegmentUlid,
+            reader: Arc<QsegSegmentReader>,
+            del_floor: i64,
+            del_max_seq: i64,
+            persisted_live_docs: Option<Arc<LiveDocs>>,
+        }
+        let mut prev_readers: Vec<PrevSegmentState> = Vec::new();
         if !tombstones.is_empty() {
             let mut per_segment: BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)> = BTreeMap::new();
             let mut deferred: Vec<quorix_index::TombstoneRef> = Vec::new();
@@ -9900,22 +9962,27 @@ impl SingleNodeEngine {
                         break;
                     }
                 };
-                prev_readers.push((
+                prev_readers.push(PrevSegmentState {
                     ulid,
-                    Arc::clone(&entry.reader),
-                    entry.del_floor,
-                    entry.del_max_seq,
-                ));
+                    reader: Arc::clone(&entry.reader),
+                    del_floor: entry.del_floor,
+                    del_max_seq: entry.del_max_seq,
+                    persisted_live_docs: entry.persisted_live_docs.clone(),
+                });
+                if entry.persisted_del_gen > 0 && entry.persisted_live_docs.is_none() {
+                    entry.persisted_live_docs = entry.reader.live_docs().cloned();
+                }
                 entry.reader = next_reader;
                 entry.del_floor = entry.del_floor.min(min_seq_no);
                 entry.del_max_seq = entry.del_max_seq.max(max_seq_no);
             }
             if let Some(err) = apply_err {
-                for (ulid, old_reader, old_floor, old_max) in prev_readers {
-                    if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == ulid) {
-                        entry.reader = old_reader;
-                        entry.del_floor = old_floor;
-                        entry.del_max_seq = old_max;
+                for prev in prev_readers {
+                    if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == prev.ulid) {
+                        entry.reader = prev.reader;
+                        entry.del_floor = prev.del_floor;
+                        entry.del_max_seq = prev.del_max_seq;
+                        entry.persisted_live_docs = prev.persisted_live_docs;
                     }
                 }
                 restore_added_flushes(state, added_flushes, newly_flushed);
@@ -9947,10 +10014,9 @@ impl SingleNodeEngine {
         let live_docs_due = commit_live_docs || Self::live_docs_commit_due(state);
         let live_docs_commit = live_docs_due
             && persists_live_docs
-            && state
-                .segments
-                .iter()
-                .any(|s| s.live_docs_persistable(durable_seq_floor));
+            && state.segments.iter().any(|s| {
+                s.live_docs_persistable(durable_seq_floor) || s.has_uncommitted_durable_live_docs()
+            });
         let commit_now = !newly_flushed.is_empty()
             || newly_persisted
             || live_docs_commit
@@ -9969,15 +10035,16 @@ impl SingleNodeEngine {
         // no later merge can discard files referenced by the manifest.
         let rollback_persist =
             |state: &mut ShardState,
-             prev_readers: Vec<(SegmentUlid, Arc<QsegSegmentReader>, i64, i64)>,
+             prev_readers: Vec<PrevSegmentState>,
              added: Vec<(SegmentUlid, (u64, u128), bool)>,
              captured_list: Vec<(SegmentUlid, u32, Arc<[u8]>, u128)>,
              applied: Vec<quorix_index::TombstoneRef>| {
-                for (ulid, old_reader, old_floor, old_max) in prev_readers {
-                    if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == ulid) {
-                        entry.reader = old_reader;
-                        entry.del_floor = old_floor;
-                        entry.del_max_seq = old_max;
+                for prev in prev_readers {
+                    if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == prev.ulid) {
+                        entry.reader = prev.reader;
+                        entry.del_floor = prev.del_floor;
+                        entry.del_max_seq = prev.del_max_seq;
+                        entry.persisted_live_docs = prev.persisted_live_docs;
                     }
                 }
                 restore_added_flushes(state, added, captured_list);
@@ -10229,6 +10296,7 @@ impl SingleNodeEngine {
             CommitOutcome::VisibleNotDurable(err) => {
                 // Keep `commit_pending` set and do not retire old segments until a later commit
                 // completes `fsync_dir`.
+                Self::record_visible_live_docs(state, persisted_live_docs);
                 state.commit_pending = true;
                 if post_commit_err.is_none() {
                     *post_commit_err = Some(err);
@@ -10284,6 +10352,7 @@ impl SingleNodeEngine {
             CommitOutcome::VisibleNotDurable(err) => {
                 // The old manifest may still win on power loss, so keep all retired segment files
                 // on disk until a later commit completes `fsync_dir`.
+                Self::record_visible_live_docs(state, persisted);
                 state.commit_pending = true;
                 for &ulid in retired_ulids {
                     if !state.deferred_retire.contains(&ulid) {
@@ -10398,14 +10467,18 @@ impl SingleNodeEngine {
     }
 
     /// Collects the deletes that reached the source segments while the merge ran, remapped to
-    /// the merged segment. Must be called with the shard lock held.
+    /// the merged segment in a single pass. When `collect_durable` is true, also builds the
+    /// subset already durable on the source segments (`durable_live_docs`). Must be called with
+    /// the shard lock held.
     fn propagate_merge_deletes(
         state: &ShardState,
         inputs: &[MergeSegmentInput],
         remap: &quorix_index::DocIdRemap,
         merged: &QsegWriteSummary,
-    ) -> QuorixResult<Option<LiveDocs>> {
-        let mut merged_live: Option<LiveDocs> = None;
+        collect_durable: bool,
+    ) -> QuorixResult<(Option<LiveDocs>, Option<LiveDocs>)> {
+        let mut full_live: Option<LiveDocs> = None;
+        let mut durable_out: Option<LiveDocs> = None;
         for input in inputs {
             let old_ulid = input.qseg.segment_ulid();
             let Some(seg) = state.segments.iter().find(|s| s.ulid == old_ulid) else {
@@ -10417,27 +10490,50 @@ impl SingleNodeEngine {
             if current_live.deleted_count() <= input.live_docs.deleted_count() {
                 continue;
             }
+            let durable_live = collect_durable
+                .then(|| {
+                    if seg.del_max_seq <= state.durable_seq_floor {
+                        seg.reader.live_docs().map(Arc::as_ref)
+                    } else {
+                        seg.durable_live_docs()
+                    }
+                })
+                .flatten()
+                .filter(|d| d.deleted_count() > input.live_docs.deleted_count());
             for old_doc in 0..input.live_docs.doc_count() {
                 if input.live_docs.is_live(old_doc)
                     && current_live.is_deleted(old_doc)
                     && let Some(new_doc) = remap.map(old_ulid, old_doc)
                     && new_doc != quorix_index::DELETED_DOC_ID
                 {
-                    let ld = match merged_live.as_mut() {
+                    let ld = match full_live.as_mut() {
                         Some(existing) => existing,
-                        None => merged_live.insert(
+                        None => full_live.insert(
                             LiveDocs::new_all_live(merged.segment_ulid, merged.doc_count)
                                 .map_err(internal)?,
                         ),
                     };
                     ld.delete(new_doc).map_err(internal)?;
+                    if durable_live.is_some_and(|d| d.is_deleted(old_doc)) {
+                        let dld = match durable_out.as_mut() {
+                            Some(existing) => existing,
+                            None => durable_out.insert(
+                                LiveDocs::new_all_live(merged.segment_ulid, merged.doc_count)
+                                    .map_err(internal)?,
+                            ),
+                        };
+                        dld.delete(new_doc).map_err(internal)?;
+                    }
                 }
             }
         }
-        if let Some(ref mut ld) = merged_live {
+        if let Some(ref mut ld) = full_live {
             ld.advance_del_gen().map_err(internal)?;
         }
-        Ok(merged_live)
+        if let Some(ref mut ld) = durable_out {
+            ld.advance_del_gen().map_err(internal)?;
+        }
+        Ok((full_live, durable_out))
     }
 
     /// Merges the snapshotted segments into one without holding the shard lock, then takes the
@@ -10768,16 +10864,61 @@ impl SingleNodeEngine {
                     return Ok(MergeStep::Stopped);
                 }
 
-                let merged_live =
-                    match Self::propagate_merge_deletes(&state, &inputs, &remap, &summary) {
-                        Ok(live) => live,
-                        Err(err) => {
-                            drop(state);
-                            discard_output();
-                            return Err(err);
+                // The carried deletes are the ones the sources absorbed (and the ones that reach
+                // the merged segment later raise it again).
+                let merged_del_max_seq = state
+                    .segments
+                    .iter()
+                    .filter(|s| retired_ulids.contains(&s.ulid))
+                    .map(|s| s.del_max_seq)
+                    .max()
+                    .unwrap_or(i64::MIN);
+                let persists_live = persistence.is_some_and(NodePersistence::persists_live_docs);
+                let collect_durable = persists_live && merged_del_max_seq > state.durable_seq_floor;
+                let (merged_live, durable_carried) = match Self::propagate_merge_deletes(
+                    &state,
+                    &inputs,
+                    &remap,
+                    &summary,
+                    collect_durable,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        drop(state);
+                        discard_output();
+                        return Err(err);
+                    }
+                };
+                let mut merged_live_arc = merged_live.map(Arc::new);
+                let mut persisted_carried_live: Option<Arc<LiveDocs>> = None;
+                let mut all_carried_durable = false;
+                if let Some(ref full_arc) = merged_live_arc
+                    && persists_live
+                {
+                    if merged_del_max_seq <= state.durable_seq_floor {
+                        persisted_carried_live = Some(Arc::clone(full_arc));
+                        all_carried_durable = true;
+                    } else if let Some(durable) = durable_carried {
+                        // Newer dirty deletes cannot be persisted yet, but deletes that were
+                        // already durable on the retired sources must still be written to the
+                        // merged segment's `.del` file before the commit replaces them.
+                        if durable.deleted_count() >= full_arc.deleted_count() {
+                            let durable_arc = Arc::new(durable);
+                            persisted_carried_live = Some(Arc::clone(&durable_arc));
+                            merged_live_arc = Some(durable_arc);
+                            all_carried_durable = true;
+                        } else {
+                            let mut full = (**full_arc).clone();
+                            if let Err(err) = full.advance_del_gen().map_err(internal) {
+                                drop(state);
+                                discard_output();
+                                return Err(err);
+                            }
+                            persisted_carried_live = Some(Arc::new(durable));
+                            merged_live_arc = Some(Arc::new(full));
                         }
-                    };
-                let merged_live_arc = merged_live.map(Arc::new);
+                    }
+                }
                 let new_reader = match base_reader {
                     Some(base) => match base.try_with_live_docs(merged_live_arc.clone()) {
                         Ok(reader) => Arc::new(reader),
@@ -10802,15 +10943,6 @@ impl SingleNodeEngine {
                     },
                 };
 
-                // The carried deletes are the ones the sources absorbed (and the ones that reach
-                // the merged segment later raise it again).
-                let merged_del_max_seq = state
-                    .segments
-                    .iter()
-                    .filter(|s| retired_ulids.contains(&s.ulid))
-                    .map(|s| s.del_max_seq)
-                    .max()
-                    .unwrap_or(i64::MIN);
                 // The merged segment takes the place of the first source: the segment order is
                 // the order of the documents, which a later merge keeps (locality compresses).
                 let slot = state
@@ -10871,8 +11003,7 @@ impl SingleNodeEngine {
                     // deletes before the manifest references it; otherwise a crash right after the
                     // merge commit resurrects those deleted documents.
                     if p.persists_live_docs()
-                        && merged_del_max_seq <= state.durable_seq_floor
-                        && let Some(ref live) = merged_live_arc
+                        && let Some(ref live) = persisted_carried_live
                     {
                         p.persist_live_docs(&shard.name, shard.key, &[Arc::clone(live)])?;
                         persisted.push((summary.segment_ulid, live.del_gen()));
@@ -10895,6 +11026,8 @@ impl SingleNodeEngine {
                     .register_merged_segment(summary.segment_ulid, Arc::clone(&qseg));
                 state.segments.retain(|s| !retired_ulids.contains(&s.ulid));
                 let slot = slot.min(state.segments.len());
+                let clear_carried_seq =
+                    all_carried_durable && merged_del_max_seq > state.durable_seq_floor;
                 state.segments.insert(
                     slot,
                     SegmentEntry {
@@ -10904,13 +11037,20 @@ impl SingleNodeEngine {
                         qseg_bytes_len: summary.file_len,
                         file_xxh3_128: summary.file_xxh3_128,
                         // The merge dropped every delete it saw; only the carried ones remain.
-                        del_floor: if merged_live_arc.is_some() {
-                            carry_del_floor
-                        } else {
+                        del_floor: if merged_live_arc.is_none() || clear_carried_seq {
                             i64::MAX
+                        } else {
+                            carry_del_floor
                         },
-                        del_max_seq: merged_del_max_seq,
+                        del_max_seq: if clear_carried_seq {
+                            i64::MIN
+                        } else {
+                            merged_del_max_seq
+                        },
                         persisted_del_gen: 0,
+                        persisted_live_docs: persists_live
+                            .then_some(persisted_carried_live.clone())
+                            .flatten(),
                     },
                 );
                 state.sink.retire_segments(&retired_ulids);
@@ -23406,6 +23546,7 @@ mod tests {
                     del_floor: i64::MAX,
                     del_max_seq: i64::MIN,
                     persisted_del_gen: 0,
+                    persisted_live_docs: None,
                 });
                 state.registered_flushes.insert(*ulid);
             }
@@ -25851,6 +25992,7 @@ mod tests {
         fail_persist_live_docs: bool,
         fail_on_flushed: bool,
         fail_on_replaced: bool,
+        visible_not_durable_on_replaced: bool,
         fail_open_mmap: bool,
         maintenance_err_on_flushed: bool,
         on_write: Option<Arc<dyn Fn(SegmentUlid) + Send + Sync>>,
@@ -26028,6 +26170,10 @@ mod tests {
         ) -> QuorixResult<()> {
             let mut st = self.state();
             if st.fail_on_replaced {
+                // Mirror `DiskNodePersistence::discard_staged_del_refs`: drop unreferenced staged
+                // `.del` files on a `BeforeCommit` failure.
+                let committed = st.committed_segments.clone();
+                st.del_files.retain(|ulid, _| committed.contains(ulid));
                 return Err(QuorixError::Io {
                     reason: "injected on_segments_replaced failure".to_owned(),
                     caused_by: None,
@@ -26036,6 +26182,35 @@ mod tests {
             st.committed_segments = active_segments.iter().map(|s| s.0).collect();
             st.replaced.push(max_seq_no);
             Ok(())
+        }
+
+        fn on_segments_replaced_with_outcome(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            active_segments: &[(SegmentUlid, u32, u64, u128)],
+            max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<CommitOutcome> {
+            let mut st = self.state();
+            if st.fail_on_replaced {
+                let committed = st.committed_segments.clone();
+                st.del_files.retain(|ulid, _| committed.contains(ulid));
+                return Err(QuorixError::Io {
+                    reason: "injected on_segments_replaced failure".to_owned(),
+                    caused_by: None,
+                });
+            }
+            st.committed_segments = active_segments.iter().map(|s| s.0).collect();
+            st.replaced.push(max_seq_no);
+            if st.visible_not_durable_on_replaced {
+                st.visible_not_durable_on_replaced = false;
+                return Ok(CommitOutcome::VisibleNotDurable(QuorixError::Io {
+                    reason: "injected fsync_dir failure".to_owned(),
+                    caused_by: None,
+                }));
+            }
+            Ok(CommitOutcome::Committed)
         }
 
         fn open_segment_mmap(
@@ -26449,6 +26624,862 @@ mod tests {
             1,
             "carried delete of old k5 must be durable in the merged segment's .del file"
         );
+    }
+
+    #[test]
+    fn merge_with_unpersistable_dirty_delete_persists_durable_carried_deletes() {
+        for use_file_store in [true, false] {
+            let p = FaultyPersistence::new(use_file_store);
+            let engine = faulty_engine(&p);
+            let uuid = engine
+                .create_index("s", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+                .expect("create")
+                .uuid;
+            let shard = engine.shard_to_write("s").expect("shard");
+
+            // Flush s0 = {k12, k1} (seq 0, 1) and s1 = {k2} (seq 2).
+            engine
+                .apply_replicated_ops(
+                    &uuid,
+                    1,
+                    vec![
+                        ReplicatedOp {
+                            seq_no: 0,
+                            primary_term: 1,
+                            version: 1,
+                            id: "k12".to_owned(),
+                            kind: OpKind::Index {
+                                source: Bytes::from_static(br#"{"n":10}"#),
+                                routing: None,
+                            },
+                        },
+                        ReplicatedOp {
+                            seq_no: 1,
+                            primary_term: 1,
+                            version: 1,
+                            id: "k1".to_owned(),
+                            kind: OpKind::Index {
+                                source: Bytes::from_static(br#"{"n":20}"#),
+                                routing: None,
+                            },
+                        },
+                    ],
+                    true,
+                )
+                .expect("apply s0");
+            engine.flush_index("s").expect("flush s0");
+            engine
+                .apply_replicated_ops(
+                    &uuid,
+                    1,
+                    vec![ReplicatedOp {
+                        seq_no: 2,
+                        primary_term: 1,
+                        version: 1,
+                        id: "k2".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"n":30}"#),
+                            routing: None,
+                        },
+                    }],
+                    true,
+                )
+                .expect("apply s1");
+            engine.flush_index("s").expect("flush s1");
+
+            // Snapshot [s0, s1] while k12, k1, and k2 are all live in the merge inputs.
+            let snap = {
+                let state = SingleNodeEngine::lock(&shard);
+                assert_eq!(state.segments.len(), 2);
+                SingleNodeEngine::snapshot_merge_inputs(&shard, &state, &[0, 1])
+                    .expect("snapshot")
+                    .expect("some")
+            };
+
+            // Delete k12 (seq 3) and update k2 (seq 4, new copy in s2), then flush so both
+            // deletes are persisted in s0/s1's `.del` files and covered by max_seq_no = 4.
+            engine
+                .apply_replicated_ops(
+                    &uuid,
+                    1,
+                    vec![
+                        ReplicatedOp {
+                            seq_no: 3,
+                            primary_term: 1,
+                            version: 2,
+                            id: "k12".to_owned(),
+                            kind: OpKind::Delete,
+                        },
+                        ReplicatedOp {
+                            seq_no: 4,
+                            primary_term: 1,
+                            version: 2,
+                            id: "k2".to_owned(),
+                            kind: OpKind::Index {
+                                source: Bytes::from_static(br#"{"n":31}"#),
+                                routing: None,
+                            },
+                        },
+                    ],
+                    true,
+                )
+                .expect("delete k12 and update k2");
+            engine.flush_index("s").expect("flush s2");
+
+            // Leave a gap at seq 5 and delete k1 at seq 6 so s0 carries an unpersistable dirty
+            // delete (`del_max_seq = 6 > durable_seq_floor = 4`).
+            engine
+                .apply_replicated_ops(
+                    &uuid,
+                    1,
+                    vec![ReplicatedOp {
+                        seq_no: 6,
+                        primary_term: 1,
+                        version: 2,
+                        id: "k1".to_owned(),
+                        kind: OpKind::Delete,
+                    }],
+                    true,
+                )
+                .expect("delete k1 behind gap");
+            {
+                let state = SingleNodeEngine::lock(&shard);
+                assert_eq!(state.durable_seq_floor, 4);
+            }
+
+            let pre_segs = p.state().committed_segments.clone();
+            assert_eq!(pre_segs.len(), 3);
+
+            // Commit the snapshotted merge [s0, s1] -> merged_ulid.
+            let step = SingleNodeEngine::merge_snapshot_outcome(
+                &shard,
+                Some(p.as_ref()),
+                snap,
+                &CompactionOptions::default(),
+            )
+            .expect("merge");
+            assert!(matches!(step, MergeStep::Applied));
+
+            let (merged_ulid, merged_del) = {
+                let st = p.state();
+                let merged_ulid = st
+                    .committed_segments
+                    .iter()
+                    .copied()
+                    .find(|u| !pre_segs.contains(u))
+                    .expect("merged segment committed");
+                let merged_del = st.del_files.get(&merged_ulid).cloned().unwrap_or_else(|| {
+                    panic!(
+                        "use_file_store={use_file_store}: merged segment .del file must persist durable carried deletes (k12 and old k2)"
+                    )
+                });
+                (merged_ulid, merged_del)
+            };
+            assert_eq!(
+                merged_del.deleted_count(),
+                2,
+                "use_file_store={use_file_store}: durable carried .del must contain k12 and old k2, not unpersistable k1"
+            );
+
+            // The unpersistable delete of k1 must remain dirty in memory until seq 5 arrives.
+            {
+                let state = SingleNodeEngine::lock(&shard);
+                let entry = state
+                    .segments
+                    .iter()
+                    .find(|s| s.ulid == merged_ulid)
+                    .expect("merged entry");
+                assert!(entry.live_docs_dirty(), "k1 delete must remain dirty");
+                assert_eq!(entry.del_max_seq, 6);
+                assert_eq!(
+                    entry.reader.live_docs().map(|ld| ld.deleted_count()),
+                    Some(3)
+                );
+            }
+
+            // Filling the gap at seq 5 lets the next flush persist k1 as well.
+            engine
+                .apply_replicated_ops(&uuid, 1, vec![ReplicatedOp::no_op(5, 1)], true)
+                .expect("fill gap");
+            engine.flush_index("s").expect("flush after gap");
+            let final_del = p
+                .state()
+                .del_files
+                .get(&merged_ulid)
+                .cloned()
+                .expect("final .del");
+            assert_eq!(
+                final_del.deleted_count(),
+                3,
+                "use_file_store={use_file_store}: all three deletes must be durable after gap closes"
+            );
+            let state = SingleNodeEngine::lock(&shard);
+            let entry = state
+                .segments
+                .iter()
+                .find(|s| s.ulid == merged_ulid)
+                .expect("merged entry");
+            assert!(!entry.live_docs_dirty());
+        }
+    }
+
+    #[test]
+    fn merge_before_commit_failure_retries_durable_carried_live_docs_on_next_refresh() {
+        let p = FaultyPersistence::new(true);
+        let engine = faulty_engine(&p);
+        let uuid = engine
+            .create_index("s", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+            .expect("create")
+            .uuid;
+        let shard = engine.shard_to_write("s").expect("shard");
+
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![
+                    ReplicatedOp {
+                        seq_no: 0,
+                        primary_term: 1,
+                        version: 1,
+                        id: "k12".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"n":10}"#),
+                            routing: None,
+                        },
+                    },
+                    ReplicatedOp {
+                        seq_no: 1,
+                        primary_term: 1,
+                        version: 1,
+                        id: "k1".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"n":20}"#),
+                            routing: None,
+                        },
+                    },
+                ],
+                true,
+            )
+            .expect("apply s0");
+        engine.flush_index("s").expect("flush s0");
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 2,
+                    primary_term: 1,
+                    version: 1,
+                    id: "k2".to_owned(),
+                    kind: OpKind::Index {
+                        source: Bytes::from_static(br#"{"n":30}"#),
+                        routing: None,
+                    },
+                }],
+                true,
+            )
+            .expect("apply s1");
+        engine.flush_index("s").expect("flush s1");
+
+        let snap = {
+            let state = SingleNodeEngine::lock(&shard);
+            SingleNodeEngine::snapshot_merge_inputs(&shard, &state, &[0, 1])
+                .expect("snapshot")
+                .expect("some")
+        };
+
+        // Persist k12 delete (seq 3) and k2 update (seq 4).
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![
+                    ReplicatedOp {
+                        seq_no: 3,
+                        primary_term: 1,
+                        version: 2,
+                        id: "k12".to_owned(),
+                        kind: OpKind::Delete,
+                    },
+                    ReplicatedOp {
+                        seq_no: 4,
+                        primary_term: 1,
+                        version: 2,
+                        id: "k2".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"n":31}"#),
+                            routing: None,
+                        },
+                    },
+                ],
+                true,
+            )
+            .expect("delete k12 and update k2");
+        engine.flush_index("s").expect("flush s2");
+
+        // Gap at seq 5 keeps durable_seq_floor = 4 while seq 6 dirties s0.
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 6,
+                    primary_term: 1,
+                    version: 2,
+                    id: "k1".to_owned(),
+                    kind: OpKind::Delete,
+                }],
+                true,
+            )
+            .expect("delete k1 behind gap");
+
+        let pre_segs = p.state().committed_segments.clone();
+        p.state().fail_on_replaced = true;
+        let err = SingleNodeEngine::merge_snapshot_outcome(
+            &shard,
+            Some(p.as_ref()),
+            snap,
+            &CompactionOptions::default(),
+        );
+        assert!(err.is_err(), "merge commit must fail with BeforeCommit");
+        let merged_ulid = {
+            let state = SingleNodeEngine::lock(&shard);
+            assert!(state.commit_pending);
+            let entry = state
+                .segments
+                .iter()
+                .find(|s| !pre_segs.contains(&s.ulid))
+                .expect("merged segment in memory");
+            assert_eq!(entry.persisted_del_gen, 0);
+            assert!(entry.has_uncommitted_durable_live_docs());
+            entry.ulid
+        };
+        assert!(
+            !p.state().del_files.contains_key(&merged_ulid),
+            "BeforeCommit dropped the staged .del file for the merged segment"
+        );
+
+        // Next refresh must re-write generation 1 before committing the manifest.
+        p.state().fail_on_replaced = false;
+        engine.refresh_index("s").expect("refresh retry commit");
+        let (committed_del, committed_segs) = {
+            let st = p.state();
+            let del = st
+                .del_files
+                .get(&merged_ulid)
+                .cloned()
+                .expect("refresh must re-persist durable carried .del generation 1");
+            (del, st.committed_segments.clone())
+        };
+        assert!(committed_segs.contains(&merged_ulid));
+        assert_eq!(committed_del.del_gen(), 1);
+        assert_eq!(committed_del.deleted_count(), 2);
+
+        // Simulate restart from the committed files and replay seq 6 (> max_seq_no = 4).
+        let by_ulid: BTreeMap<SegmentUlid, Arc<[u8]>> = committed_segs
+            .iter()
+            .filter_map(|u| p.state().segments.get(u).cloned().map(|b| (*u, b)))
+            .collect();
+        let recovered_segs: Vec<(SegmentUlid, std::path::PathBuf, u64, u128)> = committed_segs
+            .iter()
+            .map(|u| {
+                let len = by_ulid.get(u).map_or(0, |b| b.len() as u64);
+                (*u, std::path::PathBuf::from(u.to_string()), len, 0)
+            })
+            .collect();
+        let recovered_live: BTreeMap<SegmentUlid, LiveDocs> = committed_segs
+            .iter()
+            .filter_map(|u| p.state().del_files.get(u).cloned().map(|ld| (*u, ld)))
+            .collect();
+        let store = Arc::new(LocalWalMetadataStore::in_memory(uuid, "reopen"));
+        let meta = engine.get_index_metadata("s").expect("meta");
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "s".to_owned(),
+                settings: meta.settings.clone(),
+                mapping: meta.mapping.clone(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create meta");
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let reopened = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            DEFAULT_INDEXING_BUFFER_BYTES,
+            None,
+        )
+        .expect("reopen engine");
+        reopened
+            .restore_unit_from_storage(
+                "s",
+                ShardKey::whole(uuid),
+                recovered_segs,
+                recovered_live,
+                |path| {
+                    let ulid = path.to_string_lossy().parse::<SegmentUlid>().expect("ulid");
+                    let bytes = by_ulid.get(&ulid).cloned().expect("segment bytes");
+                    Ok(Arc::new(QsegReader::open_bytes(bytes)?))
+                },
+            )
+            .expect("restore unit");
+        reopened
+            .finish_unit_recovery(
+                "s",
+                0,
+                4,
+                1,
+                None,
+                vec![ReplicatedOp {
+                    seq_no: 6,
+                    primary_term: 1,
+                    version: 2,
+                    id: "k1".to_owned(),
+                    kind: OpKind::Delete,
+                }],
+                false,
+            )
+            .expect("finish recovery");
+        reopened.refresh_index("s").expect("refresh reopened");
+        assert!(
+            reopened
+                .get_doc("s", "k12", true, false)
+                .expect("k12")
+                .is_none(),
+            "k12 must stay deleted after BeforeCommit -> refresh -> restart"
+        );
+        assert!(
+            reopened
+                .get_doc("s", "k1", true, false)
+                .expect("k1")
+                .is_none(),
+            "k1 must be deleted via WAL replay"
+        );
+        let mut req = SearchRequest::new(
+            "s",
+            quorix_query::parse_query_dsl(r#"{"match_all":{}}"#).expect("query"),
+        );
+        req.size = 10;
+        let resp = reopened.search(&["s".to_owned()], &req).expect("search");
+        assert_eq!(resp.response.hits.len(), 1, "only new k2 must be live");
+        assert_eq!(resp.response.hits[0].id, "k2");
+        assert_eq!(
+            resp.response.hits[0].source.as_deref(),
+            Some(br#"{"n":31}"#.as_slice())
+        );
+
+        // Verify persisted_del_gen == 1 and k1 stays dirty on the live engine too.
+        {
+            let state = SingleNodeEngine::lock(&shard);
+            let entry = state
+                .segments
+                .iter()
+                .find(|s| s.ulid == merged_ulid)
+                .expect("merged entry");
+            assert_eq!(entry.persisted_del_gen, 1);
+            assert!(entry.live_docs_dirty());
+            assert_eq!(entry.del_max_seq, 6);
+        }
+    }
+
+    #[test]
+    fn merge_all_carried_durable_before_commit_failure_survives_new_dirty_delete() {
+        let p = FaultyPersistence::new(true);
+        let engine = faulty_engine(&p);
+        let uuid = engine
+            .create_index("s", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+            .expect("create")
+            .uuid;
+        let shard = engine.shard_to_write("s").expect("shard");
+
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![
+                    ReplicatedOp {
+                        seq_no: 0,
+                        primary_term: 1,
+                        version: 1,
+                        id: "k12".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"n":10}"#),
+                            routing: None,
+                        },
+                    },
+                    ReplicatedOp {
+                        seq_no: 1,
+                        primary_term: 1,
+                        version: 1,
+                        id: "k1".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"n":20}"#),
+                            routing: None,
+                        },
+                    },
+                ],
+                true,
+            )
+            .expect("apply s0");
+        engine.flush_index("s").expect("flush s0");
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 2,
+                    primary_term: 1,
+                    version: 1,
+                    id: "k2".to_owned(),
+                    kind: OpKind::Index {
+                        source: Bytes::from_static(br#"{"n":30}"#),
+                        routing: None,
+                    },
+                }],
+                true,
+            )
+            .expect("apply s1");
+        engine.flush_index("s").expect("flush s1");
+
+        // Snapshot before deleting k12 so the merge carries k12 as an all-durable gen-1 delete.
+        let snap = {
+            let state = SingleNodeEngine::lock(&shard);
+            SingleNodeEngine::snapshot_merge_inputs(&shard, &state, &[0, 1])
+                .expect("snapshot")
+                .expect("some")
+        };
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 3,
+                    primary_term: 1,
+                    version: 2,
+                    id: "k12".to_owned(),
+                    kind: OpKind::Delete,
+                }],
+                true,
+            )
+            .expect("delete k12");
+        engine.flush_index("s").expect("flush k12 delete");
+
+        // Merge fails with BeforeCommit; gen 1 must remain saved in persisted_live_docs.
+        let pre_segs = p.state().committed_segments.clone();
+        p.state().fail_on_replaced = true;
+        let err = SingleNodeEngine::merge_snapshot_outcome(
+            &shard,
+            Some(p.as_ref()),
+            snap,
+            &CompactionOptions::default(),
+        );
+        assert!(err.is_err(), "merge commit must fail with BeforeCommit");
+        let merged_ulid = {
+            let state = SingleNodeEngine::lock(&shard);
+            let entry = state
+                .segments
+                .iter()
+                .find(|s| !pre_segs.contains(&s.ulid))
+                .expect("merged entry");
+            assert_eq!(entry.persisted_del_gen, 0);
+            assert!(entry.has_uncommitted_durable_live_docs());
+            entry.ulid
+        };
+        assert!(!p.state().del_files.contains_key(&merged_ulid));
+
+        // Gap at seq 4 makes seq 5 unpersistable on the merged segment before retry commits.
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 5,
+                    primary_term: 1,
+                    version: 2,
+                    id: "k1".to_owned(),
+                    kind: OpKind::Delete,
+                }],
+                false,
+            )
+            .expect("delete k1 behind gap");
+
+        p.state().fail_on_replaced = false;
+        engine.refresh_index("s").expect("refresh retry");
+        let committed_del = p
+            .state()
+            .del_files
+            .get(&merged_ulid)
+            .cloned()
+            .expect("gen 1 .del must be re-persisted even after a newer unpersistable delete");
+        assert_eq!(committed_del.del_gen(), 1);
+        assert_eq!(committed_del.deleted_count(), 1);
+        let state = SingleNodeEngine::lock(&shard);
+        let entry = state
+            .segments
+            .iter()
+            .find(|s| s.ulid == merged_ulid)
+            .expect("merged entry");
+        assert_eq!(entry.persisted_del_gen, 1);
+        assert!(entry.live_docs_dirty());
+        assert_eq!(entry.del_max_seq, 5);
+    }
+
+    #[test]
+    fn visible_not_durable_refresh_preserves_live_docs_across_dirty_delete_and_merge() {
+        let p = FaultyPersistence::new(true);
+        let engine = faulty_engine(&p);
+        let uuid = engine
+            .create_index("s", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+            .expect("create")
+            .uuid;
+        let shard = engine.shard_to_write("s").expect("shard");
+
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![
+                    ReplicatedOp {
+                        seq_no: 0,
+                        primary_term: 1,
+                        version: 1,
+                        id: "k1".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"n":1}"#),
+                            routing: None,
+                        },
+                    },
+                    ReplicatedOp {
+                        seq_no: 1,
+                        primary_term: 1,
+                        version: 1,
+                        id: "k2".to_owned(),
+                        kind: OpKind::Index {
+                            source: Bytes::from_static(br#"{"n":2}"#),
+                            routing: None,
+                        },
+                    },
+                ],
+                true,
+            )
+            .expect("apply s0");
+        engine.flush_index("s").expect("flush s0");
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 2,
+                    primary_term: 1,
+                    version: 1,
+                    id: "k3".to_owned(),
+                    kind: OpKind::Index {
+                        source: Bytes::from_static(br#"{"n":3}"#),
+                        routing: None,
+                    },
+                }],
+                true,
+            )
+            .expect("apply s1");
+        engine.flush_index("s").expect("flush s1");
+
+        let snap = {
+            let state = SingleNodeEngine::lock(&shard);
+            SingleNodeEngine::snapshot_merge_inputs(&shard, &state, &[0, 1])
+                .expect("snapshot")
+                .expect("some")
+        };
+
+        // Delete k1 at seq 3 and commit with VisibleNotDurable (manifest renamed, fsync failed).
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 3,
+                    primary_term: 1,
+                    version: 2,
+                    id: "k1".to_owned(),
+                    kind: OpKind::Delete,
+                }],
+                true,
+            )
+            .expect("delete k1");
+        p.state().visible_not_durable_on_replaced = true;
+        assert!(engine.flush_index("s").is_err(), "fsync failure reported");
+        {
+            let state = SingleNodeEngine::lock(&shard);
+            let s0 = &state.segments[0];
+            assert_eq!(s0.persisted_del_gen, 0);
+            assert!(s0.has_uncommitted_durable_live_docs());
+            assert_eq!(s0.del_floor, 3);
+        }
+
+        // Unpersistable delete on s0 (gap at seq 4, delete k2 at seq 5) must keep gen 1 saved.
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 5,
+                    primary_term: 1,
+                    version: 2,
+                    id: "k2".to_owned(),
+                    kind: OpKind::Delete,
+                }],
+                true,
+            )
+            .expect("delete k2 behind gap");
+
+        let pre_segs = p.state().committed_segments.clone();
+        SingleNodeEngine::merge_snapshot(
+            &shard,
+            Some(p.as_ref()),
+            snap,
+            &CompactionOptions::default(),
+        )
+        .expect("merge");
+        let merged_ulid = {
+            let state = SingleNodeEngine::lock(&shard);
+            state
+                .segments
+                .iter()
+                .find(|s| !pre_segs.contains(&s.ulid))
+                .expect("merged segment")
+                .ulid
+        };
+        let committed_del = p
+            .state()
+            .del_files
+            .get(&merged_ulid)
+            .cloned()
+            .expect("merged segment must persist the visible gen-1 delete before replacing s0");
+        assert_eq!(committed_del.del_gen(), 1);
+        assert_eq!(committed_del.deleted_count(), 1);
+    }
+
+    #[test]
+    fn merge_carries_persistable_uncommitted_source_deletes_alongside_unpersistable_source() {
+        let p = FaultyPersistence::new(true);
+        let engine = faulty_engine(&p);
+        let uuid = engine
+            .create_index("s", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+            .expect("create")
+            .uuid;
+        let shard = engine.shard_to_write("s").expect("shard");
+
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 0,
+                    primary_term: 1,
+                    version: 1,
+                    id: "k1".to_owned(),
+                    kind: OpKind::Index {
+                        source: Bytes::from_static(br#"{"n":1}"#),
+                        routing: None,
+                    },
+                }],
+                true,
+            )
+            .expect("apply s0");
+        engine.flush_index("s").expect("flush s0");
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 1,
+                    primary_term: 1,
+                    version: 1,
+                    id: "k2".to_owned(),
+                    kind: OpKind::Index {
+                        source: Bytes::from_static(br#"{"n":2}"#),
+                        routing: None,
+                    },
+                }],
+                true,
+            )
+            .expect("apply s1");
+        engine.flush_index("s").expect("flush s1");
+
+        let snap = {
+            let state = SingleNodeEngine::lock(&shard);
+            SingleNodeEngine::snapshot_merge_inputs(&shard, &state, &[0, 1])
+                .expect("snapshot")
+                .expect("some")
+        };
+
+        // s0 gets delete at seq 2 (<= durable_seq_floor = 2 after refresh without committing it).
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 2,
+                    primary_term: 1,
+                    version: 2,
+                    id: "k1".to_owned(),
+                    kind: OpKind::Delete,
+                }],
+                true,
+            )
+            .expect("delete k1");
+        engine.refresh_index("s").expect("refresh without commit");
+        // Verify s0 is still uncommitted (persisted_del_gen == 0, no persisted_live_docs) yet <= durable_seq_floor.
+        {
+            let state = SingleNodeEngine::lock(&shard);
+            let s0 = &state.segments[0];
+            assert_eq!(s0.persisted_del_gen, 0);
+            assert!(s0.persisted_live_docs.is_none());
+            assert!(s0.del_max_seq <= state.durable_seq_floor);
+        }
+
+        // Gap at seq 3 keeps durable_seq_floor = 2 while s1 gets unpersistable delete at seq 4.
+        engine
+            .apply_replicated_ops(
+                &uuid,
+                1,
+                vec![ReplicatedOp {
+                    seq_no: 4,
+                    primary_term: 1,
+                    version: 2,
+                    id: "k2".to_owned(),
+                    kind: OpKind::Delete,
+                }],
+                true,
+            )
+            .expect("delete k2 behind gap");
+
+        let pre_segs = p.state().committed_segments.clone();
+        SingleNodeEngine::merge_snapshot(
+            &shard,
+            Some(p.as_ref()),
+            snap,
+            &CompactionOptions::default(),
+        )
+        .expect("merge");
+        let merged_ulid = {
+            let state = SingleNodeEngine::lock(&shard);
+            state
+                .segments
+                .iter()
+                .find(|s| !pre_segs.contains(&s.ulid))
+                .expect("merged segment")
+                .ulid
+        };
+        let committed_del = p
+            .state()
+            .del_files
+            .get(&merged_ulid)
+            .cloned()
+            .expect("merged segment must persist s0's persistable delete");
+        assert_eq!(committed_del.del_gen(), 1);
+        assert_eq!(committed_del.deleted_count(), 1);
     }
 
     #[test]
