@@ -7,23 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This version closes faults that could lose or change confirmed data after a crash. Everybody who runs 1.0.0 to 1.2.1 should update.
+Several kinds of searches and aggregations that became slow with the size of an index are faster by factors of 2 to 350.
+
 Before you update:
 
-- **Take a snapshot. There is no way back to 1.2.1 without one once every node runs the new version.** When every known node
-  reports placement version `6` (`LATEST_PLACEMENT_VERSION`), the cluster raises its placement version automatically so per-index
-  weighted shard balancing and disk watermarks activate at one log position. While even one older node remains in the cluster, the
-  cluster stays on the old placement version and old placement rules; nothing breaks during a rolling upgrade.
-- **Check free disk space before upgrading.** Volumes at or above `95%` (default `cluster.routing.allocation.disk.watermark.flood_stage`)
-  automatically mark indices with a copy on that node `index.blocks.read_only_allow_delete: true` (`429 cluster_block_exception` on writes)
-  once placement version `6` is active; this applies to Docker, Helm, and kind volumes too.
+- **Take a snapshot. There is no way back to 1.2.1 without one once every node runs the new version.** Nodes with 1.2.1 and the new
+  version work together during a rolling update. When the last node is updated, the cluster switches to the new rules for placing
+  shards by itself; from then on a node with 1.2.1 cannot join.
+- **Look at the free disk space.** After the switch, indices with a copy on a volume that is 95 % full or more become read-only
+  (`429 cluster_block_exception` on writes) until space is free again, as in OpenSearch. This holds for volumes of Docker and
+  Kubernetes too.
+- **A shard can stay red where it became green before.** When the node that holds confirmed writes is missing, or a log file is
+  damaged, the shard waits instead of dropping them silently. [What to do](deploy/README.md#when-a-shard-stays-red).
+- **Check copies that may differ already.** The update does not repair damage from before; the first entries under "Fixed" say how to
+  find and repair it.
 
 ### Added
 
-- `semantic` fields support `model_selection`, `skip_existing_embedding: true`, `max_chunk_limit`, and `fixed_char_length` chunking as in OpenSearch 3.10.1. In a cluster, these options are refused until every present node supports them; use the new options only when all nodes run the new version. When `max_chunk_limit` is omitted on `fixed_token_length` or `delimiter`, it stays unlimited to preserve 1.2.1 index behavior (OpenSearch 3.10.1 defaults to `100`) ([#194](https://github.com/emresimseeek/quorix/issues/194)).
-- `knn_vector` mappings now apply `m`, `ef_construction`, `compression_level` (`1x`–`32x`), `mode: on_disk` (defaults to `32x`), and `data_type: byte` / `binary` with OpenSearch 3.10.1 defaults (`m = 16`, `ef_construction = 100` or `256` for `8x`/`16x`/`32x`, `ef_search` priority `query > index.knn.algo_param.ef_search > default 100/256`, and default rescore `oversample_factor` `1.0`/`2.0`/`3.0`/`3.0` for `4x`/`8x`/`16x`/`32x`). Quantized `2x`–`32x` segments keep quantized graphs/codes in RAM and read the cold 4KB-aligned FP32 tail via the segment's immutable `MmapSlice` for exact rescoring, `_explain`, nested rescoring, and lossless merges (with JSON `_source` fallback only when an older or tail-less segment lacks exact vectors in Section 6; corrupt sections or missing `_source` stop the merge). Segment open verifies the header CRC32C and in-memory graph/code data without paging in cold FP32 tails solely for the trailing `XXH3-64` checksum (which is verified on merge, recovery, and full-file scrub). HNSW builds run in parallel under a single node-wide thread budget configured by dynamic `knn.algo_param.index_thread_qty` (`1..=32`) and are cancellable on shutdown. `data_type: byte` and `binary` validate both indexing and query vectors with OpenSearch 3.10.1 error messages; `binary` stores packed Hamming vectors. `PUT /{index}/_mapping` rejects parameter changes with OpenSearch's `Cannot update parameter [...]` error. Existing 1.2.1 indices keep their old segments unchanged and remain searchable alongside newly flushed/merged segments under a single shard-level `firstPassK` cap; `.qseg` v1 (`QVS6`/`QHVS` v1) is unchanged so 1.2.1 nodes can read new segments in a mixed cluster ([#215](https://github.com/emresimseeek/quorix/issues/215)).
+- `knn_vector` fields apply `m`, `ef_construction`, `compression_level` (`1x` to `32x`), `mode: on_disk` and `data_type: byte` or
+  `binary`, with the defaults of OpenSearch 3.10.1. The settings hold for new segments; existing ones stay searchable as they are.
+  Nodes with 1.2.1 can read the new segments ([#215](https://github.com/emresimseeek/quorix/issues/215)).
+- `semantic` fields support `model_selection`, `skip_existing_embedding`, `max_chunk_limit` and chunks of a fixed number of
+  characters. A cluster refuses these options until every node runs the new version. Without `max_chunk_limit` the number of chunks
+  stays unlimited, where OpenSearch stops at 100 ([#194](https://github.com/emresimseeek/quorix/issues/194)).
+- The disk watermarks work: above 85 % a node gets no new replicas, above 90 % shards move away, at 95 % its indices become read-only
+  until space is free again. `_cat/allocation` and `_nodes/stats/fs` show the real volumes of each node
+  ([#219](https://github.com/emresimseeek/quorix/issues/219)).
 
 ### Changed
 
+- The shards of each index are spread over the nodes, not only the total number of shards. The settings
+  `cluster.routing.allocation.balance.*` of OpenSearch are respected. After the update some shards move, at most
+  `cluster_concurrent_rebalance` at a time ([#200](https://github.com/emresimseeek/quorix/issues/200)).
+- `wildcard`, `regexp`, `fuzzy`, `prefix`, `intervals` and `span_multi` read the terms of a field once for each segment, stop
+  when the client is gone and respect `indices.query.bool.max_clause_count`. `*abcd*` on 400,000 documents takes 0.11 s
+  instead of 14.5 s ([#211](https://github.com/emresimseeek/quorix/issues/211)).
+- `nested`, `has_child`, `has_parent`, `parent_id`, `cross_fields`, `combined_fields`, `knn_score` scripts and nested sort filters
+  no longer repeat their preparation for every batch of documents. `nested` on 400,000 parents takes 12 ms instead of 4.2 s
+  ([#220](https://github.com/emresimseeek/quorix/issues/220)).
 - Buckets inside buckets (`terms`, `date_histogram`, `histogram`, `range`, `date_range`, `filters` with metrics below them)
   are computed in one pass over the documents instead of one pass for each bucket. On 1 million documents
   `terms` (1,000 buckets) with `avg` takes 10 ms instead of 233 ms, `date_histogram` (10 minutes) with `terms` and `avg`
@@ -31,124 +53,93 @@ Before you update:
 - Searches that sort a range by time do less work: alone, 4,560 instead of 3,886 of them run per second on 3 GB of logs, and the slowest
   one percent takes 3.7 ms instead of 5.0 ms.
 - The hits of a page are read from several shards at the same time, for pages of up to 100 hits. This halves the time to load them.
-- Background merges now follow Lucene 10.6.0's `TieredMergePolicy` scoring and 50%-growth guard
-  ([#199](https://github.com/emresimseeek/quorix/issues/199)). In local release measurements on 5,000 documents with 10 KB
-  random-token texts, updates with frequent refreshes dropped from 7.94 to 5.20 CPU s/1k documents on one node (median of 5 runs;
-  23–32 segments vs 33) and from 15.42 to 11.12 CPU s/1k on three nodes with one replica (median of 5 runs; 48 vs 60 segments);
-  mixed updates dropped from 0.49 to 0.33 CPU s/1k (98 vs 106 segments).
-- `wildcard`, `regexp`, `fuzzy`, `prefix`, `intervals` and `span_multi` read the terms of a field once for each segment, stop
-  when the client is gone and respect `indices.query.bool.max_clause_count`. `*abcd*` on 400,000 documents takes 0.11 s
-  instead of 14.5 s ([#211](https://github.com/emresimseeek/quorix/issues/211)).
-- `nested`, `has_child`, `has_parent`, `parent_id`, `cross_fields`, `combined_fields`, `knn_score` scripts and nested sort filters
-  no longer repeat their preparation for every batch of documents. `nested` on 400,000 parents takes 12 ms instead of 4.2 s
-  ([#220](https://github.com/emresimseeek/quorix/issues/220)).
-- Security Analytics (`plugin-secana`) is no longer enabled by `all-plugins`: `_cat/plugins` and `_nodes/plugins` omit it, and all
-  `/_plugins/_security_analytics/*` routes answer `501 not_implemented_exception` naming Security Analytics
+- Background merges choose their segments like Lucene 10.6. Frequent updates of documents with 10 KB of text take about a third less
+  CPU time ([#199](https://github.com/emresimseeek/quorix/issues/199)).
+- Logins with a password are checked once and then remembered for `plugins.security.cache.ttl_minutes` (60 by default, 0 switches it
+  off), instead of being hashed again for every request. A change of the security configuration clears them on all nodes, and
+  is confirmed only when every node has applied it ([#204](https://github.com/emresimseeek/quorix/issues/204)).
+- Features that did nothing are refused now instead of being accepted: `index.ingestion_source.*` and the routes of Security Analytics
+  answer `501`. The `index.derived_source.*` settings answer with a warning, because `_source` is stored as usual
   ([#216](https://github.com/emresimseeek/quorix/issues/216)).
-- Shard placement and rebalancing now weight both total copies per node and per-index copies per node using OpenSearch 3.10.1's
-  `BalancedShardsAllocator.WeightFunction` (`theta0 * (node_copies - avg_copies) + theta1 * (index_copies - avg_index_copies)`)
-  and honor `cluster.routing.allocation.balance.shard` (`0.45`), `.index` (`0.55`), `.threshold` (`1.0`), and `.prefer_primary`
-  (`false`) dynamically ([#200](https://github.com/emresimseeek/quorix/issues/200)). New split indices also account per-index copies
-  and `unit_shards = 1` during initial placement, and fresh primaries spread per index first. Known differences: `balance.threshold`
-  values below `1.0` are floored at `1.0` in rebalancing to prevent oscillation (since a move only improves quadratic imbalance when
-  `weight_diff > 1.0`), in-place primary/replica role swaps without moving a copy are not performed, and allocation awareness
-  attributes are not yet enforced by `Placement` (settings are accepted with no effect). The new allocator is gated on
-  `INDEX_BALANCE_PLACEMENT_VERSION` (`6`, shared under `LATEST_PLACEMENT_VERSION`), raised automatically once every known node
-  reports it so mixed-version rolling upgrades stay on the old placement until the switch entry; after the switch, 1.2.1 or older
-  nodes cannot join and existing clusters move at most `cluster_concurrent_rebalance` copies at a time.
-- Disk watermark monitoring now runs on the cluster manager every `30s` (OpenSearch 3.10.1's `DiskThresholdMonitor` /
-  `DiskThresholdDecider`, gated on `INDEX_BALANCE_PLACEMENT_VERSION` `6`) ([#219](https://github.com/emresimseeek/quorix/issues/219)).
-  Each node probes every distinct `path.data` volume (`statvfs`, deduplicated by `st_dev`; any failed path counts as unknown) in a
-  single-flight background `spawn_blocking` task and returns the cached reading plus its age and rounded per-shard store sizes on
-  `METHOD_PING` (no `statvfs` on the ping path; samples older than three intervals count as unknown). The manager evaluates every
-  volume individually, commits level changes only (no hysteresis) under `custom["disk_usage"]`, refuses replicas and moves above
-  `low` (`85%`, while still allowing fresh empty primaries), plans high-watermark (`90%`) evacuations in leader memory using shard
-  sizes and incoming relocation bytes (`include_relocations`, skipping unknown sizes and never moving onto a target that would
-  reach `low`) and commits only `MoveCopy` decisions, applies and auto-releases the single `index.blocks.read_only_allow_delete`
-  (`429 cluster_block_exception`) block at `flood_stage` (`95%`, releasing below `high` when all hosting nodes report fresh usage,
-  even on a single data node), manages transient `cluster.blocks.create_index` atomically via `SetTransientClusterSetting` without
-  overruling persistent user settings, releases monitor-managed blocks when `disk.threshold_enabled` is set to `false`, validates
-  merged persistent+transient watermarks (including `null` resets), and reports each node's own live disk volumes in
-  `_cat/allocation` and `_nodes/stats/fs` (leaving unknown nodes empty rather than copying another node's disk). Known
-  differences: background merges do not reserve disk space, and WAL `ENOSPC` handling is tracked separately in #197.
 
 ### Fixed
+
+Data safety:
 
 - After all nodes stopped at once, the copies of a shard could stay different while the cluster was green: a copy that lacked
   confirmed writes became the primary and gave their sequence numbers a second time. 1.0.0 to 1.2.1 have the fault
   ([#197](https://github.com/emresimseeek/quorix/issues/197)).
   - A copy now becomes primary only when it holds every confirmed write; it fetches missing ones from the other copies first.
     When the node that holds them is away, the shard stays red until the node is back. If it never comes back, accept the
-    loss with `POST /_cluster/reroute`, `allocate_stale_primary` and `accept_data_loss: true`
-    ([what to do](deploy/README.md#when-a-shard-stays-red)).
-  - The update does not repair copies that differ already. Compare the results of `?preference=_primary` and
-    `?preference=_replica` after a refresh; set `index.number_of_replicas` to 0 and back to build the copies again.
-- `_rethrottle` is no longer ignored when it arrives before the slices of an update by query, delete by query or reindex have
-  started, or just before one of them goes to sleep ([#233](https://github.com/emresimseeek/quorix/issues/233)).
+    loss with `POST /_cluster/reroute`, `allocate_stale_primary` and `accept_data_loss: true`.
+  - To find copies that differ already, compare the results of `?preference=_primary` and `?preference=_replica` after a refresh; set
+    `index.number_of_replicas` to 0 and back to build the copies again.
 - Confirmed writes could be lost after a restart when a large bulk request was written over two WAL files, or when a node
   stopped twice before a commit. 1.0.0 to 1.2.1 have the fault, single nodes too
   ([#226](https://github.com/emresimseeek/quorix/issues/226)).
   - A shard whose WAL is damaged in the middle, or misses a range of sequence numbers, now stays closed and names the file
     and the range; before, the rest of the log was dropped silently. In a cluster the copy is built again from another
-    node. On a single node restore a snapshot, or accept the loss once with `POST /_cluster/reroute`,
-    `allocate_stale_primary` and `accept_data_loss: true`.
+    node. On a single node restore a snapshot, or accept the loss once with `allocate_stale_primary` as above.
   - When a write fails on the disk and cannot be cleaned up, the shard answers 503 until it is opened again.
   - A WAL file whose last block is incomplete no longer keeps the shard closed on Linux (`Invalid argument`).
-  - Copies that already differ are not repaired by the update: set `index.number_of_replicas` to 0 and back.
-- After a crash during a segment merge, deleted documents could reappear and updated documents could be returned twice when the
-  merge carried both previously committed deletes and newer uncommitted deletes ([#228](https://github.com/emresimseeek/quorix/issues/228)).
-  To repair an affected index, run `POST /_reindex` into a new index (replacing or deduplicating any affected documents).
-- PPL now validates scalar and aggregate function names and argument counts at plan time (returning HTTP `400` `SemanticCheckException` naming the function instead of `null`), matches OpenSearch 3.10.1 (`plugins.calcite.enabled=true`) behavior for common math (including `md5`, `sha1` and `sha2`), string, date/time, conditional, type/conversion, JSON, IP (`cidrmatch`), multi-value, and aggregate (`c`, `distinct_count_approx`, `var_pop`, `var_samp`, `stddev_pop`, `stddev_samp`, `median`, `percentile`, `percentile_approx`, `first`/`earliest`, `last`/`latest`, `list`, `values`, `take`) functions including empty-input `stats` rows and integral `eventstats`/`streamstats sum` types, and merges index mapping fields into local single-index and multi-index/wildcard SQL/PPL schemas so mapped fields with no indexed values read as `null` instead of `400 Field [...] not found.` ([#213](https://github.com/emresimseeek/quorix/issues/213)).
-- Metadata field names (`_id`, `_source`) are now accepted inside `object` and `nested` mappings (reserved only at the document
-  root), and `strict_date_optional_time` accepts trailing `T` (`2026-12-22T`) and comma fractional separators with matching range
-  rounding and dynamic date detection, allowing OpenSearch Dashboards 3.10.0 sample eCommerce and Flights datasets to load
-  ([#217](https://github.com/emresimseeek/quorix/issues/217)).
-- `index.ingestion_source.*` settings (Kafka pull ingestion) are now refused with `501 not_implemented_exception` instead of being
-  accepted with stopped shards, and `index.derived_source.enabled: true` / `index.derived_source.translog.enabled: false` return a
-  `Warning: 299` header noting `_source` is stored normally ([#216](https://github.com/emresimseeek/quorix/issues/216)).
-- `prefix`, `match_phrase_prefix`, `wildcard`, `regexp`, and `fuzzy` queries are now accepted on `search_as_you_type` fields as in
-  OpenSearch 3.10.1.
-- `indices.stats` now tracks loaded `fielddata` fields across all local shard units instead of only shard 0, fixing zero
-  `fielddata.memory_size_in_bytes` on multi-shard indices.
-- Multi-valued `keyword` and `ip` doc values now deduplicate and sort per-document ordinals at flush and merge time, matching
-  Lucene's `SortedSetDocValues` semantics for `value_count`, `cardinality`, `terms`, sorting, and scripts (`numeric` doc values keep
-  duplicates). Existing 1.2.1 segments retain duplicates until merged (`_forcemerge` or background merge) or reindexed, with no
-  read-time overhead ([#221](https://github.com/emresimseeek/quorix/issues/221)).
-- Range queries on `doc_values: true, index: false` `ip` fields now return matching hits instead of zero
-  ([#221](https://github.com/emresimseeek/quorix/issues/221)).
-- `fuzzy` queries are now accepted on `flat_object` fields ([#221](https://github.com/emresimseeek/quorix/issues/221)).
-- `percentiles` aggregations with `method: "hdr"` now reject non-numeric and non-date fields
-  ([#221](https://github.com/emresimseeek/quorix/issues/221)).
-- Ingest `date_index_name` now resolves date-math index names both when creating a new index and when routing to an existing one;
-  `csv` trims trailing spaces and tabs when `trim: true`; `fail` returns HTTP `500`; `kv` reports `field [<name>] doesn't exist`
-  for missing fields; and plain `_update` requests (not upserts) emit the OpenSearch pipeline deprecation warning when a default or
-  final pipeline is configured ([#221](https://github.com/emresimseeek/quorix/issues/221)).
-- Percolator indexing now validates fields referenced by `_exists_:<field>` in `query_string` queries
-  ([#221](https://github.com/emresimseeek/quorix/issues/221)).
-- Painless `char` values are preserved as boxed `Character` objects and refused during xcontent serialization with HTTP `400`
-  `illegal_argument_exception` (`cannot write xcontent for unknown value of type class java.lang.Character`), and `binary` fields
-  with `doc_values: true` are exposed as Lucene `BytesRef` values supporting `utf8ToString()`, `toString()`, `length`, `offset`,
-  and `bytes`.
-- SQL `SELECT *` / `SELECT alias.*` (including subqueries, CTEs, joins, and remote shards) and PPL `source=index` no longer include
-  the virtual `_score` column unless the query names it ([#224](https://github.com/emresimseeek/quorix/issues/224)).
-- Search execution now records `indices.stats` search `groups`; `_cat/indices` accepts the `limit` query parameter; empty `_source`
-  filters emit OpenSearch `Warning: 299` headers; `exists` on `_source` reports `query_shard_exception`; and negative `max_docs`
-  in `_reindex` matches OpenSearch's error text ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- After a crash during a segment merge, deleted documents could come back and updated documents could be found twice. 1.1.2 and 1.2.1
+  have the fault. `POST /_reindex` into a new index repairs an index that holds such documents
+  ([#228](https://github.com/emresimseeek/quorix/issues/228)).
 
-- Basic authentication now caches verified logins in a bounded ephemeral HMAC-SHA256 cache tied to `(security_epoch, cache_gen)`,
-  resolves user records, roles, and epochs under a single generation, coalesces concurrent logins with retries instead of false `401`s,
-  supports `plugins.security.cache.ttl_minutes` (default `60`, `0` off), clears on configuration changes and
-  `DELETE /_plugins/_security/api/cache` across all nodes, and waits for every live member to apply security changes (returning `500` on
-  timeout) ([#204](https://github.com/emresimseeek/quorix/issues/204)).
-- A `knn` (or `neural`) query inside compound queries (`bool`, `constant_score`, `boosting`, `dis_max`, `function_score`, `nested`, `hybrid`, `rescore`, `script_score`, `sltr`), `_count`, aggregations, and `explain` is now rewritten once per shard unit and returns at most `k` hits (or `k` parent documents under `nested`) per shard across all segments and vector engines. Under `nested`, `inner_hits` now returns only the single winning child per parent by default as in OpenSearch 3.10.1; set `"expand_nested_docs": true` on the `knn` clause to return all scored child documents of each matching parent ([#196](https://github.com/emresimseeek/quorix/issues/196)).
-- Nested child documents sharing a relative field name with a root `knn_vector` are no longer indexed into the root vector field on flush or merge (whether or not the nested field itself is a `knn_vector`), and root `knn` searches restrict candidates to root documents before top-`k` selection. Existing indices return correct answers without reindexing; run `_forcemerge` to remove the extra child vectors from older segments ([#196](https://github.com/emresimseeek/quorix/issues/196)).
-- Cluster state changes now return `acknowledged: true` only after every live cluster member's engine has applied the change, or `200` with `acknowledged: false` once `timeout` (default `30s`) elapses, matching OpenSearch; older members without `cluster.applied_wait` are skipped during rolling updates ([#201](https://github.com/emresimseeek/quorix/issues/201)).
-- Overflowing `timeout` values now return `400` instead of panicking with `500`.
-- `min_score` now filters aggregations and `hits.total` (including `size: 0`) as in OpenSearch 3.10.1 ([#203](https://github.com/emresimseeek/quorix/issues/203)).
-- `semantic` fields keep `*_semantic_info` when set to `null` or removed via `_update`, re-embed on `_update` when `skip_existing_embedding` is `false`, and return `400 mapper_parsing_exception` for invalid `skip_existing_embedding` values ([#194](https://github.com/emresimseeek/quorix/issues/194)).
-- Searches over remote clusters (`remote:index`) support `_shard_doc` sorting with point in time and `search_after` across multiple clusters and visit every document once with accurate totals, where OpenSearch 3.10.1 can lose documents at page boundaries ([#193](https://github.com/emresimseeek/quorix/issues/193)).
-- `GET /_search/point_in_time/_all` and `DELETE /_search/point_in_time/_all` now report and close mixed (local and remote) point-in-time contexts completely; purely remote contexts stay untouched, matching OpenSearch 3.10.1 ([#193](https://github.com/emresimseeek/quorix/issues/193)).
-- Deleting a point in time or clearing a scroll by id after a remote cluster alias was removed closes the remaining clusters and reports the missing one as unsuccessful instead of failing with `400` ([#193](https://github.com/emresimseeek/quorix/issues/193)).
+Vector search:
+
+- A `knn` or `neural` query inside another query, in `_count`, in aggregations and in `explain` returns at most `k` hits for each
+  shard, not for each segment. Under `nested`, `inner_hits` holds only the best child of a parent; `"expand_nested_docs": true` brings
+  all of them ([#196](https://github.com/emresimseeek/quorix/issues/196)).
+- Vectors of nested documents no longer get into a root field of the same name. Existing indices answer right without reindexing;
+  `_forcemerge` removes the extra vectors ([#196](https://github.com/emresimseeek/quorix/issues/196)).
+- `semantic` fields keep their generated data when they are set to `null` or removed by an `_update`, and embed again on an `_update`
+  unless `skip_existing_embedding` is set ([#194](https://github.com/emresimseeek/quorix/issues/194)).
+
+Searches and aggregations:
+
+- `min_score` filters aggregations and the total number of hits too ([#203](https://github.com/emresimseeek/quorix/issues/203)).
+- A document that holds the same `keyword` or `ip` value twice counts it once in `value_count`, `terms`, sorting and scripts.
+  Segments from before count it twice until they are merged ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- `nested` inside `nested` that skips a level finds all hits; `wildcard` and `prefix` work on a field alias; the percolator applies the
+  normalizer of keyword fields ([#220](https://github.com/emresimseeek/quorix/issues/220)).
+- `prefix`, `match_phrase_prefix`, `wildcard`, `regexp` and `fuzzy` work on `search_as_you_type` fields, `fuzzy` on `flat_object` fields, and
+  range queries on `ip` fields that have only doc values ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- `percentiles` with `hdr` refuse fields that are neither numbers nor dates; percolator queries with `_exists_:<field>` check that
+  field; `exists` on `_source` is an error; a `timeout` that is too large answers `400` instead of `500`
+  ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- `_rethrottle` is no longer ignored when it arrives before the slices of an update by query, delete by query or reindex have
+  started, or just before one of them goes to sleep ([#233](https://github.com/emresimseeek/quorix/issues/233)).
+
+Several clusters:
+
+- Searches over remote clusters support `_shard_doc` sorting with a point in time and `search_after`, and visit every document once.
+  `_search/point_in_time/_all` reports and closes contexts that span several clusters; closing one still works after the alias of a
+  remote cluster was removed ([#193](https://github.com/emresimseeek/quorix/issues/193)).
+
+SQL and PPL:
+
+- PPL refuses unknown functions and a wrong number of arguments with `400` instead of answering `null`, and knows the common functions
+  for mathematics, strings, dates, conditions, JSON, IP addresses, lists and statistics
+  ([#213](https://github.com/emresimseeek/quorix/issues/213)).
+- A mapped field that no document has reads as `null` instead of an error, and `SELECT *` leaves out `_score` unless the query names
+  it ([#213](https://github.com/emresimseeek/quorix/issues/213), [#224](https://github.com/emresimseeek/quorix/issues/224)).
+
+Mappings, ingest and scripts:
+
+- The sample data of OpenSearch Dashboards 3.10.0 loads: `_id` and `_source` are allowed as names inside `object` and `nested` fields, and
+  `strict_date_optional_time` accepts a `T` at the end and a comma before fractions of a second
+  ([#217](https://github.com/emresimseeek/quorix/issues/217)).
+- The ingest processors `date_index_name`, `csv`, `fail` and `kv` behave like those of OpenSearch in the cases that its tests check
+  ([#221](https://github.com/emresimseeek/quorix/issues/221)).
+- Painless keeps `char` values as characters, and scripts can read `binary` fields with doc values.
+
+Cluster and statistics:
+
+- A change of the cluster state answers `acknowledged: true` only after every node has applied it, or `acknowledged: false` after
+  `timeout` (30 seconds by default) ([#201](https://github.com/emresimseeek/quorix/issues/201)).
+- `indices.stats` counts `fielddata` over all shards and reports search `groups`; `_cat/indices` accepts `limit`
+  ([#221](https://github.com/emresimseeek/quorix/issues/221)).
 
 ## [1.2.1] - 2026-12-29
 
@@ -1083,7 +1074,7 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Models that run on the node itself, the training of models, and the execution of tools and agents over
   `_plugins/_ml` are refused; remote models work.
 - Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
-  `quorix migrate` copies the data of a running cluster.
+  `quorix migrate` copies the data of a running cluster ([#214](https://github.com/emresimseeek/quorix/issues/214)).
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
 - Fields of the type `semantic`: `fixed_char_length` snaps to the next UTF-8 character boundary when `char_limit` lands inside a surrogate pair (for example emoji), whereas OpenSearch 3.10.1 splits unpaired UTF-16 surrogates. With `skip_existing_embedding: true`, the embedding is reused when the node handling the request holds a copy of the document.
@@ -1106,6 +1097,10 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
   `_source` is stored normally so answers stay exact, without disk savings.
 - Security Analytics (`/_plugins/_security_analytics/*`) is excluded from default builds (`all-plugins`) and `_cat/plugins`, and
   answers HTTP `501`.
+- Allocation awareness (`cluster.routing.allocation.awareness.*`) is accepted without effect. `balance.threshold` below `1.0` works like
+  `1.0`, and the roles of primary and replica are not exchanged for a better balance.
+- Background merges do not reserve disk space, so keep the usual reserve below the watermarks.
+- A search that the client gave up stops on the own cluster; the part that runs in a remote cluster goes on to its end.
 - Aggregation profiler debug fields (`profile: true` internal `debug` maps) differ from OpenSearch and are not mirrored.
 - `percentiles` with `hdr` supports negative values via signed octaves instead of throwing `array_index_out_of_bounds_exception`
   and dropping the shard as OpenSearch 3.10.1 does.
