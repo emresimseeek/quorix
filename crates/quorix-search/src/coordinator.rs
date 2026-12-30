@@ -1144,6 +1144,7 @@ impl LocalSearchCoordinator {
                 cancel: eff_cancel,
                 breakers: breakers.as_ref(),
                 keep_explain_meta: request.explain,
+                index_ef_search: None,
             },
         )?;
         let active_query = knn_rewritten.as_ref().unwrap_or(base_query);
@@ -1730,6 +1731,7 @@ impl LocalSearchCoordinator {
                     cancel,
                     breakers: breakers.as_ref(),
                     keep_explain_meta: request.explain,
+                    index_ef_search: None,
                 },
             )?;
             let effective_clause = rewritten_opt.as_ref().unwrap_or(&clause.query);
@@ -1802,6 +1804,7 @@ impl LocalSearchCoordinator {
                 cancel: &cancel,
                 breakers: breakers.as_ref(),
                 keep_explain_meta: false,
+                index_ef_search: None,
             },
         )?;
         let effective_query = rewritten_opt.as_ref().unwrap_or(query);
@@ -1878,6 +1881,7 @@ impl LocalSearchCoordinator {
                 cancel: &eff_cancel,
                 breakers: breakers.as_ref(),
                 keep_explain_meta: false,
+                index_ef_search: None,
             },
         )?;
         let effective_query = rewritten_opt.as_ref().unwrap_or(&request.query);
@@ -2127,6 +2131,7 @@ impl LocalSearchCoordinator {
                         cancel: &cancel,
                         breakers: breakers.as_ref(),
                         keep_explain_meta: request.explain,
+                        index_ef_search: None,
                     },
                 )?;
                 rewritten_subs[group_idx][position] = Some(pushed.clone());
@@ -2434,6 +2439,7 @@ impl LocalSearchCoordinator {
                         cancel: eff_cancel,
                         breakers: breakers.as_ref(),
                         keep_explain_meta: shards[part_idx].1.explain,
+                        index_ef_search: None,
                     },
                 )?;
                 rewritten_subs[part_idx][position] = Some(pushed.clone());

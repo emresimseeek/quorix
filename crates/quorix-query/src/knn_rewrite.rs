@@ -24,7 +24,10 @@ use quorix_common::{
     QuorixError, QuorixResult, SecurityContext, SegmentUlid,
 };
 use quorix_index::SegmentReader;
-use quorix_vector::{DEFAULT_MAX_RADIAL_RESULTS, FilteredSearchParams};
+use quorix_vector::{
+    DEFAULT_MAX_RADIAL_RESULTS, FilteredSearchParams, HnswQuantization,
+    RESCORE_MIN_FIRST_PASS_RESULTS, rescore_first_pass_k,
+};
 use roaring::RoaringBitmap;
 
 use crate::dsl::{
@@ -50,6 +53,8 @@ pub struct KnnRewriteContext<'a> {
     pub breakers: Option<&'a CircuitBreakerRegistry>,
     /// When `true`, retains `KnnExplainMeta` so non-matching docs can explain why they missed.
     pub keep_explain_meta: bool,
+    /// Optional index-level `index.knn.algo_param.ef_search` setting.
+    pub index_ef_search: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +112,24 @@ type NestedParentHit = (u32, f32, Vec<(u32, f32)>);
 
 enum SegmentKnnRaw {
     Flat(Vec<(u32, f32)>),
+    /// Stage-1 quantized `(vec_idx, raw_internal_score)` candidates pending shard-level
+    /// `reduceToTopK(first_pass_k)` and exact FP32 mmap rescoring.
+    Stage1 {
+        candidates: Vec<(u32, f32)>,
+        metric: Option<quorix_vector::DistanceMetric>,
+        score_transform: Option<quorix_vector::ScoreTransform>,
+        first_pass_k: usize,
+        params: FilteredSearchParams,
+    },
     Nested(Vec<NestedParentHit>),
+    /// Stage-1 parent-diversified nested candidates pending shard-level `reduceToTopK(first_pass_k)`
+    /// and exact FP32 rescoring over all matching sibling children per parent before selecting the
+    /// winning child (OpenSearch k-NN 3.10.1.0 `NativeEngineKnnVectorQuery.doRescore`).
+    NestedStage1 {
+        parents: Vec<(u32, f32)>,
+        first_pass_k: usize,
+        params: FilteredSearchParams,
+    },
 }
 
 /// Rewrites `query` only when it contains a [`Query::Knn`] node, returning `Ok(None)` without
@@ -383,20 +405,140 @@ fn rewrite_knn_leaf(
 
     match (nested, knn.k) {
         (None, Some(k)) if k > 0 => {
+            // OpenSearch k-NN 3.10.1.0 NativeEngineKnnVectorQuery: always enforce a single
+            // shard-level firstPassK reduction whenever any segment needs Stage-2 rescoring,
+            // even when mixed with older FP32 segments that carry no cold tail.
+            let any_stage1 = collected
+                .iter()
+                .any(|r| matches!(r, SegmentKnnRaw::Stage1 { .. }));
             let mut heap = BinaryHeap::with_capacity(k);
-            for (seg_idx, raw) in collected.into_iter().enumerate() {
-                if let SegmentKnnRaw::Flat(hits) = raw {
-                    for (doc_id, score) in hits {
+            if any_stage1 {
+                let first_pass_k = collected
+                    .iter()
+                    .filter_map(|r| match r {
+                        SegmentKnnRaw::Stage1 { first_pass_k, .. } => Some(*first_pass_k),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(k);
+                let mut s1_heap: BinaryHeap<Reverse<Ranked<(bool, u32)>>> =
+                    BinaryHeap::with_capacity(first_pass_k);
+                let mut seg_params: Vec<Option<FilteredSearchParams>> =
+                    vec![None; ctx.segments.len()];
+                for (seg_idx, raw) in collected.into_iter().enumerate() {
+                    match raw {
+                        SegmentKnnRaw::Stage1 {
+                            candidates,
+                            metric,
+                            score_transform,
+                            params,
+                            ..
+                        } => {
+                            for (vec_idx, raw_score) in candidates {
+                                let os_score = match score_transform {
+                                    Some(t) => t.score_from_internal(raw_score),
+                                    None => to_opensearch_knn_score(metric, raw_score),
+                                };
+                                push_top_k(
+                                    &mut s1_heap,
+                                    first_pass_k,
+                                    Ranked {
+                                        seg_idx,
+                                        tie_doc_id: vec_idx,
+                                        score: os_score,
+                                        payload: (true, vec_idx),
+                                    },
+                                );
+                            }
+                            seg_params[seg_idx] = Some(params);
+                        }
+                        SegmentKnnRaw::Flat(hits) => {
+                            // Old FP32 / binary segments are already exact; pool them under the
+                            // same shard-level firstPassK cap using their OpenSearch score.
+                            for (doc_id, os_score) in hits {
+                                push_top_k(
+                                    &mut s1_heap,
+                                    first_pass_k,
+                                    Ranked {
+                                        seg_idx,
+                                        tie_doc_id: doc_id,
+                                        score: os_score,
+                                        payload: (false, doc_id),
+                                    },
+                                );
+                            }
+                        }
+                        SegmentKnnRaw::Nested(_) | SegmentKnnRaw::NestedStage1 { .. } => {}
+                    }
+                }
+                let mut by_seg: Vec<Vec<u32>> = vec![Vec::new(); ctx.segments.len()];
+                for Reverse(c) in s1_heap {
+                    if c.payload.0 {
+                        by_seg[c.seg_idx].push(c.payload.1);
+                    } else {
+                        push_top_k(
+                            &mut heap,
+                            k,
+                            Ranked {
+                                seg_idx: c.seg_idx,
+                                tie_doc_id: c.payload.1,
+                                score: c.score,
+                                payload: (),
+                            },
+                        );
+                    }
+                }
+                for (seg_idx, vec_indices) in by_seg.into_iter().enumerate() {
+                    if vec_indices.is_empty() {
+                        continue;
+                    }
+                    let Some(params) = seg_params[seg_idx].as_ref() else {
+                        continue;
+                    };
+                    let seg = ctx.segments[seg_idx];
+                    let Some(field_id) = seg.field_id_by_name(&knn.field, ctx.sec) else {
+                        continue;
+                    };
+                    let Some(scoped_vec) = seg.vector_index(field_id, ctx.sec) else {
+                        continue;
+                    };
+                    let metric = scoped_vec.metric();
+                    let has_score_transform = scoped_vec.score_transform().is_some();
+                    let rescored =
+                        scoped_vec.rescore_vec_indices_mmap(&knn.vector, &vec_indices, params)?;
+                    for (doc_id, raw_score) in rescored {
+                        let s = if has_score_transform {
+                            raw_score
+                        } else {
+                            to_opensearch_knn_score(metric, raw_score)
+                        };
                         push_top_k(
                             &mut heap,
                             k,
                             Ranked {
                                 seg_idx,
                                 tie_doc_id: doc_id,
-                                score,
+                                score: s,
                                 payload: (),
                             },
                         );
+                    }
+                }
+            } else {
+                for (seg_idx, raw) in collected.into_iter().enumerate() {
+                    if let SegmentKnnRaw::Flat(hits) = raw {
+                        for (doc_id, score) in hits {
+                            push_top_k(
+                                &mut heap,
+                                k,
+                                Ranked {
+                                    seg_idx,
+                                    tie_doc_id: doc_id,
+                                    score,
+                                    payload: (),
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -405,11 +547,98 @@ fn rewrite_knn_leaf(
                 per_seg_vecs[c.seg_idx].push((c.tie_doc_id, c.score));
             }
         }
-        (Some(_), Some(k)) if k > 0 => {
+        (Some(nc), Some(k)) if k > 0 => {
+            let any_stage1 = collected
+                .iter()
+                .any(|r| matches!(r, SegmentKnnRaw::NestedStage1 { .. }));
             let mut heap = BinaryHeap::with_capacity(k);
-            for (seg_idx, raw) in collected.into_iter().enumerate() {
-                if let SegmentKnnRaw::Nested(parents) = raw {
-                    for (parent_doc_id, best_score, children) in parents {
+            if any_stage1 {
+                // Shard-level firstPassK reduction on Stage-1 parents, then exact FP32 rescore
+                // across all matching sibling children per surviving parent before selecting the
+                // winning child (OpenSearch k-NN 3.10.1.0 NativeEngineKnnVectorQuery.doRescore).
+                let first_pass_k = collected
+                    .iter()
+                    .filter_map(|r| match r {
+                        SegmentKnnRaw::NestedStage1 { first_pass_k, .. } => Some(*first_pass_k),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(k);
+                type NestedStage1Payload = Option<Vec<(u32, f32)>>;
+                let mut s1_heap: BinaryHeap<Reverse<Ranked<NestedStage1Payload>>> =
+                    BinaryHeap::with_capacity(first_pass_k);
+                let mut seg_params: Vec<Option<FilteredSearchParams>> =
+                    vec![None; ctx.segments.len()];
+                for (seg_idx, raw) in collected.into_iter().enumerate() {
+                    match raw {
+                        SegmentKnnRaw::NestedStage1 {
+                            parents, params, ..
+                        } => {
+                            for (parent_doc_id, score) in parents {
+                                push_top_k(
+                                    &mut s1_heap,
+                                    first_pass_k,
+                                    Ranked {
+                                        seg_idx,
+                                        tie_doc_id: parent_doc_id,
+                                        score,
+                                        payload: None,
+                                    },
+                                );
+                            }
+                            seg_params[seg_idx] = Some(params);
+                        }
+                        SegmentKnnRaw::Nested(parents) => {
+                            for (parent_doc_id, best_score, children) in parents {
+                                push_top_k(
+                                    &mut s1_heap,
+                                    first_pass_k,
+                                    Ranked {
+                                        seg_idx,
+                                        tie_doc_id: parent_doc_id,
+                                        score: best_score,
+                                        payload: Some(children),
+                                    },
+                                );
+                            }
+                        }
+                        SegmentKnnRaw::Flat(_) | SegmentKnnRaw::Stage1 { .. } => {}
+                    }
+                }
+                let mut by_seg: Vec<Vec<u32>> = vec![Vec::new(); ctx.segments.len()];
+                for Reverse(c) in s1_heap {
+                    if let Some(children) = c.payload {
+                        push_top_k(
+                            &mut heap,
+                            k,
+                            Ranked {
+                                seg_idx: c.seg_idx,
+                                tie_doc_id: c.tie_doc_id,
+                                score: c.score,
+                                payload: children,
+                            },
+                        );
+                    } else {
+                        by_seg[c.seg_idx].push(c.tie_doc_id);
+                    }
+                }
+                for (seg_idx, parent_ids) in by_seg.into_iter().enumerate() {
+                    if parent_ids.is_empty() {
+                        continue;
+                    }
+                    let Some(params) = seg_params[seg_idx].as_ref() else {
+                        continue;
+                    };
+                    let rescored_parents = rescore_nested_parents_mmap(
+                        ctx.segments[seg_idx],
+                        &parent_ids,
+                        &knn,
+                        filter_plan.as_ref(),
+                        ctx,
+                        nc,
+                        params,
+                    )?;
+                    for (parent_doc_id, best_score, children) in rescored_parents {
                         push_top_k(
                             &mut heap,
                             k,
@@ -420,6 +649,23 @@ fn rewrite_knn_leaf(
                                 payload: children,
                             },
                         );
+                    }
+                }
+            } else {
+                for (seg_idx, raw) in collected.into_iter().enumerate() {
+                    if let SegmentKnnRaw::Nested(parents) = raw {
+                        for (parent_doc_id, best_score, children) in parents {
+                            push_top_k(
+                                &mut heap,
+                                k,
+                                Ranked {
+                                    seg_idx,
+                                    tie_doc_id: parent_doc_id,
+                                    score: best_score,
+                                    payload: children,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -479,6 +725,94 @@ fn rewrite_knn_leaf(
         scratch_res,
         expand_res,
     )
+}
+
+fn rescore_nested_parents_mmap(
+    segment: &dyn SegmentReader,
+    parent_ids: &[u32],
+    knn: &KnnQuery,
+    filter_plan: Option<&PreparedShardPlan>,
+    ctx: &KnnRewriteContext<'_>,
+    nc: NestedRewriteCtx<'_>,
+    params: &FilteredSearchParams,
+) -> QuorixResult<Vec<NestedParentHit>> {
+    ctx.cancel.check()?;
+    let Some(field_id) = segment.field_id_by_name(&knn.field, ctx.sec) else {
+        return Ok(Vec::new());
+    };
+    let Some(scoped_vec) = segment.vector_index(field_id, ctx.sec) else {
+        return Ok(Vec::new());
+    };
+    let Some(bj) = segment.block_join(ctx.sec) else {
+        return Ok(Vec::new());
+    };
+    let live = bj.effective_live_docs();
+    let on_path = crate::joining::nested_path_bitset(segment, ctx.sec, nc.path)?;
+    let Some(target_parent_bits) = resolve_target_parent_bits(&bj, on_path.as_ref(), nc) else {
+        return Ok(Vec::new());
+    };
+    let mut filter_bitmap = match filter_plan {
+        Some(plan) => Some(eval_filter_bitmap(plan, segment, ctx)?),
+        None => None,
+    };
+    if let Some(path_bits) = on_path.as_ref() {
+        let mut path_bm = RoaringBitmap::new();
+        path_bits.for_each_set_bit(|doc_id| {
+            path_bm.insert(doc_id);
+        });
+        filter_bitmap = Some(match filter_bitmap {
+            Some(bm) => bm & path_bm,
+            None => path_bm,
+        });
+    }
+    let metric = scoped_vec.metric();
+    let has_score_transform = scoped_vec.score_transform().is_some();
+    let mut targets = RoaringBitmap::new();
+    let mut parent_ranges = Vec::with_capacity(parent_ids.len());
+    for &parent_doc_id in parent_ids {
+        ctx.cancel.check()?;
+        let start = parent_doc_id
+            .checked_sub(1)
+            .and_then(|d| target_parent_bits.prev_set_bit(d))
+            .map_or(0, |prev| prev + 1);
+        parent_ranges.push((parent_doc_id, start));
+        for child_doc in start..parent_doc_id {
+            if !live.is_live(child_doc)
+                || filter_bitmap
+                    .as_ref()
+                    .is_some_and(|bm| !bm.contains(child_doc))
+            {
+                continue;
+            }
+            targets.insert(child_doc);
+        }
+    }
+    let scored = scoped_vec.rescore_docs_mmap(&knn.vector, &targets, params)?;
+    let mut score_map: std::collections::HashMap<u32, f32> =
+        std::collections::HashMap::with_capacity(scored.len());
+    for (child_doc, raw_score) in scored {
+        let s = if has_score_transform {
+            raw_score
+        } else {
+            to_opensearch_knn_score(metric, raw_score)
+        };
+        score_map.insert(child_doc, s);
+    }
+    let mut out = Vec::with_capacity(parent_ranges.len());
+    for (parent_doc_id, start) in parent_ranges {
+        let mut best: Option<(u32, f32)> = None;
+        for child_doc in start..parent_doc_id {
+            if let Some(&s) = score_map.get(&child_doc)
+                && best.is_none_or(|(bd, bs)| s > bs || (s == bs && child_doc < bd))
+            {
+                best = Some((child_doc, s));
+            }
+        }
+        if let Some((best_doc, best_score)) = best {
+            out.push((parent_doc_id, best_score, vec![(best_doc, best_score)]));
+        }
+    }
+    Ok(out)
 }
 
 fn expand_winning_parents(
@@ -669,10 +1003,61 @@ fn eval_knn_on_segment(
         (None, None) => FilteredSearchParams::new(0),
     }
     .with_cancel(ctx.cancel.clone());
-    if let Some(ef) = knn.ef_search {
-        params = params.with_ef_search(ef);
+    // OpenSearch k-NN 3.10.1.0 IndexHyperParametersUtil: query > index setting > default
+    // (`256` for binary/quantized 8x/16x/32x, `100` otherwise).
+    let default_ef = match scoped_vec.quantization() {
+        Some(HnswQuantization::RaBitQ1 | HnswQuantization::RaBitQ2 | HnswQuantization::RaBitQ4) => {
+            256
+        }
+        _ => 100,
+    };
+    let eff_ef = knn.ef_search.or(ctx.index_ef_search).unwrap_or(default_ef);
+    params = params.with_ef_search(eff_ef);
+    // OpenSearch k-NN 3.10.1.0 RescoreContext.getFirstPassK(finalK, dimension):
+    // - Compression levels 4x/8x/16x/32x enable rescoring by default (`1x`/`2x` do not).
+    // - When `oversample_factor` is not user-provided, dimension thresholds apply:
+    //   dim >= 1000 -> 1.0, 768 <= dim < 1000 -> 2.0, dim < 768 -> 3.0.
+    // - Stage-1 candidates are clamped to [MIN_FIRST_PASS_RESULTS=100, MAX_FIRST_PASS_RESULTS=10_000].
+    // - `searchK = max(firstPassK, effectiveK)` where `effectiveK = max(k, ef_search)`.
+    let default_oversample = match scoped_vec.quantization() {
+        Some(HnswQuantization::RaBitQ1 | HnswQuantization::RaBitQ2) => Some(3.0),
+        Some(HnswQuantization::RaBitQ4) => Some(2.0),
+        Some(HnswQuantization::Sq8) => Some(1.0),
+        _ => None,
+    };
+    let use_rescore = knn.rescore != Some(false)
+        && (knn.oversample_factor.is_some() || default_oversample.is_some());
+    let user_provided = knn.oversample_factor.is_some();
+    let dim = scoped_vec.hnsw_dim().unwrap_or(knn.vector.len());
+    let first_pass_k = match (use_rescore, knn.k) {
+        (true, Some(k)) if k > 0 => Some(rescore_first_pass_k(
+            k,
+            dim,
+            knn.oversample_factor.or(default_oversample).unwrap_or(1.0),
+            user_provided,
+            true,
+        )),
+        _ => None,
+    };
+    let eff_factor = if let Some(fpk) = first_pass_k
+        && let Some(k) = knn.k
+        && k > 0
+    {
+        (fpk as f32) / (k as f32)
+    } else if knn.rescore == Some(false) {
+        1.0
+    } else {
+        knn.oversample_factor.or(default_oversample).unwrap_or(1.0)
+    };
+    params = params.with_oversample_factor(eff_factor);
+    if use_rescore {
+        params.base = params
+            .base
+            .with_min_first_pass_results(RESCORE_MIN_FIRST_PASS_RESULTS);
     }
-    params = params.with_oversample_factor(knn.oversample_factor.unwrap_or(1.0));
+    if let Some(fpk) = first_pass_k {
+        params = params.with_ef_search(eff_ef.max(fpk));
+    }
 
     if let Some(nc) = nested {
         let Some(bj) = segment.block_join(ctx.sec) else {
@@ -699,6 +1084,35 @@ fn eval_knn_on_segment(
             });
         }
         // Always pick top-k parents via 1 winning child per parent (OpenSearch 3.10.1 default).
+        if use_rescore
+            && let Some(fpk) = first_pass_k
+            && scoped_vec.has_cold_fp32_mmap()
+        {
+            let mut stage1_params = params.clone();
+            stage1_params.score_transform = None;
+            stage1_params.radial = None;
+            let (hits, _stats) = scoped_vec.search_parent_diversified(
+                &knn.vector,
+                target_parent_bits,
+                filter_bitmap.as_ref(),
+                &stage1_params,
+                1,
+            )?;
+            let mut parents = Vec::with_capacity(hits.len());
+            for hit in hits {
+                let s = if has_score_transform {
+                    hit.best_score
+                } else {
+                    to_opensearch_knn_score(metric, hit.best_score)
+                };
+                parents.push((hit.parent_doc_id, s));
+            }
+            return Ok(SegmentKnnRaw::NestedStage1 {
+                parents,
+                first_pass_k: fpk,
+                params,
+            });
+        }
         let (hits, _stats) = scoped_vec.search_parent_diversified(
             &knn.vector,
             target_parent_bits,
@@ -758,8 +1172,28 @@ fn eval_knn_on_segment(
         });
     }
 
-    let (hits, _stats) =
-        scoped_vec.search_filtered(&knn.vector, filter_bitmap.as_ref(), &params)?;
+    if use_rescore
+        && let Some(fpk) = first_pass_k
+        && scoped_vec.has_cold_fp32_mmap()
+    {
+        let mut stage1_params = params.clone();
+        stage1_params.score_transform = None;
+        stage1_params.radial = None;
+        let (candidates, _stats) =
+            scoped_vec.stage1_vec_space(&knn.vector, filter_bitmap.as_ref(), &stage1_params)?;
+        return Ok(SegmentKnnRaw::Stage1 {
+            candidates,
+            metric,
+            score_transform: scoped_vec.score_transform(),
+            first_pass_k: fpk,
+            params,
+        });
+    }
+    let (hits, _stats) = if use_rescore {
+        scoped_vec.search_filtered_mmap_rescored(&knn.vector, filter_bitmap.as_ref(), &params)?
+    } else {
+        scoped_vec.search_filtered(&knn.vector, filter_bitmap.as_ref(), &params)?
+    };
     let converted = hits
         .into_iter()
         .map(|(doc_id, raw_score)| {

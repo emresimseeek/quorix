@@ -3651,12 +3651,58 @@ fn build_field_mapping(
             && let Some(ex_knn) = ex.knn
             && ex_knn != knn_cfg
         {
-            return Err(mapper_err(
-                index_name,
-                format!(
-                    "incompatible mapping parameters for [{full_path}]: knn_vector configuration cannot change"
+            let mut conflicts = Vec::new();
+            if ex_knn.dimension != knn_cfg.dimension {
+                conflicts.push(format!(
+                    "Cannot update parameter [dimension] from [{}] to [{}]",
+                    ex_knn.dimension, knn_cfg.dimension
+                ));
+            }
+            if ex_knn.data_type != knn_cfg.data_type {
+                conflicts.push(format!(
+                    "Cannot update parameter [data_type] from [{}] to [{}]",
+                    ex_knn.data_type.as_str(),
+                    knn_cfg.data_type.as_str()
+                ));
+            }
+            if ex_knn.space_type != knn_cfg.space_type {
+                conflicts.push(format!(
+                    "Cannot update parameter [space_type] from [{}] to [{}]",
+                    ex_knn.space_type.as_str(),
+                    knn_cfg.space_type.as_str()
+                ));
+            }
+            if ex_knn.mode != knn_cfg.mode {
+                conflicts.push(format!(
+                    "Cannot update parameter [mode] from [{}] to [{}]",
+                    ex_knn.mode.as_str(),
+                    knn_cfg.mode.as_str()
+                ));
+            }
+            if ex_knn.method != knn_cfg.method {
+                let old_m = ex_knn.method.map_or("null", |m| m.name.as_str());
+                let new_m = knn_cfg.method.map_or("null", |m| m.name.as_str());
+                conflicts.push(format!(
+                    "Cannot update parameter [method] from [{old_m}] to [{new_m}]"
+                ));
+            }
+            if ex_knn.compression_level != knn_cfg.compression_level {
+                let old_c = ex_knn
+                    .compression_level
+                    .map_or("", KnnCompressionLevel::as_str);
+                let new_c = knn_cfg
+                    .compression_level
+                    .map_or("", KnnCompressionLevel::as_str);
+                conflicts.push(format!(
+                    "Cannot update parameter [compression_level] from [{old_c}] to [{new_c}]"
+                ));
+            }
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Mapper for [{leaf_name}] conflicts with existing mapper:\n\t{}",
+                    conflicts.join("\n\t")
                 ),
-            ));
+            });
         }
         field.knn = Some(knn_cfg);
         if existing.is_none() && raw.doc_values.is_none() {

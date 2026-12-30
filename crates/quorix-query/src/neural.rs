@@ -372,6 +372,7 @@ fn rewrite_single_neural(
         max_distance,
         filter,
         ef_search: q.method_parameters.as_ref().and_then(|mp| mp.ef_search),
+        rescore: None,
         oversample_factor: None,
         expand_nested_docs: q
             .method_parameters
@@ -494,34 +495,100 @@ fn rewrite_recursive(
     })
 }
 
+/// Vector payload variants for one `knn_vector` field.
+#[derive(Debug, Clone, Copy)]
+pub enum KnnVectorDocs<'a> {
+    /// Dense FP32 vectors (`data_type: float` or `byte` widened to exact integer `f32`).
+    Float(&'a [(u32, Vec<f32>)]),
+    /// Packed binary byte vectors (`data_type: binary`, length `dimension / 8` bytes per doc).
+    Binary(&'a [(u32, Vec<u8>)]),
+}
+
 /// Input batch describing one dense `knn_vector` field to encode into `SectionKind::Vectors`.
 #[derive(Debug, Clone, Copy)]
 pub struct KnnVectorFieldInput<'a> {
     /// Target `knn_vector` field name.
     pub field_name: &'a str,
-    /// Vector dimension.
+    /// Vector dimension (bit count for `data_type: binary`).
     pub dimension: usize,
-    /// Space type (`"l2"`, `"cosinesimil"`, `"innerproduct"`).
+    /// Space type (`"l2"`, `"cosinesimil"`, `"innerproduct"`, `"hamming"`).
     pub space_type: &'a str,
-    /// `(doc_id, vector)` pairs to index into the segment HNSW graph.
-    pub docs: &'a [(u32, Vec<f32>)],
+    /// Configured k-NN engine (used for `ScoreTransform` on binary fields).
+    pub engine: quorix_common::KnnEngine,
+    /// HNSW maximum bidirectional neighbors per node (`m`, OpenSearch 3.10.1 default `16`).
+    pub m: usize,
+    /// HNSW build-time candidate list size (`ef_construction`, OpenSearch 3.10.1 default `100`,
+    /// or `256` for binary/quantized `8x`/`16x`/`32x`).
+    pub ef_construction: usize,
+    /// Element data type (`float`, `byte`, or `binary`).
+    pub data_type: quorix_common::KnnDataType,
+    /// Effective compression level (`1x`..=`32x`; `on_disk` defaults to `32x`).
+    pub compression_level: quorix_common::KnnCompressionLevel,
+    /// Number of HNSW builder threads granted by the node-wide thread budget.
+    pub num_threads: usize,
+    /// Optional cooperative cancellation flag checked during graph construction.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    /// `(doc_id, vector)` pairs to index into the segment vector section.
+    pub docs: KnnVectorDocs<'a>,
 }
 
 /// Encodes one or more dense `knn_vector` fields into a `.qseg` `SectionKind::Vectors` byte
-/// payload backed by FP32 HNSW graphs.
+/// payload backed by FP32 HNSW graphs or packed binary Hamming stores.
 pub fn encode_knn_vector_section(fields: &[KnnVectorFieldInput<'_>]) -> QuorixResult<Vec<u8>> {
+    use quorix_common::{KnnCompressionLevel, KnnDataType};
     use quorix_index::VectorSectionWriter;
-    use quorix_vector::{DistanceMetric, HnswConfig, HnswIndex, HnswQuantization};
+    use quorix_vector::{
+        BinaryHammingStore, DistanceMetric, HnswConfig, HnswIndex, HnswQuantization,
+    };
 
     let mut section = VectorSectionWriter::new();
     for field in fields {
         let field_name = field.field_name;
         let dim = field.dimension;
-        let space_type = field.space_type;
-        let docs = field.docs;
-        if docs.is_empty() || dim == 0 {
+        if dim == 0 {
             continue;
         }
+        let docs = match field.docs {
+            KnnVectorDocs::Binary(bin_docs) => {
+                if bin_docs.is_empty() || !dim.is_multiple_of(8) {
+                    continue;
+                }
+                let bytes_per_vec = dim / 8;
+                let mut doc_ids = Vec::with_capacity(bin_docs.len());
+                let mut packed = Vec::with_capacity(bin_docs.len() * bytes_per_vec);
+                for (doc_id, vec) in bin_docs {
+                    if vec.len() != bytes_per_vec {
+                        continue;
+                    }
+                    doc_ids.push(*doc_id);
+                    packed.extend_from_slice(vec);
+                }
+                if doc_ids.is_empty() {
+                    continue;
+                }
+                let store =
+                    BinaryHammingStore::new(dim, packed).map_err(|e| QuorixError::Internal {
+                        reason: format!("failed to build binary store for [{field_name}]: {e}"),
+                        caused_by: None,
+                    })?;
+                section
+                    .add_binary_hamming_field(field_name, doc_ids, store, field.engine)
+                    .map_err(|e| QuorixError::Internal {
+                        reason: format!(
+                            "failed to encode binary vector section for [{field_name}]: {e}"
+                        ),
+                        caused_by: None,
+                    })?;
+                continue;
+            }
+            KnnVectorDocs::Float(float_docs) => {
+                if float_docs.is_empty() {
+                    continue;
+                }
+                float_docs
+            }
+        };
+        let space_type = field.space_type;
         let metric = match space_type {
             "cosinesimil" | "cosine" => DistanceMetric::Cosine,
             "innerproduct" | "inner_product" | "dot_product" => DistanceMetric::InnerProduct,
@@ -539,25 +606,49 @@ pub fn encode_knn_vector_section(fields: &[KnnVectorFieldInput<'_>]) -> QuorixRe
         if doc_ids.is_empty() {
             continue;
         }
-        let hnsw = HnswIndex::build_from_flat(
+        let (quantization, store_cold_fp32) = if field.data_type == KnnDataType::Byte {
+            // Byte vectors are stored as exact integer f32 without a new wire tag.
+            (HnswQuantization::Fp32, false)
+        } else {
+            // Quantized float levels persist the cold 4KB-aligned FP32 tail for mmap rescoring
+            // and lossless merges.
+            match field.compression_level {
+                KnnCompressionLevel::X1 => (HnswQuantization::Fp32, false),
+                KnnCompressionLevel::X2 => (HnswQuantization::Fp16, true),
+                KnnCompressionLevel::X4 => (HnswQuantization::Sq8, true),
+                KnnCompressionLevel::X8 => (HnswQuantization::RaBitQ4, true),
+                KnnCompressionLevel::X16 => (HnswQuantization::RaBitQ2, true),
+                KnnCompressionLevel::X32 => (HnswQuantization::RaBitQ1, true),
+            }
+        };
+        let m = field.m.max(2);
+        let ef_construction = field.ef_construction.max(1);
+        let hnsw = HnswIndex::build_from_flat_cancellable(
             &flat,
             dim,
             HnswConfig {
-                m: 16,
-                ef_construction: 64,
+                m,
+                ef_construction,
                 metric,
-                quantization: HnswQuantization::Fp32,
+                quantization,
                 block_size: 64,
                 seed: 42,
-                num_threads: 1,
+                num_threads: field.num_threads.max(1),
             },
+            field.cancel,
         )
-        .map_err(|e| QuorixError::Internal {
-            reason: format!("failed to build HNSW index for [{field_name}]: {e}"),
-            caused_by: None,
+        .map_err(|e| match e {
+            quorix_vector::VectorError::Cancelled => QuorixError::TaskCancelled {
+                reason: format!("HNSW graph build cancelled for [{field_name}]"),
+            },
+            other => QuorixError::Internal {
+                reason: format!("failed to build HNSW index for [{field_name}]: {other}"),
+                caused_by: None,
+            },
         })?;
+        let cold_fp32 = store_cold_fp32.then_some(flat.as_slice());
         section
-            .add_hnsw_field(field_name, doc_ids, hnsw, Some(&flat))
+            .add_hnsw_field(field_name, doc_ids, hnsw, cold_fp32)
             .map_err(|e| QuorixError::Internal {
                 reason: format!("failed to encode vector section for [{field_name}]: {e}"),
                 caused_by: None,

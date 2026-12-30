@@ -1296,14 +1296,15 @@ impl QsegSegmentInner {
         let (vector_section, vector_section_offset) = match qseg.section_entry(SectionKind::Vectors)
         {
             Some(entry) => {
-                let reader = VectorSectionReader::from_qseg_with_breakers(&qseg, initial_breakers)
-                    .map_err(|err| match err {
-                        crate::vectors::VectorSectionError::CircuitBreaking(cb) => cb,
-                        other => QuorixError::StorageCorruption {
-                            reason: other.to_string(),
-                            caused_by: None,
-                        },
-                    })?;
+                let reader =
+                    VectorSectionReader::from_qseg_open_with_breakers(&qseg, initial_breakers)
+                        .map_err(|err| match err {
+                            crate::vectors::VectorSectionError::CircuitBreaking(cb) => cb,
+                            other => QuorixError::StorageCorruption {
+                                reason: other.to_string(),
+                                caused_by: None,
+                            },
+                        })?;
                 (reader, Some(entry.offset))
             }
             None => (None, None),
@@ -2369,6 +2370,7 @@ impl SegmentReader for QsegSegmentReader {
             &info.name,
             self.inner.vector_section_offset,
         )
+        .map(|r| r.with_section_bytes(self.inner.qseg.section_bytes(SectionKind::Vectors)))
     }
 
     fn star_tree(&self, name: &str, sec: &SecurityContext) -> Option<ScopedStarTree<'_>> {

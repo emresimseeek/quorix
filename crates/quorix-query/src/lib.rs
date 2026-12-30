@@ -180,8 +180,8 @@ pub use multi_field::{
     combined_fields_score_oracle_f64, expand_fields, parse_field_boost_spec, wildcard_match,
 };
 pub use neural::{
-    DEFAULT_NEURAL_K, DeterministicMockEmbeddingProvider, EmbeddingProvider, KnnVectorFieldInput,
-    NeuralRewriteStats, encode_knn_vector_section, rewrite_neural_queries,
+    DEFAULT_NEURAL_K, DeterministicMockEmbeddingProvider, EmbeddingProvider, KnnVectorDocs,
+    KnnVectorFieldInput, NeuralRewriteStats, encode_knn_vector_section, rewrite_neural_queries,
 };
 pub use neural_sparse::{
     NeuralSparseBmwScorer, NeuralSparseBmwStats, NeuralSparseEncoder, SparseTermBlockMaxIterator,

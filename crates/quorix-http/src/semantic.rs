@@ -3124,6 +3124,7 @@ fn rewrite_one_semantic_neural(
                 max_distance: q.max_distance,
                 filter: rewritten_filter,
                 ef_search: q.method_parameters.as_ref().and_then(|mp| mp.ef_search),
+                rescore: None,
                 oversample_factor: None,
                 expand_nested_docs: q
                     .method_parameters

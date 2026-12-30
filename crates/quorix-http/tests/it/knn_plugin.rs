@@ -469,9 +469,13 @@ async fn knn_warmup_clear_cache_and_vector_section_preload() {
         .values()
         .next()
         .unwrap();
-    assert_eq!(ns_after["graph_memory_usage_bytes"], json!(0));
+    let after_bytes = ns_after["graph_memory_usage_bytes"].as_u64().unwrap();
+    let before_bytes = ns_before["graph_memory_usage_bytes"].as_u64().unwrap();
+    assert!(
+        after_bytes < before_bytes,
+        "clear_cache must drop cached entry bytes (before={before_bytes}, after={after_bytes})"
+    );
     assert!(ns_after["eviction_count"].as_u64().unwrap() >= 1);
-    assert!(ns_after["indices_in_cache"].get("vec-idx").is_none());
 
     node.shutdown().await;
 }
@@ -555,5 +559,509 @@ async fn knn_dynamic_cluster_settings_and_429_circuit_breaker() {
     assert_eq!(stats["circuit_breaker_triggered"], json!(true));
 
     drop(pin);
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn knn_vector_settings_binary_byte_rescore_and_merge() {
+    let node = Node::start().await;
+
+    // 1. binary (dim=8 -> 1 packed signed byte) and byte validation + Hamming search.
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/bin-idx",
+            Some(
+                r#"{
+                    "settings": { "index.knn": true },
+                    "mappings": {
+                        "properties": {
+                            "b": { "type": "knn_vector", "dimension": 8, "data_type": "binary", "space_type": "hamming" },
+                            "y": { "type": "knn_vector", "dimension": 4, "data_type": "byte", "space_type": "l2" }
+                        }
+                    }
+                }"#,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/bin-idx/_doc/1",
+            Some(r#"{"b":[5],"y":[1,2,3,4]}"#),
+        )
+        .await;
+    assert!(status.is_success());
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/bin-idx/_doc/2",
+            Some(r#"{"b":[7],"y":[10,20,30,40]}"#),
+        )
+        .await;
+    assert!(status.is_success());
+    let (status, err) = node
+        .send(Method::PUT, "/bin-idx/_doc/3", Some(r#"{"b":[1,2]}"#))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        err["error"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Expected: 8, Given: 16")
+    );
+    let (status, err) = node
+        .send(Method::PUT, "/bin-idx/_doc/4", Some(r#"{"y":[128,0,0,0]}"#))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        err["error"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[-128, 127]")
+    );
+    let (status, _) = node.send(Method::POST, "/bin-idx/_refresh", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, resp) = node
+        .send(
+            Method::POST,
+            "/bin-idx/_search",
+            Some(r#"{"query":{"knn":{"b":{"vector":[5],"k":2}}}}"#),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp["hits"]["hits"][0]["_id"], json!("1"));
+    assert_eq!(resp["hits"]["hits"][0]["_score"], json!(1.0));
+
+    // 2. m / ef_construction change graph size, and mapping updates return OpenSearch conflict errors.
+    let make_idx = |m: u32, ef_c: u32| {
+        format!(
+            r#"{{
+                "settings": {{ "index.knn": true }},
+                "mappings": {{
+                    "properties": {{
+                        "v": {{
+                            "type": "knn_vector", "dimension": 16, "space_type": "l2",
+                            "method": {{ "name": "hnsw", "engine": "faiss", "parameters": {{ "m": {m}, "ef_construction": {ef_c} }} }}
+                        }}
+                    }}
+                }}
+            }}"#
+        )
+    };
+    let (status, _) = node
+        .send(Method::PUT, "/small-m", Some(&make_idx(2, 8)))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = node
+        .send(Method::PUT, "/big-m", Some(&make_idx(48, 256)))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for i in 0..80 {
+        let vals: Vec<String> = (0..16)
+            .map(|d| format!("{:.4}", ((i * 17 + d * 31) % 97) as f32 / 97.0))
+            .collect();
+        let body = format!(r#"{{"v":[{}]}}"#, vals.join(","));
+        assert!(
+            node.send(Method::PUT, &format!("/small-m/_doc/{i}"), Some(&body))
+                .await
+                .0
+                .is_success()
+        );
+        assert!(
+            node.send(Method::PUT, &format!("/big-m/_doc/{i}"), Some(&body))
+                .await
+                .0
+                .is_success()
+        );
+    }
+    assert_eq!(
+        node.send(Method::POST, "/small-m/_refresh", None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        node.send(Method::POST, "/big-m/_refresh", None).await.0,
+        StatusCode::OK
+    );
+    let small_sz = node
+        .send(Method::GET, "/small-m/_stats/store", None)
+        .await
+        .1["indices"]["small-m"]["total"]["store"]["size_in_bytes"]
+        .as_u64()
+        .unwrap_or(0);
+    let big_sz = node.send(Method::GET, "/big-m/_stats/store", None).await.1["indices"]["big-m"]["total"]["store"]["size_in_bytes"].as_u64().unwrap_or(0);
+    assert!(
+        big_sz > small_sz,
+        "m=48 graph ({big_sz} B) must be larger than m=2 ({small_sz} B)"
+    );
+
+    let (status, err) = node
+        .send(
+            Method::PUT,
+            "/small-m/_mapping",
+            Some(r#"{"properties":{"v":{"type":"knn_vector","dimension":16,"method":{"name":"hnsw","engine":"faiss","parameters":{"m":32,"ef_construction":8}}}}}"#),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let reason = err["error"]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("Cannot update parameter [method] from [hnsw] to [hnsw]"),
+        "got: {reason}"
+    );
+
+    // 3. on_disk (32x) uses cold FP32 mmap rescoring and preserves exact scores across _forcemerge.
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/od-idx",
+            Some(
+                r#"{
+                    "settings": { "index.knn": true },
+                    "mappings": {
+                        "properties": {
+                            "v": { "type": "knn_vector", "dimension": 32, "mode": "on_disk", "space_type": "l2" }
+                        }
+                    }
+                }"#,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut exact_v0 = Vec::with_capacity(32);
+    for i in 0..40 {
+        let vals: Vec<f32> = (0..32)
+            .map(|d| ((i * 13 + d * 7) % 101) as f32 / 10.0)
+            .collect();
+        if i == 0 {
+            exact_v0 = vals.clone();
+        }
+        let body = format!(
+            r#"{{"v":[{}]}}"#,
+            vals.iter()
+                .map(|v| format!("{v:.4}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(
+            node.send(Method::PUT, &format!("/od-idx/_doc/{i}"), Some(&body))
+                .await
+                .0
+                .is_success()
+        );
+        if i == 19 {
+            assert_eq!(
+                node.send(Method::POST, "/od-idx/_refresh", None).await.0,
+                StatusCode::OK
+            );
+        }
+    }
+    assert_eq!(
+        node.send(Method::POST, "/od-idx/_refresh", None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        node.send(Method::POST, "/od-idx/_forcemerge?max_num_segments=1", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let q_json = exact_v0
+        .iter()
+        .map(|v| format!("{v:.4}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let (status, resp) = node
+        .send(
+            Method::POST,
+            "/od-idx/_search",
+            Some(&format!(
+                r#"{{"query":{{"knn":{{"v":{{"vector":[{q_json}],"k":3}}}}}}}}"#
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp["hits"]["hits"][0]["_id"], json!("0"));
+    let score = resp["hits"]["hits"][0]["_score"].as_f64().unwrap_or(0.0);
+    assert!(
+        (score - 1.0).abs() < 1e-5,
+        "exact FP32 rescore after merge must yield 1.0, got {score}"
+    );
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn knn_query_validates_byte_and_binary_vectors_and_thread_qty() {
+    let node = Node::start().await;
+
+    // knn.algo_param.index_thread_qty bounds (1..=32).
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/_cluster/settings",
+            Some(r#"{"transient":{"knn.algo_param.index_thread_qty":0}}"#),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/_cluster/settings",
+            Some(r#"{"transient":{"knn.algo_param.index_thread_qty":33}}"#),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/_cluster/settings",
+            Some(r#"{"transient":{"knn.algo_param.index_thread_qty":4}}"#),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/qv-idx",
+            Some(
+                r#"{
+                    "settings": { "index.knn": true },
+                    "mappings": {
+                        "properties": {
+                            "vb": { "type": "knn_vector", "dimension": 4, "data_type": "byte", "space_type": "l2" },
+                            "vbin": { "type": "knn_vector", "dimension": 16, "data_type": "binary", "space_type": "hamming" }
+                        }
+                    }
+                }"#,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        node.send(
+            Method::PUT,
+            "/qv-idx/_doc/1",
+            Some(r#"{"vb":[1,0,0,0],"vbin":[1,2]}"#)
+        )
+        .await
+        .0
+        .is_success()
+    );
+    assert_eq!(
+        node.send(Method::POST, "/qv-idx/_refresh", None).await.0,
+        StatusCode::OK
+    );
+
+    // Integer-valued float [1.0, 0, 0, 0] is accepted on byte.
+    let (status, _) = node
+        .send(
+            Method::POST,
+            "/qv-idx/_search",
+            Some(r#"{"query":{"knn":{"vb":{"vector":[1.0,0,0,0],"k":1}}}}"#),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (body, expected_msg) in [
+        (
+            r#"{"query":{"knn":{"vb":{"vector":[128,0,0,0],"k":1}}}}"#,
+            "[data_type] field was set as [byte] in index mapping. But, KNN vector values are not within in the byte range [-128, 127]",
+        ),
+        (
+            r#"{"query":{"knn":{"vb":{"vector":[0.5,0,0,0],"k":1}}}}"#,
+            "[data_type] field was set as [byte] in index mapping. But, KNN vector values are floats instead of byte integers",
+        ),
+        (
+            r#"{"query":{"knn":{"vb":{"vector":[1,0],"k":1}}}}"#,
+            "Query vector has invalid dimension: 2. Dimension should be: 4",
+        ),
+        (
+            r#"{"query":{"knn":{"vbin":{"vector":[1],"k":1}}}}"#,
+            "Query vector has invalid dimension: 8. Dimension should be: 16",
+        ),
+        (
+            r#"{"query":{"knn":{"vbin":{"vector":[128,0],"k":1}}}}"#,
+            "[data_type] field was set as [binary] in index mapping. But, KNN vector values are not within in the byte range [-128, 127]",
+        ),
+        (
+            r#"{"query":{"knn":{"vbin":{"vector":[1.5,0],"k":1}}}}"#,
+            "[data_type] field was set as [binary] in index mapping. But, KNN vector values are floats instead of byte integers",
+        ),
+    ] {
+        let (status, resp) = node.send(Method::POST, "/qv-idx/_search", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}, resp={resp}");
+        let msg = resp.to_string();
+        assert!(
+            msg.contains(expected_msg),
+            "expected [{expected_msg}] in {msg}"
+        );
+    }
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn knn_explain_and_nested_use_exact_fp32_scores() {
+    let node = Node::start().await;
+
+    // 1. _explain on a non-winning doc of a 32x quantized index must report the exact FP32 L2 score.
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/exp-idx",
+            Some(
+                r#"{
+                    "settings": { "index.knn": true },
+                    "mappings": {
+                        "properties": {
+                            "v": {
+                                "type": "knn_vector",
+                                "dimension": 32,
+                                "space_type": "l2",
+                                "mode": "on_disk",
+                                "compression_level": "32x"
+                            }
+                        }
+                    }
+                }"#,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut doc1 = Vec::with_capacity(32);
+    let mut doc2 = Vec::with_capacity(32);
+    for d in 0..32 {
+        doc1.push(if d == 0 { 1.0_f32 } else { 0.0 });
+        doc2.push(if d == 0 {
+            1.0_f32
+        } else if d == 1 {
+            0.5
+        } else {
+            0.0
+        });
+    }
+    let fmt_vec = |v: &[f32]| {
+        v.iter()
+            .map(|x| format!("{x:.6}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    assert!(
+        node.send(
+            Method::PUT,
+            "/exp-idx/_doc/1",
+            Some(&format!(r#"{{"v":[{}]}}"#, fmt_vec(&doc1)))
+        )
+        .await
+        .0
+        .is_success()
+    );
+    assert!(
+        node.send(
+            Method::PUT,
+            "/exp-idx/_doc/2",
+            Some(&format!(r#"{{"v":[{}]}}"#, fmt_vec(&doc2)))
+        )
+        .await
+        .0
+        .is_success()
+    );
+    assert_eq!(
+        node.send(Method::POST, "/exp-idx/_refresh", None).await.0,
+        StatusCode::OK
+    );
+
+    let explain_body = format!(
+        r#"{{"query":{{"knn":{{"v":{{"vector":[{}],"k":1}}}}}}}}"#,
+        fmt_vec(&doc1)
+    );
+    let (status, resp) = node
+        .send(Method::POST, "/exp-idx/_explain/2", Some(&explain_body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "explain resp: {resp}");
+    assert_eq!(resp["matched"], json!(false));
+    // Exact L2 squared between doc1 and doc2 is 0.25 -> OpenSearch score = 1 / (1 + 0.25) = 0.8.
+    let desc = resp["explanation"]["description"].as_str().unwrap_or("");
+    assert!(
+        desc.contains("score 0.8 "),
+        "explain must report exact FP32 score 0.8 (not quantized), got: {desc}"
+    );
+
+    // 2. Nested k-NN with 32x quantization must rescore children in exact FP32 before picking
+    //    the winning child per parent.
+    let (status, _) = node
+        .send(
+            Method::PUT,
+            "/nest-idx",
+            Some(
+                r#"{
+                    "settings": { "index.knn": true },
+                    "mappings": {
+                        "properties": {
+                            "chunks": {
+                                "type": "nested",
+                                "properties": {
+                                    "emb": {
+                                        "type": "knn_vector",
+                                        "dimension": 32,
+                                        "space_type": "l2",
+                                        "mode": "on_disk",
+                                        "compression_level": "32x"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }"#,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // Two child vectors in one parent: child 0 is exact match (L2 score 1.0), child 1 is 0.5 away.
+    let mut c0 = vec![0.0_f32; 32];
+    c0[0] = 1.0;
+    let mut c1 = vec![0.0_f32; 32];
+    c1[0] = 1.0;
+    c1[1] = 0.5;
+    let parent_body = format!(
+        r#"{{"chunks":[{{"emb":[{}]}},{{"emb":[{}]}}]}}"#,
+        fmt_vec(&c1),
+        fmt_vec(&c0)
+    );
+    assert!(
+        node.send(Method::PUT, "/nest-idx/_doc/p1", Some(&parent_body))
+            .await
+            .0
+            .is_success()
+    );
+    assert_eq!(
+        node.send(Method::POST, "/nest-idx/_refresh", None).await.0,
+        StatusCode::OK
+    );
+    let search_body = format!(
+        r#"{{"query":{{"nested":{{"path":"chunks","inner_hits":{{}},"query":{{"knn":{{"chunks.emb":{{"vector":[{}],"k":1}}}}}}}}}}}}"#,
+        fmt_vec(&c0)
+    );
+    let (status, resp) = node
+        .send(Method::POST, "/nest-idx/_search", Some(&search_body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "nested search resp: {resp}");
+    let hit = &resp["hits"]["hits"][0];
+    assert_eq!(hit["_id"], json!("p1"));
+    let parent_score = hit["_score"].as_f64().unwrap_or(0.0);
+    assert!(
+        (parent_score - 1.0).abs() < 1e-5,
+        "nested parent score must come from exact FP32 winning child (1.0), got {parent_score}"
+    );
+    let inner = &hit["inner_hits"]["chunks"]["hits"]["hits"][0];
+    assert_eq!(
+        inner["_nested"]["offset"],
+        json!(1),
+        "exact FP32 winning child must be offset 1"
+    );
+
     node.shutdown().await;
 }

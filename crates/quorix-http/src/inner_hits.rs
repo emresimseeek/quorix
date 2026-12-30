@@ -238,6 +238,7 @@ impl<'a> Run<'a> {
                 cancel: &cancel,
                 breakers: Some(&breakers),
                 keep_explain_meta: true,
+                index_ef_search: None,
             },
         )?;
         let effective = rewritten_opt.as_ref().unwrap_or(&def.query);
@@ -623,6 +624,7 @@ impl SingleNodeEngine {
                         cancel: &cancel,
                         breakers: Some(&breakers),
                         keep_explain_meta: true,
+                        index_ef_search: None,
                     },
                 )? {
                     rewritten = knn_resolved;

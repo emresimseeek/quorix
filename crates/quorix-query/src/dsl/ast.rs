@@ -3316,6 +3316,7 @@ pub struct KnnQuery {
     pub filter: Option<Box<Query>>,
     /// Optional HNSW/ACORN-1 `method_parameters.ef_search` override.
     pub ef_search: Option<usize>,
+    pub rescore: Option<bool>,
     /// Optional Stage-2 `rescore.oversample_factor` multiplier (`None` when omitted or disabled).
     pub oversample_factor: Option<f32>,
     /// When `true` inside a `nested` query, return all matching sibling child vectors of each
@@ -3337,6 +3338,7 @@ impl KnnQuery {
             max_distance: None,
             filter: None,
             ef_search: None,
+            rescore: None,
             oversample_factor: None,
             expand_nested_docs: false,
             boost: 1.0,
@@ -3354,6 +3356,7 @@ impl KnnQuery {
             && self.min_score.map(norm_bits) == other.min_score.map(norm_bits)
             && self.max_distance.map(norm_bits) == other.max_distance.map(norm_bits)
             && self.ef_search == other.ef_search
+            && self.rescore == other.rescore
             && self.oversample_factor.map(norm_bits) == other.oversample_factor.map(norm_bits)
             && self.expand_nested_docs == other.expand_nested_docs
             && norm_bits(self.boost) == norm_bits(other.boost)

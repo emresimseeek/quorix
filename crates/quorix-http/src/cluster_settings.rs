@@ -468,8 +468,10 @@ fn check_by_key(key: &str, text: &str) -> QuorixResult<()> {
         )
         .map(|_| ()),
         "knn.algo_param.index_thread_qty" => match text.trim().parse::<u32>() {
-            Ok(0) => Err(illegal(format!("{key} must be >= 1"))),
-            Ok(_) => Ok(()),
+            Ok(1..=32) => Ok(()),
+            Ok(_) => Err(illegal(format!(
+                "Failed to parse value [{text}] for setting [{key}]: Value must be between 1 and 32"
+            ))),
             Err(_) => Err(illegal(format!(
                 "failed to parse [{text}] as integer for [{key}]"
             ))),
@@ -932,7 +934,7 @@ impl SingleNodeEngine {
         let threads = changed(threads_key).then(|| {
             effective_text(after, threads_key)
                 .and_then(|text| text.trim().parse::<u32>().ok())
-                .unwrap_or(1)
+                .unwrap_or_else(quorix_index::default_knn_index_thread_qty)
         });
         if enabled.is_some() || limit.is_some() || expiry.is_some() || threads.is_some() {
             self.knn_cache

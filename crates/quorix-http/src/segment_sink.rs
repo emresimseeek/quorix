@@ -89,7 +89,7 @@ struct SinkRegistry {
     capture_bytes: bool,
     field_types: BTreeMap<String, FieldType>,
     raw_field_types: BTreeMap<String, FieldType>,
-    knn_configs: BTreeMap<String, (usize, String)>,
+    knn_configs: BTreeMap<String, quorix_common::KnnVectorConfig>,
     /// Maps nested `knn_vector` full path -> `(innermost_nested_path, relative_field_path)`.
     nested_knn_parents: BTreeMap<String, (String, String)>,
     /// Sort of the index; flushed segments are written in this order.
@@ -100,6 +100,13 @@ struct SinkRegistry {
     /// Called after a flushed segment's documents are attached to the version map so the engine
     /// can register its `_id` reader and retire its live entries before the next refresh.
     on_segment_attached: Option<SegmentAttachedHook>,
+    /// Node-wide shared HNSW builder thread budget (prevents concurrent merges from multiplying
+    /// `knn.algo_param.index_thread_qty`).
+    hnsw_budget: Option<Arc<quorix_index::HnswThreadBudget>>,
+    /// Reads the live node/cluster `knn.algo_param.index_thread_qty` setting.
+    hnsw_thread_qty_fn: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
+    /// Cooperative cancel flag checked during flush HNSW builds (e.g. shutdown/detach).
+    hnsw_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// [`DwptFlushSink`] producing fully searchable in-memory `.qseg` v1.2 bundles.
@@ -173,6 +180,43 @@ impl SearchSegmentSink {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .on_segment_attached = Some(hook);
+    }
+
+    /// Configures node-wide HNSW parallel build controls (shared thread budget, dynamic thread
+    /// limit reader, and cooperative shutdown cancellation flag).
+    pub fn set_hnsw_build_controls(
+        &self,
+        budget: Arc<quorix_index::HnswThreadBudget>,
+        thread_qty_fn: Arc<dyn Fn() -> usize + Send + Sync>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
+        guard.hnsw_budget = Some(budget);
+        guard.hnsw_thread_qty_fn = Some(thread_qty_fn);
+        guard.hnsw_cancel = Some(cancel);
+    }
+
+    pub(crate) fn hnsw_build_controls(
+        &self,
+    ) -> (
+        Option<Arc<quorix_index::HnswThreadBudget>>,
+        usize,
+        Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());
+        let max_threads = guard
+            .hnsw_thread_qty_fn
+            .as_ref()
+            .map_or_else(
+                || quorix_index::default_knn_index_thread_qty() as usize,
+                |f| f(),
+            )
+            .max(1);
+        (
+            guard.hnsw_budget.clone(),
+            max_threads,
+            guard.hnsw_cancel.clone(),
+        )
     }
 
     /// Returns `true` when new and merged segments may write `QIDIDX02` v4.
@@ -349,8 +393,8 @@ impl SearchSegmentSink {
         guard.readers.insert(ulid, reader);
     }
 
-    /// Returns the configured `knn_vector` field `(field_name -> (dimension, space_type))` map.
-    pub fn knn_configs(&self) -> BTreeMap<String, (usize, String)> {
+    /// Returns the configured `knn_vector` field `(field_name -> KnnVectorConfig)` map.
+    pub fn knn_configs(&self) -> BTreeMap<String, quorix_common::KnnVectorConfig> {
         self.registry
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -403,8 +447,7 @@ impl SearchSegmentSink {
             if field.field_type == FieldType::KnnVector
                 && let Some(ref cfg) = field.knn
             {
-                let space = cfg.space_type.to_string();
-                knn_configs.insert(path.clone(), (cfg.dimension as usize, space));
+                knn_configs.insert(path.clone(), *cfg);
                 if let Some(ref parent) = nested_parent
                     && let Some(rel) = path.strip_prefix(parent).and_then(|s| s.strip_prefix('.'))
                 {
@@ -460,7 +503,7 @@ impl SearchSegmentSink {
 struct MappingSnapshot {
     field_types: BTreeMap<String, FieldType>,
     raw_field_types: BTreeMap<String, FieldType>,
-    knn_configs: BTreeMap<String, (usize, String)>,
+    knn_configs: BTreeMap<String, quorix_common::KnnVectorConfig>,
     nested_knn_parents: BTreeMap<String, (String, String)>,
 }
 
@@ -1072,17 +1115,63 @@ fn extract_f32_vector<'a>(
     Some(out)
 }
 
+fn extract_binary_vector<'a>(
+    obj: &crate::sax::DedupObject<'a>,
+    dotted_path: &str,
+) -> Option<Vec<u8>> {
+    let mut parts = dotted_path.split('.');
+    let first = parts.next()?;
+    let mut cur = obj.get(first)?;
+    for part in parts {
+        let crate::sax::ArenaValue::Object(child) = cur else {
+            return None;
+        };
+        cur = child.get(part)?;
+    }
+    let crate::sax::ArenaValue::Array(items) = cur else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let crate::sax::ArenaValue::Number(num) = item else {
+            return None;
+        };
+        let b = num.as_raw_str().parse::<i8>().ok()?;
+        out.push(b as u8);
+    }
+    Some(out)
+}
+
 struct FieldVectorBatch<'a> {
+    config: quorix_common::KnnVectorConfig,
     dimension: usize,
     space_type: &'a str,
     entries: Vec<(u32, Vec<f32>)>,
+    binary_entries: Vec<(u32, Vec<u8>)>,
+}
+
+/// Resolves `(m, ef_construction)` matching OpenSearch k-NN 3.10.1.0 defaults:
+/// `m = 16`, `ef_construction = 256` for `8x`/`16x`/`32x` (or `mode: on_disk`), else `100`.
+pub(crate) fn resolved_hnsw_params(cfg: &quorix_common::KnnVectorConfig) -> (usize, usize) {
+    use quorix_common::KnnCompressionLevel;
+    let params = cfg.method.map(|m| m.parameters).unwrap_or_default();
+    let m = params.m.unwrap_or(16) as usize;
+    let default_ef = match cfg.effective_compression_level() {
+        KnnCompressionLevel::X8 | KnnCompressionLevel::X16 | KnnCompressionLevel::X32 => 256,
+        KnnCompressionLevel::X1 | KnnCompressionLevel::X2 | KnnCompressionLevel::X4 => 100,
+    };
+    let ef_construction = params.ef_construction.map_or(default_ef, |v| v as usize);
+    (m, ef_construction)
 }
 
 fn add_vector_section(
     dwpt: &DwptBuffer,
-    knn_configs: &BTreeMap<String, (usize, String)>,
+    knn_configs: &BTreeMap<String, quorix_common::KnnVectorConfig>,
     nested_knn_parents: &BTreeMap<String, (String, String)>,
     writer: &mut quorix_index::qseg::QsegWriter,
+    budget: Option<&quorix_index::HnswThreadBudget>,
+    max_threads: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> QuorixResult<()> {
     if knn_configs.is_empty() {
         return Ok(());
@@ -1118,13 +1207,15 @@ fn add_vector_section(
     };
     let _ = &mut doc_nested_paths;
     let mut per_field: BTreeMap<&str, FieldVectorBatch<'_>> = BTreeMap::new();
-    for (field_name, (dim, space_type)) in knn_configs {
+    for (field_name, cfg) in knn_configs {
         per_field.insert(
             field_name.as_str(),
             FieldVectorBatch {
-                dimension: *dim,
-                space_type: space_type.as_str(),
+                config: *cfg,
+                dimension: cfg.dimension as usize,
+                space_type: cfg.space_type.as_str(),
                 entries: Vec::new(),
+                binary_entries: Vec::new(),
             },
         );
     }
@@ -1143,40 +1234,81 @@ fn add_vector_section(
             .as_ref()
             .is_some_and(|bits| !bits.contains(doc_id));
         for (&field_name, batch) in &mut per_field {
-            let extracted = if let Some((parent, rel)) = nested_knn_parents.get(field_name) {
-                if doc_parent == Some(parent.as_str()) {
-                    extract_f32_vector(&doc.root, rel)
-                } else {
-                    None
-                }
+            let path = if let Some((parent, rel)) = nested_knn_parents.get(field_name) {
+                (doc_parent == Some(parent.as_str())).then_some(rel.as_str())
             } else if is_child {
                 // Nested child sources can share a field name with a root knn_vector regardless
                 // of whether the nested field itself is mapped as knn_vector.
                 None
             } else {
-                extract_f32_vector(&doc.root, field_name)
+                Some(field_name)
             };
-            if let Some(vec) = extracted
+            let Some(path) = path else {
+                continue;
+            };
+            if batch.config.data_type == quorix_common::KnnDataType::Binary {
+                let bytes_per_vec = batch.dimension / 8;
+                if let Some(vec) = extract_binary_vector(&doc.root, path)
+                    && vec.len() == bytes_per_vec
+                {
+                    batch.binary_entries.push((doc_id, vec));
+                }
+            } else if let Some(vec) = extract_f32_vector(&doc.root, path)
                 && vec.len() == batch.dimension
             {
                 batch.entries.push((doc_id, vec));
             }
         }
     }
+    let has_hnsw = per_field
+        .values()
+        .any(|b| b.config.data_type != quorix_common::KnnDataType::Binary && !b.entries.is_empty());
+    let permit = if has_hnsw {
+        match budget {
+            Some(b) => Some(b.acquire(max_threads, cancel).map_err(|e| match e {
+                quorix_index::KnnVectorError::Cancelled => QuorixError::TaskCancelled {
+                    reason: "HNSW flush graph build cancelled".to_owned(),
+                },
+                other => internal(other),
+            })?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let num_threads = permit
+        .as_ref()
+        .map_or_else(|| max_threads.max(1), |p| p.threads());
     let payload: Vec<quorix_query::KnnVectorFieldInput<'_>> = per_field
         .iter()
-        .filter(|(_, batch)| !batch.entries.is_empty())
-        .map(|(&name, batch)| quorix_query::KnnVectorFieldInput {
-            field_name: name,
-            dimension: batch.dimension,
-            space_type: batch.space_type,
-            docs: batch.entries.as_slice(),
+        .filter(|(_, batch)| !batch.entries.is_empty() || !batch.binary_entries.is_empty())
+        .map(|(&name, batch)| {
+            let (m, ef_construction) = resolved_hnsw_params(&batch.config);
+            let docs = if batch.config.data_type == quorix_common::KnnDataType::Binary {
+                quorix_query::KnnVectorDocs::Binary(batch.binary_entries.as_slice())
+            } else {
+                quorix_query::KnnVectorDocs::Float(batch.entries.as_slice())
+            };
+            quorix_query::KnnVectorFieldInput {
+                field_name: name,
+                dimension: batch.dimension,
+                space_type: batch.space_type,
+                engine: batch.config.effective_engine(),
+                m,
+                ef_construction,
+                data_type: batch.config.data_type,
+                compression_level: batch.config.effective_compression_level(),
+                num_threads,
+                cancel,
+                docs,
+            }
         })
         .collect();
     if payload.is_empty() {
         return Ok(());
     }
     let encoded = quorix_query::encode_knn_vector_section(&payload)?;
+    drop(permit);
     if !encoded.is_empty() {
         writer.add_section(SectionKind::Vectors, encoded)?;
     }
@@ -1185,9 +1317,11 @@ fn add_vector_section(
 
 /// Vectors of one field collected from the input segments of a merge.
 struct MergeVectorBatch {
+    config: quorix_common::KnnVectorConfig,
     dimension: usize,
     space_type: String,
     entries: Vec<(u32, Vec<f32>)>,
+    binary_entries: Vec<(u32, Vec<u8>)>,
 }
 
 struct SegmentNestedMasks {
@@ -1196,12 +1330,14 @@ struct SegmentNestedMasks {
 }
 
 /// Parses `raw` and appends its vector of every configured field to `per_field` under `new_doc`.
+#[allow(clippy::too_many_arguments)]
 fn push_merged_vectors(
     raw: &[u8],
     old_doc: u32,
     new_doc: u32,
     nested_knn_parents: &BTreeMap<String, (String, String)>,
     masks: &SegmentNestedMasks,
+    only_fields: Option<&std::collections::BTreeSet<String>>,
     pool: &mut crate::sax::DocArenaPool,
     per_field: &mut BTreeMap<String, MergeVectorBatch>,
 ) {
@@ -1213,22 +1349,31 @@ fn push_merged_vectors(
         .as_ref()
         .is_some_and(|bits| !bits.contains(old_doc));
     for (field_name, batch) in per_field.iter_mut() {
-        let extracted = if let Some((parent, rel)) = nested_knn_parents.get(field_name) {
-            if masks
+        if only_fields.is_some_and(|set| !set.contains(field_name)) {
+            continue;
+        }
+        let path = if let Some((parent, rel)) = nested_knn_parents.get(field_name) {
+            masks
                 .by_parent
                 .get(parent)
                 .is_some_and(|bits| bits.contains(old_doc))
-            {
-                extract_f32_vector(&doc.root, rel)
-            } else {
-                None
-            }
+                .then_some(rel.as_str())
         } else if is_child {
             None
         } else {
-            extract_f32_vector(&doc.root, field_name)
+            Some(field_name.as_str())
         };
-        if let Some(vec) = extracted
+        let Some(path) = path else {
+            continue;
+        };
+        if batch.config.data_type == quorix_common::KnnDataType::Binary {
+            let bytes_per_vec = batch.dimension / 8;
+            if let Some(vec) = extract_binary_vector(&doc.root, path)
+                && vec.len() == bytes_per_vec
+            {
+                batch.binary_entries.push((new_doc, vec));
+            }
+        } else if let Some(vec) = extract_f32_vector(&doc.root, path)
             && vec.len() == batch.dimension
         {
             batch.entries.push((new_doc, vec));
@@ -1273,27 +1418,35 @@ fn nested_bits_for_qseg(
     SegmentNestedMasks { by_parent, roots }
 }
 
-/// Rebuilds Section 6 (`Vectors`) for a compacted `.qseg` writer by reading live source
-/// documents from the input segments and mapping them through `remap`.
+/// Rebuilds Section 6 (`Vectors`) for a compacted `.qseg` writer by reading exact live vectors
+/// directly from each input segment's Section 6 when available (cold FP32 tail, `Fp32` HNSW store,
+/// or `BinaryHamming`), falling back to JSON `_source` only for segments or fields that lack
+/// lossless vectors in Section 6 (e.g. old 1.2.1 segments or quantized fields without an FP32 tail).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_merged_vectors_section(
     writer: &mut QsegWriter,
     inputs: &[quorix_index::MergeSegmentInput],
     remap: &quorix_index::DocIdRemap,
-    knn_configs: &BTreeMap<String, (usize, String)>,
+    knn_configs: &BTreeMap<String, quorix_common::KnnVectorConfig>,
     nested_knn_parents: &BTreeMap<String, (String, String)>,
+    budget: Option<&quorix_index::HnswThreadBudget>,
+    max_threads: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> QuorixResult<()> {
     if knn_configs.is_empty() {
         return Ok(());
     }
     let mut per_field: BTreeMap<String, MergeVectorBatch> = knn_configs
         .iter()
-        .map(|(name, (dimension, space_type))| {
+        .map(|(name, cfg)| {
             (
                 name.clone(),
                 MergeVectorBatch {
-                    dimension: *dimension,
-                    space_type: space_type.clone(),
+                    config: *cfg,
+                    dimension: cfg.dimension as usize,
+                    space_type: cfg.space_type.to_string(),
                     entries: Vec::new(),
+                    binary_entries: Vec::new(),
                 },
             )
         })
@@ -1301,20 +1454,126 @@ pub(crate) fn add_merged_vectors_section(
     let mut pool = crate::sax::DocArenaPool::new();
     for input in inputs {
         let qseg = &input.qseg;
-        let masks = nested_bits_for_qseg(qseg, nested_knn_parents);
-        let Some(stored_bytes) = qseg.section_bytes(SectionKind::StoredFields) else {
+        let ulid = qseg.segment_ulid();
+        // Use a sequential mapping when available so reading the cold FP32 tail for checksum
+        // verification and copy does not disturb the live search mapping's random-access advice.
+        let seq_view = qseg
+            .open_sequential_view()
+            .map_err(|err| QuorixError::StorageCorruption {
+                reason: format!("failed to open sequential view for segment {ulid}: {err}"),
+                caused_by: None,
+            })?
+            .map(Arc::new);
+        let active_qseg = seq_view.as_ref().unwrap_or(qseg);
+        let masks = nested_bits_for_qseg(active_qseg, nested_knn_parents);
+        let sec_bytes = active_qseg.section_bytes(SectionKind::Vectors);
+        let sec_reader =
+            quorix_index::VectorSectionReader::from_qseg(active_qseg).map_err(|err| {
+                QuorixError::StorageCorruption {
+                    reason: format!("corrupt Section 6 in segment {ulid}: {err}"),
+                    caused_by: None,
+                }
+            })?;
+        let mut fallback_fields = std::collections::BTreeSet::new();
+        let mut required_fallback_docs: BTreeMap<String, std::collections::BTreeSet<u32>> =
+            BTreeMap::new();
+        for (field_name, batch) in &mut per_field {
+            let Some(ref vs) = sec_reader else {
+                fallback_fields.insert(field_name.clone());
+                continue;
+            };
+            let is_nested = nested_knn_parents.get(field_name);
+            let keep_doc = |old_doc: u32| -> bool {
+                if let Some((parent, _)) = is_nested {
+                    masks
+                        .by_parent
+                        .get(parent)
+                        .is_some_and(|bits| bits.contains(old_doc))
+                } else if let Some(ref roots) = masks.roots {
+                    roots.contains(old_doc)
+                } else {
+                    true
+                }
+            };
+            if batch.config.data_type == quorix_common::KnnDataType::Binary {
+                let bytes_per_vec = batch.dimension / 8;
+                if let Some(bin) = vs.binary_field(field_name)
+                    && bin.store.bytes_per_vec() == bytes_per_vec
+                {
+                    bin.for_each_vector(|old_doc, vec| {
+                        if !input.live_docs.is_live(old_doc) || !keep_doc(old_doc) {
+                            return;
+                        }
+                        if let Some(new_doc) = remap.map(ulid, old_doc)
+                            && new_doc != quorix_index::DELETED_DOC_ID
+                        {
+                            batch.binary_entries.push((new_doc, vec.to_vec()));
+                        }
+                    });
+                } else {
+                    fallback_fields.insert(field_name.clone());
+                }
+            } else if let Some(hnsw) = vs.hnsw_field(field_name)
+                && hnsw.index.dim() == batch.dimension
+            {
+                let copied = hnsw.for_each_exact_f32_vector(sec_bytes, |old_doc, vec| {
+                    if !input.live_docs.is_live(old_doc) || !keep_doc(old_doc) {
+                        return;
+                    }
+                    if let Some(new_doc) = remap.map(ulid, old_doc)
+                        && new_doc != quorix_index::DELETED_DOC_ID
+                    {
+                        batch.entries.push((new_doc, vec.to_vec()));
+                    }
+                });
+                if !copied {
+                    let req = required_fallback_docs
+                        .entry(field_name.clone())
+                        .or_default();
+                    for &old_doc in &hnsw.doc_ids {
+                        if !input.live_docs.is_live(old_doc) || !keep_doc(old_doc) {
+                            continue;
+                        }
+                        if let Some(new_doc) = remap.map(ulid, old_doc)
+                            && new_doc != quorix_index::DELETED_DOC_ID
+                        {
+                            req.insert(new_doc);
+                        }
+                    }
+                    fallback_fields.insert(field_name.clone());
+                }
+            } else {
+                fallback_fields.insert(field_name.clone());
+            }
+        }
+        if fallback_fields.is_empty() {
+            continue;
+        }
+        let Some(stored_bytes) = active_qseg.section_bytes(SectionKind::StoredFields) else {
+            if let Some((field_name, docs)) = required_fallback_docs
+                .iter()
+                .find(|(_, docs)| !docs.is_empty())
+            {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "cannot merge knn_vector field [{field_name}] in segment {ulid}: missing exact vectors in Section 6 and _source is unavailable for {} document(s)",
+                        docs.len()
+                    ),
+                    caused_by: None,
+                });
+            }
             continue;
         };
         let magic = stored_bytes.get(..4);
         if magic == Some(&quorix_index::STORED_FIELDS_MAGIC) {
             quorix_index::for_each_source_in_section(
                 stored_bytes,
-                qseg.doc_count(),
+                active_qseg.doc_count(),
                 |old_doc, source| {
                     if !input.live_docs.is_live(old_doc) {
                         return Ok(());
                     }
-                    let Some(new_doc) = remap.map(qseg.segment_ulid(), old_doc) else {
+                    let Some(new_doc) = remap.map(ulid, old_doc) else {
                         return Ok(());
                     };
                     if new_doc == quorix_index::DELETED_DOC_ID {
@@ -1327,6 +1586,7 @@ pub(crate) fn add_merged_vectors_section(
                             new_doc,
                             nested_knn_parents,
                             &masks,
+                            Some(&fallback_fields),
                             &mut pool,
                             &mut per_field,
                         );
@@ -1334,71 +1594,158 @@ pub(crate) fn add_merged_vectors_section(
                     Ok(())
                 },
             )?;
-            continue;
-        }
-        let qsfz = if magic == Some(&quorix_index::STORED_FIELDS_LZ4_MAGIC)
-            || magic == Some(&quorix_index::STORED_FIELDS_ZSTD_MAGIC)
-        {
-            quorix_index::QsfzSectionReader::open(stored_bytes).ok()
         } else {
-            None
-        };
-        let qsrc = if magic == Some(&quorix_index::STORED_FIELDS_SECTION_MAGIC) {
-            quorix_index::StoredFieldsSectionReader::open(stored_bytes).ok()
-        } else {
-            None
-        };
-        if qsfz.is_none() && qsrc.is_none() {
-            continue;
-        }
-        for old_doc in 0..qseg.doc_count() {
-            if !input.live_docs.is_live(old_doc) {
-                continue;
-            }
-            let Some(new_doc) = remap.map(qseg.segment_ulid(), old_doc) else {
-                continue;
-            };
-            if new_doc == quorix_index::DELETED_DOC_ID {
-                continue;
-            }
-            let raw_source: Option<Vec<u8>> = if let Some(ref r) = qsfz {
-                r.source_record_owned(old_doc)?.map(|(_, body)| body)
-            } else if let Some(ref r) = qsrc {
-                r.source_record(old_doc).map(|(_, body)| body.to_vec())
+            let qsfz = if magic == Some(&quorix_index::STORED_FIELDS_LZ4_MAGIC)
+                || magic == Some(&quorix_index::STORED_FIELDS_ZSTD_MAGIC)
+            {
+                Some(quorix_index::QsfzSectionReader::open(stored_bytes).map_err(|err| {
+                    QuorixError::StorageCorruption {
+                        reason: format!(
+                            "corrupt QSFZ stored fields while merging knn_vector in segment {ulid}: {err}"
+                        ),
+                        caused_by: None,
+                    }
+                })?)
             } else {
                 None
             };
-            let Some(raw) = raw_source else {
+            let qsrc = if magic == Some(&quorix_index::STORED_FIELDS_SECTION_MAGIC) {
+                Some(
+                    quorix_index::StoredFieldsSectionReader::open(stored_bytes).map_err(
+                        |err| QuorixError::StorageCorruption {
+                            reason: format!(
+                                "corrupt QSRC stored fields while merging knn_vector in segment {ulid}: {err}"
+                            ),
+                            caused_by: None,
+                        },
+                    )?,
+                )
+            } else {
+                None
+            };
+            if qsfz.is_none() && qsrc.is_none() {
+                if let Some((field_name, docs)) = required_fallback_docs
+                    .iter()
+                    .find(|(_, docs)| !docs.is_empty())
+                {
+                    return Err(QuorixError::StorageCorruption {
+                        reason: format!(
+                            "cannot merge knn_vector field [{field_name}] in segment {ulid}: unrecognized stored fields section and missing exact vectors for {} document(s)",
+                            docs.len()
+                        ),
+                        caused_by: None,
+                    });
+                }
+                continue;
+            }
+            for old_doc in 0..active_qseg.doc_count() {
+                if !input.live_docs.is_live(old_doc) {
+                    continue;
+                }
+                let Some(new_doc) = remap.map(ulid, old_doc) else {
+                    continue;
+                };
+                if new_doc == quorix_index::DELETED_DOC_ID {
+                    continue;
+                }
+                let raw_source: Option<Vec<u8>> = if let Some(ref r) = qsfz {
+                    r.source_record_owned(old_doc)?.map(|(_, body)| body)
+                } else if let Some(ref r) = qsrc {
+                    r.source_record(old_doc).map(|(_, body)| body.to_vec())
+                } else {
+                    None
+                };
+                let Some(raw) = raw_source else {
+                    continue;
+                };
+                push_merged_vectors(
+                    &raw,
+                    old_doc,
+                    new_doc,
+                    nested_knn_parents,
+                    &masks,
+                    Some(&fallback_fields),
+                    &mut pool,
+                    &mut per_field,
+                );
+            }
+        }
+        // Fail the merge if a segment had quantized vectors without exact coordinates in Section 6
+        // and `_source` failed to recover any live document's vector (e.g. `_source` excluded).
+        for (field_name, req_docs) in required_fallback_docs {
+            if req_docs.is_empty() {
+                continue;
+            }
+            let Some(batch) = per_field.get(&field_name) else {
                 continue;
             };
-            push_merged_vectors(
-                &raw,
-                old_doc,
-                new_doc,
-                nested_knn_parents,
-                &masks,
-                &mut pool,
-                &mut per_field,
-            );
+            let recovered: std::collections::BTreeSet<u32> =
+                batch.entries.iter().map(|&(doc, _)| doc).collect();
+            if let Some(&missing_doc) = req_docs.iter().find(|doc| !recovered.contains(doc)) {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "cannot merge knn_vector field [{field_name}] in segment {ulid}: segment lacks exact vectors and _source fallback is missing vector for remapped doc {missing_doc}"
+                    ),
+                    caused_by: None,
+                });
+            }
         }
     }
     for batch in per_field.values_mut() {
         batch.entries.sort_unstable_by_key(|(doc_id, _)| *doc_id);
+        batch
+            .binary_entries
+            .sort_unstable_by_key(|(doc_id, _)| *doc_id);
     }
+    let has_hnsw = per_field
+        .values()
+        .any(|b| b.config.data_type != quorix_common::KnnDataType::Binary && !b.entries.is_empty());
+    let permit = if has_hnsw {
+        match budget {
+            Some(b) => Some(b.acquire(max_threads, cancel).map_err(|e| match e {
+                quorix_index::KnnVectorError::Cancelled => QuorixError::TaskCancelled {
+                    reason: "HNSW merge graph build cancelled".to_owned(),
+                },
+                other => internal(other),
+            })?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let num_threads = permit
+        .as_ref()
+        .map_or_else(|| max_threads.max(1), |p| p.threads());
     let payload: Vec<quorix_query::KnnVectorFieldInput<'_>> = per_field
         .iter()
-        .filter(|(_, batch)| !batch.entries.is_empty())
-        .map(|(name, batch)| quorix_query::KnnVectorFieldInput {
-            field_name: name,
-            dimension: batch.dimension,
-            space_type: batch.space_type.as_str(),
-            docs: batch.entries.as_slice(),
+        .filter(|(_, batch)| !batch.entries.is_empty() || !batch.binary_entries.is_empty())
+        .map(|(name, batch)| {
+            let (m, ef_construction) = resolved_hnsw_params(&batch.config);
+            let docs = if batch.config.data_type == quorix_common::KnnDataType::Binary {
+                quorix_query::KnnVectorDocs::Binary(batch.binary_entries.as_slice())
+            } else {
+                quorix_query::KnnVectorDocs::Float(batch.entries.as_slice())
+            };
+            quorix_query::KnnVectorFieldInput {
+                field_name: name,
+                dimension: batch.dimension,
+                space_type: batch.space_type.as_str(),
+                engine: batch.config.effective_engine(),
+                m,
+                ef_construction,
+                data_type: batch.config.data_type,
+                compression_level: batch.config.effective_compression_level(),
+                num_threads,
+                cancel,
+                docs,
+            }
         })
         .collect();
     if payload.is_empty() {
         return Ok(());
     }
     let encoded = quorix_query::encode_knn_vector_section(&payload)?;
+    drop(permit);
     if !encoded.is_empty() {
         writer.add_section(SectionKind::Vectors, encoded)?;
     }
@@ -1485,13 +1832,17 @@ fn build_writer_with_mapping_types(
 /// Rewrites a flushed bundle to drop intra-segment duplicate `doc_id`s and, when `plan` is set,
 /// reorder documents by the index sort. Returns the rewritten writer and old-to-new doc map
 /// (`DELETED_DOC_ID` for dropped duplicates).
+#[allow(clippy::too_many_arguments)]
 fn rewrite_flushed_segment(
     writer: QsegWriter,
     plan: Option<&quorix_index::IndexSortPlan>,
-    knn_configs: &BTreeMap<String, (usize, String)>,
+    knn_configs: &BTreeMap<String, quorix_common::KnnVectorConfig>,
     nested_knn_parents: &BTreeMap<String, (String, String)>,
     superseded_doc_ids: &[u32],
     write_doc_table: bool,
+    budget: Option<&quorix_index::HnswThreadBudget>,
+    max_threads: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> QuorixResult<(QsegWriter, Option<Vec<u32>>)> {
     let (bytes, summary) = writer.into_bytes()?;
     let qseg = Arc::new(QsegReader::open_owned(bytes)?);
@@ -1539,6 +1890,9 @@ fn rewrite_flushed_segment(
         &remap,
         knn_configs,
         nested_knn_parents,
+        budget,
+        max_threads,
+        cancel,
     )?;
     let doc_remap = (0..summary.doc_count)
         .map(|old| {
@@ -1578,7 +1932,16 @@ impl DwptFlushSink for SearchSegmentSink {
         add_inverted_sections(dwpt, &mut writer)?;
         add_doc_values_section(dwpt, &field_types, &mut writer)?;
         add_bkd_section(dwpt, &field_types, &mut writer)?;
-        add_vector_section(dwpt, &knn_configs, &nested_knn_parents, &mut writer)?;
+        let (hnsw_budget, hnsw_max_threads, hnsw_cancel) = self.hnsw_build_controls();
+        add_vector_section(
+            dwpt,
+            &knn_configs,
+            &nested_knn_parents,
+            &mut writer,
+            hnsw_budget.as_deref(),
+            hnsw_max_threads,
+            hnsw_cancel.as_deref(),
+        )?;
         if let Some(root_bits) = dwpt.block_join_parent_bitset() {
             let mut bj = quorix_index::block_join::BlockJoinWriter::from_root_bitset(root_bits)
                 .map_err(internal)?;
@@ -1596,6 +1959,9 @@ impl DwptFlushSink for SearchSegmentSink {
                 &nested_knn_parents,
                 &superseded_doc_ids,
                 write_doc_table,
+                hnsw_budget.as_deref(),
+                hnsw_max_threads,
+                hnsw_cancel.as_deref(),
             )?,
         };
         let (file_store, capture_bytes) = {
@@ -1871,5 +2237,119 @@ mod tests {
         let dup_entry = id_index.lookup("dup").expect("dup present");
         assert_eq!(dup_entry.seq_no, SeqNo::new(2).expect("seq 2"));
         assert_eq!(dup_entry.doc_id, remap[2]);
+    }
+
+    #[test]
+    fn merge_stops_on_corrupt_section6_and_corrupt_stored_fields() {
+        use quorix_common::{
+            KnnCompressionLevel, KnnDataType, KnnSpaceType, KnnVectorConfig, KnnVectorMode,
+        };
+        use quorix_index::{DocIdRemap, LiveDocs, MergeSegmentInput};
+
+        let dim = 64usize;
+        let entries: Vec<(u32, Vec<f32>)> = (0..8u32)
+            .map(|i| {
+                (
+                    i,
+                    (0..dim)
+                        .map(|d| ((i as usize * 37 + d * 13) % 97) as f32 / 10.0)
+                        .collect(),
+                )
+            })
+            .collect();
+        let cfg = KnnVectorConfig {
+            dimension: dim as u32,
+            data_type: KnnDataType::Float,
+            space_type: KnnSpaceType::L2,
+            mode: KnnVectorMode::OnDisk,
+            compression_level: Some(KnnCompressionLevel::X32),
+            method: None,
+        };
+        let encoded =
+            quorix_query::encode_knn_vector_section(&[quorix_query::KnnVectorFieldInput {
+                field_name: "v",
+                dimension: dim,
+                space_type: "l2",
+                engine: cfg.effective_engine(),
+                m: 8,
+                ef_construction: 32,
+                data_type: cfg.data_type,
+                compression_level: cfg.effective_compression_level(),
+                num_threads: 1,
+                cancel: None,
+                docs: quorix_query::KnnVectorDocs::Float(&entries),
+            }])
+            .expect("encode section 6");
+
+        let mut knn_configs = BTreeMap::new();
+        knn_configs.insert("v".to_owned(), cfg);
+        let nested = BTreeMap::new();
+
+        // 1. Corrupt Section 6 MUST stop the merge with StorageCorruption (not silently drop vectors).
+        let mut sec_bytes = encoded;
+        let last = sec_bytes.len() - 1;
+        sec_bytes[last] ^= 0xff;
+        let ulid1 = SegmentUlid::from_bytes([1; 16]);
+        let mut qw1 = QsegWriter::new(ulid1, 8).expect("qseg writer");
+        qw1.add_section(SectionKind::Vectors, sec_bytes)
+            .expect("add vectors");
+        let (bytes1, _) = qw1.into_bytes().expect("bytes1");
+        let qseg1 = Arc::new(QsegReader::open_owned(bytes1).expect("open1"));
+        let out_ulid1 = SegmentUlid::from_bytes([2; 16]);
+        let remap1 =
+            DocIdRemap::new(out_ulid1, 8, vec![(ulid1, (0..8).collect())]).expect("remap1");
+        let input1 = MergeSegmentInput {
+            qseg: qseg1,
+            live_docs: LiveDocs::new_all_live(ulid1, 8).expect("live1"),
+        };
+        let mut out_w1 = QsegWriter::new(out_ulid1, 8).expect("out1");
+        let err1 = add_merged_vectors_section(
+            &mut out_w1,
+            &[input1],
+            &remap1,
+            &knn_configs,
+            &nested,
+            None,
+            1,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err1, QuorixError::StorageCorruption { .. }),
+            "expected StorageCorruption for corrupt Section 6, got {err1:?}"
+        );
+
+        // 2. Missing Section 6 with corrupt QSFZ _source fallback MUST stop the merge.
+        let ulid2 = SegmentUlid::from_bytes([3; 16]);
+        let mut qw2 = QsegWriter::new(ulid2, 8).expect("qseg writer 2");
+        let mut bad_qsfz = quorix_index::STORED_FIELDS_ZSTD_MAGIC.to_vec();
+        bad_qsfz.extend_from_slice(&[0xff; 32]);
+        qw2.add_section(SectionKind::StoredFields, bad_qsfz)
+            .expect("add bad stored fields");
+        let (bytes2, _) = qw2.into_bytes().expect("bytes2");
+        let qseg2 = Arc::new(QsegReader::open_owned(bytes2).expect("open2"));
+        let out_ulid2 = SegmentUlid::from_bytes([4; 16]);
+        let remap2 =
+            DocIdRemap::new(out_ulid2, 8, vec![(ulid2, (0..8).collect())]).expect("remap2");
+        let input2 = MergeSegmentInput {
+            qseg: qseg2,
+            live_docs: LiveDocs::new_all_live(ulid2, 8).expect("live2"),
+        };
+        let mut out_w2 = QsegWriter::new(out_ulid2, 8).expect("out2");
+        let err2 = add_merged_vectors_section(
+            &mut out_w2,
+            &[input2],
+            &remap2,
+            &knn_configs,
+            &nested,
+            None,
+            1,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err2, QuorixError::StorageCorruption { .. }),
+            "expected StorageCorruption for corrupt _source fallback, got {err2:?}"
+        );
     }
 }

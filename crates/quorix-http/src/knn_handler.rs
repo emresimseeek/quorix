@@ -409,7 +409,8 @@ async fn op_stats(
 ) -> QuorixResult<Resp> {
     let filter = parse_stat_filter(ctx.matched.param("stat"));
     let node_id_param = ctx.matched.param("node_id");
-    let stats = engine.knn_cache().stats();
+    let mut stats = engine.knn_cache().stats();
+    engine.merge_live_vector_stats(&mut stats);
     let model_index_status = if engine.list_knn_models().is_empty() {
         "not_exists"
     } else {

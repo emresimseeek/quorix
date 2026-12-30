@@ -276,6 +276,7 @@ pub fn populate_ltr_logs(
                         cancel: &cancel,
                         breakers: Some(&breakers),
                         keep_explain_meta: false,
+                        index_ef_search: None,
                     },
                 )
             })?;

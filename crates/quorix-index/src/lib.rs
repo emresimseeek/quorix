@@ -216,8 +216,9 @@ pub use qseg::{
     qseg_filename, temp_section_path, verify_file_xxh3_128_streaming,
 };
 pub use quorix_vector::{
-    KnnCacheKey, KnnCacheStats, KnnCircuitBreakerConfig, KnnEntryBreakdown, KnnGraphCache,
-    KnnGraphPin, KnnIndexCacheStats, parse_knn_memory_limit,
+    HnswThreadBudget, HnswThreadPermit, KnnCacheKey, KnnCacheStats, KnnCircuitBreakerConfig,
+    KnnEntryBreakdown, KnnGraphCache, KnnGraphPin, KnnIndexCacheStats,
+    VectorError as KnnVectorError, default_knn_index_thread_qty, parse_knn_memory_limit,
 };
 pub use reader::{
     DlsBitsetProvider, MemoryColumn, OverlayColumn, OverlaySegment, QsegSegmentReader,
