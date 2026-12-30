@@ -2492,11 +2492,11 @@ async fn live_resize_owner_and_legacy_marker_survive_manager_change() {
         owner_process_id: owner_core.describe().process_id,
         started_at_ms: 1,
     };
-    // Before the first resize, placement_version stays at 4 so rollback to 1.1.1 remains open.
+    // Auto-raise reaches LATEST_PLACEMENT_VERSION (6) once every node supports it.
     assert_eq!(
         owner_core.state().placement_version,
-        quorix_common::HISTORY_PLACEMENT_VERSION,
-        "upgrade alone must not raise placement_version past 4"
+        quorix_common::LATEST_PLACEMENT_VERSION,
+        "all-v6 cluster auto-raises placement_version to 6"
     );
     let live_uuid = quorix_common::IndexUuid::from_bytes([0x67; 16]);
     let _live_guard = owner_eng.begin_resize(live_uuid);
@@ -2512,8 +2512,8 @@ async fn live_resize_owner_and_legacy_marker_survive_manager_change() {
         .expect("live prepare");
     assert_eq!(
         owner_core.state().placement_version,
-        quorix_common::RESIZE_OWNER_PLACEMENT_VERSION,
-        "first resize raises placement_version to 5 when all members support it"
+        quorix_common::LATEST_PLACEMENT_VERSION,
+        "resize keeps placement_version at 6"
     );
 
     // Stop the old leader; `other_node` or `owner_node` becomes the new leader and runs orphan sweep.
@@ -2581,22 +2581,8 @@ async fn live_resize_owner_and_legacy_marker_survive_manager_change() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn v4_member_refuses_resize_without_creating_target() {
-    let cluster = Cluster::start("resize-v4-refuse").await;
-    cluster.create("a", "src_v4", 0).await;
-    cluster.wait_in_sync("src_v4", 1).await;
-    assert_eq!(
-        cluster
-            .http(
-                "a",
-                "PUT",
-                "/src_v4/_settings",
-                r#"{"index.blocks.write":true}"#
-            )
-            .await
-            .status,
-        200
-    );
+async fn older_member_cannot_join_cluster_on_placement_version_6() {
+    let cluster = Cluster::start("join-older-refuse").await;
     let leader_name = ["a", "b", "c"]
         .into_iter()
         .find(|n| {
@@ -2604,42 +2590,59 @@ async fn v4_member_refuses_resize_without_creating_target() {
             core.leader_id().as_ref() == Some(&core.node_id)
         })
         .expect("leader");
-    let old_id = quorix_common::NodeId::new("old-v4-node").expect("id");
-    let old_node = quorix_common::ClusterNode {
-        id: old_id.clone(),
-        raft_id: quorix_common::ClusterNode::raft_id_for(&old_id),
-        name: "old-v4-node".to_owned(),
-        control_addr: "127.0.0.1:29999".to_owned(),
-        data_addr: "127.0.0.1:29998".to_owned(),
-        http_addr: "127.0.0.1:29997".to_owned(),
-        roles: vec!["data".to_owned()],
-        version: "1.1.1".to_owned(),
-        attributes: std::collections::BTreeMap::new(),
-        present: false,
-        placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
-        process_id: "old-1".to_owned(),
-    };
-    cluster
+    let state = cluster
         .node(leader_name)
-        .engine()
-        .expect("engine")
-        .metadata_store()
-        .apply_delta_sync(quorix_common::ClusterStateDelta::NodeJoined { node: old_node })
-        .expect("join absent v4 member");
-    let res = cluster
-        .http("a", "POST", "/src_v4/_clone/dst_v4", "{}")
-        .await;
-    assert_eq!(res.status, 503, "expected 503 with v4 member: {}", res.body);
-    assert!(
-        res.body.contains("old-v4-node"),
-        "expected lagging member name in error: {}",
-        res.body
+        .cluster_core()
+        .expect("core")
+        .state();
+    assert_eq!(
+        state.placement_version,
+        quorix_common::LATEST_PLACEMENT_VERSION
     );
-    let state = cluster.node("a").cluster_core().expect("core").state();
-    assert!(
-        state.index_by_name("dst_v4").is_none(),
-        "dst_v4 must not be created when v4 member blocks placement version 5"
-    );
+    for (id, port, version) in [
+        (
+            "old-v4-node",
+            29999u16,
+            quorix_common::HISTORY_PLACEMENT_VERSION,
+        ),
+        (
+            "old-v5-node",
+            29996u16,
+            quorix_common::RESIZE_OWNER_PLACEMENT_VERSION,
+        ),
+    ] {
+        let old_id = quorix_common::NodeId::new(id).expect("id");
+        let old_node = quorix_common::ClusterNode {
+            id: old_id.clone(),
+            raft_id: quorix_common::ClusterNode::raft_id_for(&old_id),
+            name: id.to_owned(),
+            control_addr: format!("127.0.0.1:{port}"),
+            data_addr: format!("127.0.0.1:{}", port - 1),
+            http_addr: format!("127.0.0.1:{}", port - 2),
+            roles: vec!["data".to_owned()],
+            version: "1.2.1".to_owned(),
+            attributes: std::collections::BTreeMap::new(),
+            present: false,
+            placement_version: version,
+            process_id: format!("{id}-1"),
+        };
+        let err = cluster
+            .node(leader_name)
+            .engine()
+            .expect("engine")
+            .metadata_store()
+            .apply_delta_sync(quorix_common::ClusterStateDelta::NodeJoined { node: old_node })
+            .expect_err("older member must be refused on v6 cluster");
+        let msg = err.to_string();
+        assert!(msg.contains(id), "error must name node [{id}]: {msg}");
+        assert!(
+            msg.contains(&format!(
+                "placement version [{}]",
+                quorix_common::LATEST_PLACEMENT_VERSION
+            )),
+            "error must name cluster placement version: {msg}"
+        );
+    }
     cluster.shutdown().await;
 }
 
@@ -2967,183 +2970,7 @@ cluster.follower_check.retry_count: 2\n",
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn async_resize_refuses_immediately_with_503_when_v4_member_present() {
-    let cluster = Cluster::start("resize-async-v4-refuse").await;
-    cluster.create("a", "src_av4", 0).await;
-    cluster.wait_in_sync("src_av4", 1).await;
-    assert_eq!(
-        cluster
-            .http(
-                "a",
-                "PUT",
-                "/src_av4/_settings",
-                r#"{"index.blocks.write":true}"#
-            )
-            .await
-            .status,
-        200
-    );
-    let leader_name = ["a", "b", "c"]
-        .into_iter()
-        .find(|n| {
-            let core = cluster.node(n).cluster_core().expect("core");
-            core.leader_id().as_ref() == Some(&core.node_id)
-        })
-        .expect("leader");
-    let old_id = quorix_common::NodeId::new("old-async-v4").expect("id");
-    let old_node = quorix_common::ClusterNode {
-        id: old_id.clone(),
-        raft_id: quorix_common::ClusterNode::raft_id_for(&old_id),
-        name: "old-async-v4".to_owned(),
-        control_addr: "127.0.0.1:29996".to_owned(),
-        data_addr: "127.0.0.1:29995".to_owned(),
-        http_addr: "127.0.0.1:29994".to_owned(),
-        roles: vec!["data".to_owned()],
-        version: "1.1.1".to_owned(),
-        attributes: std::collections::BTreeMap::new(),
-        present: false,
-        placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
-        process_id: "old-a-1".to_owned(),
-    };
-    cluster
-        .node(leader_name)
-        .engine()
-        .expect("engine")
-        .metadata_store()
-        .apply_delta_sync(quorix_common::ClusterStateDelta::NodeJoined { node: old_node })
-        .expect("join absent v4 member");
-
-    let res = cluster
-        .http(
-            "a",
-            "POST",
-            "/src_av4/_clone/dst_av4?wait_for_completion=false",
-            "{}",
-        )
-        .await;
-    assert_eq!(
-        res.status, 503,
-        "async resize must refuse with 503 before creating task: {}",
-        res.body
-    );
-    assert!(
-        res.body.contains("old-async-v4"),
-        "expected lagging member name: {}",
-        res.body
-    );
-    assert!(
-        cluster
-            .node("a")
-            .cluster_core()
-            .expect("core")
-            .state()
-            .index_by_name("dst_av4")
-            .is_none()
-    );
-    cluster.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ism_shrink_does_not_write_block_source_while_v4_member_present() {
-    let cluster = Cluster::start("resize-ism-v4").await;
-    cluster.create("a", "src_ism", 0).await;
-    cluster.wait_in_sync("src_ism", 1).await;
-    let leader_name = ["a", "b", "c"]
-        .into_iter()
-        .find(|n| {
-            let core = cluster.node(n).cluster_core().expect("core");
-            core.leader_id().as_ref() == Some(&core.node_id)
-        })
-        .expect("leader");
-    let old_id = quorix_common::NodeId::new("old-ism-v4").expect("id");
-    let old_node = quorix_common::ClusterNode {
-        id: old_id.clone(),
-        raft_id: quorix_common::ClusterNode::raft_id_for(&old_id),
-        name: "old-ism-v4".to_owned(),
-        control_addr: "127.0.0.1:29993".to_owned(),
-        data_addr: "127.0.0.1:29992".to_owned(),
-        http_addr: "127.0.0.1:29991".to_owned(),
-        roles: vec!["data".to_owned()],
-        version: "1.1.1".to_owned(),
-        attributes: std::collections::BTreeMap::new(),
-        present: false,
-        placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
-        process_id: "old-i-1".to_owned(),
-    };
-    cluster
-        .node(leader_name)
-        .engine()
-        .expect("engine")
-        .metadata_store()
-        .apply_delta_sync(quorix_common::ClusterStateDelta::NodeJoined { node: old_node })
-        .expect("join v4");
-
-    let policy = r#"{
-        "policy": {
-            "description": "shrink test",
-            "default_state": "shrink_state",
-            "states": [{
-                "name": "shrink_state",
-                "actions": [{
-                    "retry": {"count": 1, "backoff": "constant", "delay": "1s"},
-                    "shrink": {
-                        "num_new_shards": 1,
-                        "target_index_name_template": {"source": "{{ctx.index}}_shrunk"}
-                    }
-                }],
-                "transitions": []
-            }]
-        }
-    }"#;
-    assert_eq!(
-        cluster
-            .http("a", "PUT", "/_plugins/_ism/policies/p_shrink", policy)
-            .await
-            .status,
-        201
-    );
-    assert_eq!(
-        cluster
-            .http(
-                "a",
-                "POST",
-                "/_plugins/_ism/add/src_ism",
-                r#"{"policy_id":"p_shrink"}"#,
-            )
-            .await
-            .status,
-        200
-    );
-    let leader_eng = cluster.node(leader_name).engine().expect("eng");
-    let now = quorix_common::QuorixClock::now_unix_ms(&quorix_common::SystemClock::new());
-    // Run ISM rounds (10 min apart to clear the default 5 min job interval) until shrink
-    // evaluates `attempt_move_shards_step` (condition_not_met).
-    for step in 0..5 {
-        quorix_http::job_runner::run_jobs_once(leader_eng, now + step * 600_000);
-    }
-    let explain = cluster
-        .http("a", "GET", "/_plugins/_ism/explain/src_ism", "")
-        .await
-        .body;
-    assert!(
-        explain.contains("requires placement version [5]") || explain.contains("condition_not_met"),
-        "expected ISM shrink to wait at placement version check: {explain}"
-    );
-    let src_meta = leader_eng.get_index_metadata("src_ism").expect("src_ism");
-    assert_ne!(
-        src_meta
-            .settings
-            .extra
-            .get("index.blocks.write")
-            .map(String::as_str),
-        Some("true"),
-        "ISM must NOT put index.blocks.write on source while placement version < 5"
-    );
-    cluster.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gone_v4_member_release_unblocks_after_index_deleted() {
+async fn gone_member_release_unblocks_after_index_deleted() {
     let dir = TempDir::new("resize-v4-release");
     let ports_a = Ports {
         control: crate::cluster_support::reserved_port(),
@@ -3204,13 +3031,8 @@ async fn gone_v4_member_release_unblocks_after_index_deleted() {
     })
     .await;
     let id_c = c.cluster_core().expect("c").node_id.clone();
-    let old_c = quorix_common::ClusterNode {
-        placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
-        present: false,
-        ..c.cluster_core().expect("c").describe()
-    };
     stop(c).await;
-    // Wait until `c` is absent and mark it as v4 (simulating a permanently gone 1.1.1 node).
+    // Wait until `c` is absent.
     wait_for("c marked absent", || async {
         a.cluster_core()
             .expect("a")
@@ -3225,19 +3047,7 @@ async fn gone_v4_member_release_unblocks_after_index_deleted() {
     } else {
         &b
     };
-    leader_node
-        .engine()
-        .expect("eng")
-        .metadata_store()
-        .apply_delta_sync(quorix_common::ClusterStateDelta::NodeJoined { node: old_c })
-        .expect("set c to v4");
     // Wait until leader has attempted and been blocked from releasing `c`.
-    assert_eq!(
-        http_request(addr(&a), "POST", "/healthy/_clone/healthy_try1", "{}")
-            .await
-            .status,
-        503
-    );
     // Wait for the leader to actually attempt and be refused releasing `c`.
     wait_for("leader release of c blocked", || async {
         leader_node

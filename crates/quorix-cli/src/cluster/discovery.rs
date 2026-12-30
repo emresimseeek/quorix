@@ -679,10 +679,12 @@ fn next_placement_version(state: &ClusterState) -> Option<u32> {
         .min()?;
     let target = if state.placement_version == 0 {
         lowest.min(quorix_common::PLACEMENT_VERSION)
+    } else if lowest == quorix_common::RESIZE_OWNER_PLACEMENT_VERSION {
+        // Never auto-raise through version 5 (reserved for first resize); stay at 4 until every
+        // known node supports LATEST_PLACEMENT_VERSION (6), then jump directly to 6.
+        quorix_common::HISTORY_PLACEMENT_VERSION
     } else {
-        // Auto-raise stops at HISTORY_PLACEMENT_VERSION (4); RESIZE_OWNER_PLACEMENT_VERSION (5)
-        // is raised only at the first resize so upgrading alone keeps rollback to 1.1.1 open.
-        lowest.min(quorix_common::HISTORY_PLACEMENT_VERSION)
+        lowest.min(quorix_common::LATEST_PLACEMENT_VERSION)
     };
     (target > state.placement_version).then_some(target)
 }
@@ -961,6 +963,62 @@ mod tests {
         );
         all_v4.placement_version = quorix_common::HISTORY_PLACEMENT_VERSION;
         assert_eq!(next_placement_version(&all_v4), None);
+
+        // Mixed [5, 6] cluster on v4 stays at 4 instead of proposing 5; once all report 6, it
+        // jumps directly from 4 to 6.
+        let mut mixed_v5_v6 = ClusterState::empty(IndexUuid::from_bytes([0x16; 16]), "c56");
+        for (raft_id, (name, ver)) in [
+            ("a", quorix_common::RESIZE_OWNER_PLACEMENT_VERSION),
+            ("b", quorix_common::LATEST_PLACEMENT_VERSION),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let node = ClusterNode {
+                id: NodeId::new(name).expect("id"),
+                raft_id: (raft_id + 1) as u64,
+                name: name.to_owned(),
+                control_addr: format!("{name}:9301"),
+                data_addr: format!("{name}:9300"),
+                http_addr: format!("{name}:9200"),
+                roles: vec!["cluster_manager".to_owned()],
+                version: "1".to_owned(),
+                attributes: Default::default(),
+                present: true,
+                placement_version: ver,
+                process_id: String::new(),
+            };
+            mixed_v5_v6 = mixed_v5_v6
+                .apply_delta_pure(ClusterStateDelta::NodeJoined { node })
+                .expect("joins")
+                .next_state;
+        }
+        mixed_v5_v6.placement_version = quorix_common::HISTORY_PLACEMENT_VERSION;
+        assert_eq!(next_placement_version(&mixed_v5_v6), None);
+
+        let all_v6 = mixed_v5_v6
+            .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                node: ClusterNode {
+                    id: NodeId::new("a").expect("id"),
+                    raft_id: 1,
+                    name: "a".to_owned(),
+                    control_addr: "a:9301".to_owned(),
+                    data_addr: "a:9300".to_owned(),
+                    http_addr: "a:9200".to_owned(),
+                    roles: vec!["cluster_manager".to_owned()],
+                    version: "1".to_owned(),
+                    attributes: Default::default(),
+                    present: true,
+                    placement_version: quorix_common::LATEST_PLACEMENT_VERSION,
+                    process_id: String::new(),
+                },
+            })
+            .expect("upgrade a")
+            .next_state;
+        assert_eq!(
+            next_placement_version(&all_v6),
+            Some(quorix_common::LATEST_PLACEMENT_VERSION)
+        );
     }
 
     #[test]

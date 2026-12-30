@@ -36,6 +36,14 @@ pub const INDEX_REBALANCE_ENABLE: &str = "index.routing.rebalance.enable";
 pub const ALLOW_REBALANCE: &str = "cluster.routing.allocation.allow_rebalance";
 /// `cluster.routing.allocation.cluster_concurrent_rebalance`.
 pub const CONCURRENT_REBALANCE: &str = "cluster.routing.allocation.cluster_concurrent_rebalance";
+/// `cluster.routing.allocation.balance.shard`.
+pub const BALANCE_SHARD: &str = "cluster.routing.allocation.balance.shard";
+/// `cluster.routing.allocation.balance.index`.
+pub const BALANCE_INDEX: &str = "cluster.routing.allocation.balance.index";
+/// `cluster.routing.allocation.balance.threshold`.
+pub const BALANCE_THRESHOLD: &str = "cluster.routing.allocation.balance.threshold";
+/// `cluster.routing.allocation.balance.prefer_primary`.
+pub const BALANCE_PREFER_PRIMARY: &str = "cluster.routing.allocation.balance.prefer_primary";
 
 /// Value of `cluster.routing.allocation.enable` and its index counterpart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +323,23 @@ impl AllocationSettings {
     #[must_use]
     pub fn int(&self, key: &str) -> i64 {
         int_setting(self.get(key))
+    }
+
+    /// The non-negative finite float of a key, `None` when missing or invalid.
+    #[must_use]
+    pub fn float(&self, key: &str) -> Option<f64> {
+        let value = self.get(key)?.trim().parse::<f64>().ok()?;
+        (value.is_finite() && value >= 0.0).then_some(value)
+    }
+
+    /// The boolean of a key, `None` when missing or invalid.
+    #[must_use]
+    pub fn bool(&self, key: &str) -> Option<bool> {
+        match self.get(key)?.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
     }
 
     fn entries(&self, prefix: &str) -> impl Iterator<Item = (String, String)> + '_ {

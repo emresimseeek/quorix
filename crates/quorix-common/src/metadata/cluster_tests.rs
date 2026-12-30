@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 
 use super::{
     ClusterNode, ClusterState, ClusterStateDelta, DataStreamMetadata, HISTORY_PLACEMENT_VERSION,
-    IndexAllocation, IndexMapping, IndexMetadata, IndexSettings, IndexSettingsUpdate,
-    ML_ENCRYPTED_CREDENTIALS_ATTR, PLACEMENT_VERSION, PRIMARY_TERM_PLACEMENT_VERSION,
-    RESIZE_OWNER_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, ShardState,
-    cluster::derive_shards_units, reported_placement_version, should_split_new_index,
-    should_split_new_index_with,
+    INDEX_BALANCE_PLACEMENT_VERSION, IndexAllocation, IndexMapping, IndexMetadata, IndexSettings,
+    IndexSettingsUpdate, LATEST_PLACEMENT_VERSION, ML_ENCRYPTED_CREDENTIALS_ATTR,
+    PLACEMENT_VERSION, PRIMARY_TERM_PLACEMENT_VERSION, RESIZE_OWNER_PLACEMENT_VERSION,
+    SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, ShardState, cluster::derive_shards_units,
+    reported_placement_version, should_split_new_index, should_split_new_index_with,
 };
 use crate::error::QuorixError;
 use crate::ids::{IndexUuid, NodeId};
@@ -1781,12 +1781,12 @@ fn node_v(name: &str, data: bool, placement_version: u32) -> ClusterNode {
     described
 }
 
-fn nodes_up_v2(names: &[&str]) -> ClusterState {
+fn nodes_up_version(names: &[&str], version: u32) -> ClusterState {
     let mut state = names.iter().fold(empty(), |state, name| {
         step(
             &state,
             ClusterStateDelta::NodeJoined {
-                node: node_v(name, true, SHARD_PLACEMENT_VERSION),
+                node: node_v(name, true, version),
             },
         )
     });
@@ -1795,17 +1795,25 @@ fn nodes_up_v2(names: &[&str]) -> ClusterState {
         state = step(
             &state,
             ClusterStateDelta::NodeJoined {
-                node: node_v(name, true, SHARD_PLACEMENT_VERSION),
+                node: node_v(name, true, version),
             },
         );
     }
     step(
         &state,
         ClusterStateDelta::SetPlacementVersion {
-            version: SHARD_PLACEMENT_VERSION,
+            version,
             nodes: state.nodes.keys().cloned().collect(),
         },
     )
+}
+
+fn nodes_up_v2(names: &[&str]) -> ClusterState {
+    nodes_up_version(names, SHARD_PLACEMENT_VERSION)
+}
+
+fn nodes_up_v6(names: &[&str]) -> ClusterState {
+    nodes_up_version(names, INDEX_BALANCE_PLACEMENT_VERSION)
 }
 
 fn with_split_index(
@@ -2064,33 +2072,30 @@ fn placement_version_two_waits_for_all_nodes_and_enables_switch() {
     const { assert!(SPLIT_INDICES_ENABLED) };
     assert_eq!(
         reported_placement_version(SPLIT_INDICES_ENABLED),
-        RESIZE_OWNER_PLACEMENT_VERSION
+        LATEST_PLACEMENT_VERSION
     );
     assert_eq!(reported_placement_version(false), PLACEMENT_VERSION);
-    assert_eq!(
-        reported_placement_version(true),
-        RESIZE_OWNER_PLACEMENT_VERSION
-    );
+    assert_eq!(reported_placement_version(true), LATEST_PLACEMENT_VERSION);
 
-    // Placement version 6 is rejected so clusters only use versions known to this binary.
-    let mut v5_node = node_v("a", true, RESIZE_OWNER_PLACEMENT_VERSION);
-    v5_node
+    // Placement version 7 is rejected so clusters only use versions known to this binary.
+    let mut v6_node = node_v("a", true, LATEST_PLACEMENT_VERSION);
+    v6_node
         .attributes
         .insert(ML_ENCRYPTED_CREDENTIALS_ATTR.to_owned(), "true".to_owned());
-    let mut v5_state = step(&empty(), ClusterStateDelta::NodeJoined { node: v5_node });
+    let mut v6_state = step(&empty(), ClusterStateDelta::NodeJoined { node: v6_node });
     assert!(
-        v5_state
+        v6_state
             .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
                 version: 1,
                 nodes: vec![NodeId::new("a").expect("id")],
             })
             .is_ok()
     );
-    v5_state.placement_version = RESIZE_OWNER_PLACEMENT_VERSION;
+    v6_state.placement_version = LATEST_PLACEMENT_VERSION;
     assert!(
-        v5_state
+        v6_state
             .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
-                version: RESIZE_OWNER_PLACEMENT_VERSION + 1,
+                version: LATEST_PLACEMENT_VERSION + 1,
                 nodes: vec![NodeId::new("a").expect("id")],
             })
             .is_err()
@@ -5220,4 +5225,1008 @@ fn create_resize_target_refuses_when_owner_presence_is_not_applied() {
         .apply_delta_pure(absent_owner)
         .expect_err("absent owner node must be refused");
     assert_eq!(err.status_code(), 503, "expected retryable 503, got: {err}");
+}
+
+/// Deterministic xorshift64 PRNG for property tests (fixed seed, no external crate).
+fn next_rng(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+/// Builds a settled split index with explicit per-unit `(primary, replicas)` node placements.
+fn insert_settled_split_index(
+    state: &mut ClusterState,
+    id: u8,
+    name: &str,
+    units: &[(&str, &[&str])],
+) -> IndexUuid {
+    let uuid = IndexUuid::from_bytes([id; 16]);
+    let shards = u32::try_from(units.len()).expect("units len");
+    let replicas = u32::try_from(units[0].1.len()).expect("replicas len");
+    let settings = IndexSettings::new(shards, replicas);
+    let mut allocs = Vec::with_capacity(units.len());
+    for (primary, reps) in units {
+        let mut nodes = Vec::with_capacity(1 + reps.len());
+        nodes.push(nid(primary));
+        for r in *reps {
+            nodes.push(nid(r));
+        }
+        allocs.push(IndexAllocation {
+            primary_term: 1,
+            primary: Some(nid(primary)),
+            in_sync: nodes.clone(),
+            recovering: Vec::new(),
+            wanted: nodes,
+            moves: Vec::new(),
+            recovery_ids: Default::default(),
+            copied_from: Default::default(),
+            converting: Vec::new(),
+            history_id: 0,
+            empty_primary: false,
+        });
+    }
+    let mut iter = allocs.into_iter();
+    let allocation = iter.next().expect("unit 0");
+    let shard_allocations: Vec<IndexAllocation> = iter.collect();
+    let routing = derive_shards_units(uuid, &settings, &allocation, &shard_allocations);
+    std::sync::Arc::make_mut(&mut state.indices).insert(
+        uuid,
+        std::sync::Arc::new(IndexMetadata {
+            uuid,
+            name: name.to_owned(),
+            settings,
+            mapping: IndexMapping::default(),
+            shards: std::sync::Arc::from(routing.as_slice()),
+            allocation,
+            shard_allocations,
+        }),
+    );
+    std::sync::Arc::make_mut(&mut state.indices_by_name).insert(name.to_owned(), uuid);
+    state.state_version += 1;
+    uuid
+}
+
+fn per_node_counts_for_index(state: &ClusterState, uuid: IndexUuid, nodes: &[&str]) -> Vec<i64> {
+    let meta = &state.indices[&uuid];
+    nodes
+        .iter()
+        .map(|name| {
+            let n = nid(name);
+            meta.unit_allocations()
+                .filter(|(_, a)| a.wanted.contains(&n))
+                .count() as i64
+        })
+        .collect()
+}
+
+fn total_node_counts(state: &ClusterState, nodes: &[&str]) -> Vec<i64> {
+    nodes
+        .iter()
+        .map(|name| {
+            let n = nid(name);
+            state
+                .indices
+                .values()
+                .flat_map(|m| m.unit_allocations())
+                .filter(|(_, a)| a.wanted.contains(&n))
+                .count() as i64
+        })
+        .collect()
+}
+
+fn finish_all_moves_and_recoveries(mut state: ClusterState) -> ClusterState {
+    for _ in 0..64 {
+        let mut progressed = false;
+        let mut pending_started = Vec::new();
+        let mut pending_finished = Vec::new();
+        for meta in state.indices.values() {
+            for (unit, alloc) in meta.unit_allocations() {
+                for node in &alloc.recovering {
+                    pending_started.push((
+                        meta.uuid,
+                        unit,
+                        node.clone(),
+                        alloc.primary_term,
+                        alloc.recovery_ids.get(node).copied(),
+                    ));
+                }
+                for m in &alloc.moves {
+                    if alloc.in_sync.contains(&m.to) {
+                        pending_finished.push((
+                            meta.uuid,
+                            unit,
+                            alloc.primary_term,
+                            m.from.clone(),
+                            m.to.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        for (uuid, shard, node_id, primary_term, recovery_id) in pending_started {
+            if let Ok(tr) = state.apply_delta_pure(ClusterStateDelta::CopyStarted {
+                index_uuid: uuid,
+                shard,
+                node_id,
+                primary_term,
+                recovery_id,
+            }) && tr.mutated
+            {
+                state = tr.next_state;
+                progressed = true;
+            }
+        }
+        for (uuid, shard, primary_term, source, target) in pending_finished {
+            if let Ok(tr) = state.apply_delta_pure(ClusterStateDelta::MoveFinished {
+                index_uuid: uuid,
+                shard,
+                primary_term,
+                source,
+                target,
+            }) && tr.mutated
+            {
+                state = tr.next_state;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    state
+}
+
+fn issue_200_cluster_at(version: u32) -> (ClusterState, IndexUuid) {
+    let mut state = nodes_up_version(&["a", "b", "c"], version);
+    // Hot index `hot` (3 shards, 1 replica = 6 copies) placed 3/2/1 on a/b/c.
+    let hot = insert_settled_split_index(
+        &mut state,
+        1,
+        "hot",
+        &[("a", &["b"]), ("a", &["b"]), ("a", &["c"])],
+    );
+    // Fill totals to 9/9/8 on a/b/c (6/7/7 across balanced filler indices).
+    let filler_specs: &[&[(&str, &[&str])]] = &[
+        &[("a", &[]), ("b", &[]), ("c", &[])], // 1/1/1
+        &[("a", &[]), ("b", &[]), ("c", &[])], // 2/2/2
+        &[("a", &[]), ("b", &[]), ("c", &[])], // 3/3/3
+        &[("a", &[]), ("b", &[]), ("c", &[])], // 4/4/4
+        &[("a", &[]), ("b", &[]), ("c", &[])], // 5/5/5
+        &[("a", &[]), ("b", &[]), ("c", &[])], // 6/6/6
+        &[("b", &[]), ("c", &[])],             // 6/7/7
+    ];
+    for (i, units) in filler_specs.iter().enumerate() {
+        insert_settled_split_index(&mut state, (10 + i) as u8, &format!("fill-{i}"), units);
+    }
+    assert_eq!(total_node_counts(&state, &["a", "b", "c"]), vec![9, 9, 8]);
+    assert_eq!(
+        per_node_counts_for_index(&state, hot, &["a", "b", "c"]),
+        vec![3, 2, 1]
+    );
+    (state, hot)
+}
+
+fn issue_200_cluster() -> (ClusterState, IndexUuid) {
+    issue_200_cluster_at(INDEX_BALANCE_PLACEMENT_VERSION)
+}
+
+#[test]
+fn issue_200_rebalances_hot_index_from_3_2_1_to_2_2_2_and_stays_stable() {
+    let (state, hot) = issue_200_cluster();
+    let (after, steps) = state.replanned_counted();
+    assert!(steps.rebalance_checks > 0);
+    assert_eq!(
+        per_node_counts_for_index(&after, hot, &["a", "b", "c"]),
+        vec![2, 2, 2]
+    );
+    assert_eq!(total_node_counts(&after, &["a", "b", "c"]), vec![8, 9, 9]);
+
+    let moves: Vec<_> = after
+        .indices
+        .values()
+        .flat_map(|m| m.unit_allocations())
+        .flat_map(|(_, a)| a.moves.iter())
+        .collect();
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0].from, nid("a"));
+    assert_eq!(moves[0].to, nid("c"));
+
+    let settled = finish_all_moves_and_recoveries(after);
+    let (again, again_steps) = settled.clone().replanned_counted();
+    assert_eq!(again_steps.rebalance_checks, 0);
+    assert_eq!(again.indices, settled.indices);
+}
+
+#[test]
+fn balance_settings_take_effect_dynamically_and_prevent_oscillation() {
+    let (base, hot) = issue_200_cluster();
+
+    // balance.index = 0.0: diff = 1.0 * (9 - 8) + 0.0 * (3 - 1) = 1.0 <= 1.0 -> no move.
+    let shard_only = put_settings(
+        &base,
+        r#"{"cluster.routing.allocation.balance.shard":"1.0","cluster.routing.allocation.balance.index":"0.0"}"#,
+    );
+    assert_eq!(
+        per_node_counts_for_index(&shard_only, hot, &["a", "b", "c"]),
+        vec![3, 2, 1]
+    );
+
+    // balance.threshold = 2.0: diff = 0.45 * 1 + 0.55 * 2 = 1.55 <= 2.0 -> no move.
+    let high_threshold = put_settings(
+        &shard_only,
+        r#"{"cluster.routing.allocation.balance.shard":"0.45","cluster.routing.allocation.balance.index":"0.55","cluster.routing.allocation.balance.threshold":"2.0"}"#,
+    );
+    assert_eq!(
+        per_node_counts_for_index(&high_threshold, hot, &["a", "b", "c"]),
+        vec![3, 2, 1]
+    );
+
+    // Lowering balance.threshold dynamically to 1.0 immediately rebalances hot index to 2/2/2.
+    let default_threshold = put_settings(
+        &high_threshold,
+        r#"{"cluster.routing.allocation.balance.threshold":"1.0"}"#,
+    );
+    assert_eq!(
+        per_node_counts_for_index(&default_threshold, hot, &["a", "b", "c"]),
+        vec![2, 2, 2]
+    );
+
+    // balance.shard = 0.0, balance.index = 1.0: diff = 1.0 * (3 - 1) = 2.0 > 1.0 -> moves.
+    let index_only = put_settings(
+        &base,
+        r#"{"cluster.routing.allocation.balance.shard":"0.0","cluster.routing.allocation.balance.index":"1.0"}"#,
+    );
+    assert_eq!(
+        per_node_counts_for_index(&index_only, hot, &["a", "b", "c"]),
+        vec![2, 2, 2]
+    );
+
+    // threshold < 1.0 must not oscillate on an index with 2/1 copies on equal totals.
+    let mut two_node = nodes_up_v6(&["a", "b"]);
+    let odd = insert_settled_split_index(
+        &mut two_node,
+        20,
+        "odd",
+        &[("a", &[]), ("a", &[]), ("b", &[])],
+    );
+    let low_t = put_settings(
+        &two_node,
+        r#"{"cluster.routing.allocation.balance.threshold":"0.2"}"#,
+    );
+    assert_eq!(
+        per_node_counts_for_index(&low_t, odd, &["a", "b"]),
+        vec![2, 1]
+    );
+    let (again, steps) = low_t.clone().replanned_counted();
+    assert_eq!(steps.rebalance_checks, 0);
+    assert_eq!(again.indices, low_t.indices);
+
+    // Upgrade from a 1.2.1-skewed cluster respects cluster_concurrent_rebalance.
+    let mut multi_skew = nodes_up_v6(&["a", "b", "c"]);
+    for i in 0..4u8 {
+        insert_settled_split_index(
+            &mut multi_skew,
+            30 + i,
+            &format!("skew-{i}"),
+            &[("a", &["b"]), ("a", &["b"]), ("a", &["c"])],
+        );
+    }
+    let capped = put_settings(
+        &multi_skew,
+        r#"{"cluster.routing.allocation.cluster_concurrent_rebalance":"1"}"#,
+    );
+    let active_moves = capped
+        .indices
+        .values()
+        .flat_map(|m| m.unit_allocations())
+        .map(|(_, a)| a.moves.len())
+        .sum::<usize>();
+    assert_eq!(active_moves, 1);
+}
+
+#[test]
+fn prefer_primary_balances_primaries_without_oscillation() {
+    let mut state = nodes_up_v6(&["a", "b", "c"]);
+    // Create a split index (3 shards, 1 replica) -> primaries should spread 1/1/1 across a/b/c.
+    state = apply(
+        &state,
+        ClusterStateDelta::CreateSplitIndex {
+            uuid: IndexUuid::from_bytes([40; 16]),
+            name: "p-idx".to_owned(),
+            settings: IndexSettings::new(3, 1),
+            mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
+        },
+    );
+    let meta = &state.indices[&IndexUuid::from_bytes([40; 16])];
+    let p_counts: Vec<usize> = ["a", "b", "c"]
+        .iter()
+        .map(|name| {
+            meta.unit_allocations()
+                .filter(|(_, a)| a.primary.as_ref() == Some(&nid(name)))
+                .count()
+        })
+        .collect();
+    assert_eq!(p_counts, vec![1, 1, 1]);
+
+    // Skew primaries onto `a` (`hot-p2`: [a, b], [a, b] on 3 nodes a/b/c).
+    let mut p_state = nodes_up_v6(&["a", "b", "c"]);
+    let p_uuid =
+        insert_settled_split_index(&mut p_state, 44, "hot-p2", &[("a", &["b"]), ("a", &["b"])]);
+    let primary_counts = |s: &ClusterState| -> Vec<usize> {
+        ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                s.indices[&p_uuid]
+                    .unit_allocations()
+                    .filter(|(_, a)| a.primary.as_ref() == Some(&nid(name)))
+                    .count()
+            })
+            .collect()
+    };
+    // With prefer_primary=false, only the replica moves (b -> c), leaving both primaries on `a`.
+    let default_settled = finish_all_moves_and_recoveries(p_state.clone().replanned());
+    assert_eq!(
+        per_node_counts_for_index(&default_settled, p_uuid, &["a", "b", "c"]),
+        vec![2, 1, 1]
+    );
+    assert_eq!(primary_counts(&default_settled), vec![2, 0, 0]);
+
+    // With prefer_primary=true, a primary also moves (a -> c), balancing primaries to 1/0/1.
+    let enabled = put_settings(
+        &p_state,
+        r#"{"cluster.routing.allocation.balance.prefer_primary":"true"}"#,
+    );
+    let settled = finish_all_moves_and_recoveries(enabled);
+    assert_eq!(
+        per_node_counts_for_index(&settled, p_uuid, &["a", "b", "c"]),
+        vec![1, 1, 2]
+    );
+    assert_eq!(primary_counts(&settled), vec![1, 0, 1]);
+    let (again, _) = settled.clone().replanned_counted();
+    assert_eq!(again.indices, settled.indices);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
+fn random_clusters_preserve_balance_filters_and_stability() {
+    let all_names = ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9"];
+    let mut rng = 0x5EED_C0DE_1234_5678u64;
+
+    for case in 0..80u32 {
+        let num_nodes = (1 + (next_rng(&mut rng) % 10)) as usize;
+        let nodes = &all_names[..num_nodes];
+        let mut state = nodes_up_v6(nodes);
+        state = put_settings(
+            &state,
+            r#"{"cluster.routing.allocation.cluster_concurrent_rebalance":"100"}"#,
+        );
+
+        let use_filters = case % 4 == 0 && num_nodes >= 3;
+        if use_filters {
+            let mut next_nodes = (*state.nodes).clone();
+            for (i, name) in nodes.iter().enumerate() {
+                let n = std::sync::Arc::make_mut(next_nodes.get_mut(&nid(name)).expect("node"));
+                n.attributes.insert(
+                    "tier".to_owned(),
+                    if i % 2 == 0 { "hot" } else { "warm" }.to_owned(),
+                );
+            }
+            state.nodes = std::sync::Arc::new(next_nodes);
+        }
+
+        let num_indices = 1 + (next_rng(&mut rng) % 8) as usize;
+        for idx in 0..num_indices {
+            let shards = 1 + (next_rng(&mut rng) % 6) as u32;
+            let max_r = (num_nodes - 1).min(3) as u32;
+            let replicas = (next_rng(&mut rng) % u64::from(max_r + 1)) as u32;
+            let mut settings = IndexSettings::new(shards, replicas);
+            if use_filters && idx % 3 == 0 {
+                settings.extra.insert(
+                    "index.routing.allocation.require.tier".to_owned(),
+                    "hot".to_owned(),
+                );
+                let allowed_nodes = num_nodes.div_ceil(2);
+                settings.number_of_replicas = replicas.min((allowed_nodes - 1) as u32);
+            }
+            let mut uuid_bytes = [0u8; 16];
+            uuid_bytes[0] = case as u8;
+            uuid_bytes[1] = idx as u8;
+            uuid_bytes[15] = 0xAA;
+            let uuid = IndexUuid::from_bytes(uuid_bytes);
+            let delta = if shards > 1 {
+                ClusterStateDelta::CreateSplitIndex {
+                    uuid,
+                    name: format!("c{case}-i{idx}"),
+                    settings,
+                    mapping: IndexMapping::default(),
+                    primary_terms: Vec::new(),
+                }
+            } else {
+                ClusterStateDelta::CreateIndex {
+                    uuid,
+                    name: format!("c{case}-i{idx}"),
+                    settings,
+                    mapping: IndexMapping::default(),
+                    shards: Vec::new(),
+                    primary_terms: Vec::new(),
+                }
+            };
+            state = apply(&state, delta);
+            state = finish_all_moves_and_recoveries(state);
+        }
+
+        // Exercise replica updates and re-settle.
+        let uuids: Vec<IndexUuid> = state.indices.keys().copied().collect();
+        for uuid in &uuids {
+            if next_rng(&mut rng).is_multiple_of(3) {
+                let cur = state.indices[uuid].settings.number_of_replicas;
+                let max_r = (num_nodes - 1).min(3) as u32;
+                let target_r = if use_filters
+                    && state.indices[uuid]
+                        .settings
+                        .extra
+                        .contains_key("index.routing.allocation.require.tier")
+                {
+                    ((next_rng(&mut rng) % u64::from(max_r + 1)) as u32)
+                        .min((num_nodes.div_ceil(2) - 1) as u32)
+                } else {
+                    (next_rng(&mut rng) % u64::from(max_r + 1)) as u32
+                };
+                if target_r != cur {
+                    state = apply(
+                        &state,
+                        ClusterStateDelta::UpdateSettings {
+                            index_uuid: *uuid,
+                            update: IndexSettingsUpdate {
+                                number_of_replicas: Some(target_r),
+                                ..IndexSettingsUpdate::default()
+                            },
+                        },
+                    );
+                    state = finish_all_moves_and_recoveries(state);
+                }
+            }
+        }
+
+        // Run replanned() to full quiescence (bounded).
+        for _ in 0..8 {
+            let next = state.clone().replanned();
+            let settled = finish_all_moves_and_recoveries(next);
+            if settled.indices == state.indices {
+                state = settled;
+                break;
+            }
+            state = settled;
+        }
+
+        // 1. Stability: a second run moves nothing.
+        let (again, steps) = state.clone().replanned_counted();
+        assert_eq!(
+            again.indices, state.indices,
+            "case {case}: second replanned() was not stable"
+        );
+        if !use_filters {
+            assert_eq!(
+                steps.rebalance_checks, 0,
+                "case {case}: settled equal-node cluster ran rebalance checks"
+            );
+        }
+
+        // 2. Anti-affinity & filters for every unit of every index.
+        for meta in state.indices.values() {
+            let require_hot = meta
+                .settings
+                .extra
+                .get("index.routing.allocation.require.tier")
+                .is_some_and(|v| v == "hot");
+            for (unit, alloc) in meta.unit_allocations() {
+                let mut seen = BTreeSet::new();
+                for n in &alloc.wanted {
+                    assert!(
+                        seen.insert(n.clone()),
+                        "case {case} idx {} unit {unit}: duplicate copy on {n}",
+                        meta.name
+                    );
+                    if require_hot {
+                        assert_eq!(
+                            state.nodes[n].attributes.get("tier").map(String::as_str),
+                            Some("hot"),
+                            "case {case} idx {} unit {unit}: filter violated on {n}",
+                            meta.name
+                        );
+                    }
+                }
+            }
+
+            // 3. When all nodes are equal and total counts allow it, per-index max - min <= 1.
+            if !use_filters && meta.is_split() {
+                let counts = per_node_counts_for_index(&state, meta.uuid, nodes);
+                let min_c = counts.iter().min().copied().unwrap_or(0);
+                let max_c = counts.iter().max().copied().unwrap_or(0);
+                let totals = total_node_counts(&state, nodes);
+                let total_spread = totals.iter().max().copied().unwrap_or(0)
+                    - totals.iter().min().copied().unwrap_or(0);
+                assert!(
+                    max_c - min_c <= 1 || total_spread > 1,
+                    "case {case} idx {}: uneven index counts {counts:?} with totals {totals:?}",
+                    meta.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rolling_upgrade_matches_pre_v6_and_rebalances_after_v6_switch() {
+    // At v5 (1.2.1), skewed `hot` (3/2/1 on totals 9/9/8) must not move and balance.* settings
+    // must have no effect so v5 and v6 binaries agree byte-for-byte on the same log.
+    let (v5_base, hot) = issue_200_cluster_at(RESIZE_OWNER_PLACEMENT_VERSION);
+    let (v5_again, v5_steps) = v5_base.clone().replanned_counted();
+    assert_eq!(v5_steps.rebalance_checks, 0);
+    assert_eq!(
+        per_node_counts_for_index(&v5_again, hot, &["a", "b", "c"]),
+        vec![3, 2, 1]
+    );
+    let v5_with_balance = put_settings(
+        &v5_base,
+        r#"{"cluster.routing.allocation.balance.shard":"0.0","cluster.routing.allocation.balance.index":"1.0","cluster.routing.allocation.balance.threshold":"1.0"}"#,
+    );
+    let canonical_indices = |s: &ClusterState| -> Vec<u8> {
+        let sorted: std::collections::BTreeMap<_, _> =
+            s.indices.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        serde_json::to_vec(&sorted).expect("encode indices")
+    };
+    assert_eq!(
+        canonical_indices(&v5_again),
+        canonical_indices(&v5_with_balance),
+        "v5 placement must ignore balance.* settings"
+    );
+
+    // Same placement log applied while node `c` is still on v5 refuses v6 even when `c` is absent.
+    let mut mixed = v5_base.clone();
+    for name in ["a", "b"] {
+        mixed = step(
+            &mixed,
+            ClusterStateDelta::NodeJoined {
+                node: node_v(name, true, INDEX_BALANCE_PLACEMENT_VERSION),
+            },
+        );
+    }
+    assert!(
+        mixed
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: INDEX_BALANCE_PLACEMENT_VERSION,
+                nodes: mixed.nodes.keys().cloned().collect(),
+            })
+            .is_err(),
+        "v6 must be refused while node c still reports v5"
+    );
+    let mixed_c_left = step(&mixed, ClusterStateDelta::NodeLeft { node_id: nid("c") });
+    assert!(
+        mixed_c_left
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: INDEX_BALANCE_PLACEMENT_VERSION,
+                nodes: mixed_c_left.nodes.keys().cloned().collect(),
+            })
+            .is_err(),
+        "v6 must be refused while absent node c still reports v5"
+    );
+
+    // Rejoining `c` on v6 and committing SetPlacementVersion(6) switches placement on that entry.
+    let ready = step(
+        &mixed,
+        ClusterStateDelta::NodeJoined {
+            node: node_v("c", true, INDEX_BALANCE_PLACEMENT_VERSION),
+        },
+    );
+    let switched = step(
+        &ready,
+        ClusterStateDelta::SetPlacementVersion {
+            version: INDEX_BALANCE_PLACEMENT_VERSION,
+            nodes: ready.nodes.keys().cloned().collect(),
+        },
+    );
+    assert_eq!(switched.placement_version, INDEX_BALANCE_PLACEMENT_VERSION);
+    assert_eq!(
+        per_node_counts_for_index(&switched, hot, &["a", "b", "c"]),
+        vec![2, 2, 2]
+    );
+
+    // With multiple skewed indices (each 3/2/1) and equal total counts (12/12/12), v5 starts
+    // zero moves; on the v6 switch entry cluster_concurrent_rebalance=1 caps moves at 1.
+    let mut pre_switch = nodes_up_version(&["a", "b", "c"], RESIZE_OWNER_PLACEMENT_VERSION);
+    for i in 0..4u8 {
+        insert_settled_split_index(
+            &mut pre_switch,
+            60 + i,
+            &format!("old-skew-{i}"),
+            &[("a", &["b"]), ("a", &["b"]), ("a", &["c"])],
+        );
+    }
+    for i in 0..4u8 {
+        insert_settled_split_index(
+            &mut pre_switch,
+            70 + i,
+            &format!("bal-b-{i}"),
+            &[("b", &[])],
+        );
+        insert_settled_split_index(
+            &mut pre_switch,
+            80 + i,
+            &format!("bal-c1-{i}"),
+            &[("c", &[])],
+        );
+        insert_settled_split_index(
+            &mut pre_switch,
+            90 + i,
+            &format!("bal-c2-{i}"),
+            &[("c", &[])],
+        );
+    }
+    assert_eq!(
+        total_node_counts(&pre_switch, &["a", "b", "c"]),
+        vec![12, 12, 12]
+    );
+    pre_switch = put_settings(
+        &pre_switch,
+        r#"{"cluster.routing.allocation.cluster_concurrent_rebalance":"1"}"#,
+    );
+    let pre_moves: usize = pre_switch
+        .indices
+        .values()
+        .flat_map(|m| m.unit_allocations())
+        .map(|(_, a)| a.moves.len())
+        .sum();
+    assert_eq!(
+        pre_moves, 0,
+        "v5 must not move skewed indices before switch"
+    );
+    for name in ["a", "b", "c"] {
+        pre_switch = step(
+            &pre_switch,
+            ClusterStateDelta::NodeJoined {
+                node: node_v(name, true, INDEX_BALANCE_PLACEMENT_VERSION),
+            },
+        );
+    }
+    let post_switch = step(
+        &pre_switch,
+        ClusterStateDelta::SetPlacementVersion {
+            version: INDEX_BALANCE_PLACEMENT_VERSION,
+            nodes: pre_switch.nodes.keys().cloned().collect(),
+        },
+    );
+    let post_moves: usize = post_switch
+        .indices
+        .values()
+        .flat_map(|m| m.unit_allocations())
+        .map(|(_, a)| a.moves.len())
+        .sum();
+    assert_eq!(
+        post_moves, 1,
+        "switch entry must honor cluster_concurrent_rebalance=1"
+    );
+}
+
+#[test]
+fn primary_move_target_is_reserved_for_limits_and_primaries_enable_recovers() {
+    // 1. With `allocation.enable=primaries`, moving a primary puts its target in `recovering`
+    //    at v6 so the move completes instead of holding its slot forever.
+    let mut v6 = nodes_up_v6(&["a", "b", "c"]);
+    let p_idx = insert_settled_split_index(&mut v6, 100, "p-move", &[("a", &["b"])]);
+    v6 = put_settings(&v6, r#"{"cluster.routing.allocation.enable":"primaries"}"#);
+    let moved_v6 = step(
+        &v6,
+        ClusterStateDelta::MoveCopy {
+            index_uuid: p_idx,
+            shard: 0,
+            from_node: nid("a"),
+            to_node: nid("c"),
+        },
+    );
+    let alloc_v6 = &moved_v6.indices[&p_idx].allocation;
+    assert_eq!(alloc_v6.moves.len(), 1);
+    assert!(
+        alloc_v6.recovering.contains(&nid("c")),
+        "v6 primary move target must enter recovering under allocation.enable=primaries"
+    );
+    let done_v6 = finish_all_moves_and_recoveries(moved_v6);
+    assert!(done_v6.indices[&p_idx].allocation.moves.is_empty());
+    assert!(done_v6.indices[&p_idx].allocation.recovering.is_empty());
+    assert_eq!(done_v6.indices[&p_idx].allocation.primary, Some(nid("c")));
+
+    // 2. Concurrent primary moves reserve their target against `total_primary_shards_per_node`.
+    let mut limited = nodes_up_v6(&["a", "b", "c"]);
+    let u1 = insert_settled_split_index(&mut limited, 101, "lim-1", &[("a", &[])]);
+    let u2 = insert_settled_split_index(&mut limited, 102, "lim-2", &[("b", &[])]);
+    limited = put_settings(
+        &limited,
+        r#"{"cluster.routing.allocation.total_primary_shards_per_node":"1","cluster.routing.allocation.total_shards_per_node":"1","cluster.routing.allocation.cluster_concurrent_rebalance":"4"}"#,
+    );
+    // Start moving u1's primary from `a` to `c`; `c` must now be reserved for both limits.
+    let after_first = step(
+        &limited,
+        ClusterStateDelta::MoveCopy {
+            index_uuid: u1,
+            shard: 0,
+            from_node: nid("a"),
+            to_node: nid("c"),
+        },
+    );
+    assert!(
+        after_first
+            .apply_delta_pure(ClusterStateDelta::MoveCopy {
+                index_uuid: u2,
+                shard: 0,
+                from_node: nid("b"),
+                to_node: nid("c"),
+            })
+            .is_err(),
+        "second concurrent primary move onto reserved target `c` must be refused"
+    );
+
+    // Same limit check without `total_shards_per_node` (only `total_primary_shards_per_node=1`).
+    let mut p_only = nodes_up_v6(&["a", "b", "c"]);
+    let p1 = insert_settled_split_index(&mut p_only, 103, "ponly-1", &[("a", &[])]);
+    let p2 = insert_settled_split_index(&mut p_only, 104, "ponly-2", &[("b", &[])]);
+    p_only = put_settings(
+        &p_only,
+        r#"{"cluster.routing.allocation.total_primary_shards_per_node":"1","cluster.routing.allocation.cluster_concurrent_rebalance":"4"}"#,
+    );
+    let p_after_first = step(
+        &p_only,
+        ClusterStateDelta::MoveCopy {
+            index_uuid: p1,
+            shard: 0,
+            from_node: nid("a"),
+            to_node: nid("c"),
+        },
+    );
+    assert!(
+        p_after_first
+            .apply_delta_pure(ClusterStateDelta::MoveCopy {
+                index_uuid: p2,
+                shard: 0,
+                from_node: nid("b"),
+                to_node: nid("c"),
+            })
+            .is_err(),
+        "second concurrent primary move onto `c` must violate total_primary_shards_per_node=1"
+    );
+    // Moving a primary onto `c` via rebalance while `p1` is in flight must also respect it.
+    let replanned = p_after_first.replanned();
+    let c_reserved_primaries: u32 = replanned
+        .indices
+        .values()
+        .flat_map(|m| m.unit_allocations().map(|(u, a)| (m.unit_shards(u), a)))
+        .filter(|(_, a)| {
+            a.primary.as_ref() == Some(&nid("c"))
+                || a.primary
+                    .as_ref()
+                    .is_some_and(|p| a.moves.iter().any(|mv| mv.from == *p && mv.to == nid("c")))
+        })
+        .map(|(s, _)| s)
+        .sum();
+    assert_eq!(c_reserved_primaries, 1);
+
+    // Pre-v6 keeps old behavior under `allocation.enable=primaries` (no recovering added).
+    let mut v5 = nodes_up_version(&["a", "b", "c"], RESIZE_OWNER_PLACEMENT_VERSION);
+    let v5_idx = insert_settled_split_index(&mut v5, 105, "v5-move", &[("a", &["b"])]);
+    v5 = put_settings(&v5, r#"{"cluster.routing.allocation.enable":"primaries"}"#);
+    let moved_v5 = step(
+        &v5,
+        ClusterStateDelta::MoveCopy {
+            index_uuid: v5_idx,
+            shard: 0,
+            from_node: nid("a"),
+            to_node: nid("c"),
+        },
+    );
+    assert!(
+        moved_v5.indices[&v5_idx].allocation.recovering.is_empty(),
+        "v5 must preserve pre-v6 behavior"
+    );
+}
+
+fn check_step_limits_and_filters(
+    state: &ClusterState,
+    case: u32,
+    total_limit: Option<u32>,
+    primary_limit: Option<u32>,
+) {
+    let mut wanted_shards: std::collections::BTreeMap<NodeId, u32> = Default::default();
+    let mut reserved_primaries: std::collections::BTreeMap<NodeId, u32> = Default::default();
+    for meta in state.indices.values() {
+        let require_hot = meta
+            .settings
+            .extra
+            .get("index.routing.allocation.require.tier")
+            .is_some_and(|v| v == "hot");
+        for (unit, alloc) in meta.unit_allocations() {
+            let s = meta.unit_shards(unit);
+            let mut seen = BTreeSet::new();
+            for n in &alloc.wanted {
+                assert!(
+                    seen.insert(n.clone()),
+                    "case {case} idx {} unit {unit}: duplicate copy on {n}",
+                    meta.name
+                );
+                if require_hot {
+                    assert_eq!(
+                        state.nodes[n].attributes.get("tier").map(String::as_str),
+                        Some("hot"),
+                        "case {case} idx {} unit {unit}: filter violated on {n}",
+                        meta.name
+                    );
+                }
+                *wanted_shards.entry(n.clone()).or_default() += s;
+            }
+            if let Some(p) = &alloc.primary {
+                *reserved_primaries.entry(p.clone()).or_default() += s;
+                if let Some(m) = alloc.moves.iter().find(|mv| mv.from == *p) {
+                    *reserved_primaries.entry(m.to.clone()).or_default() += s;
+                }
+            }
+        }
+    }
+    if let Some(limit) = total_limit {
+        for (n, count) in &wanted_shards {
+            assert!(
+                *count <= limit,
+                "case {case}: node {n} wanted shards {count} exceeded limit {limit}"
+            );
+        }
+    }
+    if let Some(limit) = primary_limit {
+        for (n, count) in &reserved_primaries {
+            assert!(
+                *count <= limit,
+                "case {case}: node {n} reserved primaries {count} exceeded limit {limit}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
+fn random_clusters_with_limits_enable_and_inflight_moves_stay_valid() {
+    let all_names = ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9"];
+    let mut rng = 0xBADC_0FFE_CAFE_1234u64;
+
+    for case in 0..40u32 {
+        let num_nodes = (3 + (next_rng(&mut rng) % 5)) as usize;
+        let nodes = &all_names[..num_nodes];
+        let mut state = nodes_up_v6(nodes);
+        state = put_settings(
+            &state,
+            r#"{"cluster.routing.allocation.cluster_concurrent_rebalance":"4"}"#,
+        );
+        let enable_primaries = case.is_multiple_of(2);
+        let mut idx_uuids = Vec::new();
+        let num_indices = 3 + (next_rng(&mut rng) % 5) as usize;
+        let mut total_logical_shards = 0u32;
+        for idx in 0..num_indices {
+            let shards = 1 + (next_rng(&mut rng) % 3) as u32;
+            let replicas = (next_rng(&mut rng) % 2) as u32;
+            total_logical_shards += shards * (replicas + 1);
+            let mut uuid_bytes = [0u8; 16];
+            uuid_bytes[0] = case as u8;
+            uuid_bytes[1] = idx as u8;
+            uuid_bytes[15] = 0xCC;
+            let uuid = IndexUuid::from_bytes(uuid_bytes);
+            idx_uuids.push(uuid);
+            let delta = if shards > 1 {
+                ClusterStateDelta::CreateSplitIndex {
+                    uuid,
+                    name: format!("m{case}-i{idx}"),
+                    settings: IndexSettings::new(shards, replicas),
+                    mapping: IndexMapping::default(),
+                    primary_terms: Vec::new(),
+                }
+            } else {
+                ClusterStateDelta::CreateIndex {
+                    uuid,
+                    name: format!("m{case}-i{idx}"),
+                    settings: IndexSettings::new(shards, replicas),
+                    mapping: IndexMapping::default(),
+                    shards: Vec::new(),
+                    primary_terms: Vec::new(),
+                }
+            };
+            state = apply(&state, delta);
+            state = finish_all_moves_and_recoveries(state);
+        }
+
+        // Compute tight-but-feasible per-node limits from current max counts (+0 or +1 slack).
+        let max_shards_now = nodes
+            .iter()
+            .map(|name| {
+                state
+                    .indices
+                    .values()
+                    .flat_map(|m| m.unit_allocations().map(|(u, a)| (m.unit_shards(u), a)))
+                    .filter(|(_, a)| a.wanted.contains(&nid(name)))
+                    .map(|(s, _)| s)
+                    .sum::<u32>()
+            })
+            .max()
+            .unwrap_or(1)
+            .max(total_logical_shards.div_ceil(num_nodes as u32));
+        let max_primaries_now = nodes
+            .iter()
+            .map(|name| {
+                state
+                    .indices
+                    .values()
+                    .flat_map(|m| m.unit_allocations().map(|(u, a)| (m.unit_shards(u), a)))
+                    .filter(|(_, a)| a.primary.as_ref() == Some(&nid(name)))
+                    .map(|(s, _)| s)
+                    .sum::<u32>()
+            })
+            .max()
+            .unwrap_or(1);
+        let total_limit = max_shards_now + (next_rng(&mut rng) % 2) as u32;
+        let primary_limit = max_primaries_now + (next_rng(&mut rng) % 2) as u32;
+        let enable_str = if enable_primaries { "primaries" } else { "all" };
+        state = put_settings(
+            &state,
+            &format!(
+                r#"{{"cluster.routing.allocation.total_shards_per_node":"{total_limit}","cluster.routing.allocation.total_primary_shards_per_node":"{primary_limit}","cluster.routing.allocation.enable":"{enable_str}"}}"#
+            ),
+        );
+        check_step_limits_and_filters(&state, case, Some(total_limit), Some(primary_limit));
+
+        // Issue random valid moves and interleave replanned() while moves are in progress.
+        for _ in 0..8 {
+            let uuid = idx_uuids[(next_rng(&mut rng) as usize) % idx_uuids.len()];
+            let unit_count = state.indices[&uuid].unit_count();
+            let unit = (next_rng(&mut rng) % u64::from(unit_count)) as u32;
+            let from = state.indices[&uuid]
+                .unit_allocation(unit)
+                .and_then(|a| a.primary.clone());
+            let to = nid(nodes[(next_rng(&mut rng) as usize) % num_nodes]);
+            if let Some(from_node) = from
+                && from_node != to
+                && let Ok(tr) = state.apply_delta_pure(ClusterStateDelta::MoveCopy {
+                    index_uuid: uuid,
+                    shard: unit,
+                    from_node,
+                    to_node: to,
+                })
+                && tr.mutated
+            {
+                state = tr.next_state;
+                check_step_limits_and_filters(&state, case, Some(total_limit), Some(primary_limit));
+            }
+            state = state.replanned();
+            check_step_limits_and_filters(&state, case, Some(total_limit), Some(primary_limit));
+        }
+
+        // Complete all in-flight recoveries and moves: nothing may stay stuck.
+        state = finish_all_moves_and_recoveries(state);
+        check_step_limits_and_filters(&state, case, Some(total_limit), Some(primary_limit));
+        for meta in state.indices.values() {
+            for (unit, alloc) in meta.unit_allocations() {
+                assert!(
+                    alloc.moves.is_empty(),
+                    "case {case} idx {} unit {unit}: move stuck {:?}",
+                    meta.name,
+                    alloc.moves
+                );
+                assert!(
+                    alloc.recovering.is_empty(),
+                    "case {case} idx {} unit {unit}: recovery stuck {:?}",
+                    meta.name,
+                    alloc.recovering
+                );
+            }
+        }
+        let again = state.clone().replanned();
+        assert_eq!(again.indices, state.indices, "case {case}: not stable");
+    }
 }

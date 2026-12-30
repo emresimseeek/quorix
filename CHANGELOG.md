@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Before you update:
+
+- **Take a snapshot. There is no way back to 1.2.1 without one once every node runs the new version.** When every known node
+  reports placement version `6` (`LATEST_PLACEMENT_VERSION`), the cluster raises its placement version automatically so per-index
+  weighted shard balancing activates at one log position. While even one older node remains in the cluster, the cluster stays on
+  the old placement version and old placement rules; nothing breaks during a rolling upgrade.
+
 ### Added
 
 - `semantic` fields support `model_selection`, `skip_existing_embedding: true`, `max_chunk_limit`, and `fixed_char_length` chunking as in OpenSearch 3.10.1. In a cluster, these options are refused until every present node supports them; use the new options only when all nodes run the new version. When `max_chunk_limit` is omitted on `fixed_token_length` or `delimiter`, it stays unlimited to preserve 1.2.1 index behavior (OpenSearch 3.10.1 defaults to `100`) ([#194](https://github.com/emresimseeek/quorix/issues/194)).
@@ -21,6 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   random-token texts, updates with frequent refreshes dropped from 7.94 to 5.20 CPU s/1k documents on one node (median of 5 runs;
   23–32 segments vs 33) and from 15.42 to 11.12 CPU s/1k on three nodes with one replica (median of 5 runs; 48 vs 60 segments);
   mixed updates dropped from 0.49 to 0.33 CPU s/1k (98 vs 106 segments).
+- Shard placement and rebalancing now weight both total copies per node and per-index copies per node using OpenSearch 3.10.1's
+  `BalancedShardsAllocator.WeightFunction` (`theta0 * (node_copies - avg_copies) + theta1 * (index_copies - avg_index_copies)`)
+  and honor `cluster.routing.allocation.balance.shard` (`0.45`), `.index` (`0.55`), `.threshold` (`1.0`), and `.prefer_primary`
+  (`false`) dynamically ([#200](https://github.com/emresimseeek/quorix/issues/200)). New split indices also account per-index copies
+  and `unit_shards = 1` during initial placement, and fresh primaries spread per index first. Known differences: `balance.threshold`
+  values below `1.0` are floored at `1.0` in rebalancing to prevent oscillation (since a move only improves quadratic imbalance when
+  `weight_diff > 1.0`), in-place primary/replica role swaps without moving a copy are not performed, and allocation awareness
+  attributes are not yet enforced by `Placement` (settings are accepted with no effect), and `cluster.routing.allocation.disk.*`
+  watermark settings are accepted dynamically without being wired to `WatermarkMonitor` or `Placement` (no automatic flood-stage
+  read-only block or disk-aware allocation). The new allocator is gated on
+  `INDEX_BALANCE_PLACEMENT_VERSION` (`6`, shared under `LATEST_PLACEMENT_VERSION`), raised automatically once every known node
+  reports it so mixed-version rolling upgrades stay on the old placement until the switch entry; after the switch, 1.2.1 or older
+  nodes cannot join and existing clusters move at most `cluster_concurrent_rebalance` copies at a time.
 
 ### Fixed
 

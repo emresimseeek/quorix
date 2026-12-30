@@ -14,11 +14,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::allocation_rules::{
-    ALLOW_REBALANCE, AUTO_EXPAND, AllocationSettings, AllowRebalance, CLUSTER_ENABLE,
-    CLUSTER_PER_NODE, CLUSTER_PRIMARIES_PER_NODE, CLUSTER_REBALANCE_ENABLE, CONCURRENT_REBALANCE,
-    Enable, FilterSet, INDEX_ENABLE, INDEX_PER_NODE, INDEX_PRIMARIES_PER_NODE,
-    INDEX_REBALANCE_ENABLE, NodeFacts, RebalanceEnable, auto_expand_replicas, int_setting, lookup,
-    parse_allow_rebalance, parse_enable, parse_rebalance_enable,
+    ALLOW_REBALANCE, AUTO_EXPAND, AllocationSettings, AllowRebalance, BALANCE_INDEX,
+    BALANCE_PREFER_PRIMARY, BALANCE_SHARD, BALANCE_THRESHOLD, CLUSTER_ENABLE, CLUSTER_PER_NODE,
+    CLUSTER_PRIMARIES_PER_NODE, CLUSTER_REBALANCE_ENABLE, CONCURRENT_REBALANCE, Enable, FilterSet,
+    INDEX_ENABLE, INDEX_PER_NODE, INDEX_PRIMARIES_PER_NODE, INDEX_REBALANCE_ENABLE, NodeFacts,
+    RebalanceEnable, auto_expand_replicas, int_setting, lookup, parse_allow_rebalance,
+    parse_enable, parse_rebalance_enable,
 };
 use super::legacy_placement::LegacyPlacement;
 use super::state::{
@@ -90,6 +91,15 @@ pub const HISTORY_PLACEMENT_VERSION: u32 = 4;
 /// `RemoveResizeTarget`) used by `_shrink`, `_split`, and `_clone` (1.1.3+). Raised only at the
 /// first resize once every Raft member reports it, so upgrading alone keeps rollback to 1.1.2 open.
 pub const RESIZE_OWNER_PLACEMENT_VERSION: u32 = 5;
+
+/// Placement version for OpenSearch-style per-index weighted shard balancing and dynamic
+/// `cluster.routing.allocation.balance.*` settings (#200). Raised automatically once every known
+/// node reports it so rolling upgrades never diverge while applying the same log.
+pub const INDEX_BALANCE_PLACEMENT_VERSION: u32 = 6;
+
+/// Highest placement version known to this binary. Multiple features shipping in the same release
+/// may share this version number so clusters switch once when every member supports them.
+pub const LATEST_PLACEMENT_VERSION: u32 = INDEX_BALANCE_PLACEMENT_VERSION;
 
 /// Node attribute key advertised by nodes that store ML connector credentials encrypted and
 /// reject legacy plaintext credential records without bumping the cluster placement version.
@@ -164,7 +174,7 @@ pub const SPLIT_INDICES_ENABLED: bool = true;
 #[must_use]
 pub const fn reported_placement_version(split_indices: bool) -> u32 {
     if split_indices {
-        RESIZE_OWNER_PLACEMENT_VERSION
+        LATEST_PLACEMENT_VERSION
     } else {
         PLACEMENT_VERSION
     }
@@ -420,11 +430,47 @@ pub(crate) struct Subject {
     index_primaries: i64,
 }
 
+/// Default of `cluster.routing.allocation.balance.shard` (OpenSearch 3.10.1).
+const DEFAULT_BALANCE_SHARD: f64 = 0.45;
+/// Default of `cluster.routing.allocation.balance.index` (OpenSearch 3.10.1).
+const DEFAULT_BALANCE_INDEX: f64 = 0.55;
+/// Default of `cluster.routing.allocation.balance.threshold` (OpenSearch 3.10.1).
+const DEFAULT_BALANCE_THRESHOLD: f64 = 1.0;
+/// Tolerance for IEEE-754 rounding around exact boundary values such as `theta0 + theta1 == 1.0`.
+const WEIGHT_EPS: f64 = 1e-9;
+
+/// Finite float wrapper implementing [`Ord`] via [`f64::total_cmp`].
+#[derive(Debug, Clone, Copy)]
+struct OrdF64(f64);
+
+impl PartialEq for OrdF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for OrdF64 {}
+
+impl PartialOrd for OrdF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
 /// The settings of the cluster that the planner reads.
 struct Rules {
     /// Rules apply only when there are at least two data nodes; a lone node is judged by the
     /// ledger of the HTTP layer, which knows single shards.
     strict: bool,
+    /// Enabled at [`INDEX_BALANCE_PLACEMENT_VERSION`] so pre-switch logs and rolling upgrades
+    /// keep exact 1.2.1 placement decisions.
+    weighted_balance: bool,
     filters: FilterSet,
     enable: Enable,
     rebalance: RebalanceEnable,
@@ -432,12 +478,37 @@ struct Rules {
     concurrent: i64,
     total: i64,
     primaries: i64,
+    /// Normalized weight for total copies per node (`balance.shard / (balance.shard + balance.index)`).
+    theta0: f64,
+    /// Normalized weight for per-index copies per node (`balance.index / (balance.shard + balance.index)`).
+    theta1: f64,
+    /// Minimum weight difference required to trigger a rebalance move (`balance.threshold`).
+    threshold: f64,
+    /// Whether to prioritize spreading primary copies evenly (`balance.prefer_primary`).
+    prefer_primary: bool,
 }
 
 impl Rules {
-    fn read(settings: &AllocationSettings, strict: bool) -> Self {
+    fn read(settings: &AllocationSettings, strict: bool, weighted_balance: bool) -> Self {
+        let raw_shard = settings
+            .float(BALANCE_SHARD)
+            .unwrap_or(DEFAULT_BALANCE_SHARD);
+        let raw_index = settings
+            .float(BALANCE_INDEX)
+            .unwrap_or(DEFAULT_BALANCE_INDEX);
+        let sum = raw_shard + raw_index;
+        let (theta0, theta1) = if sum > 0.0 && sum.is_finite() {
+            (raw_shard / sum, raw_index / sum)
+        } else {
+            (DEFAULT_BALANCE_SHARD, DEFAULT_BALANCE_INDEX)
+        };
+        let threshold = settings
+            .float(BALANCE_THRESHOLD)
+            .unwrap_or(DEFAULT_BALANCE_THRESHOLD);
+        let prefer_primary = settings.bool(BALANCE_PREFER_PRIMARY).unwrap_or(false);
         Self {
             strict,
+            weighted_balance,
             filters: FilterSet::of_cluster(settings),
             enable: settings
                 .get(CLUSTER_ENABLE)
@@ -454,7 +525,16 @@ impl Rules {
                 .unwrap_or(2),
             total: settings.int(CLUSTER_PER_NODE),
             primaries: settings.int(CLUSTER_PRIMARIES_PER_NODE),
+            theta0,
+            theta1,
+            threshold,
+            prefer_primary,
         }
+    }
+
+    /// Minimum weight difference that guarantees a strictly improving, non-oscillating move.
+    fn move_threshold(&self) -> f64 {
+        self.threshold.max(1.0) + WEIGHT_EPS
     }
 }
 
@@ -498,6 +578,8 @@ pub(crate) struct Placement<'a> {
     /// Per-index shard counts on each node, maintained only for split indices.
     index_shards: BTreeMap<IndexUuid, BTreeMap<NodeId, i64>>,
     index_primary_shards: BTreeMap<IndexUuid, BTreeMap<NodeId, i64>>,
+    /// Per-index copy counts on each node, maintained only for split indices.
+    index_copies: BTreeMap<IndexUuid, BTreeMap<NodeId, i64>>,
     #[cfg(test)]
     steps: PlanSteps,
 }
@@ -548,13 +630,15 @@ impl<'a> Placement<'a> {
         nodes: &'a BTreeMap<NodeId, Arc<ClusterNode>>,
         order: &'a [NodeId],
         indices: &CoarseMap<IndexUuid, Arc<IndexMetadata>>,
+        placement_version: u32,
     ) -> Self {
         let strict = nodes.values().filter(|n| n.is_data()).count() >= 2;
+        let weighted_balance = placement_version >= INDEX_BALANCE_PLACEMENT_VERSION;
         let mut placement = Self {
             nodes,
             order,
             rank: order.iter().enumerate().map(|(i, n)| (n, i)).collect(),
-            rules: Rules::read(settings, strict),
+            rules: Rules::read(settings, strict, weighted_balance),
             facts: nodes
                 .iter()
                 .filter(|(_, n)| n.is_data())
@@ -566,6 +650,7 @@ impl<'a> Placement<'a> {
             primary_shards: BTreeMap::new(),
             index_shards: BTreeMap::new(),
             index_primary_shards: BTreeMap::new(),
+            index_copies: BTreeMap::new(),
             #[cfg(test)]
             steps: PlanSteps::default(),
         };
@@ -579,6 +664,7 @@ impl<'a> Placement<'a> {
                     meta.unit_shards(unit),
                     &wanted,
                     alloc.primary.as_ref(),
+                    &alloc.moves,
                     1,
                 );
                 #[cfg(test)]
@@ -626,6 +712,7 @@ impl<'a> Placement<'a> {
         Cow::Borrowed(&order[..first])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn account_raw(
         &mut self,
         uuid: IndexUuid,
@@ -633,6 +720,7 @@ impl<'a> Placement<'a> {
         shards: u32,
         wanted: &[NodeId],
         primary: Option<&NodeId>,
+        moves: &[CopyMove],
         sign: i64,
     ) {
         let shards = i64::from(shards) * sign;
@@ -640,6 +728,7 @@ impl<'a> Placement<'a> {
             bump(&mut self.copies, node, sign);
             bump(&mut self.shards, node, shards);
             if split {
+                bump_index(&mut self.index_copies, uuid, node, sign);
                 bump_index(&mut self.index_shards, uuid, node, shards);
             }
         }
@@ -649,11 +738,35 @@ impl<'a> Placement<'a> {
             if split {
                 bump_index(&mut self.index_primary_shards, uuid, primary, shards);
             }
+            // Reserve the target of a running primary move against primary (and shard) limits
+            // so concurrent moves cannot exceed `total_primary_shards_per_node` or
+            // `total_shards_per_node` (gated on v6 for deterministic pre-v6 replay).
+            if self.rules.weighted_balance
+                && let Some(target) = moves.iter().find(|m| m.from == *primary).map(|m| &m.to)
+            {
+                if !wanted.contains(target) {
+                    bump(&mut self.shards, target, shards);
+                    if split {
+                        bump_index(&mut self.index_shards, uuid, target, shards);
+                    }
+                }
+                bump(&mut self.primary_shards, target, shards);
+                if split {
+                    bump_index(&mut self.index_primary_shards, uuid, target, shards);
+                }
+            }
         }
     }
 
-    fn account(&mut self, s: &Subject, wanted: &[NodeId], primary: Option<&NodeId>, sign: i64) {
-        self.account_raw(s.uuid, s.split, s.shards, wanted, primary, sign);
+    fn account(
+        &mut self,
+        s: &Subject,
+        wanted: &[NodeId],
+        primary: Option<&NodeId>,
+        moves: &[CopyMove],
+        sign: i64,
+    ) {
+        self.account_raw(s.uuid, s.split, s.shards, wanted, primary, moves, sign);
     }
 
     /// What the planner needs to know about an allocation unit with these settings.
@@ -784,6 +897,47 @@ impl<'a> Placement<'a> {
             .cloned()
     }
 
+    /// Copies of index `s` held by `node` (always `0` when the index is not split and `node` is
+    /// not counted for the current unit).
+    fn index_copy_count(&self, s: &Subject, node: &NodeId) -> i64 {
+        if s.split {
+            count_index(&self.index_copies, s.uuid, node)
+        } else {
+            0
+        }
+    }
+
+    /// Primary copies of index `s` held by `node` (for split indices; `0` for whole indices).
+    fn index_primary_count(&self, s: &Subject, node: &NodeId) -> i64 {
+        if s.split {
+            count_index(&self.index_primary_shards, s.uuid, node)
+        } else {
+            0
+        }
+    }
+
+    /// Relative balance weight of `node` for placing a copy of `s`.
+    /// Equivalent to OpenSearch's `theta0 * (node_copies - avg_copies) + theta1 * (node_index_copies - avg_index_copies)`
+    /// because the averages are constant across all candidates for the same index.
+    fn weight_key(&self, s: &Subject, node: &NodeId) -> OrdF64 {
+        let total = count(&self.copies, node) as f64;
+        let idx = self.index_copy_count(s, node) as f64;
+        OrdF64(self.rules.theta0 * total + self.rules.theta1 * idx)
+    }
+
+    /// Difference `weight(src, s) - weight(dst, s)` with averages canceled algebraically.
+    fn weight_diff(&self, src_total: i64, dst_total: i64, src_idx: i64, dst_idx: i64) -> f64 {
+        self.rules.theta0 * ((src_total - dst_total) as f64)
+            + self.rules.theta1 * ((src_idx - dst_idx) as f64)
+    }
+
+    /// Relative primary balance weight of `node` for `s` when `prefer_primary` is enabled.
+    fn primary_weight_key(&self, s: &Subject, node: &NodeId) -> OrdF64 {
+        let total = count(&self.primaries, node) as f64;
+        let idx = self.index_primary_count(s, node) as f64;
+        OrdF64(self.rules.theta0 * total + self.rules.theta1 * idx)
+    }
+
     /// Present candidate with the fewest primaries; ties by order, then id.
     fn pick<'n>(&self, candidates: impl Iterator<Item = &'n NodeId>) -> Option<NodeId> {
         self.pick_by(
@@ -793,31 +947,92 @@ impl<'a> Placement<'a> {
         )
     }
 
-    /// Allowed node that holds the fewest copies and is not in `wanted`.
+    /// Present candidate for a new primary copy: at placement version 6 spreads primaries of the
+    /// same index first, then total primaries (or weighted primaries when `prefer_primary` is
+    /// enabled); before version 6 picks by total primaries only (1.2.1 behavior).
+    fn pick_fresh_primary<'n>(
+        &self,
+        s: &Subject,
+        candidates: impl Iterator<Item = &'n NodeId>,
+    ) -> Option<NodeId> {
+        if !self.rules.weighted_balance {
+            return self.pick_by(
+                candidates,
+                |n| self.passes(s, n, true),
+                |n| count(&self.primaries, n),
+            );
+        }
+        if self.rules.prefer_primary {
+            self.pick_by(
+                candidates,
+                |n| self.passes(s, n, true),
+                |n| (self.primary_weight_key(s, n), self.weight_key(s, n)),
+            )
+        } else {
+            self.pick_by(
+                candidates,
+                |n| self.passes(s, n, true),
+                |n| (self.index_primary_count(s, n), count(&self.primaries, n)),
+            )
+        }
+    }
+
+    /// Allowed node with the lowest balance weight (or fewest total copies before version 6) that
+    /// is not in `wanted`.
     fn least_loaded(&self, s: &Subject, wanted: &[NodeId], primary: bool) -> Option<NodeId> {
-        self.pick_by(
-            self.order.iter().filter(|n| !wanted.contains(n)),
-            |n| self.passes(s, n, primary),
-            |n| count(&self.copies, n),
-        )
+        if !self.rules.weighted_balance {
+            return self.pick_by(
+                self.order.iter().filter(|n| !wanted.contains(n)),
+                |n| self.passes(s, n, primary),
+                |n| count(&self.copies, n),
+            );
+        }
+        if primary && self.rules.prefer_primary {
+            self.pick_by(
+                self.order.iter().filter(|n| !wanted.contains(n)),
+                |n| self.passes(s, n, primary),
+                |n| (self.primary_weight_key(s, n), self.weight_key(s, n)),
+            )
+        } else {
+            self.pick_by(
+                self.order.iter().filter(|n| !wanted.contains(n)),
+                |n| self.passes(s, n, primary),
+                |n| self.weight_key(s, n),
+            )
+        }
     }
 
     /// Drops the places that are not needed: places without a copy first, then the replicas on
-    /// the fullest nodes; the primary stays.
-    fn shrink(&self, wanted: &mut Vec<NodeId>, want_n: usize, cur: &IndexAllocation) {
+    /// the heaviest nodes (or fullest by total copies before version 6); the primary stays.
+    fn shrink(&self, s: &Subject, wanted: &mut Vec<NodeId>, want_n: usize, cur: &IndexAllocation) {
         while wanted.len() > want_n {
-            let victim = wanted
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, n)| {
-                    (
-                        u8::from(cur.in_sync.contains(*n)),
-                        u8::from(cur.primary.as_ref() == Some(*n)),
-                        std::cmp::Reverse(count(&self.copies, n)),
-                        std::cmp::Reverse(self.rank(n)),
-                    )
-                })
-                .map(|(i, _)| i);
+            let victim = if self.rules.weighted_balance {
+                wanted
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, n)| {
+                        (
+                            u8::from(cur.in_sync.contains(*n)),
+                            u8::from(cur.primary.as_ref() == Some(*n)),
+                            std::cmp::Reverse(self.weight_key(s, n)),
+                            std::cmp::Reverse(self.rank(n)),
+                        )
+                    })
+                    .map(|(i, _)| i)
+            } else {
+                wanted
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, n)| {
+                        (
+                            u8::from(cur.in_sync.contains(*n)),
+                            u8::from(cur.primary.as_ref() == Some(*n)),
+                            std::cmp::Reverse(count(&self.copies, n)),
+                            std::cmp::Reverse(self.rank(n)),
+                        )
+                    })
+                    .map(|(i, _)| i)
+            };
             match victim {
                 Some(i) => {
                     wanted.remove(i);
@@ -872,7 +1087,7 @@ impl<'a> Placement<'a> {
         } else {
             self.counted_wanted(cur, s.stored_replicas).into_owned()
         };
-        self.shrink(&mut wanted, want_n, cur);
+        self.shrink(s, &mut wanted, want_n, cur);
         self.fill(s, &mut wanted, want_n);
         let mut next = cur.clone();
         next.wanted = wanted;
@@ -883,11 +1098,7 @@ impl<'a> Placement<'a> {
         if next.primary.is_none() {
             let pick = if fresh {
                 if self.allocation_enabled(s, true, true) {
-                    self.pick_by(
-                        next.wanted.iter(),
-                        |n| self.passes(s, n, true),
-                        |n| count(&self.primaries, n),
-                    )
+                    self.pick_fresh_primary(s, next.wanted.iter())
                 } else {
                     None
                 }
@@ -943,16 +1154,25 @@ impl<'a> Placement<'a> {
         }
 
         let new_copies = self.allocation_enabled(s, false, false);
-        let recovering = next
-            .wanted
-            .iter()
-            .filter(|n| {
-                self.present(n)
-                    && !next.in_sync.contains(n)
-                    && (new_copies || cur.recovering.contains(n))
-            })
-            .cloned()
-            .collect();
+        let new_primaries = self.allocation_enabled(s, true, false);
+        let recovering =
+            next.wanted
+                .iter()
+                .filter(|n| {
+                    // With `allocation.enable=primaries`, a primary's relocation target must still
+                    // recover or the move slot stays occupied forever (gated on v6).
+                    let primary_move_target = self.rules.weighted_balance
+                        && next.primary.as_ref().is_some_and(|p| {
+                            next.moves.iter().any(|m| m.from == *p && m.to == **n)
+                        });
+                    self.present(n)
+                        && !next.in_sync.contains(n)
+                        && (new_copies
+                            || (primary_move_target && new_primaries)
+                            || cur.recovering.contains(n))
+                })
+                .cloned()
+                .collect();
         next.recovering = recovering;
         next
     }
@@ -970,9 +1190,9 @@ impl<'a> Placement<'a> {
             self.steps.units_reconciled += 1;
         }
         let old = self.counted_wanted(accounted, s.stored_replicas);
-        self.account(s, &old, accounted.primary.as_ref(), -1);
+        self.account(s, &old, accounted.primary.as_ref(), &accounted.moves, -1);
         let next = self.plan(s, cur);
-        self.account(s, &next.wanted, next.primary.as_ref(), 1);
+        self.account(s, &next.wanted, next.primary.as_ref(), &next.moves, 1);
         next
     }
 
@@ -985,10 +1205,10 @@ impl<'a> Placement<'a> {
         node: &NodeId,
     ) -> IndexAllocation {
         let old = self.counted_wanted(cur, s.stored_replicas);
-        self.account(s, &old, cur.primary.as_ref(), -1);
+        self.account(s, &old, cur.primary.as_ref(), &cur.moves, -1);
         let next = self.node_left_inner(cur, node);
         let new = self.counted_wanted(&next, s.stored_replicas);
-        self.account(s, &new, next.primary.as_ref(), 1);
+        self.account(s, &new, next.primary.as_ref(), &next.moves, 1);
         next
     }
 
@@ -1081,8 +1301,264 @@ impl<'a> Placement<'a> {
         }
     }
 
-    /// A unit whose copy on `src` may move to `dst`; copies of replicas go first.
-    fn find_move(
+    /// Whether moving a copy of `w` from `src` to `dst` is permitted by settings and filters.
+    fn can_move_unit(&self, w: &Work, src: &NodeId, dst: &NodeId) -> bool {
+        let holds_primary = w.alloc.primary.as_ref() == Some(src);
+        !w.alloc.wanted.contains(dst)
+            && w.subject.rebalance.allows(holds_primary)
+            && self.allocation_enabled(&w.subject, holds_primary, false)
+            && self.passes(&w.subject, dst, holds_primary)
+    }
+
+    /// Number of copies of `w`'s index that `node` holds (`1` if whole and present, `0` otherwise;
+    /// full per-index copy count when split).
+    fn unit_index_copies(&self, w: &Work, node: &NodeId) -> i64 {
+        if w.subject.split {
+            count_index(&self.index_copies, w.subject.uuid, node)
+        } else {
+            i64::from(w.alloc.wanted.contains(node))
+        }
+    }
+
+    /// Primary copy difference `(src_primaries - dst_primaries, src_idx_primaries - dst_idx_primaries)`
+    /// as a weighted difference for `prefer_primary`.
+    fn primary_weight_diff(&self, w: &Work, src: &NodeId, dst: &NodeId) -> f64 {
+        let p_src = count(&self.primaries, src);
+        let p_dst = count(&self.primaries, dst);
+        let ip_src = if w.subject.split {
+            count_index(&self.index_primary_shards, w.subject.uuid, src)
+        } else {
+            1
+        };
+        let ip_dst = if w.subject.split {
+            count_index(&self.index_primary_shards, w.subject.uuid, dst)
+        } else {
+            0
+        };
+        self.weight_diff(p_src, p_dst, ip_src, ip_dst)
+    }
+
+    /// Maximum `(max_node_copies - min_node_copies)` across present data nodes for any split index
+    /// (returns `0` when there are no split indices).
+    fn max_split_index_spread(&self, nodes: &[&'a NodeId]) -> i64 {
+        let mut best = 0i64;
+        for per_node in self.index_copies.values() {
+            let mut low = i64::MAX;
+            let mut high = i64::MIN;
+            for n in nodes {
+                let c = count(per_node, n);
+                low = low.min(c);
+                high = high.max(c);
+            }
+            if high > low {
+                best = best.max(high - low);
+            }
+        }
+        best
+    }
+
+    /// Best eligible unit move from `src` to `dst` above `min_diff`.
+    /// Prefers higher weight difference, then replicas before primaries.
+    #[allow(clippy::too_many_arguments)]
+    fn best_move_between(
+        &mut self,
+        work: &[Work],
+        held: &BTreeMap<&NodeId, Vec<usize>>,
+        moved: &[bool],
+        src: &NodeId,
+        dst: &NodeId,
+        src_total: i64,
+        dst_total: i64,
+        min_diff: f64,
+        stop_at_idx_diff: i64,
+    ) -> Option<(usize, f64)> {
+        let list = held.get(src)?;
+        let mut best: Option<(usize, bool, f64)> = None;
+        for primary_pass in [false, true] {
+            for &i in list {
+                #[cfg(test)]
+                {
+                    self.steps.rebalance_checks += 1;
+                }
+                let w = &work[i];
+                let holds_primary = w.alloc.primary.as_ref() == Some(src);
+                if moved[i] || holds_primary != primary_pass || !self.can_move_unit(w, src, dst) {
+                    continue;
+                }
+                let src_idx = self.unit_index_copies(w, src);
+                let dst_idx = self.unit_index_copies(w, dst);
+                let idx_diff = src_idx - dst_idx;
+                let diff = self.weight_diff(src_total, dst_total, src_idx, dst_idx);
+                if diff <= min_diff {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((_, best_primary, best_diff)) => {
+                        diff > best_diff + WEIGHT_EPS
+                            || ((diff - best_diff).abs() <= WEIGHT_EPS
+                                && !holds_primary
+                                && best_primary)
+                    }
+                };
+                if better {
+                    best = Some((i, holds_primary, diff));
+                    if !primary_pass && idx_diff >= stop_at_idx_diff {
+                        return Some((i, diff));
+                    }
+                }
+            }
+            if let Some((i, _, diff)) = best {
+                return Some((i, diff));
+            }
+        }
+        None
+    }
+
+    /// Best move of a copy belonging to a split index whose copy spread across `nodes` is at least
+    /// `2`, so per-index imbalances are fixed even when total copies per node are equal.
+    fn find_split_index_move(
+        &mut self,
+        work: &[Work],
+        held_by_index: &BTreeMap<IndexUuid, Vec<usize>>,
+        moved: &[bool],
+        nodes: &[&'a NodeId],
+        min_diff: f64,
+    ) -> Option<(usize, NodeId, NodeId, f64)> {
+        let mut best: Option<(usize, NodeId, NodeId, bool, f64)> = None;
+        for (uuid, per_node) in &self.index_copies {
+            let mut per_node_counts: Vec<(i64, usize, &NodeId)> = nodes
+                .iter()
+                .map(|n| (count(per_node, n), self.rank(n), *n))
+                .collect();
+            let low = per_node_counts.iter().map(|x| x.0).min().unwrap_or(0);
+            let high = per_node_counts.iter().map(|x| x.0).max().unwrap_or(0);
+            if high - low < 2 {
+                continue;
+            }
+            let Some(unit_indices) = held_by_index.get(uuid) else {
+                continue;
+            };
+            per_node_counts.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+            for &(src_idx, _, src) in &per_node_counts {
+                if src_idx - low < 2 {
+                    break;
+                }
+                let src_total = count(&self.copies, src);
+                for &(dst_idx, _, dst) in per_node_counts.iter().rev() {
+                    if src_idx - dst_idx < 2 {
+                        break;
+                    }
+                    let dst_total = count(&self.copies, dst);
+                    let diff = self.weight_diff(src_total, dst_total, src_idx, dst_idx);
+                    if diff <= min_diff {
+                        continue;
+                    }
+                    let already_better = best
+                        .as_ref()
+                        .is_some_and(|(_, _, _, _, d)| diff <= *d + WEIGHT_EPS);
+                    if already_better {
+                        continue;
+                    }
+                    for primary_pass in [false, true] {
+                        let mut picked = false;
+                        for &i in unit_indices {
+                            let w = &work[i];
+                            if moved[i] || !w.alloc.wanted.contains(src) {
+                                continue;
+                            }
+                            let holds_primary = w.alloc.primary.as_ref() == Some(src);
+                            if holds_primary != primary_pass {
+                                continue;
+                            }
+                            #[cfg(test)]
+                            {
+                                self.steps.rebalance_checks += 1;
+                            }
+                            if !self.can_move_unit(w, src, dst) {
+                                continue;
+                            }
+                            best = Some((i, src.clone(), dst.clone(), holds_primary, diff));
+                            picked = true;
+                            break;
+                        }
+                        if picked {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(i, src, dst, _, diff)| (i, src, dst, diff))
+    }
+
+    /// When `balance.prefer_primary` is enabled, finds a primary copy whose move strictly improves
+    /// primary balance without violating the total/index balance threshold in the wrong direction.
+    fn find_prefer_primary_move(
+        &mut self,
+        work: &[Work],
+        held: &BTreeMap<&NodeId, Vec<usize>>,
+        moved: &[bool],
+        nodes: &[&'a NodeId],
+        min_diff: f64,
+    ) -> Option<(usize, NodeId, NodeId)> {
+        let mut sources: Vec<(i64, usize, &NodeId)> = nodes
+            .iter()
+            .map(|n| (count(&self.primaries, n), self.rank(n), *n))
+            .collect();
+        let mut targets = sources.clone();
+        sources.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        targets.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut best: Option<(usize, NodeId, NodeId, f64)> = None;
+        for (p_heavy, _, src) in &sources {
+            for (p_light, _, dst) in &targets {
+                if p_heavy <= p_light {
+                    break;
+                }
+                let Some(list) = held.get(src) else {
+                    continue;
+                };
+                let src_total = count(&self.copies, src);
+                let dst_total = count(&self.copies, dst);
+                for &i in list {
+                    let w = &work[i];
+                    if moved[i] || w.alloc.primary.as_ref() != Some(src) {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.steps.rebalance_checks += 1;
+                    }
+                    if !self.can_move_unit(w, src, dst) {
+                        continue;
+                    }
+                    let src_idx = self.unit_index_copies(w, src);
+                    let dst_idx = self.unit_index_copies(w, dst);
+                    let copy_diff = self.weight_diff(src_total, dst_total, src_idx, dst_idx);
+                    // Only allow a primary-balancing move if the regular pass cannot immediately
+                    // undo it in the opposite direction (`2.0 - copy_diff <= min_diff`).
+                    if copy_diff < 2.0 - min_diff {
+                        continue;
+                    }
+                    let p_diff = self.primary_weight_diff(w, src, dst);
+                    if p_diff <= min_diff {
+                        continue;
+                    }
+                    if best
+                        .as_ref()
+                        .is_none_or(|(_, _, _, d)| p_diff > *d + WEIGHT_EPS)
+                    {
+                        best = Some((i, (*src).clone(), (*dst).clone(), p_diff));
+                    }
+                }
+            }
+        }
+        best.map(|(i, src, dst, _)| (i, src, dst))
+    }
+
+    /// Pre-v6 move selection: first eligible unit whose copy on `src` may move to `dst`;
+    /// copies of replicas go first (exact 1.2.1 behavior).
+    fn find_move_legacy(
         &mut self,
         work: &[Work],
         held: &BTreeMap<&NodeId, Vec<usize>>,
@@ -1099,13 +1575,7 @@ impl<'a> Placement<'a> {
                 }
                 let w = &work[i];
                 let holds_primary = w.alloc.primary.as_ref() == Some(src);
-                if moved[i]
-                    || holds_primary != primary_pass
-                    || w.alloc.wanted.contains(dst)
-                    || !w.subject.rebalance.allows(holds_primary)
-                    || !self.allocation_enabled(&w.subject, holds_primary, false)
-                    || !self.passes(&w.subject, dst, holds_primary)
-                {
+                if moved[i] || holds_primary != primary_pass || !self.can_move_unit(w, src, dst) {
                     continue;
                 }
                 return Some(i);
@@ -1114,30 +1584,15 @@ impl<'a> Placement<'a> {
         None
     }
 
-    /// Moves copies from the fullest to the emptiest node until the difference is below two,
-    /// as far as the settings allow. An index moves at most once per run.
-    pub(crate) fn rebalance(&mut self, work: &mut [Work]) {
-        let limit = usize::try_from(self.rules.concurrent).unwrap_or(usize::MAX);
-        let mut moving = work.iter().filter(|w| w.alloc.is_moving()).count();
-        if moving >= limit || !self.rebalance_allowed(work) {
-            return;
-        }
-        let order: &'a [NodeId] = self.order;
-        let nodes: Vec<&'a NodeId> = order.iter().filter(|n| self.present_data(n)).collect();
-        if nodes.len() < 2 {
-            return;
-        }
-        let mut held: BTreeMap<&NodeId, Vec<usize>> =
-            nodes.iter().map(|n| (*n, Vec::new())).collect();
-        for (i, w) in work.iter().enumerate() {
-            if self.stable(w) {
-                for node in &w.alloc.wanted {
-                    if let Some(list) = held.get_mut(node) {
-                        list.push(i);
-                    }
-                }
-            }
-        }
+    /// Pre-v6 rebalance: moves copies from fullest to emptiest node until total difference < 2.
+    fn rebalance_legacy(
+        &mut self,
+        work: &mut [Work],
+        nodes: &[&'a NodeId],
+        held: &BTreeMap<&NodeId, Vec<usize>>,
+        mut moving: usize,
+        limit: usize,
+    ) {
         let mut moved = vec![false; work.len()];
         let mut started = 0usize;
         while moving < limit && started < MAX_MOVES_PER_RUN {
@@ -1154,7 +1609,7 @@ impl<'a> Placement<'a> {
                     if heavy - light < 2 {
                         break;
                     }
-                    if let Some(i) = self.find_move(work, &held, &moved, src, dst) {
+                    if let Some(i) = self.find_move_legacy(work, held, &moved, src, dst) {
                         found = Some((i, (*src).clone(), (*dst).clone()));
                         break 'search;
                     }
@@ -1168,12 +1623,151 @@ impl<'a> Placement<'a> {
                 &work[i].subject,
                 &before.wanted,
                 before.primary.as_ref(),
+                &before.moves,
                 -1,
             );
             let mut changed = before;
             changed.redirect(&src, &dst);
             let next = self.plan(&work[i].subject, &changed);
-            self.account(&work[i].subject, &next.wanted, next.primary.as_ref(), 1);
+            self.account(
+                &work[i].subject,
+                &next.wanted,
+                next.primary.as_ref(),
+                &next.moves,
+                1,
+            );
+            work[i].alloc = next;
+            moved[i] = true;
+            moving += 1;
+            started += 1;
+        }
+    }
+
+    /// Moves copies to lower the weighted total + per-index imbalance until no move exceeds the
+    /// configured threshold, as far as `cluster_concurrent_rebalance` and the other settings allow.
+    /// A unit moves at most once per run.
+    pub(crate) fn rebalance(&mut self, work: &mut [Work]) {
+        let limit = usize::try_from(self.rules.concurrent).unwrap_or(usize::MAX);
+        let mut moving = work.iter().filter(|w| w.alloc.is_moving()).count();
+        if moving >= limit || !self.rebalance_allowed(work) {
+            return;
+        }
+        let order: &'a [NodeId] = self.order;
+        let nodes: Vec<&'a NodeId> = order.iter().filter(|n| self.present_data(n)).collect();
+        if nodes.len() < 2 {
+            return;
+        }
+        let mut held: BTreeMap<&NodeId, Vec<usize>> =
+            nodes.iter().map(|n| (*n, Vec::new())).collect();
+        let mut held_by_index: BTreeMap<IndexUuid, Vec<usize>> = BTreeMap::new();
+        for (i, w) in work.iter().enumerate() {
+            if self.stable(w) {
+                if self.rules.weighted_balance && w.subject.split {
+                    held_by_index.entry(w.subject.uuid).or_default().push(i);
+                }
+                for node in &w.alloc.wanted {
+                    if let Some(list) = held.get_mut(node) {
+                        list.push(i);
+                    }
+                }
+            }
+        }
+        if !self.rules.weighted_balance {
+            self.rebalance_legacy(work, &nodes, &held, moving, limit);
+            return;
+        }
+        let min_diff = self.rules.move_threshold();
+        let mut moved = vec![false; work.len()];
+        let mut started = 0usize;
+        while moving < limit && started < MAX_MOVES_PER_RUN {
+            let mut sources: Vec<(i64, usize, &NodeId)> = nodes
+                .iter()
+                .map(|n| (count(&self.copies, n), self.rank(n), *n))
+                .collect();
+            let mut targets = sources.clone();
+            sources.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+            targets.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let max_total = sources[0].0;
+            let min_total = targets[0].0;
+            let max_idx_spread = self.max_split_index_spread(&nodes).max(1);
+            let mut found: Option<(usize, NodeId, NodeId, f64)> = None;
+
+            if self.weight_diff(max_total, min_total, max_idx_spread, 0) > min_diff {
+                // First look at split indices whose copy count differs by >= 2 across nodes;
+                // this catches per-index imbalances even when total node counts are equal.
+                if self.rules.theta1 > 0.0 && max_idx_spread >= 2 {
+                    found =
+                        self.find_split_index_move(work, &held_by_index, &moved, &nodes, min_diff);
+                }
+                // Then look at total-heavy -> total-light pairs that can still beat the best move
+                // (or threshold). For whole indices, `idx_diff` is always `1`.
+                let mut best_floor = found.as_ref().map_or(min_diff, |x| x.3 + WEIGHT_EPS);
+                'search: for &(heavy, _, src) in &sources {
+                    if self.weight_diff(heavy, min_total, max_idx_spread, 0) <= best_floor {
+                        break;
+                    }
+                    for &(light, _, dst) in &targets {
+                        if heavy - light <= 0 {
+                            break;
+                        }
+                        if self.weight_diff(heavy, light, max_idx_spread, 0) <= best_floor {
+                            break;
+                        }
+                        if let Some((i, diff)) = self.best_move_between(
+                            work,
+                            &held,
+                            &moved,
+                            src,
+                            dst,
+                            heavy,
+                            light,
+                            best_floor,
+                            max_idx_spread,
+                        ) {
+                            found = Some((i, src.clone(), dst.clone(), diff));
+                            best_floor = diff + WEIGHT_EPS;
+                            // A heaviest-to-lightest replica move with maximum index spread cannot
+                            // be beaten by any other pair.
+                            if heavy == max_total
+                                && light == min_total
+                                && diff + WEIGHT_EPS
+                                    >= self.weight_diff(max_total, min_total, max_idx_spread, 0)
+                            {
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let chosen = match found {
+                Some((i, src, dst, _)) => Some((i, src, dst)),
+                None if self.rules.prefer_primary => {
+                    self.find_prefer_primary_move(work, &held, &moved, &nodes, min_diff)
+                }
+                None => None,
+            };
+            let Some((i, src, dst)) = chosen else {
+                break;
+            };
+            let before = work[i].alloc.clone();
+            self.account(
+                &work[i].subject,
+                &before.wanted,
+                before.primary.as_ref(),
+                &before.moves,
+                -1,
+            );
+            let mut changed = before;
+            changed.redirect(&src, &dst);
+            let next = self.plan(&work[i].subject, &changed);
+            self.account(
+                &work[i].subject,
+                &next.wanted,
+                next.primary.as_ref(),
+                &next.moves,
+                1,
+            );
             work[i].alloc = next;
             moved[i] = true;
             moving += 1;
@@ -1205,7 +1799,7 @@ impl<'a> Placement<'a> {
         }
         let holds_primary = cur.primary.as_ref() == Some(from);
         let old = self.counted_wanted(cur, s.stored_replicas);
-        self.account(s, &old, cur.primary.as_ref(), -1);
+        self.account(s, &old, cur.primary.as_ref(), &cur.moves, -1);
         let verdict = if !self.present_data(to) {
             Err(format!("node [{to}] is not a data node that is present"))
         } else if !self.allocation_enabled(s, holds_primary, false) {
@@ -1227,10 +1821,10 @@ impl<'a> Placement<'a> {
             Ok(self.plan(s, &changed))
         };
         let result = verdict.inspect(|next| {
-            self.account(s, &next.wanted, next.primary.as_ref(), 1);
+            self.account(s, &next.wanted, next.primary.as_ref(), &next.moves, 1);
         });
         if result.is_err() {
-            self.account(s, &old, cur.primary.as_ref(), 1);
+            self.account(s, &old, cur.primary.as_ref(), &cur.moves, 1);
         }
         result
     }
@@ -1251,11 +1845,11 @@ impl<'a> Placement<'a> {
             return Err(format!("no copy of the index is moving on node [{node}]"));
         };
         let old = self.counted_wanted(cur, s.stored_replicas);
-        self.account(s, &old, cur.primary.as_ref(), -1);
+        self.account(s, &old, cur.primary.as_ref(), &cur.moves, -1);
         let mut changed = cur.clone();
         changed.redirect(&to, &from);
         let next = self.plan(s, &changed);
-        self.account(s, &next.wanted, next.primary.as_ref(), 1);
+        self.account(s, &next.wanted, next.primary.as_ref(), &next.moves, 1);
         Ok(next)
     }
 
@@ -1350,9 +1944,9 @@ impl<'a> Placement<'a> {
             ));
         }
         let old = self.counted_wanted(cur, s.stored_replicas);
-        self.account(s, &old, cur.primary.as_ref(), -1);
+        self.account(s, &old, cur.primary.as_ref(), &cur.moves, -1);
         let refusal = self.replica_refusal(s, to);
-        self.account(s, &old, cur.primary.as_ref(), 1);
+        self.account(s, &old, cur.primary.as_ref(), &cur.moves, 1);
         if let Some((_, reason)) = refusal {
             return Err(format!(
                 "[allocate_replica] allocation of [{index_name}][{shard}] on node [{to}] is not allowed, reason: NO({reason})"
@@ -1441,7 +2035,7 @@ impl<'a> Placement<'a> {
             ));
         }
         let old = self.counted_wanted(cur, s.stored_replicas);
-        self.account(s, &old, cur.primary.as_ref(), -1);
+        self.account(s, &old, cur.primary.as_ref(), &cur.moves, -1);
         let mut wanted = vec![to.clone()];
         let mut recovering = Vec::new();
         if !defer_replicas && self.allocation_enabled(s, false, false) {
@@ -1466,7 +2060,7 @@ impl<'a> Placement<'a> {
             history_id: next_history_id,
             empty_primary: empty,
         };
-        self.account(s, &next.wanted, next.primary.as_ref(), 1);
+        self.account(s, &next.wanted, next.primary.as_ref(), &next.moves, 1);
         Ok(next)
     }
 }
@@ -1704,7 +2298,13 @@ impl ClusterState {
         order: &'a [NodeId],
         indices: &CoarseMap<IndexUuid, Arc<IndexMetadata>>,
     ) -> Placement<'a> {
-        Placement::new(&AllocationSettings::from_state(self), nodes, order, indices)
+        Placement::new(
+            &AllocationSettings::from_state(self),
+            nodes,
+            order,
+            indices,
+            self.placement_version,
+        )
     }
 
     fn planner<'a>(
@@ -1799,10 +2399,16 @@ impl ClusterState {
                     (alloc, extra)
                 }
                 Planner::Spread(mut placement) => {
+                    let is_split = placement.rules.weighted_balance && unit_count > 1;
+                    let unit_shards = if is_split {
+                        1
+                    } else {
+                        settings.number_of_shards
+                    };
                     let subject = placement.subject(
                         uuid,
-                        false,
-                        settings.number_of_shards,
+                        is_split,
+                        unit_shards,
                         settings.number_of_replicas,
                         settings.number_of_replicas,
                         &settings.extra,
@@ -2773,7 +3379,7 @@ impl ClusterState {
         if version <= self.placement_version {
             return Ok(self.unchanged_transition(delta));
         }
-        if version > RESIZE_OWNER_PLACEMENT_VERSION {
+        if version > LATEST_PLACEMENT_VERSION {
             return Err(QuorixError::IllegalArgument {
                 reason: format!("placement version [{version}] is not known to this node"),
             });

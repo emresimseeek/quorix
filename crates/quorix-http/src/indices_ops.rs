@@ -3453,4 +3453,100 @@ mod resize_guard_tests {
         }
         reconciler.stop().await;
     }
+
+    #[test]
+    fn v4_member_refuses_resize_check_and_names_lagging_member() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index(
+                "src_v4",
+                br#"{"settings":{"number_of_shards":1,"index.blocks.write":true}}"#,
+            )
+            .expect("create src_v4");
+        let join_node = |id: &str, raft_id: u64, present: bool, version: u32| {
+            engine
+                .metadata_store()
+                .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                    node: quorix_common::ClusterNode {
+                        id: quorix_common::NodeId::new(id).expect("id"),
+                        raft_id,
+                        name: id.to_owned(),
+                        control_addr: String::new(),
+                        data_addr: String::new(),
+                        http_addr: String::new(),
+                        roles: vec!["data".to_owned()],
+                        version: "1.1.1".to_owned(),
+                        attributes: std::collections::BTreeMap::new(),
+                        present,
+                        placement_version: version,
+                        process_id: format!("{id}-1"),
+                    },
+                })
+                .expect("join node");
+        };
+        join_node("a", 1, true, quorix_common::RESIZE_OWNER_PLACEMENT_VERSION);
+        join_node(
+            "old-v4-node",
+            2,
+            false,
+            quorix_common::HISTORY_PLACEMENT_VERSION,
+        );
+        engine
+            .metadata_store()
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::PLACEMENT_VERSION,
+                nodes: vec![
+                    quorix_common::NodeId::new("a").expect("id"),
+                    quorix_common::NodeId::new("old-v4-node").expect("id"),
+                ],
+            })
+            .expect("raise v1");
+        join_node("a", 1, true, quorix_common::RESIZE_OWNER_PLACEMENT_VERSION);
+        join_node(
+            "old-v4-node",
+            2,
+            false,
+            quorix_common::HISTORY_PLACEMENT_VERSION,
+        );
+        engine
+            .metadata_store()
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                nodes: vec![
+                    quorix_common::NodeId::new("a").expect("id"),
+                    quorix_common::NodeId::new("old-v4-node").expect("id"),
+                ],
+            })
+            .expect("raise v4");
+
+        // Read-only readiness check (used by sync, async, and ISM resize entry points) refuses
+        // with 503 naming the lagging v4 member without creating a target or touching the source.
+        let err = engine
+            .check_resize_placement_ready()
+            .expect_err("v4 member must refuse resize check");
+        assert_eq!(err.status_code(), 503, "expected 503, got: {err}");
+        assert!(
+            err.to_string().contains("old-v4-node"),
+            "expected lagging member name in error: {err}"
+        );
+        let err = engine
+            .ensure_resize_placement_version()
+            .expect_err("v4 member must refuse resize version raise");
+        assert_eq!(err.status_code(), 503, "expected 503, got: {err}");
+        assert!(
+            err.to_string().contains("old-v4-node"),
+            "expected lagging member name in error: {err}"
+        );
+        assert!(
+            engine
+                .metadata_store()
+                .current_state()
+                .index_by_name("dst_v4")
+                .is_none()
+        );
+        assert_eq!(
+            engine.metadata_store().current_state().placement_version,
+            quorix_common::HISTORY_PLACEMENT_VERSION
+        );
+    }
 }
