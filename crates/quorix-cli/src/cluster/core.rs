@@ -164,6 +164,10 @@ pub struct ClusterCore {
     /// The state that the engine and the replication of this node follow; behind the Raft state
     /// while a change is applied.
     applied: watch::Sender<Option<Arc<ClusterState>>>,
+    /// Shared per-member `METHOD_APPLIED_WAIT` watchers keyed by `NodeId` (tagged with
+    /// `process_id` so restarted processes never reuse an older process's progress).
+    member_watchers:
+        std::sync::Mutex<std::collections::BTreeMap<NodeId, (String, Arc<MemberWatcher>)>>,
     seekers: RwLock<std::collections::BTreeMap<NodeId, ClusterNode>>,
 }
 
@@ -348,6 +352,7 @@ impl ClusterCore {
             base_node,
             http_addr: OnceLock::new(),
             applied: watch::channel(None).0,
+            member_watchers: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             seekers: RwLock::new(std::collections::BTreeMap::new()),
             advertised_host,
         });
@@ -613,6 +618,265 @@ impl ClusterCore {
         self.applied.borrow().clone()
     }
 
+    /// Latest cluster state version applied by this node's engine (`0` before first apply).
+    #[must_use]
+    pub fn applied_state_version(&self) -> u64 {
+        self.applied
+            .borrow()
+            .as_ref()
+            .map_or(0, |s| s.state_version)
+    }
+
+    /// Records the latest engine-applied `state_version` reported by a peer process.
+    pub fn record_member_applied(&self, node_id: &NodeId, process_id: &str, version: u64) {
+        let mut map = self
+            .member_watchers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let w = match map.get(node_id) {
+            Some((pid, existing)) if pid == process_id => Arc::clone(existing),
+            _ if self
+                .state()
+                .nodes
+                .get(node_id)
+                .is_some_and(|n| n.process_id == process_id) =>
+            {
+                let w = Arc::new(MemberWatcher::new());
+                map.insert(node_id.clone(), (process_id.to_owned(), Arc::clone(&w)));
+                w
+            }
+            _ => return,
+        };
+        drop(map);
+        w.record(version);
+    }
+
+    /// Removes watchers for nodes that left or restarted with a different process id.
+    pub fn prune_member_watchers(&self, state: &ClusterState) {
+        self.member_watchers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|id, (pid, _)| {
+                state
+                    .nodes
+                    .get(id)
+                    .is_some_and(|n| n.present && n.process_id == *pid)
+            });
+    }
+
+    fn arm_member_waiter(
+        self: &Arc<Self>,
+        node_id: &NodeId,
+        process_id: &str,
+        target: u64,
+    ) -> Option<ArmedWaiter> {
+        let watcher = {
+            let mut map = self
+                .member_watchers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match map.get(node_id) {
+                Some((pid, w)) if pid == process_id => Arc::clone(w),
+                _ => {
+                    let w = Arc::new(MemberWatcher::new());
+                    map.insert(node_id.clone(), (process_id.to_owned(), Arc::clone(&w)));
+                    w
+                }
+            }
+        };
+        let rx = watcher.progress.subscribe();
+        let (applied, unsup) = *rx.borrow();
+        if unsup || applied >= target {
+            return None;
+        }
+        let _guard = WaiterGuard::new(Arc::clone(&watcher));
+        watcher.wanted.send_if_modified(|cur| {
+            let grow = target > *cur;
+            if grow {
+                *cur = target;
+            }
+            grow
+        });
+        if watcher
+            .running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            tokio::spawn(run_member_watcher(
+                Arc::clone(self),
+                node_id.clone(),
+                process_id.to_owned(),
+                Arc::clone(&watcher),
+            ));
+        }
+        Some(ArmedWaiter {
+            process_id: process_id.to_owned(),
+            _guard,
+            rx,
+        })
+    }
+
+    /// Reconciles `pending` and `verified` with currently present cluster members.
+    fn sync_applied_waiters(
+        self: &Arc<Self>,
+        state: &ClusterState,
+        target: u64,
+        pending: &mut std::collections::BTreeMap<NodeId, ArmedWaiter>,
+        verified: &mut std::collections::BTreeMap<NodeId, String>,
+    ) {
+        pending.retain(|id, armed| {
+            state
+                .nodes
+                .get(id)
+                .is_some_and(|n| n.present && n.process_id == armed.process_id)
+        });
+        verified.retain(|id, pid| {
+            state
+                .nodes
+                .get(id)
+                .is_some_and(|n| n.present && n.process_id == *pid)
+        });
+        for node in state.nodes.values() {
+            if node.id == self.node_id
+                || !node.present
+                || pending.contains_key(&node.id)
+                || verified.contains_key(&node.id)
+            {
+                continue;
+            }
+            match self.arm_member_waiter(&node.id, &node.process_id, target) {
+                Some(armed) => {
+                    pending.insert(node.id.clone(), armed);
+                }
+                None => {
+                    verified.insert(node.id.clone(), node.process_id.clone());
+                }
+            }
+        }
+    }
+
+    /// Waits until this node's engine has applied at least `target_version`, or until `deadline`.
+    pub async fn wait_local_applied(
+        &self,
+        target_version: u64,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let mut rx = self.applied.subscribe();
+        if rx
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.state_version >= target_version)
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        let ready = rx.wait_for(|state| {
+            state
+                .as_ref()
+                .is_some_and(|s| s.state_version >= target_version)
+        });
+        matches!(tokio::time::timeout_at(deadline, ready).await, Ok(Ok(_)))
+    }
+
+    /// Waits until this node and every currently present cluster member's engine has applied
+    /// `target_version`, or until `timeout` elapses. At most one `METHOD_APPLIED_WAIT` call is
+    /// open per peer process while waiters exist. Departed members drop out immediately,
+    /// restarted peers re-arm against their new process id, and peers lacking
+    /// `METHOD_APPLIED_WAIT` are skipped.
+    pub async fn wait_members_applied(
+        self: &Arc<Self>,
+        target_version: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        use quorix_common::MetadataStore;
+
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| {
+                tokio::time::Instant::now() + std::time::Duration::from_secs(86_400)
+            });
+        // Subscribe before snapshotting members so no leave or restart is missed.
+        let mut state_changes = self.raft.subscribe();
+        let state = self.state();
+        let has_others = state
+            .nodes
+            .values()
+            .any(|n| n.id != self.node_id && n.present);
+        if !has_others {
+            return if timeout.is_zero() {
+                self.applied_state_version() >= target_version
+            } else {
+                self.wait_local_applied(target_version, deadline).await
+            };
+        }
+        if timeout.is_zero() {
+            let map = self
+                .member_watchers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            return self.applied_state_version() >= target_version
+                && state
+                    .nodes
+                    .values()
+                    .filter(|n| n.id != self.node_id && n.present)
+                    .all(|n| {
+                        map.get(&n.id).is_some_and(|(pid, w)| {
+                            let (applied, unsup) = *w.progress.borrow();
+                            pid == &n.process_id && (unsup || applied >= target_version)
+                        })
+                    });
+        }
+
+        let mut verified = std::collections::BTreeMap::new();
+        let mut pending = std::collections::BTreeMap::new();
+        self.sync_applied_waiters(&state, target_version, &mut pending, &mut verified);
+        if !self.wait_local_applied(target_version, deadline).await {
+            return false;
+        }
+        loop {
+            while let Some(head_id) = pending.keys().next().cloned() {
+                let mut rx = pending[&head_id].rx.clone();
+                let (applied, unsup) = *rx.borrow();
+                if unsup || applied >= target_version {
+                    if let Some(done) = pending.remove(&head_id) {
+                        verified.insert(head_id, done.process_id);
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    res = rx.wait_for(|&(applied, unsup)| unsup || applied >= target_version) => {
+                        if res.is_err() {
+                            return false;
+                        }
+                        if let Some(done) = pending.remove(&head_id) {
+                            verified.insert(head_id, done.process_id);
+                        }
+                    }
+                    changed = state_changes.changed() => {
+                        if changed.is_err() {
+                            return false;
+                        }
+                        self.sync_applied_waiters(&self.state(), target_version, &mut pending, &mut verified);
+                    }
+                    () = tokio::time::sleep_until(deadline) => return false,
+                }
+            }
+            // Re-check all current members and process ids before reporting success: a peer that
+            // already answered may have restarted (and reopened HTTP before applying state).
+            self.sync_applied_waiters(&self.state(), target_version, &mut pending, &mut verified);
+            if pending.is_empty() {
+                return true;
+            }
+        }
+    }
+
     /// Waits until the engine took over every index whose primary the cluster state puts on this
     /// node. Between the commit of such a state and its application the engine refuses writes to
     /// the index, although every node sends them here. After `deadline` the caller goes on and
@@ -825,6 +1089,202 @@ fn should_accept_open_report(
             || (incoming.seq == prev.seq && prev.truncated && !incoming.truncated)
     } else {
         current_pid.is_empty() || prev.process_id != current_pid
+    }
+}
+
+/// Shared per-`(node_id, process_id)` watcher keeping at most one open `METHOD_APPLIED_WAIT`
+/// RPC while any caller waits for that member's engine to apply a state version.
+struct MemberWatcher {
+    /// `(applied_state_version, unsupported_method)`.
+    progress: watch::Sender<(u64, bool)>,
+    /// Highest `state_version` requested by any waiter for this peer process.
+    wanted: watch::Sender<u64>,
+    /// Active waiter count; when it drops to zero `idle_notify` stops the open poll.
+    waiters: std::sync::atomic::AtomicUsize,
+    idle_notify: tokio::sync::Notify,
+    running: AtomicBool,
+}
+
+impl MemberWatcher {
+    fn new() -> Self {
+        Self {
+            progress: watch::channel((0, false)).0,
+            wanted: watch::channel(0).0,
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            idle_notify: tokio::sync::Notify::new(),
+            running: AtomicBool::new(false),
+        }
+    }
+
+    fn record(&self, version: u64) {
+        self.progress.send_if_modified(|(cur, _)| {
+            if version > *cur {
+                *cur = version;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn mark_unsupported(&self, core: &ClusterCore, node_id: &NodeId) {
+        let changed = self.progress.send_if_modified(|(_, unsup)| {
+            if *unsup {
+                false
+            } else {
+                *unsup = true;
+                true
+            }
+        });
+        if changed {
+            core.logger.info(
+                "cluster",
+                "peer_without_applied_wait",
+                &[("node", node_id.as_str())],
+            );
+        }
+    }
+
+    fn should_run(&self, core: &ClusterCore, node_id: &NodeId, process_id: &str) -> bool {
+        if self.waiters.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        let (applied, unsupported) = *self.progress.borrow();
+        if unsupported || applied >= *self.wanted.borrow() {
+            return false;
+        }
+        core.state()
+            .nodes
+            .get(node_id)
+            .is_some_and(|n| n.present && n.process_id == process_id)
+    }
+}
+
+struct ArmedWaiter {
+    process_id: String,
+    _guard: WaiterGuard,
+    rx: watch::Receiver<(u64, bool)>,
+}
+
+struct WaiterGuard(Arc<MemberWatcher>);
+
+impl WaiterGuard {
+    fn new(watcher: Arc<MemberWatcher>) -> Self {
+        watcher
+            .waiters
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(watcher)
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if self
+            .0
+            .waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.0.idle_notify.notify_waiters();
+        }
+    }
+}
+
+/// Long-poll window for a single shared `METHOD_APPLIED_WAIT` call.
+const WATCHER_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Pause before retrying after a transient `METHOD_APPLIED_WAIT` RPC error.
+const WATCHER_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+async fn run_member_watcher(
+    core: Arc<ClusterCore>,
+    node_id: NodeId,
+    process_id: String,
+    watcher: Arc<MemberWatcher>,
+) {
+    use super::calls::{CallSpec, call_collect};
+    use super::wire::{
+        AppliedWaitReply, AppliedWaitRequest, MAX_CONTROL_ANSWER, METHOD_APPLIED_WAIT, decode,
+        encode,
+    };
+    use quorix_transport::CallClass;
+
+    loop {
+        while watcher.should_run(&core, &node_id, &process_id) {
+            let (cur_applied, _) = *watcher.progress.borrow();
+            let target = *watcher.wanted.borrow();
+            let timeout_ms = u64::try_from(WATCHER_CALL_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+            let req = AppliedWaitRequest {
+                state_version: target,
+                after_version: cur_applied,
+                timeout_ms,
+            };
+            let body = encode(&req).unwrap_or_default();
+            let idle = watcher.idle_notify.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if watcher.waiters.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                break;
+            }
+            let call = call_collect(
+                &core.network,
+                &node_id,
+                CallSpec {
+                    class: CallClass::Control,
+                    method: METHOD_APPLIED_WAIT,
+                    header: Vec::new(),
+                    body,
+                    timeout: WATCHER_CALL_TIMEOUT,
+                },
+                MAX_CONTROL_ANSWER,
+            );
+            let outcome = tokio::select! {
+                res = call => Some(res.and_then(|bytes| decode::<AppliedWaitReply>(&bytes))),
+                () = idle => None,
+            };
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            match outcome {
+                Ok(reply) => {
+                    watcher.record(reply.applied_state_version);
+                }
+                Err(err) if err.is_unsupported_method(METHOD_APPLIED_WAIT) => {
+                    watcher.mark_unsupported(&core, &node_id);
+                    break;
+                }
+                Err(_) => {
+                    let retry_idle = watcher.idle_notify.notified();
+                    tokio::pin!(retry_idle);
+                    retry_idle.as_mut().enable();
+                    if watcher.waiters.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(WATCHER_RETRY_PAUSE) => {}
+                        () = retry_idle => {}
+                    }
+                }
+            }
+        }
+        watcher
+            .running
+            .store(false, std::sync::atomic::Ordering::Release);
+        // Re-check after clearing `running` so a waiter that arrived right as the loop exited
+        // never gets stranded without a running watcher.
+        if watcher.should_run(&core, &node_id, &process_id)
+            && watcher
+                .running
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            continue;
+        }
+        break;
     }
 }
 
