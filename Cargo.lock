@@ -903,6 +903,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
 name = "const-random"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2131,6 +2137,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.3",
+ "const-oid",
  "crypto-common 0.2.2",
 ]
 
@@ -4773,6 +4780,7 @@ name = "quorix-sql-ppl"
 version = "1.2.1"
 dependencies = [
  "datafusion",
+ "md-5",
  "quorix-agg",
  "quorix-common",
  "quorix-index",
@@ -4780,6 +4788,8 @@ dependencies = [
  "quorix-search",
  "regex",
  "serde_json",
+ "sha1",
+ "sha2",
  "tokio",
 ]
 
@@ -5484,6 +5494,17 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]

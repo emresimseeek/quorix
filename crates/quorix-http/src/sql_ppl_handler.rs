@@ -314,8 +314,21 @@ fn map_sql_ppl_error_response(err: &QuorixError, is_ppl: bool) -> Resp {
         QuorixError::IllegalArgument { reason } => {
             if reason.contains("table '") && reason.contains("' not found") {
                 sql_ppl_error_response(StatusCode::NOT_FOUND, "IndexNotFoundException", reason)
-            } else if reason.contains("Schema error: No field named") {
-                sql_ppl_error_response(StatusCode::BAD_REQUEST, "SemanticCheckException", reason)
+            } else if reason.contains("Schema error: No field named")
+                || reason.starts_with("SemanticCheckException:")
+            {
+                let clean = reason
+                    .strip_prefix("SemanticCheckException: ")
+                    .unwrap_or(reason);
+                sql_ppl_error_response(StatusCode::BAD_REQUEST, "SemanticCheckException", clean)
+            } else if let Some(clean) = reason.strip_prefix("NumberFormatException: ") {
+                sql_ppl_error_response(StatusCode::BAD_REQUEST, "NumberFormatException", clean)
+            } else if let Some(clean) = reason.strip_prefix("ExpressionEvaluationException: ") {
+                sql_ppl_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "ExpressionEvaluationException",
+                    clean,
+                )
             } else if reason.starts_with("SyntaxCheckException:") {
                 let error_type = if reason.contains("Expected keyword `SELECT`")
                     || reason.contains("Query must start with")
@@ -646,21 +659,29 @@ async fn op_sql_query(
                     && !table.resolved.has_any_filter()
                     && !expose_index_col
                 {
-                    let (segments, security) = crate::sql_remote::local_table_segments(
+                    let (segments, security, schema) = crate::sql_remote::local_table_with_schema(
                         engine,
                         &table.resolved.indices[0],
                         &ctx.security_context,
+                        &mv_fields,
                     )?;
                     let reg_res = if let Some(ref fq) = filter_query {
-                        executor.register_index_with_query(
+                        executor.register_index_with_schema_and_query(
                             &table.name,
                             segments,
                             security,
                             mv_fields.clone(),
+                            schema,
                             fq.clone(),
                         )
                     } else {
-                        executor.register_index(&table.name, segments, security, mv_fields.clone())
+                        executor.register_index_with_schema(
+                            &table.name,
+                            segments,
+                            security,
+                            mv_fields.clone(),
+                            schema,
+                        )
                     };
                     reg_res.map_err(|e| QuorixError::IllegalArgument {
                         reason: e.to_string(),
@@ -668,11 +689,13 @@ async fn op_sql_query(
                 } else {
                     let mut members = Vec::with_capacity(table.resolved.indices.len());
                     for idx_name in &table.resolved.indices {
-                        let (segments, member_sec) = crate::sql_remote::local_table_segments(
-                            engine,
-                            idx_name,
-                            &ctx.security_context,
-                        )?;
+                        let (segments, member_sec, schema) =
+                            crate::sql_remote::local_table_with_schema(
+                                engine,
+                                idx_name,
+                                &ctx.security_context,
+                                &mv_fields,
+                            )?;
                         let base_query = crate::sql_remote::build_member_base_query(
                             filter_query.as_ref(),
                             table.resolved.filters_for(idx_name),
@@ -685,6 +708,7 @@ async fn op_sql_query(
                             security: member_sec,
                             base_query,
                             analyzers,
+                            schema: Some(schema),
                         });
                     }
                     executor
@@ -890,27 +914,31 @@ async fn op_ppl_query(
                 && !table.resolved.has_any_filter()
                 && !expose_index_col
             {
-                let (segments, security) = crate::sql_remote::local_table_segments(
+                let (segments, security, schema) = crate::sql_remote::local_table_with_schema(
                     engine,
                     &table.resolved.indices[0],
                     &ctx.security_context,
+                    &mv_fields,
                 )?;
                 executor.register_provider(
                     &table.name,
-                    Arc::new(QuorixTableProvider::new(
+                    Arc::new(QuorixTableProvider::with_schema(
                         segments,
                         security,
                         mv_fields.clone(),
+                        schema,
                     )),
                 );
             } else {
                 let mut members = Vec::with_capacity(table.resolved.indices.len());
                 for idx_name in &table.resolved.indices {
-                    let (segments, member_sec) = crate::sql_remote::local_table_segments(
-                        engine,
-                        idx_name,
-                        &ctx.security_context,
-                    )?;
+                    let (segments, member_sec, schema) =
+                        crate::sql_remote::local_table_with_schema(
+                            engine,
+                            idx_name,
+                            &ctx.security_context,
+                            &mv_fields,
+                        )?;
                     let base_query = crate::sql_remote::build_member_base_query(
                         None,
                         table.resolved.filters_for(idx_name),
@@ -922,6 +950,7 @@ async fn op_ppl_query(
                         security: member_sec,
                         base_query,
                         analyzers,
+                        schema: Some(schema),
                     });
                 }
                 executor.register_provider(

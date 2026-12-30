@@ -50,6 +50,7 @@ mod neural_plugin;
 mod observability_prometheus_otlp_pprof;
 mod on_behalf_of_auth;
 mod plugins_cat_nodes;
+mod ppl_functions;
 mod pull_ingestion_http;
 mod rank_feature_queries;
 mod recovery_target;

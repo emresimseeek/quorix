@@ -44,6 +44,7 @@ Before you update:
 
 ### Fixed
 
+- PPL now validates scalar and aggregate function names and argument counts at plan time (returning HTTP `400` `SemanticCheckException` naming the function instead of `null`), matches OpenSearch 3.10.1 (`plugins.calcite.enabled=true`) behavior for common math (including `md5`, `sha1` and `sha2`), string, date/time, conditional, type/conversion, JSON, IP (`cidrmatch`), multi-value, and aggregate (`c`, `distinct_count_approx`, `var_pop`, `var_samp`, `stddev_pop`, `stddev_samp`, `median`, `percentile`, `percentile_approx`, `first`/`earliest`, `last`/`latest`, `list`, `values`, `take`) functions including empty-input `stats` rows and integral `eventstats`/`streamstats sum` types, and merges index mapping fields into local single-index and multi-index/wildcard SQL/PPL schemas so mapped fields with no indexed values read as `null` instead of `400 Field [...] not found.` ([#213](https://github.com/emresimseeek/quorix/issues/213)).
 - Basic authentication now caches verified logins in a bounded ephemeral HMAC-SHA256 cache tied to `(security_epoch, cache_gen)`,
   resolves user records, roles, and epochs under a single generation, coalesces concurrent logins with retries instead of false `401`s,
   supports `plugins.security.cache.ttl_minutes` (default `60`, `0` off), clears on configuration changes and
@@ -1007,6 +1008,8 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - A `knn` query with `k` returns at most `k` hits per shard for every vector engine; OpenSearch 3.10.1 with the `faiss` engine and without memory-optimized search can return up to `k` hits per segment.
 - `icu_tokenizer` and `thai` use the ICU4X dictionaries instead of OpenSearch's ICU4J and JDK dictionaries, so word splits can still differ inside Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text (for example halfwidth voiced katakana `ｶﾞｷﾞ`, Thai words with `ๆ` or `ฯ`, and unknown Thai consonant runs such as `ฟฟฟฟฟ`). Token types, offsets, positions, and non-dictionary boundaries match OpenSearch 3.10.1.
 - `index.codec` (including `best_compression`) is accepted and returned, but stored fields use the same compression for every codec.
+- PPL rejects unknown or subsystem-specific functions (such as scalar relevance functions `match`/`match_phrase`/`multi_match`, `json_append`/`json_delete`/`json_extend`/`json_set`) with HTTP `400` `SemanticCheckException` instead of returning `null`.
+- PPL keeps a few extensions accepted by Quorix that OpenSearch 3.10.1 (`plugins.calcite.enabled=true`) rejects (for example `len`, `char_length`, `initcap`, `space`, `repeat`, `lpad`/`rpad`, `startswith`/`endswith`/`contains`, `tanh`, `toboolean`, `case(...)`, `stddev`, 2-arg integer `date_add`/`date_sub`, and window forms of `median`/`percentile`/`list`/`values`/`first`/`last`/`take`). `rand(seed)` uses SplitMix64 rather than Java's PRNG, `take(field)` order follows segment/document order without `sort`, and `truncate` with invalid arity/type returns `400` instead of OpenSearch 3.10.1's `500 SQLException`.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.2.1...HEAD
 [1.2.1]: https://github.com/emresimseeek/quorix/compare/v1.2.0...v1.2.1

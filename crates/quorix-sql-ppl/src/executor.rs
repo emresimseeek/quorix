@@ -125,6 +125,26 @@ impl QuorixSqlExecutor {
         Ok(provider)
     }
 
+    /// Registers an index with an explicit schema and a pre-lowered [`quorix_query::Query`].
+    pub fn register_index_with_schema_and_query(
+        &self,
+        index_name: &str,
+        segments: Vec<Arc<dyn SegmentReader>>,
+        security: SecurityContext,
+        multi_value_fields: BTreeSet<String>,
+        schema: SchemaRef,
+        query: Query,
+    ) -> DfResult<Arc<QuorixTableProvider>> {
+        let provider = Arc::new(
+            QuorixTableProvider::with_schema(segments, security, multi_value_fields, schema)
+                .with_query(query),
+        );
+        self.record_table(index_name, &provider);
+        self.ctx
+            .register_table(index_name, Arc::clone(&provider) as Arc<_>)?;
+        Ok(provider)
+    }
+
     /// Registers an index with a pre-lowered [`quorix_query::Query`] whose BM25 scores populate
     /// `_score: Float32`.
     pub fn register_index_with_query(

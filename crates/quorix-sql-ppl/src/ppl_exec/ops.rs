@@ -209,6 +209,10 @@ impl CellValue {
                 .as_any()
                 .downcast_ref::<Date64Array>()
                 .map_or(Self::Null, |a| Self::Int(a.value(row))),
+            DataType::Time32(TimeUnit::Second) => arr
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Time32SecondArray>()
+                .map_or(Self::Null, |a| Self::Int(i64::from(a.value(row)))),
             DataType::Timestamp(unit, _) => match unit {
                 TimeUnit::Second => arr
                     .as_any()
@@ -389,12 +393,62 @@ pub(crate) fn build_arrow_array(values: &[CellValue], data_type: &DataType) -> A
             }
             Arc::new(b.finish())
         }
+        DataType::Date32 => {
+            let mut b = datafusion::arrow::array::Date32Builder::with_capacity(values.len());
+            for v in values {
+                match v {
+                    CellValue::Null => b.append_null(),
+                    other => match parse_datetime_components(other) {
+                        Some((_, _, _, _, _, _, days)) => b.append_value(days as i32),
+                        None => match other.as_i64() {
+                            Some(d) => b.append_value(d as i32),
+                            None => b.append_null(),
+                        },
+                    },
+                }
+            }
+            Arc::new(b.finish())
+        }
+        DataType::Time32(TimeUnit::Second) => {
+            let mut b = datafusion::arrow::array::Time32SecondBuilder::with_capacity(values.len());
+            for v in values {
+                match v {
+                    CellValue::Null => b.append_null(),
+                    CellValue::Int(s) => b.append_value(*s as i32),
+                    CellValue::Str(s) => {
+                        let parts: Vec<&str> = s.trim().split(':').collect();
+                        if parts.len() == 3
+                            && let (Ok(h), Ok(m), Ok(sec)) = (
+                                parts[0].parse::<i32>(),
+                                parts[1].parse::<i32>(),
+                                parts[2].parse::<i32>(),
+                            )
+                        {
+                            b.append_value(h * 3600 + m * 60 + sec);
+                        } else {
+                            b.append_null();
+                        }
+                    }
+                    _ => b.append_null(),
+                }
+            }
+            Arc::new(b.finish())
+        }
         DataType::Timestamp(_, tz) => {
             let mut b = TimestampMillisecondBuilder::with_capacity(values.len());
             for v in values {
                 match v.as_i64() {
                     Some(ts) => b.append_value(ts),
-                    None => b.append_null(),
+                    None => match parse_datetime_components(v) {
+                        Some((_, _, _, h, mi, s, days)) => b.append_value(
+                            (days * 86_400
+                                + i64::from(h) * 3_600
+                                + i64::from(mi) * 60
+                                + i64::from(s))
+                                * 1_000,
+                        ),
+                        None => b.append_null(),
+                    },
                 }
             }
             let arr = b.finish();
@@ -565,12 +619,21 @@ pub(crate) fn rows_to_batch(schema: &SchemaRef, rows: &[Vec<CellValue>]) -> DfRe
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
-pub(crate) fn eval_ppl_expr(
+pub(crate) fn try_eval_ppl_expr(
     expr: &PplIrExpr,
     col_map: &HashMap<String, usize>,
     row: &[CellValue],
-) -> CellValue {
-    match expr {
+) -> quorix_common::QuorixResult<CellValue> {
+    try_eval_ppl_expr_with_schema(expr, col_map, row, None)
+}
+
+pub(crate) fn try_eval_ppl_expr_with_schema(
+    expr: &PplIrExpr,
+    col_map: &HashMap<String, usize>,
+    row: &[CellValue],
+    schema: Option<&Schema>,
+) -> quorix_common::QuorixResult<CellValue> {
+    Ok(match expr {
         PplIrExpr::Literal(lit) => CellValue::from_literal(lit),
         PplIrExpr::Field { name, .. } => col_map
             .get(name)
@@ -578,7 +641,7 @@ pub(crate) fn eval_ppl_expr(
             .cloned()
             .unwrap_or(CellValue::Null),
         PplIrExpr::Unary { op, expr, .. } => {
-            let val = eval_ppl_expr(expr, col_map, row);
+            let val = try_eval_ppl_expr_with_schema(expr, col_map, row, schema)?;
             match op {
                 PplUnaryOp::Not => CellValue::Bool(!val.as_bool()),
                 PplUnaryOp::Neg => match val {
@@ -594,12 +657,12 @@ pub(crate) fn eval_ppl_expr(
         PplIrExpr::Binary {
             op, left, right, ..
         } => {
-            let l = eval_ppl_expr(left, col_map, row);
-            let r = eval_ppl_expr(right, col_map, row);
+            let l = try_eval_ppl_expr_with_schema(left, col_map, row, schema)?;
+            let r = try_eval_ppl_expr_with_schema(right, col_map, row, schema)?;
             eval_binary_op(*op, &l, &r)
         }
         PplIrExpr::IsNull { expr, negated, .. } => {
-            let is_null = eval_ppl_expr(expr, col_map, row).is_null();
+            let is_null = try_eval_ppl_expr_with_schema(expr, col_map, row, schema)?.is_null();
             CellValue::Bool(if *negated { !is_null } else { is_null })
         }
         PplIrExpr::InList {
@@ -608,19 +671,31 @@ pub(crate) fn eval_ppl_expr(
             values,
             ..
         } => {
-            let target = eval_ppl_expr(expr, col_map, row);
-            let matched = values
-                .iter()
-                .any(|v| values_equal(&target, &eval_ppl_expr(v, col_map, row)));
+            let target = try_eval_ppl_expr_with_schema(expr, col_map, row, schema)?;
+            let mut matched = false;
+            for v in values {
+                if values_equal(
+                    &target,
+                    &try_eval_ppl_expr_with_schema(v, col_map, row, schema)?,
+                ) {
+                    matched = true;
+                    break;
+                }
+            }
             CellValue::Bool(if *negated { !matched } else { matched })
         }
-        PplIrExpr::Array { elements, .. } => CellValue::List(
-            elements
-                .iter()
-                .map(|e| eval_ppl_expr(e, col_map, row))
-                .collect(),
-        ),
-        PplIrExpr::Call { name, args, .. } => eval_function_call(name, args, col_map, row),
+        PplIrExpr::Array { elements, .. } => {
+            let mut items = Vec::with_capacity(elements.len());
+            for e in elements {
+                items.push(try_eval_ppl_expr_with_schema(e, col_map, row, schema)?);
+            }
+            CellValue::List(items)
+        }
+        PplIrExpr::Call { name, args, .. } => {
+            crate::ppl_exec::functions::try_eval_ppl_function_with_schema(
+                name, args, col_map, row, schema,
+            )?
+        }
         PplIrExpr::Span {
             field, interval, ..
         } => {
@@ -629,11 +704,23 @@ pub(crate) fn eval_ppl_expr(
                 .and_then(|&idx| row.get(idx))
                 .cloned()
                 .unwrap_or(CellValue::Null);
-            let step = eval_ppl_expr(interval, col_map, row);
+            let step = try_eval_ppl_expr_with_schema(interval, col_map, row, schema)?;
             eval_span_value(&value, &step)
         }
-        PplIrExpr::InSubsearch { .. } | PplIrExpr::Subsearch { .. } => CellValue::Null,
-    }
+        PplIrExpr::InSubsearch { .. } | PplIrExpr::Subsearch { .. } => {
+            return Err(quorix_common::QuorixError::IllegalArgument {
+                reason: "SemanticCheckException: Subsearch expression is not supported in scalar context".to_owned(),
+            });
+        }
+    })
+}
+
+pub(crate) fn eval_ppl_expr(
+    expr: &PplIrExpr,
+    col_map: &HashMap<String, usize>,
+    row: &[CellValue],
+) -> CellValue {
+    try_eval_ppl_expr(expr, col_map, row).unwrap_or(CellValue::Null)
 }
 
 fn eval_span_value(value: &CellValue, step: &CellValue) -> CellValue {
@@ -757,7 +844,7 @@ fn eval_binary_op(op: PplBinaryOp, l: &CellValue, r: &CellValue) -> CellValue {
     }
 }
 
-fn like_match(text: &str, pattern: &str) -> bool {
+pub(crate) fn like_match(text: &str, pattern: &str) -> bool {
     let mut regex_pat = String::from("^");
     for ch in pattern.chars() {
         match ch {
@@ -768,189 +855,6 @@ fn like_match(text: &str, pattern: &str) -> bool {
     }
     regex_pat.push('$');
     regex::Regex::new(&regex_pat).is_ok_and(|re| re.is_match(text))
-}
-
-fn eval_function_call(
-    name: &str,
-    args: &[PplIrExpr],
-    col_map: &HashMap<String, usize>,
-    row: &[CellValue],
-) -> CellValue {
-    let lower = name.to_ascii_lowercase();
-    let eval_arg = |i: usize| -> CellValue {
-        args.get(i)
-            .map_or(CellValue::Null, |a| eval_ppl_expr(a, col_map, row))
-    };
-    match lower.as_str() {
-        "lower" => match eval_arg(0) {
-            CellValue::Null => CellValue::Null,
-            v => CellValue::Str(v.to_display_string().to_lowercase()),
-        },
-        "upper" => match eval_arg(0) {
-            CellValue::Null => CellValue::Null,
-            v => CellValue::Str(v.to_display_string().to_uppercase()),
-        },
-        "trim" => match eval_arg(0) {
-            CellValue::Null => CellValue::Null,
-            v => CellValue::Str(v.to_display_string().trim().to_owned()),
-        },
-        "len" | "length" => match eval_arg(0) {
-            CellValue::Null => CellValue::Null,
-            CellValue::List(items) => CellValue::Int(items.len() as i64),
-            v => CellValue::Int(v.to_display_string().chars().count() as i64),
-        },
-        "concat" => {
-            let mut out = String::new();
-            for a in args {
-                let v = eval_ppl_expr(a, col_map, row);
-                if !v.is_null() {
-                    out.push_str(&v.to_display_string());
-                }
-            }
-            CellValue::Str(out)
-        }
-        "substr" | "substring" => {
-            let s = eval_arg(0);
-            if s.is_null() {
-                return CellValue::Null;
-            }
-            let text = s.to_display_string();
-            let chars: Vec<char> = text.chars().collect();
-            let start_raw = eval_arg(1).as_i64().unwrap_or(1);
-            // PPL/SQL substr is 1-based; treat 0 as start index 0.
-            let start = if start_raw <= 0 {
-                0
-            } else {
-                (start_raw - 1) as usize
-            };
-            if start >= chars.len() {
-                return CellValue::Str(String::new());
-            }
-            let len = if args.len() >= 3 {
-                eval_arg(2).as_i64().unwrap_or(0).max(0) as usize
-            } else {
-                chars.len() - start
-            };
-            let end = (start + len).min(chars.len());
-            CellValue::Str(chars[start..end].iter().collect())
-        }
-        "replace" => {
-            let s = eval_arg(0).to_display_string();
-            let from = eval_arg(1).to_display_string();
-            let to = eval_arg(2).to_display_string();
-            CellValue::Str(s.replace(&from, &to))
-        }
-        "if" => {
-            if eval_arg(0).as_bool() {
-                eval_arg(1)
-            } else {
-                eval_arg(2)
-            }
-        }
-        "case" => {
-            let mut i = 0;
-            while i + 1 < args.len() {
-                if eval_arg(i).as_bool() {
-                    return eval_arg(i + 1);
-                }
-                i += 2;
-            }
-            if args.len() % 2 == 1 {
-                eval_arg(args.len() - 1)
-            } else {
-                CellValue::Null
-            }
-        }
-        "coalesce" => {
-            for a in args {
-                let v = eval_ppl_expr(a, col_map, row);
-                if !v.is_null() {
-                    return v;
-                }
-            }
-            CellValue::Null
-        }
-        "isnull" => CellValue::Bool(eval_arg(0).is_null()),
-        "isnotnull" => CellValue::Bool(!eval_arg(0).is_null()),
-        "like" => {
-            let text = eval_arg(0);
-            let pat = eval_arg(1);
-            if text.is_null() || pat.is_null() {
-                CellValue::Bool(false)
-            } else {
-                CellValue::Bool(like_match(
-                    &text.to_display_string(),
-                    &pat.to_display_string(),
-                ))
-            }
-        }
-        "tonumber" | "float" | "double" => eval_arg(0)
-            .as_f64()
-            .map_or(CellValue::Null, CellValue::Float),
-        "int" | "long" => eval_arg(0).as_i64().map_or(CellValue::Null, CellValue::Int),
-        "tostring" => match eval_arg(0) {
-            CellValue::Null => CellValue::Null,
-            v => CellValue::Str(v.to_display_string()),
-        },
-        "year" => eval_date_part(&eval_arg(0), DatePart::Year),
-        "month" | "month_of_year" => eval_date_part(&eval_arg(0), DatePart::Month),
-        "day" | "dayofmonth" | "day_of_month" => eval_date_part(&eval_arg(0), DatePart::DayOfMonth),
-        "dayofweek" | "day_of_week" => eval_date_part(&eval_arg(0), DatePart::DayOfWeek),
-        "dayofyear" | "day_of_year" => eval_date_part(&eval_arg(0), DatePart::DayOfYear),
-        "quarter" => eval_date_part(&eval_arg(0), DatePart::Quarter),
-        "hour" | "hour_of_day" => eval_date_part(&eval_arg(0), DatePart::Hour),
-        "minute" | "minute_of_hour" => eval_date_part(&eval_arg(0), DatePart::Minute),
-        "second" | "second_of_minute" => eval_date_part(&eval_arg(0), DatePart::Second),
-        "mvcount" => match eval_arg(0) {
-            CellValue::Null => CellValue::Int(0),
-            CellValue::List(items) => CellValue::Int(items.len() as i64),
-            _ => CellValue::Int(1),
-        },
-        "mvjoin" => {
-            let sep = eval_arg(1).to_display_string();
-            match eval_arg(0) {
-                CellValue::Null => CellValue::Null,
-                CellValue::List(items) => CellValue::Str(
-                    items
-                        .iter()
-                        .map(CellValue::to_display_string)
-                        .collect::<Vec<_>>()
-                        .join(&sep),
-                ),
-                other => CellValue::Str(other.to_display_string()),
-            }
-        }
-        "mvindex" => {
-            let list = match eval_arg(0) {
-                CellValue::List(items) => items,
-                CellValue::Null => return CellValue::Null,
-                other => vec![other],
-            };
-            let len = list.len() as i64;
-            let resolve = |idx: i64| -> Option<usize> {
-                let i = if idx < 0 { len + idx } else { idx };
-                if i >= 0 && i < len {
-                    Some(i as usize)
-                } else {
-                    None
-                }
-            };
-            let start_idx = eval_arg(1).as_i64().unwrap_or(0);
-            if args.len() >= 3 {
-                let end_idx = eval_arg(2).as_i64().unwrap_or(len - 1);
-                let s = resolve(start_idx).unwrap_or(0);
-                let e = resolve(end_idx).unwrap_or(list.len().saturating_sub(1));
-                if s > e || list.is_empty() {
-                    CellValue::List(Vec::new())
-                } else {
-                    CellValue::List(list[s..=e.min(list.len() - 1)].to_vec())
-                }
-            } else {
-                resolve(start_idx).map_or(CellValue::Null, |i| list[i].clone())
-            }
-        }
-        _ => CellValue::Null,
-    }
 }
 
 pub(crate) fn build_col_map(schema: &Schema) -> HashMap<String, usize> {
@@ -972,7 +876,7 @@ pub struct EvalExec {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum DatePart {
+pub(crate) enum DatePart {
     Year,
     Month,
     DayOfMonth,
@@ -986,7 +890,7 @@ enum DatePart {
 
 /// Converts days since Unix epoch (1970-01-01) to `(year, month, day)` using Howard Hinnant's
 /// proleptic Gregorian civil calendar algorithm.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64; // [0, 146096]
@@ -1000,13 +904,15 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-fn is_leap_year(y: i64) -> bool {
+pub(crate) fn is_leap_year(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
 }
 
 /// Parses an ISO-8601 date/timestamp string prefix (`YYYY-MM-DD[THH:MM:SS]`) or epoch millis into
 /// `(year, month, day, hour, minute, second, days_since_epoch)`.
-fn parse_datetime_components(val: &CellValue) -> Option<(i64, u32, u32, u32, u32, u32, i64)> {
+pub(crate) fn parse_datetime_components(
+    val: &CellValue,
+) -> Option<(i64, u32, u32, u32, u32, u32, i64)> {
     match val {
         CellValue::Int(ms) => {
             let days = ms.div_euclid(86_400_000);
@@ -1061,7 +967,7 @@ fn parse_datetime_components(val: &CellValue) -> Option<(i64, u32, u32, u32, u32
     }
 }
 
-fn eval_date_part(val: &CellValue, part: DatePart) -> CellValue {
+pub(crate) fn eval_date_part(val: &CellValue, part: DatePart) -> CellValue {
     let Some((year, month, day, hour, minute, second, days)) = parse_datetime_components(val)
     else {
         return CellValue::Null;
@@ -1109,7 +1015,7 @@ fn is_float_type(dt: &DataType) -> bool {
     matches!(dt, DataType::Float32 | DataType::Float64)
 }
 
-fn unify_eval_types(a: &DataType, b: &DataType) -> DataType {
+pub(crate) fn unify_eval_types(a: &DataType, b: &DataType) -> DataType {
     if a == b {
         return a.clone();
     }
@@ -1129,7 +1035,7 @@ fn unify_eval_types(a: &DataType, b: &DataType) -> DataType {
 }
 
 /// Infers the static Arrow output [`DataType`] for a PPL `eval` expression against `schema`.
-fn infer_eval_expr_type(expr: &PplIrExpr, schema: &[Field]) -> DataType {
+pub(crate) fn infer_eval_expr_type(expr: &PplIrExpr, schema: &[Field]) -> DataType {
     match expr {
         PplIrExpr::Literal(value) => match value {
             PplLiteral::Null => DataType::Null,
@@ -1204,48 +1110,9 @@ fn infer_eval_expr_type(expr: &PplIrExpr, schema: &[Field]) -> DataType {
         PplIrExpr::Array { .. } => {
             DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
         }
-        PplIrExpr::Call { name, args, .. } => match name.to_ascii_lowercase().as_str() {
-            "year" | "month" | "month_of_year" | "day" | "dayofmonth" | "day_of_month"
-            | "dayofweek" | "day_of_week" | "dayofyear" | "day_of_year" | "quarter" | "hour"
-            | "hour_of_day" | "minute" | "minute_of_hour" | "second" | "second_of_minute" => {
-                DataType::Int32
-            }
-            "len" | "length" | "mvcount" | "int" | "long" => DataType::Int64,
-            "tonumber" | "float" | "double" => DataType::Float64,
-            "isnull" | "isnotnull" => DataType::Boolean,
-            "lower" | "upper" | "trim" | "concat" | "substr" | "substring" | "replace"
-            | "tostring" | "mvjoin" => DataType::Utf8,
-            "if" => match (args.get(1), args.get(2)) {
-                (Some(t), Some(e)) => unify_eval_types(
-                    &infer_eval_expr_type(t, schema),
-                    &infer_eval_expr_type(e, schema),
-                ),
-                (Some(t), None) => infer_eval_expr_type(t, schema),
-                _ => DataType::Utf8,
-            },
-            "coalesce" => args
-                .iter()
-                .map(|a| infer_eval_expr_type(a, schema))
-                .reduce(|acc, t| unify_eval_types(&acc, &t))
-                .unwrap_or(DataType::Utf8),
-            "case" => {
-                let mut acc: Option<DataType> = None;
-                let mut i = 1;
-                while i < args.len() {
-                    let t = infer_eval_expr_type(&args[i], schema);
-                    acc = Some(acc.map_or(t.clone(), |prev| unify_eval_types(&prev, &t)));
-                    i += 2;
-                }
-                if args.len() % 2 == 1
-                    && let Some(else_arg) = args.last()
-                {
-                    let t = infer_eval_expr_type(else_arg, schema);
-                    acc = Some(acc.map_or(t.clone(), |prev| unify_eval_types(&prev, &t)));
-                }
-                acc.unwrap_or(DataType::Utf8)
-            }
-            _ => DataType::Utf8,
-        },
+        PplIrExpr::Call { name, args, .. } => {
+            crate::ppl_exec::functions::infer_ppl_function_type(name, args, schema)
+        }
         PplIrExpr::Span { field, .. } => schema
             .iter()
             .find(|f| f.name() == field)
@@ -1362,7 +1229,9 @@ impl ExecutionPlan for EvalExec {
                         idx
                     };
                     for r in &mut rows {
-                        let val = eval_ppl_expr(&a.expr, &col_map, r);
+                        let val =
+                            try_eval_ppl_expr_with_schema(&a.expr, &col_map, r, Some(&in_schema))
+                                .map_err(|e| DataFusionError::External(Box::new(e)))?;
                         r[target_idx] = val;
                     }
                 }
@@ -1498,7 +1367,8 @@ impl ExecutionPlan for FillNullExec {
                             fields.iter().map(|f| ensure_col(f, &mut rows)).collect()
                         };
                         for r in &mut rows {
-                            let fill = eval_ppl_expr(value, &col_map, r);
+                            let fill = try_eval_ppl_expr(value, &col_map, r)
+                                .map_err(|e| DataFusionError::External(Box::new(e)))?;
                             for &idx in &targets {
                                 if r[idx].is_null() {
                                     r[idx] = fill.clone();
@@ -1514,7 +1384,8 @@ impl ExecutionPlan for FillNullExec {
                         for r in &mut rows {
                             for &(idx, expr) in &resolved {
                                 if r[idx].is_null() {
-                                    r[idx] = eval_ppl_expr(expr, &col_map, r);
+                                    r[idx] = try_eval_ppl_expr(expr, &col_map, r)
+                                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
                                 }
                             }
                         }

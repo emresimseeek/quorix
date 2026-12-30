@@ -1194,18 +1194,28 @@ pub(crate) fn build_member_base_query(
     )?))
 }
 
-/// Pins the segments of one completely local table with `limit_scope` DLS/FLS enforcement.
-pub(crate) fn local_table_segments(
+/// The pinned segments of a local table, the context to read them with, and their schema.
+type LocalTable = (
+    Vec<Arc<dyn quorix_index::SegmentReader>>,
+    SecurityContext,
+    SchemaRef,
+);
+
+/// Pins a local table and returns its mapping-merged schema so mapped fields with no indexed
+/// values stay present as nullable columns.
+pub(crate) fn local_table_with_schema(
     engine: &SingleNodeEngine,
     name: &str,
     sec: &SecurityContext,
-) -> QuorixResult<(Vec<Arc<dyn quorix_index::SegmentReader>>, SecurityContext)> {
+    multi_value_fields: &BTreeSet<String>,
+) -> QuorixResult<LocalTable> {
     let resolved = ResolvedTarget {
         indices: vec![name.to_owned()],
         ..ResolvedTarget::default()
     };
     let (scope, scoped_sec) = engine.open_sql_tables(&resolved, sec)?;
-    Ok((scope.snapshot.segments.clone(), scoped_sec))
+    let schema = discover_unit_schema(engine, name, &scope, sec, multi_value_fields);
+    Ok((scope.snapshot.segments.clone(), scoped_sec, schema))
 }
 
 /// Returns per-table remote/local unit placement metadata for `EXPLAIN`.

@@ -432,8 +432,8 @@ async fn stateful_dedup_eventstats_and_streamstats() {
         .expect("streamstats");
     assert_eq!(ss[0].num_rows(), 4);
     assert_eq!(
-        get_f64_col(&ss[0], "win_bytes"),
-        vec![Some(100.0), Some(350.0), Some(400.0), Some(1000.0)]
+        get_i64_col(&ss[0], "win_bytes"),
+        vec![Some(100), Some(350), Some(400), Some(1000)]
     );
 }
 
