@@ -5592,6 +5592,7 @@ fn prefer_primary_balances_primaries_without_oscillation() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 fn random_clusters_preserve_balance_filters_and_stability() {
     let all_names = ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9"];
     let mut rng = 0x5EED_C0DE_1234_5678u64;
@@ -6092,6 +6093,7 @@ fn check_step_limits_and_filters(
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 fn random_clusters_with_limits_enable_and_inflight_moves_stay_valid() {
     let all_names = ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9"];
     let mut rng = 0xBADC_0FFE_CAFE_1234u64;
