@@ -42,7 +42,7 @@ impl SingleNodeEngine {
             ..
         } = scope.snapshot.as_ref();
         let tree = &self.agg_tree_of_scope(scope, tree, &request.derived, sec)?;
-        let needs_scores = agg_tree_needs_scores(tree);
+        let needs_scores = request.min_score.is_some() || agg_tree_needs_scores(tree);
         let (queries, all) = self.queries_of_scope(scope, &request.query, needs_scores, sec)?;
         let breakers = self.breaker_registry();
         if segments.is_empty() {
@@ -59,7 +59,7 @@ impl SingleNodeEngine {
             Some((unit_owners, unit_names)) => (unit_owners.as_slice(), unit_names.as_slice()),
             None => (owners.as_slice(), resolved.indices.as_slice()),
         };
-        let (aggs, total) = if all && !resolved.has_any_filter() {
+        let (aggs, total) = if all && !resolved.has_any_filter() && request.min_score.is_none() {
             let aggs = quorix_agg::execute_partial(
                 tree,
                 segments,
@@ -87,6 +87,7 @@ impl SingleNodeEngine {
                 &analyzers,
                 sec,
                 needs_scores,
+                request.min_score,
             )?;
             let total = docs
                 .iter()
