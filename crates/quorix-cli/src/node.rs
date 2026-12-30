@@ -508,6 +508,9 @@ impl QuorixNode {
         );
 
         if config.security_enabled {
+            engine
+                .security_config_store()
+                .set_auth_cache_ttl_minutes(config.security_cache_ttl_minutes);
             if cluster_core.is_some() {
                 // The user is created once the cluster has a cluster manager, after the start;
                 // a weak password is refused here, as for a node that runs alone.

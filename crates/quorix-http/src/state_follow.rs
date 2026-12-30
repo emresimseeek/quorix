@@ -1418,10 +1418,10 @@ impl SingleNodeEngine {
         state_epoch: u64,
         state_version: u64,
     ) -> QuorixResult<()> {
-        if security.upserts.is_empty() && state_epoch == 0 {
+        if security.upserts.is_empty() && security.removed.is_empty() && state_epoch == 0 {
             return Ok(());
         }
-        let batch = match crate::durable_state::parse_security_entries(
+        let mut batch = match crate::durable_state::parse_security_entries(
             security.upserts.iter().copied(),
             state_version,
             state_epoch,
@@ -1432,6 +1432,7 @@ impl SingleNodeEngine {
                 return Err(err);
             }
         };
+        batch.removed = security.removed.iter().map(|id| (*id).to_owned()).collect();
         if let Err(err) = self.security_config_store.apply_committed_batch(batch) {
             let wrapped = QuorixError::StorageCorruption {
                 reason: format!("replicated security config is invalid: {err}"),

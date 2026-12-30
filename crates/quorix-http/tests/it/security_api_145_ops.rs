@@ -1123,6 +1123,12 @@ async fn misc_security_endpoints_and_mutations() {
     let reply = node.get("/_plugins/_security/api/cache").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert!(reply.json.get("cache_stats").is_some());
+    for bad in [Method::POST, Method::PUT] {
+        let reply = node
+            .send(bad.clone(), "/_plugins/_security/api/cache", "")
+            .await;
+        assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{bad}");
+    }
     let epoch = store.current_security_epoch();
     let events = store.audit_events().len();
     let reply = node.delete("/_plugins/_security/api/cache").await;
@@ -1369,13 +1375,23 @@ async fn all_145_declared_security_routes_resolve_cleanly() {
         let body = body_for_operation(method.clone(), &path);
         let reply = node.send(method.clone(), &path, body).await;
         let context = format!("{} {} ({})", method, path, op.operation_group);
-        reply.assert_route_resolved(&context);
-        assert!(
-            reply.status.is_success() || reply.status.is_client_error(),
-            "{context}: unexpected server error {}: {}",
-            reply.status,
-            reply.json
-        );
+        if op.operation_group == "security.cache" && matches!(method, Method::POST | Method::PUT) {
+            assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{context}");
+            assert_eq!(
+                reply.json["message"],
+                format!("Method {} not supported for this action.", method.as_str()),
+                "{context}: {}",
+                reply.json
+            );
+        } else {
+            reply.assert_route_resolved(&context);
+            assert!(
+                reply.status.is_success() || reply.status.is_client_error(),
+                "{context}: unexpected server error {}: {}",
+                reply.status,
+                reply.json
+            );
+        }
         visited += 1;
     }
     assert_eq!(visited, 145);

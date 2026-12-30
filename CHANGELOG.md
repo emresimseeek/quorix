@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Basic authentication now caches verified logins in a bounded ephemeral HMAC-SHA256 cache tied to `(security_epoch, cache_gen)`,
+  resolves user records, roles, and epochs under a single generation, coalesces concurrent logins with retries instead of false `401`s,
+  supports `plugins.security.cache.ttl_minutes` (default `60`, `0` off), clears on configuration changes and
+  `DELETE /_plugins/_security/api/cache` across all nodes, and waits for every live member to apply security changes (returning `500` on
+  timeout) ([#204](https://github.com/emresimseeek/quorix/issues/204)).
 - A `knn` (or `neural`) query inside compound queries (`bool`, `constant_score`, `boosting`, `dis_max`, `function_score`, `nested`, `hybrid`, `rescore`, `script_score`, `sltr`), `_count`, aggregations, and `explain` is now rewritten once per shard unit and returns at most `k` hits (or `k` parent documents under `nested`) per shard across all segments and vector engines. Under `nested`, `inner_hits` now returns only the single winning child per parent by default as in OpenSearch 3.10.1; set `"expand_nested_docs": true` on the `knn` clause to return all scored child documents of each matching parent ([#196](https://github.com/emresimseeek/quorix/issues/196)).
 - Nested child documents sharing a relative field name with a root `knn_vector` are no longer indexed into the root vector field on flush or merge (whether or not the nested field itself is a `knn_vector`), and root `knn` searches restrict candidates to root documents before top-`k` selection. Existing indices return correct answers without reindexing; run `_forcemerge` to remove the extra child vectors from older segments ([#196](https://github.com/emresimseeek/quorix/issues/196)).
 - Cluster state changes now return `acknowledged: true` only after every live cluster member's engine has applied the change, or `200` with `acknowledged: false` once `timeout` (default `30s`) elapses, matching OpenSearch; older members without `cluster.applied_wait` are skipped during rolling updates ([#201](https://github.com/emresimseeek/quorix/issues/201)).

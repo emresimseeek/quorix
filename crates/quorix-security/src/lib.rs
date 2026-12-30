@@ -31,9 +31,8 @@ pub use audit::{
     WebhookAuditSink, WebhookSender,
 };
 pub use auth_cache::{
-    AuthStats, AuthenticatedUser, BasicAuthenticator, CachedAuthEntry,
-    DEFAULT_AUTH_CACHE_MAX_ENTRIES, DEFAULT_AUTH_CACHE_TTL_MS, HmacAuthCache, HmacAuthCacheConfig,
-    UserRecord, UserStore,
+    AuthCacheStats, CachedAuthEntry, DEFAULT_AUTH_CACHE_MAX_ENTRIES,
+    DEFAULT_AUTH_CACHE_TTL_MINUTES, DEFAULT_AUTH_CACHE_TTL_MS, HmacAuthCache, HmacAuthCacheConfig,
 };
 pub use auth_domains::{
     ApiKeyAuthenticator, ApiKeyRecord, ApiKeyScope, AuthBackendKind, AuthDomainAuthenticator,
@@ -109,6 +108,7 @@ pub use tls::{
     ParsedCertIdentity, ReloadCertsReport, load_root_store_from_pem, parse_x509_subject_and_sans,
     sha256_fingerprint_hex,
 };
+pub use zeroize::Zeroizing;
 
 /// Canonical crate identifier for diagnostics and workspace checks.
 pub const CRATE_NAME: &str = "quorix-security";

@@ -138,6 +138,7 @@ pub(crate) fn parse_security_entries<'a>(
         state_version,
         state_epoch,
         entries: parsed,
+        removed: Vec::new(),
     })
 }
 
@@ -196,10 +197,25 @@ impl quorix_security::SecurityStateSink for EngineSecuritySink {
     fn committed_batch(&self) -> QuorixResult<Option<quorix_security::CommittedSecurityState>> {
         let state = self.store.current_state();
         let entries = state.custom_entries(KIND_SECURITY);
-        if entries.is_empty() && state.security_epoch == 0 {
+        if entries.is_empty() && state.security_epoch == 0 && state.state_version == 0 {
             return Ok(None);
         }
-        parse_security_entries(entries, state.state_version, state.security_epoch).map(Some)
+        let mut batch = parse_security_entries(entries, state.state_version, state.security_epoch)?;
+        let present: std::collections::BTreeSet<&str> = batch
+            .entries
+            .iter()
+            .map(|entry| quorix_security::canonical_resource_kind(&entry.id))
+            .collect();
+        for &kind in quorix_security::SECURITY_CONFIG_RESOURCE_KINDS
+            .iter()
+            .chain(std::iter::once(&"tenancy"))
+        {
+            let canonical = quorix_security::canonical_resource_kind(kind);
+            if !present.contains(canonical) && !batch.removed.iter().any(|r| r == canonical) {
+                batch.removed.push(canonical.to_owned());
+            }
+        }
+        Ok(Some(batch))
     }
 }
 

@@ -76,12 +76,17 @@ async fn start_live_node() -> LiveNode {
 }
 
 /// Operations that a node refuses with 501 on purpose: they need models, algorithms or tools that
-/// run on the node itself. The known differences in `README.md` name them.
-const REFUSED_OPERATIONS: [&str; 4] = [
+/// run on the node itself. The known differences in `README.md` name them. `security.cache` stands
+/// for `POST` and `PUT` on its two paths, which OpenSearch refuses in the same way.
+const REFUSED_OPERATIONS: [&str; 8] = [
     "ml.execute_algorithm",
     "ml.execute_tool",
     "ml.train",
     "ml.train_predict",
+    "security.cache",
+    "security.cache",
+    "security.cache",
+    "security.cache",
 ];
 
 #[tokio::test]
