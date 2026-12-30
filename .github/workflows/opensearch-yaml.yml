@@ -1,0 +1,104 @@
+name: OpenSearch YAML Conformance
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  OPENSEARCH_TAG: "3.10.1"
+  OPENSEARCH_TARBALL_SHA256: "1ebd1f7d401ff4bf631fa7b7562306a3beca42f1a6ff848ebe6d9c8aaca3f613"
+
+jobs:
+  opensearch-yaml:
+    name: OpenSearch 3.10.1 YAML REST tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml==6.0.3
+
+      - name: Download OpenSearch 3.10.1 REST specs
+        run: |
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/opensearch-${OPENSEARCH_TAG}.tar.gz"
+          SPEC_DIR="$RUNNER_TEMP/opensearch-spec"
+          rm -rf "$SPEC_DIR"
+          mkdir -p "$SPEC_DIR"
+          curl -fsSL --retry 3 --retry-all-errors "https://github.com/opensearch-project/OpenSearch/archive/refs/tags/${OPENSEARCH_TAG}.tar.gz" -o "$ARCHIVE"
+          echo "${OPENSEARCH_TARBALL_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          tar -xzf "$ARCHIVE" -C "$SPEC_DIR" --strip-components=1 --wildcards \
+            "OpenSearch-${OPENSEARCH_TAG}/rest-api-spec/src/main/resources/rest-api-spec/api" \
+            "OpenSearch-${OPENSEARCH_TAG}/rest-api-spec/src/main/resources/rest-api-spec/test" \
+            "OpenSearch-${OPENSEARCH_TAG}/modules/*/src/yamlRestTest" \
+            "OpenSearch-${OPENSEARCH_TAG}/modules/ingest-user-agent/src/test/test-regexes.yml"
+          rm -f "$ARCHIVE"
+          echo "OPENSEARCH_SPEC_DIR=$SPEC_DIR" >> "$GITHUB_ENV"
+
+      - name: Build quorix
+        run: cargo build -p quorix-cli --bin quorix
+
+      - name: Run official YAML REST suite
+        run: |
+          set -euo pipefail
+          CONF_DIR="$RUNNER_TEMP/quorix-yaml-conf"
+          DATA_DIR="$RUNNER_TEMP/quorix-yaml-data"
+          REPO_DIR="$RUNNER_TEMP/quorix-yaml-repo"
+          mkdir -p "$CONF_DIR/ingest-user-agent" "$DATA_DIR" "$REPO_DIR"
+          cp "$OPENSEARCH_SPEC_DIR/modules/ingest-user-agent/src/test/test-regexes.yml" \
+            "$CONF_DIR/ingest-user-agent/test-regexes.yml"
+          cat > "$CONF_DIR/quorix.yml" <<EOF
+          cluster.name: yaml-test-cluster
+          node.name: quorix-node-1
+          network.host: 127.0.0.1
+          http.port: 19294
+          node.attr.testattr: test
+          path.data: ${DATA_DIR}
+          path.repo:
+            - ${REPO_DIR}
+          reindex.remote.allowlist: "127.0.0.1:*,localhost:*"
+          repositories.url.allowed_urls:
+            - "http://snapshot.test*"
+          EOF
+          ./target/debug/quorix --config "$CONF_DIR/quorix.yml" > node.log 2>&1 &
+          NODE_PID=$!
+          trap 'kill "$NODE_PID" 2>/dev/null || true; wait "$NODE_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:19294/ >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:19294/ >/dev/null
+          python3 scripts/conformance/run_yaml.py \
+            --yes-wipe-everything \
+            --url http://127.0.0.1:19294 \
+            --spec-dir "$OPENSEARCH_SPEC_DIR" \
+            --suite all \
+            --known-failures scripts/conformance/known_failures.json \
+            --check-stale \
+            --out yaml-results.json
+
+      - name: Upload conformance results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opensearch-yaml-results-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            yaml-results.json
+            node.log
