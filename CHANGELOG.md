@@ -93,6 +93,7 @@ Before you update:
     node. On a single node restore a snapshot, or accept the loss once with `POST /_cluster/reroute`,
     `allocate_stale_primary` and `accept_data_loss: true`.
   - When a write fails on the disk and cannot be cleaned up, the shard answers 503 until it is opened again.
+  - A WAL file whose last block is incomplete no longer keeps the shard closed on Linux (`Invalid argument`).
   - Copies that already differ are not repaired by the update: set `index.number_of_replicas` to 0 and back.
 - After a crash during a segment merge, deleted documents could reappear and updated documents could be returned twice when the
   merge carried both previously committed deletes and newer uncommitted deletes ([#228](https://github.com/emresimseeek/quorix/issues/228)).

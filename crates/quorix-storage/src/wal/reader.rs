@@ -2116,6 +2116,28 @@ fn read_full_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize
     Ok(filled)
 }
 
+/// Reads whole blocks from the block-aligned `offset`, at least `len` bytes unless the file ends before. The file is open
+/// for direct I/O: Linux refuses an offset or a length that is not a multiple of the block size with `EINVAL`, also for
+/// the last bytes of a file whose length is not one.
+async fn read_blocks<F: RandomReadWrite>(
+    file: &F,
+    pool: &Arc<AlignedBufPool>,
+    wal_gen: u64,
+    offset: u64,
+    len: usize,
+) -> Result<(crate::aligned_buf::AlignedBuf, usize), WalReplayError> {
+    let req = len.next_multiple_of(WAL_BLOCK_SIZE);
+    let buf = pool.acquire(req);
+    let (res, buf) = file.read_at(offset, req, buf).await;
+    let n = res.map_err(|err| WalReplayError::Io {
+        wal_gen,
+        offset,
+        reason: err.to_string(),
+    })?;
+    Ok((buf, n))
+}
+
+/// Up to `len` bytes from the block-aligned `offset`; fewer only at the end of the file.
 async fn read_file_into_aligned_buf<F: RandomReadWrite>(
     file: &F,
     pool: &Arc<AlignedBufPool>,
@@ -2123,32 +2145,18 @@ async fn read_file_into_aligned_buf<F: RandomReadWrite>(
     offset: u64,
     len: usize,
 ) -> Result<crate::aligned_buf::AlignedBuf, WalReplayError> {
-    let first = pool.acquire(len);
-    let (res, first) = file.read_at(offset, len, first).await;
-    let first_n = res.map_err(|err| WalReplayError::Io {
-        wal_gen,
-        offset,
-        reason: err.to_string(),
-    })?;
-    if first_n == 0 || first_n >= len {
-        return Ok(first);
-    }
-
-    let mut acc = first;
-    let mut filled = first_n;
-    while filled < len {
-        let req = len - filled;
-        let tmp = pool.acquire(req);
-        let (res, tmp) = file.read_at(offset + filled as u64, req, tmp).await;
-        let n = res.map_err(|err| WalReplayError::Io {
-            wal_gen,
-            offset: offset + filled as u64,
-            reason: err.to_string(),
-        })?;
+    let (mut acc, n) = read_blocks(file, pool, wal_gen, offset, len).await?;
+    let mut filled = n.min(len);
+    acc.set_len(filled);
+    // A part of a block is the end of the file; whole blocks can also be a short read in the middle of it.
+    while filled > 0 && filled < len && filled.is_multiple_of(WAL_BLOCK_SIZE) {
+        let (more, n) =
+            read_blocks(file, pool, wal_gen, offset + filled as u64, len - filled).await?;
+        let n = n.min(len - filled);
         if n == 0 {
             break;
         }
-        acc.extend_from_slice(&tmp[..n]);
+        acc.extend_from_slice(&more[..n]);
         filled += n;
     }
     Ok(acc)
@@ -2162,16 +2170,14 @@ async fn read_file_into_slice<F: RandomReadWrite>(
     dst: &mut [u8],
     len: usize,
 ) -> Result<usize, WalReplayError> {
+    if !offset.is_multiple_of(WAL_BLOCK_SIZE as u64) {
+        return Ok(0); // the read before this one ended inside a block: nothing follows
+    }
     let mut filled = 0usize;
-    while filled < len {
-        let req = (len - filled).min(FILE_READ_CHUNK_BYTES);
-        let buf = pool.acquire(req);
-        let (res, buf) = file.read_at(offset + filled as u64, req, buf).await;
-        let n = res.map_err(|err| WalReplayError::Io {
-            wal_gen,
-            offset: offset + filled as u64,
-            reason: err.to_string(),
-        })?;
+    while filled < len && filled.is_multiple_of(WAL_BLOCK_SIZE) {
+        let want = (len - filled).min(FILE_READ_CHUNK_BYTES);
+        let (buf, n) = read_blocks(file, pool, wal_gen, offset + filled as u64, want).await?;
+        let n = n.min(want);
         if n == 0 {
             break;
         }
