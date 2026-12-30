@@ -1914,12 +1914,18 @@ async fn story_34_all_145_security_routes_resolve(client: &ConformanceHttpClient
         let (method, body) = route_method_and_body(op.method, &path);
         let (status, response, _) = send_json(client, method, &path, body.as_ref()).await;
         let context = format!("{method} {path} ({})", op.operation_group);
+        visited += 1;
+        // OpenSearch only empties the cache; it refuses to write it.
+        if op.operation_group == "security.cache" && matches!(method, "POST" | "PUT") {
+            assert_eq!(status, 501, "{context}: {response}");
+            assert_eq!(response["status"], "NOT_IMPLEMENTED", "{context}");
+            continue;
+        }
         assert_route_resolved(status, &response, &context);
         assert!(
             (200..500).contains(&status),
             "{context}: unexpected status {status}: {response}"
         );
-        visited += 1;
     }
     assert_eq!(visited, 145);
 
