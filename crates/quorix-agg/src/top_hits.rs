@@ -908,6 +908,58 @@ impl TopHitsCollector {
         Ok(())
     }
 
+    /// Adds a single live, matching document to this collector (used by one-pass batched execution).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_doc(
+        &mut self,
+        seg_idx: usize,
+        doc_id: u32,
+        segment: &dyn SegmentReader,
+        sec: &SecurityContext,
+        ctx: AggContext<'_>,
+        sort_dvs: &[Option<&ScopedDocValues<'_>>],
+        scratch: &mut Vec<u8>,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<()> {
+        if self.nested_path.is_none() {
+            self.nested_path = ctx.nested_path().map(str::to_owned);
+        }
+        if let Some(name) = ctx.index_name(ctx.owner(seg_idx)) {
+            self.index_names
+                .entry(seg_idx)
+                .or_insert_with(|| name.to_owned());
+        }
+        self.total_hits = self.total_hits.saturating_add(1);
+        let score = if self.uses_scores {
+            scored_doc(&ctx, segment, seg_idx, doc_id, sec)
+        } else {
+            0.0
+        };
+        self.max_score = self.max_score.max(score);
+        if self.cap > 0 {
+            let mut sort_keys = Vec::with_capacity(self.sorts.len());
+            for (s_spec, dv_opt) in self.sorts.iter().zip(sort_dvs) {
+                sort_keys.push(read_sort_key(
+                    s_spec,
+                    *dv_opt,
+                    doc_id,
+                    score,
+                    scratch,
+                    Some((segment, sec)),
+                )?);
+            }
+            let cand = RankedCandidate {
+                seg_idx,
+                doc_id,
+                score,
+                sort_keys,
+                sorts: Arc::clone(&self.sorts),
+            };
+            self.push_candidate(cand, tracker)?;
+        }
+        Ok(())
+    }
+
     /// The sort keys of the collected hits, the best one first.
     pub(crate) fn ranked_keys(&self) -> Vec<Vec<Option<BucketKey>>> {
         ranked_keys(&self.heap)
