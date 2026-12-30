@@ -130,10 +130,36 @@ impl SingleNodeEngine {
                 ),
             });
         };
-        if shard.repl.raise_term(term) {
-            self.persist_checkpoints(shard);
+        let old_term = shard.repl.term();
+        if old_term < term {
+            let max_seq = shard.pool.live_version_map().max_seq_no().as_i64();
+            if shard.repl.raise_term_from(old_term, term, max_seq) {
+                self.persist_checkpoints(shard);
+            }
         }
         Ok(())
+    }
+
+    /// Raises the next allocated sequence number of `key` to at least `min_next_seq_no` without
+    /// advancing `max_seq_no` or `local_checkpoint`.
+    pub fn raise_next_seq_no_of(&self, key: ShardKey, min_next_seq_no: u64) -> QuorixResult<()> {
+        let shard = self.shard_by_key(key)?;
+        shard
+            .pool
+            .live_version_map()
+            .raise_next_seq_no(min_next_seq_no);
+        Ok(())
+    }
+
+    /// Caps `local` at the persisted WAL floor when `index.translog.durability: async` has
+    /// unpersisted operations buffered in memory.
+    fn persisted_local_of(&self, shard: &IndexShard, local: i64) -> i64 {
+        if let Some(p) = &self.persistence
+            && let Some(floor) = p.async_wal_floor(shard.key)
+        {
+            return local.min(floor.saturating_sub(1));
+        }
+        local
     }
 
     fn persist_checkpoints(&self, shard: &IndexShard) {
@@ -159,7 +185,7 @@ impl SingleNodeEngine {
         let shard = self.shard_by_key(key)?;
         let vmap = shard.pool.live_version_map();
         Ok(Checkpoints {
-            local: vmap.local_checkpoint().as_i64(),
+            local: self.persisted_local_of(&shard, vmap.local_checkpoint().as_i64()),
             global: shard.repl.global().unwrap_or(-1),
             max_seq_no: vmap.max_seq_no().as_i64(),
             primary_term: shard.repl.term(),
@@ -172,10 +198,13 @@ impl SingleNodeEngine {
         self.set_global_checkpoint_of(ShardKey::whole(*uuid), global)
     }
 
-    /// Raises the global checkpoint of `key`, never above its local checkpoint.
+    /// Raises the global checkpoint of `key`, never above its persisted local checkpoint.
     pub fn set_global_checkpoint_of(&self, key: ShardKey, global: i64) -> QuorixResult<()> {
         let shard = self.shard_by_key(key)?;
-        let local = shard.pool.live_version_map().local_checkpoint().as_i64();
+        let local = self.persisted_local_of(
+            &shard,
+            shard.pool.live_version_map().local_checkpoint().as_i64(),
+        );
         let global = global.min(local);
         if let Some(raised) = shard.repl.raise_global(global) {
             shard.repl.lock_retained().forget_through(raised);
@@ -193,6 +222,14 @@ impl SingleNodeEngine {
     /// The operations above `seq_no` retained for `key`.
     pub fn ops_above_of(&self, key: ShardKey, seq_no: i64) -> QuorixResult<Vec<ReplicatedOp>> {
         let shard = self.shard_by_key(key)?;
+        if shard.is_wal_failed() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{}][{}] failed after a WAL append error",
+                    shard.name, shard.key.shard
+                ),
+            });
+        }
         let retained = shard.repl.lock_retained();
         retained.above(seq_no)
     }
@@ -216,6 +253,14 @@ impl SingleNodeEngine {
         max_bytes: usize,
     ) -> QuorixResult<(Vec<ReplicatedOp>, bool)> {
         let shard = self.shard_by_key(key)?;
+        if shard.is_wal_failed() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{}][{}] failed after a WAL append error",
+                    shard.name, shard.key.shard
+                ),
+            });
+        }
         let retained = shard.repl.lock_retained();
         retained.above_page(seq_no, max_bytes)
     }
@@ -228,25 +273,264 @@ impl SingleNodeEngine {
 
     /// Closes every hole in `key` up to its highest sequence number with a no-op of `term`.
     pub fn fill_gaps_of(&self, key: ShardKey, term: u64) -> QuorixResult<Vec<ReplicatedOp>> {
+        self.fill_gaps_through_of(key, term, -1)
+    }
+
+    /// Closes every hole in `key` up to `max(max_seq_no, target_max)` with no-ops of `term`
+    /// written through the WAL in bounded batches, holding the exclusive operation permit for
+    /// the whole call and refusing if the shard has already seen a higher primary term.
+    pub fn fill_gaps_through_of(
+        &self,
+        key: ShardKey,
+        term: u64,
+        target_max: i64,
+    ) -> QuorixResult<Vec<ReplicatedOp>> {
+        const GAP_FILL_BATCH_SIZE: usize = 4096;
         let shard = self.shard_by_key(key)?;
-        self.raise_shard_term(&shard, term)?;
+        let Some(_alone) = shard.repl.permits.acquire_exclusive(EXCLUSIVE_WAIT) else {
+            return Err(QuorixError::Timeout {
+                reason: format!(
+                    "could not acquire exclusive permit to fill gaps on [{}][{}]",
+                    shard.name, shard.key.shard
+                ),
+            });
+        };
+        let known = shard.repl.term();
+        if known > term {
+            return Err(QuorixError::Replication {
+                fault: ReplicationFault::StalePrimaryTerm { known, got: term },
+                reason: format!(
+                    "gap fill of term [{term}] refused on [{}][{}] because shard knows term [{known}]",
+                    shard.name, shard.key.shard
+                ),
+            });
+        }
+        if known < term {
+            let max_seq = shard.pool.live_version_map().max_seq_no().as_i64();
+            if shard.repl.raise_term_from(known, term, max_seq) {
+                self.persist_checkpoints(&shard);
+            }
+        }
         let term = shard.repl.term();
         let vmap = shard.pool.live_version_map();
-        let holes = vmap.missing_seq_nos(MAX_FILLED_HOLES);
-        let ops: Vec<ReplicatedOp> = holes
+        if target_max >= 0
+            && let Ok(seq) = SeqNo::from_raw(target_max)
+        {
+            vmap.note_seq_no(seq);
+        }
+        // Limit by actual hole count (not span), writing large sets of holes in WAL batches.
+        let mut all_ops = Vec::new();
+        loop {
+            let holes = vmap.missing_seq_nos(GAP_FILL_BATCH_SIZE);
+            if holes.is_empty() {
+                break;
+            }
+            if all_ops.len().saturating_add(holes.len()) > MAX_FILLED_HOLES {
+                return Err(QuorixError::IllegalState {
+                    reason: format!(
+                        "more than [{MAX_FILLED_HOLES}] missing operations on [{}][{}]; recover from files instead",
+                        shard.name, shard.key.shard
+                    ),
+                });
+            }
+            let ops: Vec<ReplicatedOp> = holes
+                .iter()
+                .map(|seq| ReplicatedOp::no_op(u64::try_from(seq.as_i64()).unwrap_or(0), term))
+                .collect();
+            self.append_wal_ops(&shard, term, &ops)?;
+            for hole in holes {
+                vmap.note_seq_no(hole);
+                vmap.mark_seq_no_completed(hole);
+            }
+            let mut retained = shard.repl.lock_retained();
+            for op in &ops {
+                retained.insert(op.clone());
+            }
+            all_ops.extend(ops);
+        }
+        Ok(all_ops)
+    }
+
+    /// Spawns a single background reopen attempt loop for `key` after a tragic primary WAL append
+    /// error. Retries with growing pauses (100 ms to 5 s); at most one loop runs per shard.
+    pub fn spawn_reopen_wal_failed(&self, key: ShardKey) {
+        let Some(engine) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        {
+            let mut active = self.reopening_wal.lock().unwrap_or_else(|p| p.into_inner());
+            if !active.insert(key) {
+                return;
+            }
+        }
+        let spawned = std::thread::Builder::new()
+            .name(format!("quorix-wal-reopen-{}", key.shard))
+            .spawn(move || {
+                let mut pause = Duration::from_millis(100);
+                let max_pause = Duration::from_secs(5);
+                loop {
+                    match engine.reopen_one_wal_failed_shard(key) {
+                        Ok(true) => {
+                            if engine.finish_reopen_or_continue(key) {
+                                break;
+                            }
+                            pause = Duration::from_millis(100);
+                        }
+                        Ok(false) => {
+                            engine
+                                .reopening_wal
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&key);
+                            break;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "level=error component=replication event=wal_reopen_failed shard={} error={err}; retrying in {pause:?}",
+                                key.shard
+                            );
+                            std::thread::sleep(pause);
+                            pause = (pause * 2).min(max_pause);
+                        }
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            self.reopening_wal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+            eprintln!(
+                "level=error component=replication event=wal_reopen_spawn_failed shard={} error={err}",
+                key.shard
+            );
+        }
+    }
+
+    /// Removes `key` from `reopening_wal` under its lock only if the shard is no longer failed;
+    /// returns `true` when the worker may exit, or `false` when a new WAL error arrived mid-reopen
+    /// and the worker must run again.
+    pub(super) fn finish_reopen_or_continue(&self, key: ShardKey) -> bool {
+        let mut active = self.reopening_wal.lock().unwrap_or_else(|p| p.into_inner());
+        let still_failed = self.shard_by_key(key).is_ok_and(|s| s.is_wal_failed());
+        if still_failed {
+            false
+        } else {
+            active.remove(&key);
+            true
+        }
+    }
+
+    /// Recovers `rec` completely outside `self.indices` (segments, WAL replay, hole completion,
+    /// refresh) and swaps it into the live table in one atomic step. When `expected_old` is
+    /// `Some`, the swap proceeds only if that exact instance is still registered.
+    pub(super) fn replace_recovered_shard<F>(
+        &self,
+        rec: RecoveredIndexData,
+        open_qseg: F,
+        complete_holes: bool,
+        expected_old: Option<&Arc<IndexShard>>,
+    ) -> QuorixResult<bool>
+    where
+        F: Fn(&std::path::Path) -> QuorixResult<Arc<quorix_index::qseg::QsegReader>>,
+    {
+        let key = ShardKey::new(rec.uuid, rec.shard);
+        let new_shard = self.build_restored_unit_from_storage(
+            &rec.name,
+            key,
+            rec.segment_paths,
+            rec.live_docs,
+            open_qseg,
+        )?;
+        self.finish_shard_recovery(
+            &new_shard,
+            rec.committed_max_seq_no,
+            rec.primary_term,
+            rec.global_checkpoint,
+            rec.wal_records,
+            complete_holes,
+        )?;
+        let replaced = {
+            let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
+            let units = indices.entry(rec.name).or_default();
+            if let Some(old) = expected_old {
+                let matches = units
+                    .iter()
+                    .find(|existing| existing.key.shard == key.shard)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, old));
+                if !matches {
+                    None
+                } else {
+                    let prev = units
+                        .iter()
+                        .find(|existing| existing.key.shard == key.shard)
+                        .cloned();
+                    units.retain(|existing| existing.key.shard != key.shard);
+                    units.push(new_shard);
+                    units.sort_by_key(|s| s.key.shard);
+                    prev
+                }
+            } else {
+                let prev = units
+                    .iter()
+                    .find(|existing| existing.key.shard == key.shard)
+                    .cloned();
+                units.retain(|existing| existing.key.shard != key.shard);
+                units.push(new_shard);
+                units.sort_by_key(|s| s.key.shard);
+                prev
+            }
+        };
+        if let Some(old) = replaced {
+            old.detach();
+            Ok(true)
+        } else {
+            Ok(expected_old.is_none())
+        }
+    }
+
+    fn reopen_one_wal_failed_shard(&self, key: ShardKey) -> QuorixResult<bool> {
+        let Ok(shard) = self.shard_by_key(key) else {
+            return Ok(true);
+        };
+        if !shard.is_wal_failed() {
+            return Ok(true);
+        }
+        let Some(persistence) = self.persistence.as_ref() else {
+            return Ok(false);
+        };
+        // Detach and drain all in-flight WAL appends on the old instance before opening a fresh
+        // WAL handle so no waiting batch ever appends into the new instance's WAL.
+        shard.detach();
+        let _drained = shard.wal_gate.write().unwrap_or_else(|e| e.into_inner());
+        drop(_drained);
+        let Some(recovered) = persistence.reopen_shard_data(&shard.name, key) else {
+            return Ok(false);
+        };
+        let rec = recovered?;
+        let rec_name = rec.name.clone();
+        let ulids: HashMap<std::path::PathBuf, quorix_common::SegmentUlid> = rec
+            .segment_paths
             .iter()
-            .map(|seq| ReplicatedOp::no_op(u64::try_from(seq.as_i64()).unwrap_or(0), term))
+            .map(|(ulid, path, _, _)| (path.clone(), *ulid))
             .collect();
-        self.append_wal_ops(&shard, term, &ops)?;
-        for hole in holes {
-            vmap.note_seq_no(hole);
-            vmap.mark_seq_no_completed(hole);
-        }
-        let mut retained = shard.repl.lock_retained();
-        for op in &ops {
-            retained.insert(op.clone());
-        }
-        Ok(ops)
+        let open = |path: &std::path::Path| {
+            let ulid = ulids.get(path).copied().ok_or_else(|| {
+                internal(format!(
+                    "segment file [{}] is not in the commit",
+                    path.display()
+                ))
+            })?;
+            persistence
+                .open_segment_mmap(&rec_name, key, ulid)?
+                .ok_or_else(|| QuorixError::StorageCorruption {
+                    reason: format!("segment file [{}] is missing", path.display()),
+                    caused_by: None,
+                })
+        };
+        let complete_holes = self.replication_hook.get().is_none();
+        self.replace_recovered_shard(rec, open, complete_holes, Some(&shard))?;
+        Ok(true)
     }
 
     // ----- primary side --------------------------------------------------------------------
@@ -277,6 +561,14 @@ impl SingleNodeEngine {
         };
         if shard.is_detached() {
             return Err(detached_err(&shard.name));
+        }
+        if shard.is_wal_failed() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{}][{}] failed after a WAL append error and is being replaced",
+                    shard.name, shard.key.shard
+                ),
+            });
         }
         let Some(hook) = self.replication_hook.get() else {
             return self.check_local_active_copies(batch, shard, opts);
@@ -350,6 +642,14 @@ impl SingleNodeEngine {
         if shard.is_detached() {
             return Err(detached_err(&shard.name));
         }
+        if shard.is_wal_failed() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{}][{}] failed after a WAL append error and is being replaced",
+                    shard.name, shard.key.shard
+                ),
+            });
+        }
         // A copy that was asked by a newer primary has a higher term: this node is deposed and
         // nothing was executed yet.
         if shard.repl.term() > permit.term {
@@ -385,6 +685,14 @@ impl SingleNodeEngine {
         if shard.is_detached() {
             return Err(detached_err(&shard.name));
         }
+        if shard.is_wal_failed() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{}][{}] failed after a WAL append error and is being replaced",
+                    shard.name, shard.key.shard
+                ),
+            });
+        }
         let Some(hook) = self.replication_hook.get() else {
             return self.check_local_active_copies(batch, shard, &WriteOptions::default());
         };
@@ -401,6 +709,14 @@ impl SingleNodeEngine {
         )?;
         if shard.is_detached() {
             return Err(detached_err(&shard.name));
+        }
+        if shard.is_wal_failed() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{}][{}] failed after a WAL append error and is being replaced",
+                    shard.name, shard.key.shard
+                ),
+            });
         }
         if shard.repl.term() > permit.term {
             return Err(QuorixError::Replication {
@@ -514,6 +830,10 @@ impl SingleNodeEngine {
         if defer_wal && self.persistence.is_some() && self.replication_hook.get().is_none() {
             batch.last_key = Some(shard.key);
             batch.last_wal_key = Some(shard.key);
+            batch
+                .wal_instances
+                .entry(shard.key)
+                .or_insert(shard.instance_id);
             let term = outcome.primary_term.max(1);
             let entry = batch
                 .wal
@@ -579,6 +899,10 @@ impl SingleNodeEngine {
         if defer_wal && self.persistence.is_some() {
             batch.last_key = Some(shard.key);
             batch.last_wal_key = Some(shard.key);
+            batch
+                .wal_instances
+                .entry(shard.key)
+                .or_insert(shard.instance_id);
             let entry = batch
                 .wal
                 .entry(shard.key)
@@ -627,10 +951,44 @@ impl SingleNodeEngine {
     pub(crate) fn replicate_batch_excluding(
         &self,
         batch: WriteBatch,
-        _wal_errors: &BTreeMap<ShardKey, QuorixError>,
+        wal_errors: &BTreeMap<ShardKey, QuorixError>,
     ) -> BatchAcks {
+        let mut failed_shards = Vec::new();
+        for (key, err) in wal_errors {
+            if let Ok(shard) = self.shard_by_key(*key) {
+                if shard.mark_wal_failed() {
+                    eprintln!(
+                        "level=error component=replication event=primary_wal_failed index={} shard={} error={err}",
+                        shard.name, shard.key.shard
+                    );
+                }
+                failed_shards.push((shard, err.clone()));
+            }
+        }
         let Some(hook) = self.replication_hook.get() else {
-            return BatchAcks::new();
+            // Standalone / single-copy node: reopen each failed shard from its durable state so
+            // writes resume once the underlying disk issue clears without exposing unconfirmed ops.
+            let mut acks = BatchAcks::new();
+            for key in batch.ops.keys() {
+                if !wal_errors.contains_key(key)
+                    && let Ok(shard) = self.shard_by_key(*key)
+                    && shard.is_wal_failed()
+                {
+                    acks.insert(
+                        *key,
+                        Err(QuorixError::ServiceUnavailable {
+                            reason: format!(
+                                "shard [{}][{}] failed after a WAL append error and is reopening",
+                                shard.name, shard.key.shard
+                            ),
+                        }),
+                    );
+                }
+            }
+            for (shard, _) in &failed_shards {
+                self.spawn_reopen_wal_failed(shard.key);
+            }
+            return acks;
         };
         let WriteBatch {
             mut ops,
@@ -639,6 +997,45 @@ impl SingleNodeEngine {
             timeout,
             ..
         } = batch;
+        for key in wal_errors.keys() {
+            ops.remove(key);
+            permits.remove(key);
+        }
+        // Any unit whose own WAL append succeeded but hit an already-failed shard must NOT be
+        // silently dropped and acknowledged; record an explicit error ack for every such unit.
+        let mut skipped_wal_failed: Vec<(ShardKey, QuorixError)> = Vec::new();
+        let failed_err = |shard: &IndexShard| QuorixError::ServiceUnavailable {
+            reason: format!(
+                "shard [{}][{}] failed after a WAL append error and is being replaced",
+                shard.name, shard.key.shard
+            ),
+        };
+        let mut seen_failed = std::collections::BTreeSet::new();
+        ops.retain(|key, _| {
+            if let Ok(shard) = self.shard_by_key(*key)
+                && shard.is_wal_failed()
+            {
+                if seen_failed.insert(*key) {
+                    skipped_wal_failed.push((*key, failed_err(&shard)));
+                }
+                return false;
+            }
+            true
+        });
+        permits.retain(|key, _| {
+            if let Ok(shard) = self.shard_by_key(*key)
+                && shard.is_wal_failed()
+            {
+                if seen_failed.insert(*key) {
+                    skipped_wal_failed.push((*key, failed_err(&shard)));
+                }
+                return false;
+            }
+            true
+        });
+        for (shard, err) in &failed_shards {
+            hook.fail_primary_shard(shard.key, &shard.name, err);
+        }
         if self.pending_noops.load(Ordering::Acquire) > 0 {
             let shards: Vec<Arc<IndexShard>> = self
                 .indices
@@ -649,6 +1046,9 @@ impl SingleNodeEngine {
                 .cloned()
                 .collect();
             for shard in shards {
+                if wal_errors.contains_key(&shard.key) || shard.is_wal_failed() {
+                    continue;
+                }
                 if shard.repl.lock_noops().is_empty() {
                     continue;
                 }
@@ -695,8 +1095,8 @@ impl SingleNodeEngine {
         }
         // A write that made no operation (a delete of a missing document, a conflict) answered
         // from this node's own view. The copies still get to refuse it: one that knows a newer
-        // primary term shows that this node is deposed. Every unit (including one whose WAL
-        // append failed) is still sent so in-sync replicas match the primary's in-memory state.
+        // primary term shows that this node is deposed. Units whose WAL append failed were
+        // removed above so unpersisted ops are never replicated.
         let mut fences = std::collections::BTreeSet::<ShardKey>::new();
         for &key in permits.keys() {
             if !ops.get(&key).is_some_and(|(_, list)| !list.is_empty())
@@ -726,7 +1126,7 @@ impl SingleNodeEngine {
                 permits.remove(&key),
             ));
         }
-        let acks = if pending_batches.len() <= 1 {
+        let mut acks = if pending_batches.len() <= 1 {
             let mut acks = BatchAcks::new();
             for (batch, permit) in pending_batches {
                 let key = batch.key;
@@ -738,6 +1138,9 @@ impl SingleNodeEngine {
         } else {
             hook.replicate_batches(pending_batches)
         };
+        for (key, err) in skipped_wal_failed {
+            acks.insert(key, Err(err));
+        }
         drop(permits);
         acks
     }
@@ -818,9 +1221,22 @@ impl SingleNodeEngine {
         ops: Vec<ReplicatedOp>,
         refresh: bool,
     ) -> QuorixResult<ReplicaCheckpoints> {
+        self.apply_replicated_ops_with_mode(key, primary_term, ops, refresh, false)
+    }
+
+    /// Applies operations of the primary to the shard unit `key`; `resync` marks promotion resend
+    /// and gap-fill traffic so the reused-sequence-number guard exempts it.
+    pub fn apply_replicated_ops_with_mode(
+        &self,
+        key: ShardKey,
+        primary_term: u64,
+        ops: Vec<ReplicatedOp>,
+        refresh: bool,
+        resync: bool,
+    ) -> QuorixResult<ReplicaCheckpoints> {
         match self.buffer_if_recovering(key, primary_term, ops) {
             Ok(answer) => answer,
-            Err(ops) => self.apply_replicated_now_of(key, primary_term, ops, refresh),
+            Err(ops) => self.apply_replicated_now_of(key, primary_term, ops, refresh, resync),
         }
     }
 
@@ -830,6 +1246,7 @@ impl SingleNodeEngine {
         primary_term: u64,
         ops: Vec<ReplicatedOp>,
         refresh: bool,
+        resync: bool,
     ) -> QuorixResult<ReplicaCheckpoints> {
         let shard = self.shard_by_key(key)?;
         let term = ops
@@ -855,6 +1272,38 @@ impl SingleNodeEngine {
                 ),
             });
         }
+        // O(1) guard against sequence-number reuse across primary terms: a normal write from a
+        // newer term at or below the highest sequence number seen in the previous term cannot be
+        // an already-applied copy of the same operation and must fail this copy so it recovers.
+        if !resync {
+            let (prev_term, prev_term_max_seq) = shard.repl.prev_term_boundary();
+            if prev_term > 0 && prev_term_max_seq >= 0 {
+                for op in &ops {
+                    if matches!(op.kind, OpKind::NoOp) {
+                        continue;
+                    }
+                    if op.primary_term > prev_term
+                        && i64::try_from(op.seq_no).is_ok_and(|seq| seq <= prev_term_max_seq)
+                    {
+                        eprintln!(
+                            "level=error component=replication event=reused_seq_no index={} shard={} seq_no={} old_term={prev_term} new_term={} prev_term_max_seq={prev_term_max_seq}",
+                            shard.name, shard.key.shard, op.seq_no, op.primary_term
+                        );
+                        return Err(QuorixError::IllegalState {
+                            reason: format!(
+                                "sequence number [{}] on [{}][{}] was reused in term [{}] (previous term [{}] reached [{}])",
+                                op.seq_no,
+                                shard.name,
+                                shard.key.shard,
+                                op.primary_term,
+                                prev_term,
+                                prev_term_max_seq
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         let vmap = shard.pool.live_version_map();
 
         // What is complete here is not applied again; the rest runs in sequence order.
@@ -869,6 +1318,15 @@ impl SingleNodeEngine {
         if !ops.is_empty() {
             let (items, sequential) = self.prepare_replica_items(&shard, ops)?;
             let wal_ops: Vec<ReplicatedOp> = items.iter().map(|item| item.op.clone()).collect();
+            let _wal_guard = shard.wal_gate.read().unwrap_or_else(|e| e.into_inner());
+            if shard.is_detached() || shard.is_wal_failed() {
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: format!(
+                        "shard [{}][{}] was detached or failed before replicated WAL append",
+                        shard.name, shard.key.shard
+                    ),
+                });
+            }
             self.append_wal_ops(&shard, term, &wal_ops)?;
             // The operations are in the log now, so a restart applies them even when this call
             // fails halfway; a copy that is promoted later must hand them out in either case.
@@ -901,7 +1359,7 @@ impl SingleNodeEngine {
             }
         }
         Ok(ReplicaCheckpoints {
-            local_checkpoint: vmap.local_checkpoint().as_i64(),
+            local_checkpoint: self.persisted_local_of(&shard, vmap.local_checkpoint().as_i64()),
             max_seq_no: vmap.max_seq_no().as_i64(),
         })
     }
@@ -1211,6 +1669,25 @@ impl SingleNodeEngine {
         complete_holes: bool,
     ) -> QuorixResult<()> {
         let shard = self.shard_unit(index, unit)?;
+        self.finish_shard_recovery(
+            &shard,
+            committed_max_seq_no,
+            primary_term,
+            global_checkpoint,
+            ops,
+            complete_holes,
+        )
+    }
+
+    pub(super) fn finish_shard_recovery(
+        &self,
+        shard: &Arc<IndexShard>,
+        committed_max_seq_no: i64,
+        primary_term: u64,
+        global_checkpoint: Option<i64>,
+        ops: Vec<ReplicatedOp>,
+        complete_holes: bool,
+    ) -> QuorixResult<()> {
         let vmap = shard.pool.live_version_map();
         shard.repl.raise_term(primary_term.max(1));
         let mut by_seq: BTreeMap<u64, ReplicatedOp> = BTreeMap::new();
@@ -1279,12 +1756,12 @@ impl SingleNodeEngine {
         let mut pending_dels: BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)> = BTreeMap::new();
         for op in by_seq.into_values() {
             if i64::try_from(op.seq_no).is_ok_and(|seq| seq > committed_max_seq_no) {
-                self.replay_op(&shard, &op, &mut pending_dels)?;
+                self.replay_op(shard, &op, &mut pending_dels)?;
             }
         }
         if !pending_dels.is_empty() {
-            let mut guard = Self::lock(&shard);
-            Self::apply_recovered_segment_deletes(&shard, &mut guard, pending_dels)?;
+            let mut guard = Self::lock(shard);
+            Self::apply_recovered_segment_deletes(shard, &mut guard, pending_dels)?;
         }
         if complete_holes {
             vmap.complete_holes();
@@ -1296,9 +1773,9 @@ impl SingleNodeEngine {
             || shard.pool.has_unflushed_documents()
         {
             let refresh_guard = shard.lock_refresh();
-            let mut guard = Self::lock(&shard);
+            let mut guard = Self::lock(shard);
             Self::refresh_locked(
-                &shard,
+                shard,
                 &refresh_guard,
                 &mut guard,
                 self.persistence.as_deref(),

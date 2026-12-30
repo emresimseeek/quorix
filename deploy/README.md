@@ -518,6 +518,34 @@ node still counts as absent, which lasts one minute, the copies it held stay mis
 where they fit, which may be on other nodes than the new one. An index whose copies were all on lost nodes
 stays `red` until one of them returns.
 
+## When a shard stays red
+
+If a shard stays `red` after a node failure or full restart because its surviving primary is missing
+confirmed operations recorded in `history_floor`, Quorix refuses to activate the behind copy so
+sequence numbers are never reused and confirmed writes are never silently overwritten.
+
+1. Check the reason, the required `history_floor`, and which node holds it:
+
+   ```bash
+   curl -s 'http://127.0.0.1:9200/_cluster/allocation/explain?pretty' \
+     -H 'Content-Type: application/json' \
+     -d '{"index":"logs","shard":0,"primary":true}'
+   ```
+
+2. Preferred: bring back the node named as `holder` with its original data directory intact. Its
+   copy is kept protected from deletion or overwrite until the primary catches up to `history_floor`.
+3. Only if that node and its data are gone for good, accept the loss of the missing operations and
+   start a new history on a surviving copy:
+
+   ```bash
+   curl -s -X POST 'http://127.0.0.1:9200/_cluster/reroute?pretty' \
+     -H 'Content-Type: application/json' \
+     -d '{"commands":[{"allocate_stale_primary":{"index":"logs","shard":0,"node":"quorix-1","accept_data_loss":true}}]}'
+   ```
+
+This works both when the primary is unassigned and when a candidate primary is stuck initializing
+below `history_floor`.
+
 ## Rolling restart and upgrade
 
 One node at a time: stop it (a stop signal makes it leave properly), start it, wait for `green`, go on.

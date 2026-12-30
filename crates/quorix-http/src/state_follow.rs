@@ -620,6 +620,11 @@ impl SingleNodeEngine {
                 }
                 let key = ShardKey::new(meta.uuid, unit);
                 if local.contains(&key) {
+                    if let Some(floor) = alloc.history_floor
+                        && self.checkpoints_of(key).is_ok_and(|cp| cp.local < floor)
+                    {
+                        missing.push(unit);
+                    }
                     continue;
                 }
                 if self.copy_role_for_alloc(&state, meta, alloc, key, &me) == CopyRole::Recover {
@@ -685,7 +690,10 @@ impl SingleNodeEngine {
         let unclustered = state.data_order.is_empty()
             && allocation.in_sync.is_empty()
             && allocation.primary.is_none();
-        let listed = allocation.in_sync.contains(me) || allocation.recovering.contains(me);
+        let floor_holder =
+            Self::is_floor_holder(allocation, me) && self.has_local_data_for_key(&meta.name, key);
+        let listed =
+            allocation.in_sync.contains(me) || allocation.recovering.contains(me) || floor_holder;
         if !listed && !unclustered {
             return CopyRole::Absent;
         }
@@ -807,12 +815,21 @@ impl SingleNodeEngine {
             && alloc.in_sync.len() == 1
             && alloc.in_sync.contains(me)
     }
+    /// Whether this node is the recorded `history_floor_holder` while a `history_floor` is set.
+    /// Such a copy must not be detached or deleted on return before promotion can pull from it.
+    fn is_floor_holder(alloc: &quorix_common::IndexAllocation, me: &NodeId) -> bool {
+        alloc.history_floor.is_some() && alloc.history_floor_holder.as_ref() == Some(me)
+    }
+
     /// Whether the local copy of `unit` in `meta` is no longer wanted: the state lists copies on
     /// other nodes that are in sync and present, and not this node.
     fn copy_moved_away(state: &ClusterState, meta: &IndexMetadata, unit: u32, me: &NodeId) -> bool {
         let Some(allocation) = meta.unit_allocation(unit) else {
             return false;
         };
+        if Self::is_floor_holder(allocation, me) {
+            return false;
+        }
         let listed = allocation.in_sync.contains(me)
             || allocation.recovering.contains(me)
             || allocation.converting.contains(me)
@@ -903,6 +920,7 @@ impl SingleNodeEngine {
                     && !alloc.in_sync.contains(me)
                     && !alloc.converting.contains(me)
                     && alloc.primary.as_ref() != Some(me)
+                    && !Self::is_floor_holder(alloc, me)
                     && Self::node_present(state, me)
                     && Self::other_in_sync_present(state, alloc, me)
                     && !self.is_recovering_shard(shard.key);
@@ -958,6 +976,7 @@ impl SingleNodeEngine {
                     && !alloc.in_sync.contains(me)
                     && !alloc.recovering.contains(me)
                     && alloc.primary.as_ref() != Some(me)
+                    && !Self::is_floor_holder(alloc, me)
                 {
                     self.detach_local_unit(shard);
                     histories.remove(&shard.key);
@@ -978,7 +997,10 @@ impl SingleNodeEngine {
                         first_error.get_or_insert(err);
                     } else {
                         histories.insert(shard.key, alloc.history_id);
-                        if shard.repl.raise_term(alloc.primary_term.max(1))
+                        let old_term = shard.repl.term();
+                        let next_term = alloc.primary_term.max(1);
+                        let max_seq = shard.pool.live_version_map().max_seq_no().as_i64();
+                        if shard.repl.raise_term_from(old_term, next_term, max_seq)
                             && let Some(p) = &self.persistence
                         {
                             let _ = p.on_checkpoints(
@@ -1041,7 +1063,12 @@ impl SingleNodeEngine {
                 }
                 let should_delete = match state.index_by_uuid(&key.uuid) {
                     None => true,
-                    Some(meta) => Self::copy_moved_away(state, meta, key.shard, me),
+                    Some(meta) => {
+                        let protected_holder = meta
+                            .unit_allocation(key.shard)
+                            .is_some_and(|a| Self::is_floor_holder(a, me));
+                        !protected_holder && Self::copy_moved_away(state, meta, key.shard, me)
+                    }
                 };
                 if should_delete
                     && let Some(p) = &self.persistence
@@ -1084,6 +1111,7 @@ impl SingleNodeEngine {
                     if !alloc.in_sync.contains(me)
                         && !alloc.converting.contains(me)
                         && alloc.primary.as_ref() != Some(me)
+                        && !Self::is_floor_holder(alloc, me)
                         && Self::node_present(state, me)
                         && Self::other_in_sync_present(state, alloc, me)
                         && !self.is_recovering_shard(key)

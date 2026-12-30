@@ -758,6 +758,7 @@ impl RecoveryService {
             refresh: true,
             ops: Vec::new(),
             sender: self.core.node_id.to_string(),
+            resync: false,
         };
         let timeout = deadline
             .saturating_duration_since(Instant::now())

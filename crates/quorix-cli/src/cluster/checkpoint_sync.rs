@@ -132,6 +132,7 @@ impl Replicator {
             global_checkpoint: targets.global_checkpoint,
             refresh: false,
             sender: self.core.node_id.to_string(),
+            resync: false,
         });
         let mut set = JoinSet::new();
         for node in &targets.in_sync {

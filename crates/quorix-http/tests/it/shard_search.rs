@@ -819,10 +819,10 @@ async fn flush_wal_batch_acknowledges_durable_unit_and_fails_broken_unit() {
     assert_eq!(items[1]["index"]["_id"], id_u1);
     assert_eq!(items[1]["index"]["status"], 500);
 
-    // Per d3ece0c8, WAL-failed bulk units still replicate so copies have no sequence gaps,
-    // while `with_shard_answers` returns 500 (never 201) for the broken unit's items above.
+    // A WAL-failed bulk unit must not replicate operations that are missing from the primary's
+    // WAL; only the durable unit replicates while the broken unit fails with 500 and `wal_failed`.
     let replicated = hook.replicated_ids.lock().expect("lock").clone();
-    assert_eq!(replicated, vec![id_u0, id_u1]);
+    assert_eq!(replicated, vec![id_u0]);
 }
 
 struct BarrierWalPersistence {
@@ -1047,7 +1047,7 @@ async fn flush_wal_batch_overlaps_shards_waits_for_all_and_isolates_failure() {
     );
     assert_eq!(
         hook.replicated_ids.lock().expect("lock").clone(),
-        vec![id_u0, id_u1, id_u2]
+        vec![id_u0, id_u2]
     );
 }
 

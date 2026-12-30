@@ -98,6 +98,10 @@ pub const RESIZE_OWNER_PLACEMENT_VERSION: u32 = 5;
 /// node reports it so rolling upgrades never diverge while applying the same log.
 pub const INDEX_BALANCE_PLACEMENT_VERSION: u32 = 6;
 
+/// Placement version for explicit primary handoff (`StepAsidePrimary`) and `RaiseHistoryFloor`
+/// (#197). Shares version 6 with [`INDEX_BALANCE_PLACEMENT_VERSION`] in the same release.
+pub const STEP_ASIDE_PLACEMENT_VERSION: u32 = INDEX_BALANCE_PLACEMENT_VERSION;
+
 /// Highest placement version known to this binary. Multiple features shipping in the same release
 /// may share this version number so clusters switch once when every member supports them.
 pub const LATEST_PLACEMENT_VERSION: u32 = INDEX_BALANCE_PLACEMENT_VERSION;
@@ -324,6 +328,16 @@ pub struct IndexAllocation {
     /// opening older files.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub empty_primary: bool,
+    /// Monotone lower bound on the confirmed sequence number of this shard's current history.
+    /// Raised via `RaiseHistoryFloor` as soon as a candidate hears of a higher global checkpoint.
+    /// A primary may activate only when its own contiguous local checkpoint is `>= history_floor`.
+    /// Cleared only by `allocate_stale_primary` with `accept_data_loss: true` (new `history_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_floor: Option<i64>,
+    /// Node that last reported `history_floor` (asked during promotion and protected from
+    /// deletion/overwrite while the shard has not reached the floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_floor_holder: Option<NodeId>,
 }
 
 /// One copy of an index on its way from a node to another.
@@ -2101,7 +2115,10 @@ impl<'a> Placement<'a> {
                 "[{cmd}] could not find [{to}] among the routing nodes"
             ));
         }
-        if cur.primary.is_some() {
+        // Allow `allocate_stale_primary` with `accept_data_loss: true` to replace a candidate
+        // primary stuck below `history_floor` (which keeps `cur.primary` set so it can pull
+        // from a returning `history_floor_holder`).
+        if cur.primary.is_some() && (empty || !accept_data_loss || cur.history_floor.is_none()) {
             return Err(format!(
                 "[{cmd}] primary [{index_name}][{shard}] is already assigned"
             ));
@@ -2146,6 +2163,8 @@ impl<'a> Placement<'a> {
             converting: Vec::new(),
             history_id: next_history_id,
             empty_primary: empty,
+            history_floor: None,
+            history_floor_holder: None,
         };
         self.account(s, &next.wanted, next.primary.as_ref(), &next.moves, 1);
         Ok(next)
@@ -3083,6 +3102,142 @@ impl ClusterState {
         let mut planner = self.planner(&self.nodes, &self.data_order, &self.indices);
         let (replicas, next) = planner.reconcile_unit(meta, shard, &next);
         self.index_unit_transition(meta, shard, replicas, next, delta)
+    }
+
+    /// Moves primary ownership from `node_id` to an explicit in-sync `successor` in one atomic
+    /// transition (raising `primary_term` by 1 and moving `node_id` to `recovering`).
+    ///
+    /// Kept separate from `CopyFailed` so older nodes never interpret a primary `CopyFailed`
+    /// differently during log replay. Requires [`STEP_ASIDE_PLACEMENT_VERSION`].
+    pub(super) fn apply_step_aside_primary(
+        &self,
+        index_uuid: IndexUuid,
+        shard: u32,
+        node_id: NodeId,
+        successor: NodeId,
+        primary_term: u64,
+    ) -> QuorixResult<StateTransition> {
+        if self.placement_version < STEP_ASIDE_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "stepping aside requires placement version [{STEP_ASIDE_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        let delta = ClusterStateDelta::StepAsidePrimary {
+            index_uuid,
+            shard,
+            node_id: node_id.clone(),
+            successor: successor.clone(),
+            primary_term,
+        };
+        let Some(meta) = self.indices.get(&index_uuid) else {
+            return Err(index_not_found(index_uuid));
+        };
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{shard}] does not exist in index [{}]", meta.name),
+            });
+        };
+        let conflict = |reason: String| conflicting_unit(meta, shard, reason);
+        if primary_term != alloc.primary_term {
+            return Err(conflict(format!(
+                "primary term {primary_term} of node [{node_id}] is not the current term {}",
+                alloc.primary_term
+            )));
+        }
+        if alloc.primary.as_ref() != Some(&node_id) {
+            return Err(conflict(format!(
+                "node [{node_id}] is not the primary of shard [{shard}]"
+            )));
+        }
+        if successor == node_id {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("node [{node_id}] cannot step aside to itself"),
+            });
+        }
+        if alloc.in_sync.len() <= 1 {
+            return Err(conflict(
+                "the last in-sync copy cannot step aside".to_owned(),
+            ));
+        }
+        if !alloc.in_sync.contains(&successor) {
+            return Err(conflict(format!(
+                "successor [{successor}] is not in sync on shard [{shard}]"
+            )));
+        }
+        if alloc.converting.contains(&successor) {
+            return Err(conflict(format!(
+                "successor [{successor}] is converting on shard [{shard}]"
+            )));
+        }
+
+        let mut next = alloc.clone();
+        next.in_sync.retain(|n| *n != node_id);
+        next.converting.retain(|n| *n != node_id);
+        next.primary = Some(successor);
+        next.primary_term = alloc.primary_term.saturating_add(1);
+
+        let mut planner = self.planner(&self.nodes, &self.data_order, &self.indices);
+        let (replicas, next) = planner.reconcile_unit(meta, shard, &next);
+        self.index_unit_transition(meta, shard, replicas, next, delta)
+    }
+
+    /// Raises the monotone `history_floor` lower bound for a shard unit (idempotent max).
+    ///
+    /// Never cleared on activation; cleared only by `allocate_stale_primary` with
+    /// `accept_data_loss: true` (new `history_id`). Requires [`LATEST_PLACEMENT_VERSION`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_raise_history_floor(
+        &self,
+        index_uuid: IndexUuid,
+        shard: u32,
+        primary_term: u64,
+        floor: i64,
+        holder: NodeId,
+    ) -> QuorixResult<StateTransition> {
+        if self.placement_version < LATEST_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "raising history floor requires placement version [{LATEST_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        let delta = ClusterStateDelta::RaiseHistoryFloor {
+            index_uuid,
+            shard,
+            primary_term,
+            floor,
+            holder: holder.clone(),
+        };
+        let Some(meta) = self.indices.get(&index_uuid) else {
+            return Err(index_not_found(index_uuid));
+        };
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{shard}] does not exist in index [{}]", meta.name),
+            });
+        };
+        if primary_term != alloc.primary_term {
+            return Err(conflicting_unit(
+                meta,
+                shard,
+                format!(
+                    "primary term {primary_term} is not the current term {}",
+                    alloc.primary_term
+                ),
+            ));
+        }
+        if alloc.history_floor.is_some_and(|cur| cur >= floor) {
+            return Ok(self.unchanged_transition(delta));
+        }
+        let mut next = alloc.clone();
+        next.history_floor = Some(floor);
+        next.history_floor_holder = Some(holder);
+        let replicas = meta.settings.number_of_replicas;
+        self.index_unit_transition_raw(meta, shard, replicas, next, delta)
     }
 
     /// Moves the copy of one unit of an index from one node to another (reroute `move`).

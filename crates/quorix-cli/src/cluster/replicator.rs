@@ -173,6 +173,7 @@ impl Replicator {
             global_checkpoint: targets.global_checkpoint,
             refresh: batch.refresh,
             sender: self.core.node_id.to_string(),
+            resync: false,
         });
         let call_timeout = within_request(self.settings.copy_call_timeout, batch.timeout);
         let mut set = JoinSet::new();
@@ -436,6 +437,76 @@ impl Replicator {
             .map(|outcome| outcome.state_version)
     }
 
+    /// Atomically hands primary ownership from `node` to an explicit in-sync `successor`
+    /// (`StepAsidePrimary`, requires placement version 6).
+    pub async fn commit_step_aside_at(
+        &self,
+        key: ShardKey,
+        node: &NodeId,
+        successor: &NodeId,
+        term: u64,
+        deadline: Instant,
+    ) -> QuorixResult<u64> {
+        if self.core.is_shutting_down() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "this node is shutting down".to_owned(),
+            });
+        }
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(QuorixError::Timeout {
+                reason: "no time is left to step aside from primary".to_owned(),
+            });
+        }
+        let delta = ClusterStateDelta::StepAsidePrimary {
+            index_uuid: key.uuid,
+            shard: key.shard,
+            node_id: node.clone(),
+            successor: successor.clone(),
+            primary_term: term,
+        };
+        self.core
+            .raft
+            .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
+            .await
+            .map(|outcome| outcome.state_version)
+    }
+
+    /// Commits `RaiseHistoryFloor` (idempotent max) before a promotion pulls, fails, fills gaps,
+    /// or activates. Requires placement version 6.
+    pub async fn commit_history_floor_at(
+        &self,
+        key: ShardKey,
+        term: u64,
+        floor: i64,
+        holder: &NodeId,
+        deadline: Instant,
+    ) -> QuorixResult<u64> {
+        if self.core.is_shutting_down() {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "this node is shutting down".to_owned(),
+            });
+        }
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(QuorixError::Timeout {
+                reason: "no time is left to raise history_floor".to_owned(),
+            });
+        }
+        let delta = ClusterStateDelta::RaiseHistoryFloor {
+            index_uuid: key.uuid,
+            shard: key.shard,
+            primary_term: term,
+            floor,
+            holder: holder.clone(),
+        };
+        self.core
+            .raft
+            .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
+            .await
+            .map(|outcome| outcome.state_version)
+    }
+
     fn total_copies_for(&self, tracker: &ShardTracker) -> u64 {
         let key = tracker.key();
         let active = 1 + tracker.in_sync_copies().len() as u64;
@@ -634,6 +705,84 @@ impl ReplicationHook for Replicator {
             acks.insert(key, res);
         }
         acks
+    }
+
+    fn fail_primary_shard(&self, key: ShardKey, index: &str, error: &QuorixError) {
+        let Some(this) = self.this.upgrade() else {
+            return;
+        };
+        let term = this
+            .trackers
+            .get(&key)
+            .and_then(|tracker| tracker.active_targets().map(|targets| targets.term))
+            .or_else(|| {
+                this.engine
+                    .shard_checkpoints(key)
+                    .ok()
+                    .map(|cp| cp.primary_term)
+            })
+            .unwrap_or(1);
+        let index = index.to_owned();
+        let error = error.to_string();
+        let node = this.core.node_id.clone();
+        this.core.logger.error(
+            "replication",
+            "primary_wal_failed",
+            &[
+                ("index", &index),
+                ("shard", &key.shard.to_string()),
+                ("node", node.as_str()),
+                ("term", &term.to_string()),
+                ("error", &error),
+            ],
+        );
+        if this.core.is_shutting_down() {
+            return;
+        }
+        let state = this.core.state();
+        let successor = if state.placement_version >= quorix_common::STEP_ASIDE_PLACEMENT_VERSION {
+            state
+                .index_by_uuid(&key.uuid)
+                .and_then(|meta| meta.unit_allocation(key.shard))
+                .and_then(|alloc| {
+                    alloc
+                        .in_sync
+                        .iter()
+                        .find(|n| **n != node && !alloc.converting.contains(n))
+                        .cloned()
+                })
+        } else {
+            None
+        };
+        if let Some(successor) = successor {
+            let deadline = Instant::now() + this.settings.write_timeout;
+            let runtime = this.runtime.clone();
+            runtime.spawn(async move {
+                if let Err(err) = this
+                    .commit_step_aside_at(key, &node, &successor, term, deadline)
+                    .await
+                {
+                    this.core.logger.error(
+                        "replication",
+                        "primary_step_aside_rejected",
+                        &[
+                            ("index", &index),
+                            ("shard", &key.shard.to_string()),
+                            ("node", node.as_str()),
+                            ("successor", successor.as_str()),
+                            ("term", &term.to_string()),
+                            ("error", &err.to_string()),
+                        ],
+                    );
+                    this.engine.spawn_reopen_wal_failed(key);
+                }
+            });
+        } else {
+            // Sole in-sync copy (or cluster below STEP_ASIDE_PLACEMENT_VERSION): reopen the
+            // shard from its durable state on disk with growing pauses so writes can resume
+            // once the disk issue clears without exposing unconfirmed operations.
+            this.engine.spawn_reopen_wal_failed(key);
+        }
     }
 }
 

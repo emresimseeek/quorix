@@ -399,7 +399,8 @@ impl Promoter {
             .await?;
         let mut failed: Vec<(NodeId, QuorixError)> = Vec::new();
 
-        // 2. The other in-sync copies: checkpoints first, which also raises their term.
+        // 2. Own durable checkpoints first; if our own persisted global checkpoint already exceeds
+        // our local checkpoint, commit that lower bound into `history_floor` before anything else.
         let (own, own_history) = self
             .with_engine(move |engine| {
                 let cp = engine.shard_checkpoints(key)?;
@@ -407,23 +408,92 @@ impl Promoter {
                 Ok((cp, history))
             })
             .await?;
-        let others: Vec<NodeId> = alloc
+        let mut floor = alloc.history_floor.unwrap_or(-1);
+        if own.global > own.local && own.global > floor {
+            self.raise_floor(key, tracker.name(), term, own.global, &self.core.node_id)
+                .await?;
+            floor = own.global;
+        }
+        // Ask every in-sync copy; when a `history_floor` is committed, also ask the holder and
+        // any other present wanted/recovering copy so a returning node that is no longer in
+        // `in_sync` can still supply the missing confirmed operations.
+        let mut others: Vec<NodeId> = alloc
             .in_sync
             .iter()
             .filter(|node| **node != self.core.node_id && !alloc.converting.contains(node))
             .cloned()
             .collect();
+        if floor >= 0 {
+            let state = self.core.state();
+            let extra = alloc
+                .history_floor_holder
+                .iter()
+                .chain(alloc.wanted.iter())
+                .chain(alloc.recovering.iter());
+            for node in extra {
+                if *node != self.core.node_id
+                    && !alloc.converting.contains(node)
+                    && !others.contains(node)
+                    && state.nodes.get(node).is_some_and(|n| n.present)
+                {
+                    others.push(node.clone());
+                }
+            }
+        }
         let (mut survivors, unreachable) = self
             .ask_checkpoints(tracker, &others, term, version)
             .await?;
-        failed.extend(unreachable);
+        // First action upon hearing a global checkpoint above our local checkpoint: commit
+        // `RaiseHistoryFloor` (idempotent max) BEFORE pulling, failing, filling gaps, or
+        // activating. Window: if this node crashes after receiving the reply and before
+        // `RaiseHistoryFloor` commits, that is equivalent to never having heard it.
+        if let Some((holder, reply)) = survivors
+            .iter()
+            .filter(|(_, r)| r.global_checkpoint > own.local && r.global_checkpoint > floor)
+            .max_by_key(|(_, r)| r.global_checkpoint)
+        {
+            self.raise_floor(key, tracker.name(), term, reply.global_checkpoint, holder)
+                .await?;
+            floor = reply.global_checkpoint;
+        }
+        // Returning non-`in_sync` copies may serve as pull sources, never as `CopyFailed` /
+        // `resend` targets. Never fail `history_floor_holder` on timeout while our own local
+        // checkpoint is still below `floor`.
+        let in_sync_set: std::collections::BTreeSet<&NodeId> = alloc.in_sync.iter().collect();
+        for (node, err) in unreachable {
+            let protect_holder = floor >= 0
+                && own.local < floor
+                && alloc.history_floor_holder.as_ref() == Some(&node);
+            if in_sync_set.contains(&node) && !protect_holder {
+                failed.push((node, err));
+            }
+        }
+        // Visit the most ahead copies first so we pull confirmed operations from the strongest
+        // survivor and name it as the explicit successor if we must step aside.
+        survivors.sort_by(|(_, a), (_, b)| {
+            (b.global_checkpoint, b.local_checkpoint, b.max_seq_no).cmp(&(
+                a.global_checkpoint,
+                a.local_checkpoint,
+                a.max_seq_no,
+            ))
+        });
         let known: Vec<i64> = survivors
             .iter()
+            .filter(|(node, _)| in_sync_set.contains(node))
             .map(|(_, reply)| reply.global_checkpoint)
             .collect();
         let started_from = start_checkpoint(own.global, &known);
+        // Track the highest sequence number seen by any in-sync copy that answered so promotion
+        // fills the entire range through it with no-ops before accepting new writes.
+        let highest_peer_max = survivors
+            .iter()
+            .filter(|(node, _)| in_sync_set.contains(node))
+            .map(|(_, reply)| reply.max_seq_no)
+            .max();
 
-        // What the copies hold above that checkpoint is applied here.
+        // Pull from our OWN local checkpoint (not the highest global checkpoint): if our WAL lost
+        // operations that a peer still has and even counted in its global checkpoint, starting at
+        // `started_from` would leave those numbers missing locally and let new writes reuse them.
         let mut broken: Vec<NodeId> = Vec::new();
         for (node, reply) in &survivors {
             // Copies restored by 1.1.0/1.1.1 start with an empty WAL and `global_checkpoint == -1`
@@ -432,19 +502,56 @@ impl Promoter {
             if same_untracked_files(&own, own_history, reply) {
                 continue;
             }
-            match self
-                .pull_operations(node, tracker, term, started_from)
-                .await
-            {
+            match self.pull_operations(node, tracker, term, own.local).await {
                 Ok(()) => {}
                 Err(Pull::Local(err)) => return Err(err),
                 Err(Pull::Copy(err)) => {
-                    failed.push((node.clone(), err));
-                    broken.push(node.clone());
+                    if reply.global_checkpoint > own.local {
+                        let ops_evicted = matches!(
+                            err,
+                            QuorixError::Replication {
+                                fault: ReplicationFault::OpsNotRetained,
+                                ..
+                            }
+                        );
+                        // Step aside ONLY to an in-sync copy that proved `local >= floor` in THIS
+                        // attempt; otherwise retry without failing a copy whose global exceeds ours.
+                        if ops_evicted
+                            && in_sync_set.contains(node)
+                            && !alloc.converting.contains(node)
+                            && reply.local_checkpoint >= floor
+                        {
+                            return self
+                                .step_aside(key, tracker.name(), node, term, &own, reply)
+                                .await;
+                        }
+                        if in_sync_set.contains(node) {
+                            self.core.logger.warn(
+                                "promotion",
+                                "ahead_copy_pull_failed",
+                                &[
+                                    ("index", tracker.name()),
+                                    ("shard", &key.shard.to_string()),
+                                    ("peer", node.as_str()),
+                                    ("term", &term.to_string()),
+                                    ("own_local", &own.local.to_string()),
+                                    ("floor", &floor.to_string()),
+                                    ("error", &err.to_string()),
+                                ],
+                            );
+                            return Err(err);
+                        }
+                        continue;
+                    }
+                    // Non-`in_sync` returning copies are pull sources only; never fail them here.
+                    if in_sync_set.contains(node) {
+                        failed.push((node.clone(), err));
+                        broken.push(node.clone());
+                    }
                 }
             }
         }
-        survivors.retain(|(node, _)| !broken.contains(node));
+        survivors.retain(|(node, _)| in_sync_set.contains(node) && !broken.contains(node));
 
         // 3. Commit failures from `ask_checkpoints` and `pull_operations` before closing local
         // gaps: otherwise a crash after writing a gap-filling no-op (term N) leaves a copy holding
@@ -456,14 +563,51 @@ impl Promoter {
         }
         let mut failed_nodes = self.commit_failures(key, term, &failed).await?;
 
-        // Close the holes, then give every surviving copy what it lacks.
-        self.with_engine(move |engine| engine.shard_fill_gaps(key, term))
+        // Re-check term before filling gaps, resending, and activating so an overtaken promotion
+        // never mutates state or publishes checkpoints under a newer term.
+        self.allocation(key, term)?;
+        // Close every hole up through the highest `max_seq_no` reported by any answering copy
+        // using WAL-persisted no-ops so `local_checkpoint` advances across the full range.
+        let fill_to = highest_peer_max.unwrap_or(-1);
+        self.with_engine(move |engine| engine.shard_fill_gaps_through(key, term, fill_to))
             .await?;
+        self.allocation(key, term)?;
+        let (latest_alloc, _) = self.allocation(key, term)?;
+        let effective_floor = latest_alloc.history_floor.unwrap_or(-1).max(floor);
         let mine = self
             .with_engine(move |engine| engine.shard_checkpoints(key))
             .await?;
+        // The single promotion invariant: a primary may NEVER activate while its own contiguous
+        // local checkpoint is below the committed `history_floor`.
+        if effective_floor >= 0 && mine.local < effective_floor {
+            let holder = latest_alloc
+                .history_floor_holder
+                .as_ref()
+                .map_or("unknown", NodeId::as_str);
+            self.core.logger.error(
+                "promotion",
+                "below_history_floor",
+                &[
+                    ("index", tracker.name()),
+                    ("shard", &key.shard.to_string()),
+                    ("term", &term.to_string()),
+                    ("own_local", &mine.local.to_string()),
+                    ("history_floor", &effective_floor.to_string()),
+                    ("holder", holder),
+                ],
+            );
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "cannot activate [{}][{}]: own local checkpoint [{}] is below history_floor [{effective_floor}] (holder [{holder}])",
+                    tracker.name(),
+                    key.shard,
+                    mine.local
+                ),
+            });
+        }
+        let resend_global = started_from.min(mine.local);
         let (reached, resent, lagging) = self
-            .resend(tracker, &survivors, term, version, started_from)
+            .resend(tracker, &survivors, term, version, resend_global)
             .await?;
 
         // 4. Commit any resend failures before the copy list is read for the activation.
@@ -472,6 +616,7 @@ impl Promoter {
         if self.core.is_shutting_down() {
             return Err(shutting_down(tracker.name()));
         }
+        self.allocation(key, term)?;
         self.renew_recoveries(tracker, term).await?;
         if !lagging.is_empty() {
             failed_nodes.extend(self.commit_failures(key, term, &lagging).await?);
@@ -479,6 +624,7 @@ impl Promoter {
         if self.core.is_shutting_down() {
             return Err(shutting_down(tracker.name()));
         }
+        self.allocation(key, term)?;
         let copy_locals: Vec<i64> = reached.iter().map(|copy| copy.local).collect();
         let global = promoted_checkpoint(started_from, mine.local, &copy_locals);
         self.activate(tracker, term, &failed_nodes, mine.local, global, &reached)
@@ -615,6 +761,7 @@ impl Promoter {
                 .map_err(|err| Pull::Copy(QuorixError::IllegalState { reason: err.reason }))?;
             let next = next_page(cursor, &ops, reply.more).map_err(Pull::Copy)?;
             if !ops.is_empty() {
+                self.allocation(tracker.key(), term).map_err(Pull::Local)?;
                 self.apply_here(tracker.key(), term, ops)
                     .await
                     .map_err(Pull::Local)?;
@@ -639,7 +786,7 @@ impl Promoter {
         loop {
             let (engine, batch) = (Arc::clone(&self.engine), ops.clone());
             let applied = tokio::task::spawn_blocking(move || {
-                engine.shard_apply_replicated_ops(key, term, batch, false)
+                engine.shard_apply_replicated_ops(key, term, batch, false, true)
             })
             .await
             .map_err(join_error)?;
@@ -683,6 +830,7 @@ impl Promoter {
             global_checkpoint: started_from,
             refresh: false,
             sender: self.core.node_id.to_string(),
+            resync: true,
         });
         for (node, reply) in copies {
             let local = reply.local_checkpoint;
@@ -761,6 +909,137 @@ impl Promoter {
             .await?;
         tracker.forget_joining();
         Ok(())
+    }
+
+    /// Commits `RaiseHistoryFloor` before pulling, failing, filling gaps, or activating.
+    /// Below `LATEST_PLACEMENT_VERSION` (6), refuses to proceed without failing the ahead copy.
+    async fn raise_floor(
+        &self,
+        key: ShardKey,
+        index: &str,
+        term: u64,
+        floor: i64,
+        holder: &NodeId,
+    ) -> QuorixResult<()> {
+        let state = self.core.state();
+        if state.placement_version < quorix_common::LATEST_PLACEMENT_VERSION {
+            self.core.logger.warn(
+                "promotion",
+                "history_floor_blocked_by_placement_version",
+                &[
+                    ("index", index),
+                    ("shard", &key.shard.to_string()),
+                    ("term", &term.to_string()),
+                    ("floor", &floor.to_string()),
+                    ("holder", holder.as_str()),
+                    ("placement_version", &state.placement_version.to_string()),
+                ],
+            );
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "cannot record history_floor [{floor}] on [{index}][{}] below placement version [{}]; retrying",
+                    key.shard,
+                    quorix_common::LATEST_PLACEMENT_VERSION
+                ),
+            });
+        }
+        let deadline = Instant::now() + self.settings.write_timeout;
+        let version = self
+            .replicator
+            .commit_history_floor_at(key, term, floor, holder, deadline)
+            .await?;
+        if version > 0 {
+            self.core
+                .raft
+                .wait_for_state_version(version, self.settings.write_timeout)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Steps aside in favor of an explicit in-sync `successor` when the cluster runs at least
+    /// `STEP_ASIDE_PLACEMENT_VERSION`; below that version, refuses to drop the ahead copy and
+    /// retries promotion without a primary.
+    async fn step_aside(
+        &self,
+        key: ShardKey,
+        index: &str,
+        successor: &NodeId,
+        term: u64,
+        own: &quorix_http::Checkpoints,
+        reply: &CheckpointsReply,
+    ) -> QuorixResult<PromotionOutcome> {
+        let state = self.core.state();
+        let placement_version = state.placement_version;
+        if placement_version < quorix_common::STEP_ASIDE_PLACEMENT_VERSION {
+            let all_ready = state
+                .nodes
+                .values()
+                .all(|n| n.placement_version >= quorix_common::STEP_ASIDE_PLACEMENT_VERSION);
+            if !all_ready {
+                self.core.logger.warn(
+                    "promotion",
+                    "promotion_step_aside_blocked_by_placement_version",
+                    &[
+                        ("index", index),
+                        ("shard", &key.shard.to_string()),
+                        ("successor", successor.as_str()),
+                        ("term", &term.to_string()),
+                        ("placement_version", &placement_version.to_string()),
+                        (
+                            "required_version",
+                            &quorix_common::STEP_ASIDE_PLACEMENT_VERSION.to_string(),
+                        ),
+                    ],
+                );
+                return Err(QuorixError::IllegalState {
+                    reason: format!(
+                        "cannot step aside on [{index}][{}] for [{successor}] below placement version [{}]; retrying",
+                        key.shard,
+                        quorix_common::STEP_ASIDE_PLACEMENT_VERSION
+                    ),
+                });
+            }
+            let raise = ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::STEP_ASIDE_PLACEMENT_VERSION,
+                nodes: state.nodes.keys().cloned().collect(),
+            };
+            let outcome = self
+                .core
+                .raft
+                .apply_delta_at_leader(raise, &self.core.forwarder, self.settings.write_timeout)
+                .await?;
+            self.core
+                .raft
+                .wait_for_state_version(outcome.state_version, self.settings.write_timeout)
+                .await?;
+        }
+        self.core.logger.warn(
+            "promotion",
+            "promotion_step_aside",
+            &[
+                ("index", index),
+                ("shard", &key.shard.to_string()),
+                ("successor", successor.as_str()),
+                ("term", &term.to_string()),
+                ("own_local", &own.local.to_string()),
+                ("peer_local", &reply.local_checkpoint.to_string()),
+                ("peer_global", &reply.global_checkpoint.to_string()),
+                ("peer_max", &reply.max_seq_no.to_string()),
+            ],
+        );
+        let deadline = Instant::now() + self.settings.write_timeout;
+        let version = self
+            .replicator
+            .commit_step_aside_at(key, &self.core.node_id, successor, term, deadline)
+            .await?;
+        if version > 0 {
+            self.core
+                .raft
+                .wait_for_state_version(version, self.settings.write_timeout)
+                .await?;
+        }
+        Err(superseded(index))
     }
 
     /// Commits `CopyFailed` for every copy of `failed` and waits until this node sees the

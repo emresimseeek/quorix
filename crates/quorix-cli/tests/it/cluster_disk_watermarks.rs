@@ -947,6 +947,8 @@ fn ten_thousand_shards_builds_placement_once_per_round() {
         converting: Vec::new(),
         history_id: 0,
         empty_primary: false,
+        history_floor: None,
+        history_floor_holder: None,
     };
     for idx_i in 0u8..10 {
         let uuid = IndexUuid::from_bytes([200 + idx_i; 16]);

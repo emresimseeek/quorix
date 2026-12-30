@@ -23,6 +23,7 @@ mod cluster_snapshot;
 mod cluster_spread;
 mod cluster_sql;
 mod cluster_support;
+mod crash_model;
 mod detector_v2_cluster;
 mod double_crash_recovery;
 mod job_gate;

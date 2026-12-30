@@ -13,7 +13,8 @@ pub fn start_checkpoint(own: i64, copies: &[i64]) -> i64 {
 }
 
 /// The global checkpoint after the promotion: the lowest local checkpoint of the new primary
-/// and the copies that stayed in sync, never below `started_from`.
+/// and the copies that stayed in sync, never below `started_from` and never above
+/// `primary_local`.
 #[must_use]
 pub fn promoted_checkpoint(started_from: i64, primary_local: i64, copies: &[i64]) -> i64 {
     copies
@@ -21,6 +22,7 @@ pub fn promoted_checkpoint(started_from: i64, primary_local: i64, copies: &[i64]
         .copied()
         .fold(primary_local, i64::min)
         .max(started_from)
+        .min(primary_local)
 }
 
 /// Where the next page of operations starts, or `None` when the last page was read.
@@ -61,10 +63,11 @@ mod tests {
     }
 
     #[test]
-    fn the_promoted_checkpoint_is_the_lowest_local_one_and_never_falls_below_the_start() {
+    fn the_promoted_checkpoint_is_the_lowest_local_one_and_never_exceeds_primary_local() {
         assert_eq!(promoted_checkpoint(3, 10, &[8, 12]), 8);
         assert_eq!(promoted_checkpoint(3, 10, &[]), 10);
         assert_eq!(promoted_checkpoint(5, 10, &[-1]), 5);
+        assert_eq!(promoted_checkpoint(5, 3, &[5]), 3);
     }
 
     #[test]

@@ -1745,6 +1745,28 @@ impl NodePersistence for DiskNodePersistence {
         Ok(())
     }
 
+    fn async_wal_floor(&self, key: ShardKey) -> Option<i64> {
+        let queue = self.async_wal.lock().unwrap_or_else(|p| p.into_inner());
+        queue
+            .iter()
+            .filter(|batch| batch.key == key)
+            .flat_map(|batch| batch.records.iter().map(|record| record.seq_no))
+            .min()
+            .and_then(|seq| i64::try_from(seq).ok())
+    }
+
+    fn reopen_shard_data(
+        &self,
+        index: &str,
+        key: ShardKey,
+    ) -> Option<QuorixResult<RecoveredIndexData>> {
+        self.async_wal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|batch| batch.key != key);
+        Some(self.recover_existing_index(index, key))
+    }
+
     fn on_checkpoints(
         &self,
         _index: &str,
@@ -4952,6 +4974,43 @@ mod tests {
                 .uncommitted
                 .is_pinned(&UncommittedSegments::file_name(ulid)),
             "pin must clear once files are gone or NotFound"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_shard_data_refuses_missing_directory() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-reopen-missing-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let io = Arc::new(NativeStorageIo::default_new().expect("native io"));
+        let buf_pool = AlignedBufPool::new();
+        let persistence = DiskNodePersistence::new(
+            io,
+            buf_pool,
+            rt.handle().clone(),
+            vec![dir.clone()],
+            64 * 1024,
+        );
+        let key = ShardKey::whole(IndexUuid::from_bytes([0x42; 16]));
+        let shard_dir = persistence.shard_dir_for("missing", key);
+
+        let res = persistence
+            .reopen_shard_data("missing", key)
+            .expect("reopen supported");
+        assert!(res.is_err(), "missing shard directory must fail reopen");
+        assert!(
+            !shard_dir.exists(),
+            "reopen must not create an empty shard directory"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

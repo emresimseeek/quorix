@@ -30,6 +30,12 @@ pub trait ShardEngineOps: Send + Sync + 'static {
     fn shard_set_global_checkpoint(&self, key: ShardKey, global: i64) -> QuorixResult<()>;
     fn shard_set_primary_term(&self, key: ShardKey, term: u64) -> QuorixResult<()>;
     fn shard_fill_gaps(&self, key: ShardKey, term: u64) -> QuorixResult<()>;
+    fn shard_fill_gaps_through(
+        &self,
+        key: ShardKey,
+        term: u64,
+        target_max: i64,
+    ) -> QuorixResult<()>;
     fn shard_is_recovering(&self, key: ShardKey) -> bool;
     fn shard_apply_replicated_ops(
         &self,
@@ -37,6 +43,7 @@ pub trait ShardEngineOps: Send + Sync + 'static {
         term: u64,
         ops: Vec<ReplicatedOp>,
         refresh: bool,
+        resync: bool,
     ) -> QuorixResult<ReplicaCheckpoints>;
     fn shard_ops_above(&self, key: ShardKey, above: i64) -> QuorixResult<Vec<ReplicatedOp>>;
     fn shard_ops_page_above(
@@ -113,6 +120,15 @@ impl ShardEngineOps for SingleNodeEngine {
         self.fill_gaps_of(key, term).map(|_| ())
     }
 
+    fn shard_fill_gaps_through(
+        &self,
+        key: ShardKey,
+        term: u64,
+        target_max: i64,
+    ) -> QuorixResult<()> {
+        self.fill_gaps_through_of(key, term, target_max).map(|_| ())
+    }
+
     fn shard_is_recovering(&self, key: ShardKey) -> bool {
         self.is_recovering_shard(key)
     }
@@ -123,8 +139,9 @@ impl ShardEngineOps for SingleNodeEngine {
         term: u64,
         ops: Vec<ReplicatedOp>,
         refresh: bool,
+        resync: bool,
     ) -> QuorixResult<ReplicaCheckpoints> {
-        self.apply_replicated_ops_of(key, term, ops, refresh)
+        self.apply_replicated_ops_with_mode(key, term, ops, refresh, resync)
     }
 
     fn shard_ops_above(&self, key: ShardKey, above: i64) -> QuorixResult<Vec<ReplicatedOp>> {
@@ -398,7 +415,9 @@ impl RealEngine {
         let Some(alloc) = meta.unit_allocation(key.shard) else {
             return false;
         };
-        if !alloc.in_sync.contains(me) || alloc.converting.contains(me) {
+        let is_floor_holder =
+            alloc.history_floor.is_some() && alloc.history_floor_holder.as_ref() == Some(me);
+        if (!alloc.in_sync.contains(me) && !is_floor_holder) || alloc.converting.contains(me) {
             return false;
         }
         if state.placement_version >= quorix_common::HISTORY_PLACEMENT_VERSION

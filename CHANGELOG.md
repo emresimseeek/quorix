@@ -74,6 +74,15 @@ Before you update:
 
 ### Fixed
 
+- After all nodes stopped at once, the copies of a shard could stay different while the cluster was green: a copy that lacked
+  confirmed writes became the primary and gave their sequence numbers a second time. 1.0.0 to 1.2.1 have the fault
+  ([#197](https://github.com/emresimseeek/quorix/issues/197)).
+  - A copy now becomes primary only when it holds every confirmed write; it fetches missing ones from the other copies first.
+    When the node that holds them is away, the shard stays red until the node is back. If it never comes back, accept the
+    loss with `POST /_cluster/reroute`, `allocate_stale_primary` and `accept_data_loss: true`
+    ([what to do](deploy/README.md#when-a-shard-stays-red)).
+  - The update does not repair copies that differ already. Compare the results of `?preference=_primary` and
+    `?preference=_replica` after a refresh; set `index.number_of_replicas` to 0 and back to build the copies again.
 - `_rethrottle` is no longer ignored when it arrives before the slices of an update by query, delete by query or reindex have
   started, or just before one of them goes to sleep ([#233](https://github.com/emresimseeek/quorix/issues/233)).
 - Confirmed writes could be lost after a restart when a large bulk request was written over two WAL files, or when a node

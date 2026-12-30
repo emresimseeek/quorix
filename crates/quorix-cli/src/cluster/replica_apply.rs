@@ -38,6 +38,8 @@ pub struct ApplyJob {
     pub refresh: bool,
     /// Global checkpoint of the primary, negative for none.
     pub global_checkpoint: i64,
+    /// `true` for promotion resend / resync batches.
+    pub resync: bool,
 }
 
 /// A copy that is recovered answers with these checkpoints for operations it only buffered.
@@ -94,12 +96,13 @@ impl Applier for EngineApplier {
             ops,
             refresh,
             global_checkpoint,
+            resync,
         } = job;
         let had_ops = !ops.is_empty();
         let empty_for_recovery = !had_ops && self.engine.shard_is_recovering(key);
         let checkpoints = self
             .engine
-            .shard_apply_replicated_ops(key, term, ops, refresh)?;
+            .shard_apply_replicated_ops(key, term, ops, refresh, resync)?;
         let buffered = empty_for_recovery || (had_ops && is_buffer_answer(&checkpoints));
         if buffered {
             return Ok(Applied {
@@ -221,6 +224,7 @@ pub async fn apply_with_state<A: Applier>(
             ops: job.ops.clone(),
             refresh: job.refresh,
             global_checkpoint: job.global_checkpoint,
+            resync: job.resync,
         })
     });
     let follower = Arc::clone(applier);
@@ -252,6 +256,7 @@ mod tests {
             ops: vec![ReplicatedOp::no_op(0, 1)],
             refresh: false,
             global_checkpoint: -1,
+            resync: false,
         }
     }
 
