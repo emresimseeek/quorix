@@ -10,7 +10,7 @@
 
 use std::fmt;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
@@ -373,6 +373,13 @@ pub trait QuorixObjectStore: Send + Sync + fmt::Debug + 'static {
 
     /// Deletes an object (idempotent when already absent where the backend supports it).
     fn delete<'a>(&'a self, path: &str) -> BoxFuture<'a, Result<(), ObjectStoreError>>;
+
+    /// Makes the deletes below `prefix` survive a loss of power. A caller does this before it
+    /// removes what the deleted objects referred to. Writes are durable without it, and so are
+    /// the deletes of every backend but `local`.
+    fn persist_deletes<'a>(&'a self, _prefix: &str) -> BoxFuture<'a, Result<(), ObjectStoreError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Object store adapter over any [`object_store::ObjectStore`] implementation.
@@ -385,6 +392,8 @@ pub struct CloudObjectStore {
     store: Arc<dyn ObjectStore>,
     backend_label: String,
     cas_fallback_lock: tokio::sync::Mutex<()>,
+    /// The directory of the `local` backend.
+    local_root: Option<PathBuf>,
 }
 
 impl CloudObjectStore {
@@ -396,6 +405,7 @@ impl CloudObjectStore {
             store,
             backend_label,
             cas_fallback_lock: tokio::sync::Mutex::new(()),
+            local_root: None,
         }
     }
 
@@ -416,15 +426,17 @@ impl CloudObjectStore {
         }
         let (store, label): (Arc<dyn ObjectStore>, String) = match config {
             ObjectStoreBackendConfig::Local { root } => {
-                std::fs::create_dir_all(root).map_err(|err| ObjectStoreError::Io {
+                create_dir_durably(root).map_err(|err| ObjectStoreError::Io {
                     path: root.display().to_string(),
                     message: err.to_string(),
                 })?;
-                let local =
-                    LocalFileSystem::new_with_prefix(root).map_err(|err| ObjectStoreError::Io {
+                // Without `with_fsync` a successful write can be gone after a loss of power.
+                let local = LocalFileSystem::new_with_prefix(root)
+                    .map_err(|err| ObjectStoreError::Io {
                         path: root.display().to_string(),
                         message: err.to_string(),
-                    })?;
+                    })?
+                    .with_fsync(true);
                 (Arc::new(local), format!("local({})", root.display()))
             }
             ObjectStoreBackendConfig::S3 {
@@ -497,6 +509,10 @@ impl CloudObjectStore {
             store,
             backend_label: label,
             cas_fallback_lock: tokio::sync::Mutex::new(()),
+            local_root: match config {
+                ObjectStoreBackendConfig::Local { root } => Some(root.clone()),
+                _ => None,
+            },
         })
     }
 
@@ -892,6 +908,47 @@ impl QuorixObjectStore for CloudObjectStore {
                 .map_err(|err| map_os_error(err, &path, None))
         })
     }
+
+    fn persist_deletes<'a>(&'a self, prefix: &str) -> BoxFuture<'a, Result<(), ObjectStoreError>> {
+        let path = prefix.to_string();
+        Box::pin(async move {
+            let Some(root) = &self.local_root else {
+                return Ok(());
+            };
+            let dir = root.join(parse_object_path(&path)?.as_ref());
+            let synced = tokio::task::spawn_blocking(move || match sync_dir(&dir) {
+                // Nothing was ever written below the prefix.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            })
+            .await;
+            synced
+                .map_err(std::io::Error::other)
+                .and_then(|result| result)
+                .map_err(|err| ObjectStoreError::Io {
+                    path,
+                    message: err.to_string(),
+                })
+        })
+    }
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// `create_dir_all` whose new directories survive a loss of power.
+fn create_dir_durably(dir: &Path) -> std::io::Result<()> {
+    let existing = dir.ancestors().find(|a| a.exists());
+    std::fs::create_dir_all(dir)?;
+    // Each new directory is an entry of the one above it.
+    for parent in dir.ancestors().skip(1) {
+        match existing {
+            Some(existing) if parent.starts_with(existing) => sync_dir(parent)?,
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

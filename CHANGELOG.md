@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A snapshot in a repository of the type `fs` could be gone or incomplete after a power failure although it had answered
+  `SUCCESS`: its files were not synced to the disk. Deleting a snapshot now also reaches the disk before its data is removed.
+  Repositories in S3, GCS and Azure were not affected. Versions 1.0.0 to 1.3.0 have the fault; snapshots that were written
+  shortly before a power failure should be taken again (#246).
+- A snapshot whose manifest is empty or damaged can be deleted. Before, it could not, and as long as it was there no other
+  snapshot of the repository could be deleted either.
+
 ## [1.3.0] - 2026-12-31
 
 This version closes faults that could lose or change confirmed data after a crash. Everybody who runs 1.0.0 to 1.2.1 should update.

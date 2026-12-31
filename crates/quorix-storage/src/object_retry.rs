@@ -468,6 +468,11 @@ impl QuorixObjectStore for RetryingObjectStore {
         })
     }
 
+    fn persist_deletes<'a>(&'a self, prefix: &str) -> BoxFuture<'a, Result<(), ObjectStoreError>> {
+        // A failed sync is not retried: a second one can succeed without having written.
+        self.inner.persist_deletes(prefix)
+    }
+
     fn delete<'a>(&'a self, path: &str) -> BoxFuture<'a, Result<(), ObjectStoreError>> {
         let path_owned = path.to_string();
         let call_path = path_owned.clone();
