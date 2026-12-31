@@ -1317,11 +1317,11 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn sync_file(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    quorix_common::durability::sync_all(&File::open(path)?)
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    quorix_common::durability::sync_dir(dir)
 }
 
 fn remove_file_if_exists(path: &Path) -> io::Result<()> {

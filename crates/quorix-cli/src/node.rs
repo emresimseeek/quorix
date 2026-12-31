@@ -223,7 +223,7 @@ impl QuorixNode {
             Arc::clone(&buf_pool),
             tokio::runtime::Handle::current(),
             config.path_data.clone(),
-            DEFAULT_WAL_SEGMENT_BYTES,
+            quorix_common::durability::wal_segment_bytes(DEFAULT_WAL_SEGMENT_BYTES),
         ));
         persistence.set_keep_untracked_wal(config.is_clustered());
         {

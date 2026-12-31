@@ -226,7 +226,7 @@ impl LocalWalMetadataStore {
 
         let mut state = ClusterState::empty(cluster_uuid, cluster_name);
         let (offset, recovery_stats) = if created {
-            file.sync_all()?;
+            crate::durability::sync_all(&file)?;
             fsync_parent_dir(&path)?;
             (0u64, WalRecoveryStats::default())
         } else {
@@ -369,7 +369,7 @@ impl LocalWalMetadataStore {
             new_offset = new_offset.saturating_add(frame.len() as u64);
             rebuilt = transition.next_state;
         }
-        tmp.sync_all()?;
+        crate::durability::sync_all(&tmp)?;
         drop(tmp);
 
         std::fs::rename(&tmp_path, &*path)?;
@@ -788,8 +788,7 @@ fn fsync_parent_dir(path: &Path) -> QuorixResult<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let dir = File::open(parent)?;
-    dir.sync_all()?;
+    crate::durability::sync_dir(parent)?;
     Ok(())
 }
 
@@ -841,7 +840,7 @@ fn encode_wal_frame(record: &WalRecord) -> QuorixResult<Vec<u8>> {
 fn append_and_sync_frame(file: &mut File, offset: u64, frame: &[u8]) -> io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(frame)?;
-    file.sync_all()
+    crate::durability::sync_all(file)
 }
 
 fn replay_wal(file: &mut File, state: &mut ClusterState) -> QuorixResult<(u64, WalRecoveryStats)> {
@@ -957,7 +956,7 @@ fn replay_wal(file: &mut File, state: &mut ClusterState) -> QuorixResult<(u64, W
     let truncated_tail_bytes = file_len.saturating_sub(valid_offset);
     if truncated_tail_bytes > 0 {
         file.set_len(valid_offset)?;
-        file.sync_all()?;
+        crate::durability::sync_all(file)?;
     }
     file.seek(SeekFrom::Start(valid_offset))?;
 

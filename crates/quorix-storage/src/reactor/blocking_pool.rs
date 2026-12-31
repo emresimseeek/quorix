@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+use quorix_common::durability;
 use quorix_common::{QuorixError, QuorixResult};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
@@ -172,6 +173,9 @@ impl StorageIo for BlockingStorageIo {
     }
 
     async fn fsync_dir(&self, dir: &Path) -> QuorixResult<()> {
+        if let Some(res) = durability::intercept_dir(dir) {
+            return res.map_err(|err| io_error_with_context("fsync_dir", err));
+        }
         self.inner.fsync_dir(dir.to_path_buf()).await
     }
 
@@ -297,12 +301,23 @@ impl RandomReadWrite for BlockingFile {
                 },
             };
         }
-        self.pool
-            .write_at(Arc::clone(&self.fd), offset, buf, sync)
-            .await
+        // A test that does the syncs sees the data-sync of a write as one of them.
+        let split = sync == SyncMode::Dsync && durability::intercepting();
+        let at_once = if split { SyncMode::None } else { sync };
+        let (res, buf) = self
+            .pool
+            .write_at(Arc::clone(&self.fd), offset, buf, at_once)
+            .await;
+        match res {
+            Ok(written) if split => (self.fsync().await.map(|()| written), buf),
+            res => (res, buf),
+        }
     }
 
     async fn fsync(&self) -> QuorixResult<()> {
+        if let Some(res) = durability::intercept_file(&*self.fd) {
+            return res.map_err(|err| io_error_with_context("fsync", err));
+        }
         self.pool.sync_file(Arc::clone(&self.fd)).await
     }
 

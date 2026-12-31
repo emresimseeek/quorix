@@ -30,6 +30,8 @@ xxhash-rust = { workspace = true, features = ["xxh3"] }
 [features]
 # Certificate authority and TLS server for tests of the crates that use the outgoing client.
 test-support = ["dep:rcgen"]
+# Lets a test see and fail every sync of the server; off in every build that ships.
+fault-points = []
 
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }

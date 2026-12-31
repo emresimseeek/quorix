@@ -9,6 +9,7 @@ pub mod cancel;
 pub mod clock_rng;
 pub mod dates;
 pub mod decimal;
+pub mod durability;
 pub mod error;
 pub mod geo;
 pub mod hash;

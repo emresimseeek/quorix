@@ -29,13 +29,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        quorix_common::durability::sync_all(&file)?;
     }
     fs::rename(&tmp, path)?;
     // A directory can be synced on Unix only; elsewhere the rename is as durable as it gets.
-    if let Ok(dir_file) = File::open(dir) {
-        let _ = dir_file.sync_all();
-    }
+    let _ = quorix_common::durability::sync_dir(dir);
     Ok(())
 }
 

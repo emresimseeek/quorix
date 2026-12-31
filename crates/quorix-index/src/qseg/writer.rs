@@ -714,7 +714,7 @@ impl QsegWriter {
             .map_err(io_error)?;
 
         let file = out.into_inner().map_err(|err| io_error(err.into_error()))?;
-        file.sync_data().map_err(io_error)?;
+        quorix_common::durability::sync_data(&file).map_err(io_error)?;
         drop(file);
         // Caller renames `path` into its final `.qseg` name right after this succeeds.
         let _ = prefix.file.guard.disarm();

@@ -626,7 +626,7 @@ impl AuditSink for FileAuditSink {
         file.write_all(line.as_bytes())
             .map_err(|err| AuditError::Sink(format!("write {}: {err}", self.path.display())))?;
         if event.is_admin_mutation() {
-            file.sync_data().map_err(|err| {
+            quorix_common::durability::sync_data(&file).map_err(|err| {
                 AuditError::Sink(format!("sync_data {}: {err}", self.path.display()))
             })?;
         } else {
@@ -642,7 +642,7 @@ impl AuditSink for FileAuditSink {
                 .write(true)
                 .open(&self.path)
                 .map_err(|err| AuditError::Sink(format!("open {}: {err}", self.path.display())))?;
-            file.sync_data().map_err(|err| {
+            quorix_common::durability::sync_data(&file).map_err(|err| {
                 AuditError::Sink(format!("sync_data {}: {err}", self.path.display()))
             })?;
         }

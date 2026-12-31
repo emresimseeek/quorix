@@ -23,7 +23,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{
     Error as OsError, ObjectStore, ObjectStoreExt, PutMode as OsPutMode, PutOptions, UpdateVersion,
 };
-use quorix_common::BoxFuture;
+use quorix_common::{BoxFuture, durability};
 
 /// Metadata for a stored object returned by [`QuorixObjectStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -655,6 +655,20 @@ fn put_result_from_os(result: object_store::PutResult) -> PutObjectResult {
 }
 
 impl CloudObjectStore {
+    /// `object_store` syncs the files of the `local` backend itself, where a test of power loss
+    /// cannot see it; this tells the test which file and directory that was.
+    fn report_sync(&self, object_path: &ObjectPath) -> std::io::Result<()> {
+        let Some(root) = &self.local_root else {
+            return Ok(());
+        };
+        if !durability::intercepting() {
+            return Ok(());
+        }
+        let file = root.join(object_path.as_ref());
+        durability::sync_all(&std::fs::File::open(&file)?)?;
+        file.parent().map_or(Ok(()), durability::sync_dir)
+    }
+
     async fn fallback_cas_put(
         &self,
         path: &str,
@@ -766,7 +780,7 @@ impl QuorixObjectStore for CloudObjectStore {
                 mode: os_put_mode(&mode),
                 ..PutOptions::default()
             };
-            match self
+            let written = match self
                 .store
                 .put_opts(&object_path, data.clone().into(), options)
                 .await
@@ -777,7 +791,15 @@ impl QuorixObjectStore for CloudObjectStore {
                         .await
                 }
                 Err(err) => Err(map_os_error(err, &path, expected.as_deref())),
+            };
+            if written.is_ok() {
+                self.report_sync(&object_path)
+                    .map_err(|err| ObjectStoreError::Io {
+                        path: path.clone(),
+                        message: err.to_string(),
+                    })?;
             }
+            written
         })
     }
 
@@ -916,7 +938,7 @@ impl QuorixObjectStore for CloudObjectStore {
                 return Ok(());
             };
             let dir = root.join(parse_object_path(&path)?.as_ref());
-            let synced = tokio::task::spawn_blocking(move || match sync_dir(&dir) {
+            let synced = tokio::task::spawn_blocking(move || match durability::sync_dir(&dir) {
                 // Nothing was ever written below the prefix.
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 other => other,
@@ -933,10 +955,6 @@ impl QuorixObjectStore for CloudObjectStore {
     }
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
-
 /// `create_dir_all` whose new directories survive a loss of power.
 fn create_dir_durably(dir: &Path) -> std::io::Result<()> {
     let existing = dir.ancestors().find(|a| a.exists());
@@ -944,7 +962,7 @@ fn create_dir_durably(dir: &Path) -> std::io::Result<()> {
     // Each new directory is an entry of the one above it.
     for parent in dir.ancestors().skip(1) {
         match existing {
-            Some(existing) if parent.starts_with(existing) => sync_dir(parent)?,
+            Some(existing) if parent.starts_with(existing) => durability::sync_dir(parent)?,
             _ => break,
         }
     }
