@@ -475,7 +475,11 @@ async fn op_forcemerge(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let expr = ctx.matched.param("index").map(str::to_owned);
-    let max_num_segments = param_u64(&ctx.query.extra, "max_num_segments")?;
+    // The Java client always sends it, `-1` when the caller names no number; 0 and below mean the default.
+    let max_num_segments = match ctx.query.extra.get("max_num_segments") {
+        Some(raw) if raw.parse::<i64>().is_ok_and(|n| n <= 0) => None,
+        _ => param_u64(&ctx.query.extra, "max_num_segments")?,
+    };
     let only_expunge_deletes = param_bool(&ctx.query.extra, "only_expunge_deletes", false)?;
     let flush = param_bool(&ctx.query.extra, "flush", true)?;
     let primary_only = param_bool(&ctx.query.extra, "primary_only", false)?;
@@ -1743,13 +1747,12 @@ async fn op_explain(
     out.extend_from_slice(b",\"explanation\":");
     write_explanation(&mut out, &res.explanation);
     let extra = &ctx.query.extra;
-    let wants_get = extra.contains_key("_source")
-        || extra.contains_key("_source_includes")
-        || extra.contains_key("_source_excludes")
-        || extra.contains_key("stored_fields");
-    if wants_get {
-        let filter =
-            crate::search_dsl::source_filter_from_params(extra, quorix_search::SourceFilter::None);
+    let stored = crate::doc_reads::stored_field_names(extra);
+    let source_asked = crate::doc_reads::source_param_given(extra);
+    let filter =
+        crate::search_dsl::source_filter_from_params(extra, quorix_search::SourceFilter::All);
+    let wants_source = !matches!(filter, quorix_search::SourceFilter::None);
+    if stored.is_some() || (source_asked && wants_source) {
         let eng = Arc::clone(engine);
         let sec = ctx.security_context.clone();
         let (index, id) = (res.index.clone(), res.id.clone());
@@ -1761,11 +1764,22 @@ async fn op_explain(
             out.extend_from_slice(b",\"_primary_term\":");
             write_u64(&mut out, doc.primary_term);
             out.extend_from_slice(b",\"found\":true");
-            let projected =
-                quorix_search::project_source(&doc.source, &filter, &ctx.security_context)?;
-            if let Some(source) = projected {
+            let hidden = crate::doc_reads::hides_source(&stored, source_asked)
+                || crate::doc_reads::source_hidden(engine, &res.index);
+            if !hidden
+                && let Some(source) =
+                    quorix_search::project_source(&doc.source, &filter, &ctx.security_context)?
+            {
                 out.extend_from_slice(b",\"_source\":");
                 out.extend_from_slice(&source);
+            }
+            if let Some(names) = &stored
+                && let Ok(meta) = engine.get_index_metadata(&res.index)
+                && let Some(fields) =
+                    crate::doc_reads::stored_fields_json(&meta, &doc.source, names)
+            {
+                out.extend_from_slice(b",\"fields\":");
+                out.extend_from_slice(&fields);
             }
             out.push(b'}');
         }

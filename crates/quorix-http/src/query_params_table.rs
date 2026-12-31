@@ -1107,6 +1107,7 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "_source",
         "_source_excludes",
         "_source_includes",
+        "doc_as_upsert",
         "if_primary_term",
         "if_seq_no",
         "lang",

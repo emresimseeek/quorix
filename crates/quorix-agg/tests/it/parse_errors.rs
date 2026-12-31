@@ -34,3 +34,16 @@ fn bucket_sort_cannot_sit_at_the_top() {
 fn matrix_stats_accepts_an_empty_field_list() {
     parse_aggs(r#"{"m":{"matrix_stats":{"fields":[]}}}"#).expect("parses");
 }
+
+#[test]
+fn what_the_java_client_always_sends_is_accepted() {
+    for input in [
+        r#"{"y":{"date_histogram":{"field":"t","calendar_interval":"1y","offset":0}}}"#,
+        r#"{"y":{"date_histogram":{"field":"t","calendar_interval":"1y","offset":"+0d"}}}"#,
+        r#"{"c":{"composite":{"sources":[{"y":{"date_histogram":
+            {"field":"t","calendar_interval":"1y","offset":0}}}]}}}"#,
+        r#"{"m":{"matrix_stats":{"fields":["a"],"mode":"AVG"}}}"#,
+    ] {
+        parse_aggs(input).expect(input);
+    }
+}

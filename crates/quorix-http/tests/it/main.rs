@@ -37,6 +37,7 @@ mod ingest_pipelines;
 mod ingest_throughput_and_forcemerge;
 mod ism_job_rights_http;
 mod ism_live_http;
+mod java_client_requests;
 mod job_runner_http;
 mod join_field_http;
 mod knn_plugin;

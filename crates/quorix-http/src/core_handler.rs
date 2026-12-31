@@ -12,6 +12,7 @@ pub(crate) mod steps;
 pub(crate) use steps::HeldSearch;
 pub use steps::{InnerSearch, Plan, Rendered, apply_response_pipeline, plan};
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -280,7 +281,11 @@ fn write_options(
             });
         }
     };
-    let version: Option<u64> = param_num(params, "version")?;
+    // `-3` is the "any version" marker that the Java client can send.
+    let version: Option<u64> = match params.get("version").map(String::as_str) {
+        Some("-3") => None,
+        _ => param_num(params, "version")?,
+    };
     let version_type = params.get("version_type").cloned();
     if create_only {
         let invalid = |msg: &str| QuorixError::ActionRequestValidation {
@@ -426,6 +431,22 @@ fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome, total_copies: 
     out.push(b'}');
 }
 
+/// The `Location` of a document that a write created.
+fn add_location(resp: &mut Resp, outcome: &WriteOutcome, routing: Option<&String>) {
+    if resp.status() != StatusCode::CREATED {
+        return;
+    }
+    let encode = crate::cluster_report::percent_encode;
+    let mut path = format!("/{}/_doc/{}", encode(&outcome.index), encode(&outcome.id));
+    if let Some(routing) = routing {
+        path.push_str("?routing=");
+        path.push_str(&encode(routing));
+    }
+    if let Ok(value) = hyper::header::HeaderValue::from_str(&path) {
+        resp.headers_mut().insert(hyper::header::LOCATION, value);
+    }
+}
+
 fn status_of(code: u16) -> StatusCode {
     StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
@@ -492,11 +513,23 @@ impl<F> CoreHttpHandler<F> {
         let generated_id = ctx
             .headers
             .contains_key(crate::cluster_service::GENERATED_ID_HEADER);
+        // The Java client writes a create as `version=-4`: the document must not exist yet.
+        let mut params = Cow::Borrowed(&ctx.query.extra);
+        let mut force_create = force_create;
+        if params.get("version").map(String::as_str) == Some("-4")
+            && matches!(
+                params.get("version_type").map(String::as_str),
+                None | Some("internal")
+            )
+        {
+            params.to_mut().remove("version");
+            force_create = true;
+        }
         let mut opts = WriteOptions {
             user: Some(ctx.security_context.clone()),
             generated_id,
             pipeline_done,
-            ..write_options(&ctx.query.extra, force_create)?
+            ..write_options(&params, force_create)?
         };
         // A pipeline can change the index: the engine checks the alias for the final index.
         if !pipeline_done
@@ -552,7 +585,9 @@ impl<F> CoreHttpHandler<F> {
             &outcome.index,
         );
         write_write_outcome(&mut out, &outcome, copies);
-        Ok(ok_json(status_of(outcome.http_status()), out))
+        let mut resp = ok_json(status_of(outcome.http_status()), out);
+        add_location(&mut resp, &outcome, ctx.query.extra.get("routing"));
+        Ok(resp)
     }
 
     async fn op_get(&self, ctx: &HttpRequestContext, head_only: bool) -> QuorixResult<Resp> {
@@ -712,8 +747,10 @@ impl<F> CoreHttpHandler<F> {
         let rewritten =
             crate::search_dsl::rewrite_stored_scripts(&self.engine, &ctx.effective_body)?;
         let update_body = rewritten.as_deref().unwrap_or(&ctx.effective_body);
-        let (request, body_filter) = parse_update_body(update_body)?;
-        let mut request = request;
+        // The Java client names `doc_as_upsert` in the query string; the body wins.
+        let upsert = param_bool(&ctx.query.extra, "doc_as_upsert", false)?;
+        let (mut request, body_filter, condition) = parse_update_body(update_body, upsert)?;
+        condition.apply(&mut opts);
         let explicit_retry = param_num(&ctx.query.extra, "retry_on_conflict")?;
         request.retry_on_conflict = explicit_retry.unwrap_or(0);
         request.retry_on_conflict_given = explicit_retry.is_some();
@@ -770,6 +807,7 @@ impl<F> CoreHttpHandler<F> {
             out.extend_from_slice(b"}}");
         }
         let mut resp = ok_json(status_of(outcome.http_status()), out);
+        add_location(&mut resp, &outcome, ctx.query.extra.get("routing"));
         if let Some(warning) = pipeline_warning
             && let Ok(val) = hyper::header::HeaderValue::from_str(&warning)
         {
@@ -4204,8 +4242,41 @@ fn parse_script_spec_arena(value: &ArenaValue<'_>) -> QuorixResult<quorix_query:
     }
 }
 
-fn parse_update_body(body: &[u8]) -> QuorixResult<(UpdateRequest, Option<SourceFilter>)> {
-    let mut request = UpdateRequest::default();
+/// `if_seq_no` and `if_primary_term` of an update body, where the Java client puts them.
+#[derive(Default)]
+struct BodyCondition {
+    seq_no: Option<i64>,
+    primary_term: Option<u64>,
+}
+
+impl BodyCondition {
+    /// What the body names wins over the query string, as in OpenSearch.
+    fn apply(&self, opts: &mut WriteOptions) {
+        opts.if_seq_no = self.seq_no.or(opts.if_seq_no);
+        opts.if_primary_term = self.primary_term.or(opts.if_primary_term);
+    }
+}
+
+fn condition_number(value: &ArenaValue<'_>, name: &str) -> QuorixResult<i64> {
+    match value {
+        ArenaValue::Number(number) => number.as_i64(),
+        ArenaValue::Str(text) => text.parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| QuorixError::IllegalArgument {
+        reason: format!("Failed to parse [{name}] of the update request"),
+    })
+}
+
+fn parse_update_body(
+    body: &[u8],
+    doc_as_upsert: bool,
+) -> QuorixResult<(UpdateRequest, Option<SourceFilter>, BodyCondition)> {
+    let mut request = UpdateRequest {
+        doc_as_upsert,
+        ..UpdateRequest::default()
+    };
+    let mut condition = BodyCondition::default();
     let mut filter = None;
     let trimmed = body.trim_ascii();
     if trimmed.is_empty() {
@@ -4223,6 +4294,15 @@ fn parse_update_body(body: &[u8]) -> QuorixResult<(UpdateRequest, Option<SourceF
             ("scripted_upsert", ArenaValue::Bool(b)) => request.scripted_upsert = *b,
             ("detect_noop", ArenaValue::Bool(b)) => request.detect_noop = *b,
             ("script", v) => request.script = Some(parse_script_spec_arena(v)?),
+            // -2 and term 0 stand for "no condition".
+            ("if_seq_no", v) => {
+                condition.seq_no = Some(condition_number(v, "if_seq_no")?).filter(|n| *n != -2);
+            }
+            ("if_primary_term", v) => {
+                condition.primary_term = u64::try_from(condition_number(v, "if_primary_term")?)
+                    .ok()
+                    .filter(|n| *n != 0);
+            }
             ("_source", ArenaValue::Bool(true)) => filter = Some(SourceFilter::All),
             ("_source", ArenaValue::Bool(false)) => filter = Some(SourceFilter::None),
             ("_source", ArenaValue::Str(s)) => {
@@ -4262,7 +4342,7 @@ fn parse_update_body(body: &[u8]) -> QuorixResult<(UpdateRequest, Option<SourceF
         }
     }
     crate::doc_checks::validate_update(&request)?;
-    Ok((request, filter))
+    Ok((request, filter, condition))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5788,13 +5868,18 @@ fn execute_bulk_items<'a>(
                                     None => Err(QuorixError::ActionRequestValidation {
                                         reason: "Validation Failed: 1: id is missing;".to_owned(),
                                     }),
-                                    Some(id) => parse_update_body(source).and_then(
-                                        |(mut req, body_filter)| {
+                                    Some(id) => parse_update_body(source, false).and_then(
+                                        |(mut req, body_filter, condition)| {
+                                            let mut opts = opts.clone();
+                                            condition.apply(&mut opts);
                                             req.retry_on_conflict =
                                                 item.retry_on_conflict.unwrap_or(0);
                                             req.retry_on_conflict_given =
                                                 item.retry_on_conflict.is_some();
                                             req.via_bulk = true;
+                                            crate::doc_checks::validate_conditional_update(
+                                                &req, &opts,
+                                            )?;
                                             let filter = match &item.source_filter {
                                                 Some(raw) => serde_json::from_str(raw)
                                                     .map_err(|err| QuorixError::Parsing {

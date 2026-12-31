@@ -5388,7 +5388,8 @@ impl ClusterState {
             })
             .cloned()
             .collect();
-        if matched.is_empty() {
+        // The lone `*` may find nothing, as in OpenSearch.
+        if matched.is_empty() && id != "*" {
             return Err(QuorixError::ResourceNotFound {
                 resource_type: String::new(),
                 resource_id: id.clone(),

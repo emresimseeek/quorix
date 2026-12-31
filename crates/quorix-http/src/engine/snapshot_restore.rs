@@ -52,19 +52,7 @@ impl SingleNodeEngine {
             } else {
                 self.create_whole_index_with(name, mapping, settings, primary_terms)?
             };
-            if let Some(aliases) = parse_inline_aliases(body)? {
-                let actions: Vec<AliasAction> = aliases
-                    .into_iter()
-                    .map(|(alias, definition)| AliasAction::Add {
-                        index: name.to_owned(),
-                        alias,
-                        definition,
-                    })
-                    .collect();
-                if !actions.is_empty() {
-                    self.update_aliases(actions)?;
-                }
-            }
+            self.add_inline_aliases(name, body)?;
             return Ok(metadata);
         };
 
@@ -181,7 +169,27 @@ impl SingleNodeEngine {
             crate::indices_ops::RESIZE_IN_PROGRESS_KEY.to_owned(),
             "true".to_owned(),
         );
-        self.create_split_index_with(name, mapping, settings, Vec::new(), target_uuid, owner)
+        let metadata =
+            self.create_split_index_with(name, mapping, settings, Vec::new(), target_uuid, owner)?;
+        self.add_inline_aliases(name, body)?;
+        Ok(metadata)
+    }
+
+    /// Adds the aliases that the body of a new index names.
+    fn add_inline_aliases(&self, name: &str, body: &[u8]) -> QuorixResult<()> {
+        let actions: Vec<AliasAction> = parse_inline_aliases(body)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(alias, definition)| AliasAction::Add {
+                index: name.to_owned(),
+                alias,
+                definition,
+            })
+            .collect();
+        if actions.is_empty() {
+            return Ok(());
+        }
+        self.update_aliases(actions)
     }
 
     /// Decides at proposal time whether a newly created index or backing index should be split.

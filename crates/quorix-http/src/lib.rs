@@ -156,6 +156,7 @@ mod reduce_phases;
 pub mod remote_store_handler;
 pub mod remote_write;
 pub mod replication;
+mod request_target;
 mod rollover_info;
 #[cfg(all(
     any(feature = "all-plugins", feature = "plugin-ism"),

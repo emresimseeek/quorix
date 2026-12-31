@@ -25,6 +25,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Creating an index under the create-index block answers `index_create_block_exception`, as OpenSearch does.
 - A write refused because the write-ahead log failed, for example on a full volume, names the cause, also while the shard is
   being opened again (#247).
+- `_reindex?require_alias=true` no longer writes into an index that is not an alias (#249).
+- `_explain` through an alias with a filter says `matched: false` for a document that the filter leaves out, and returns the
+  `stored_fields` that were asked for (#249).
+- `unsigned_long` sorts show a missing value as `18446744073709551615` or `0`, as OpenSearch does, instead of
+  `9223372036854775807`; `search_after` with that value no longer leaves documents out (#249).
+- `_shrink`, `_split` and `_clone` add the aliases of the request, and refuse one that cannot be added before the target
+  exists (#249).
+- `_validate/query` calls a query invalid when a date bound or a value of a `query_string` cannot be read (#249).
+- The Java clients of OpenSearch work where they were refused: request lines without a leading slash, `mget`, create
+  (`version=-4`), `_forcemerge`, `date_histogram`, `matrix_stats`, `if_seq_no` and `doc_as_upsert` in `_update` and
+  `_remote/info` (#249).
+- `DELETE /*` of templates, pipelines and snapshot repositories answers `acknowledged` when there is nothing to delete;
+  snapshot repositories and search pipelines can be deleted by pattern (#249).
+- Mapping flags written as text, such as `"doc_values": "false"`, are accepted (#249).
+- A created document is named in the `Location` header (#249).
+
+### Changed
+
+- `_remote/info` returns only the fields of OpenSearch: `http_addresses`, `cluster_name`, `use_single_seed` and `version`
+  are gone (#249).
 
 ## [1.3.0] - 2026-12-31
 
@@ -1133,6 +1153,9 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Aggregation profiler debug fields (`profile: true` internal `debug` maps) differ from OpenSearch and are not mirrored.
 - `percentiles` with `hdr` supports negative values via signed octaves instead of throwing `array_index_out_of_bounds_exception`
   and dropping the shard as OpenSearch 3.10.1 does.
+- The `/_opensearch_dashboards/*` endpoints for system indices of the OpenSearch Dashboards module do not exist.
+- Smaller things: `HEAD` answers have no `Content-Length`; `refresh=wait_for` refreshes at once; `_tasks` lists no child tasks
+  and `_nodes/usage` no counters; some faulty requests are accepted or answered with another status or error type.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.3.0...HEAD
 [1.3.0]: https://github.com/emresimseeek/quorix/compare/v1.2.1...v1.3.0

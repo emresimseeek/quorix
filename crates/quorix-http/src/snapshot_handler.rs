@@ -197,6 +197,64 @@ async fn verify_all_nodes(
     Ok(RepositoryVerifyResult { nodes: verified })
 }
 
+/// Unregisters one repository and answers for it.
+async fn delete_repository(
+    engine: &Arc<SingleNodeEngine>,
+    snap_engine: &Arc<quorix_plugins::SnapshotEngine>,
+    repo_name: &str,
+) -> QuorixResult<Resp> {
+    let key =
+        crate::state_follow::custom_key(crate::durable_state::KIND_SNAPSHOT_REPOSITORY, repo_name);
+    let gate = engine.follow.custom_gates.acquire_async(&key).await;
+    let stamp = engine.prepare_custom_key_and_follow(
+        &gate,
+        crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+        repo_name,
+        |raw| {
+            engine.apply_snapshot_repo_raw(repo_name, raw);
+            Ok(())
+        },
+    )?;
+    Ok(match snap_engine.repositories().delete(repo_name) {
+        Ok(_prev) => {
+            engine.commit_custom_under_gate(
+                &gate,
+                crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+                repo_name,
+                None,
+                stamp,
+                |raw| {
+                    engine.apply_snapshot_repo_raw(repo_name, raw);
+                    Ok(())
+                },
+            )?;
+            json_resp(200, "{\"acknowledged\":true}".to_owned())
+        }
+        Err(e) => {
+            if engine.unreadable_snapshot_repo_error(repo_name).is_some() {
+                engine
+                    .unreadable_snapshot_repos
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(repo_name);
+                engine.commit_custom_under_gate(
+                    &gate,
+                    crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+                    repo_name,
+                    None,
+                    stamp,
+                    |raw| {
+                        engine.apply_snapshot_repo_raw(repo_name, raw);
+                        Ok(())
+                    },
+                )?;
+                return Ok(json_resp(200, "{\"acknowledged\":true}".to_owned()));
+            }
+            snap_err_resp(&SnapshotError::Repository(e))
+        }
+    })
+}
+
 /// Dispatches all 16 `snapshot.*` OpenAPI routes matched by the router.
 /// Returns `None` if `ctx` does not belong to the `snapshot` namespace.
 pub async fn dispatch_snapshot(
@@ -335,70 +393,40 @@ pub async fn dispatch_snapshot(
             }
         }
         "snapshot.delete_repository" => {
-            let Some(repo_name) = param(ctx, "repository") else {
+            let Some(requested) = param(ctx, "repository") else {
                 return Some(Ok(snap_err_resp(&SnapshotError::Invalid(
                     "missing repository parameter".to_owned(),
                 ))));
             };
-            let key = crate::state_follow::custom_key(
-                crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
-                repo_name,
-            );
-            let gate = engine.follow.custom_gates.acquire_async(&key).await;
-            let stamp = match engine.prepare_custom_key_and_follow(
-                &gate,
-                crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
-                repo_name,
-                |raw| {
-                    engine.apply_snapshot_repo_raw(repo_name, raw);
-                    Ok(())
-                },
-            ) {
-                Ok(stamp) => stamp,
-                Err(err) => return Some(Err(err)),
-            };
-            match snap_engine.repositories().delete(repo_name) {
-                Ok(_prev) => {
-                    if let Err(err) = engine.commit_custom_under_gate(
-                        &gate,
-                        crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
-                        repo_name,
-                        None,
-                        stamp,
-                        |raw| {
-                            engine.apply_snapshot_repo_raw(repo_name, raw);
-                            Ok(())
-                        },
-                    ) {
-                        return Some(Err(err));
-                    }
-                    json_resp(200, "{\"acknowledged\":true}".to_owned())
+            // A pattern names the repositories it matches; the lone `*` may match none.
+            let names: Vec<String> = if requested.contains(['*', ',']) {
+                let wanted: Vec<&str> = requested.split(',').map(str::trim).collect();
+                let mut found: Vec<String> = snap_engine
+                    .repositories()
+                    .list()
+                    .into_iter()
+                    .filter(|repo| wanted.iter().any(|w| repo_glob(w, &repo.name)))
+                    .map(|repo| repo.name)
+                    .collect();
+                if found.is_empty() && requested != "*" {
+                    found.push(requested.to_owned());
                 }
-                Err(e) => {
-                    if engine.unreadable_snapshot_repo_error(repo_name).is_some() {
-                        engine
-                            .unreadable_snapshot_repos
-                            .write()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(repo_name);
-                        if let Err(err) = engine.commit_custom_under_gate(
-                            &gate,
-                            crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
-                            repo_name,
-                            None,
-                            stamp,
-                            |raw| {
-                                engine.apply_snapshot_repo_raw(repo_name, raw);
-                                Ok(())
-                            },
-                        ) {
-                            return Some(Err(err));
-                        }
-                        return Some(Ok(json_resp(200, "{\"acknowledged\":true}".to_owned())));
+                found
+            } else {
+                vec![requested.to_owned()]
+            };
+            let mut answer = json_resp(200, "{\"acknowledged\":true}".to_owned());
+            for name in &names {
+                match delete_repository(engine, snap_engine, name).await {
+                    Ok(done) if done.status().is_success() => {}
+                    Ok(refused) => {
+                        answer = refused;
+                        break;
                     }
-                    snap_err_resp(&SnapshotError::Repository(e))
+                    Err(err) => return Some(Err(err)),
                 }
             }
+            answer
         }
         "snapshot.verify_repository" => {
             let Some(repo_name) = param(ctx, "repository") else {

@@ -506,7 +506,8 @@ fn expand_delete_names(requested: &str, existing: &[String]) -> QuorixResult<Vec
                     .filter(|name| wildcard_match(part, name))
                     .cloned(),
             );
-            if out.len() == before {
+            // Only the lone `*` may find nothing; OpenSearch refuses every other pattern.
+            if out.len() == before && requested != "*" {
                 return Err(missing_template(part));
             }
         } else {

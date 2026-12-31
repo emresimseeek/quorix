@@ -393,8 +393,28 @@ async fn settings_sync_credentials_refused_and_live_remote_info() {
     let body = info.json();
     assert_eq!(body["east"]["connected"], true);
     assert_eq!(body["east"]["num_nodes_connected"], 1);
-    assert_eq!(body["east"]["cluster_name"], "east-cluster");
-    assert_eq!(body["east"]["version"], "3.10.1");
+    // The Java client of OpenSearch refuses a field that OpenSearch does not send.
+    let fields: Vec<&str> = body["east"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for field in fields {
+        assert!(
+            [
+                "connected",
+                "mode",
+                "seeds",
+                "num_nodes_connected",
+                "max_connections_per_cluster",
+                "initial_connect_timeout",
+                "skip_unavailable",
+            ]
+            .contains(&field),
+            "{field}"
+        );
+    }
     assert_eq!(body["west"]["connected"], true);
     assert_eq!(body["west"]["skip_unavailable"], true);
 

@@ -1830,52 +1830,44 @@ pub(crate) fn render_remote_info(
         }
         let status = registry.status(&remote.alias);
         write_key(&mut out, &remote.alias);
-        out.extend_from_slice(b"{\"seeds\":[");
-        for (j, seed) in remote.seeds.iter().enumerate() {
-            if j > 0 {
-                out.push(b',');
-            }
-            write_json_str(&mut out, &sanitize_seed_display(seed));
-        }
-        out.extend_from_slice(b"],\"http_addresses\":[");
-        let addrs = effective_addresses(remote);
-        for (j, addr) in addrs.iter().enumerate() {
-            if j > 0 {
-                out.push(b',');
-            }
-            write_json_str(&mut out, &sanitize_seed_display(addr));
-        }
-        out.extend_from_slice(b"],\"connected\":");
+        // Exactly the fields of OpenSearch: its Java client refuses an answer with any other.
+        let proxy = remote.mode.eq_ignore_ascii_case("proxy");
+        out.extend_from_slice(b"{\"connected\":");
         write_bool(&mut out, status.connected);
         out.extend_from_slice(b",\"mode\":");
         write_json_str(&mut out, &remote.mode);
-        out.extend_from_slice(b",\"skip_unavailable\":");
-        write_bool(&mut out, remote.skip_unavailable);
-        out.extend_from_slice(b",\"cluster_name\":");
-        let cluster_name = status
-            .cluster_name
-            .as_deref()
-            .or(remote.cluster_name.as_deref())
-            .unwrap_or(&remote.alias);
-        write_json_str(&mut out, cluster_name);
-        out.extend_from_slice(b",\"num_nodes_connected\":");
-        write_u64(&mut out, status.num_nodes_connected);
-        out.extend_from_slice(b",\"max_connections_per_cluster\":");
-        write_u64(
-            &mut out,
-            u64::from(remote.max_connections_per_cluster.unwrap_or(3)),
-        );
+        if proxy {
+            let address = effective_addresses(remote)
+                .first()
+                .map_or_else(String::new, |a| sanitize_seed_display(a));
+            out.extend_from_slice(b",\"proxy_address\":");
+            write_json_str(&mut out, &address);
+            out.extend_from_slice(b",\"server_name\":\"\",\"num_proxy_sockets_connected\":");
+            write_u64(&mut out, status.num_nodes_connected);
+            out.extend_from_slice(b",\"max_proxy_socket_connections\":18");
+        } else {
+            out.extend_from_slice(b",\"seeds\":[");
+            for (j, seed) in remote.seeds.iter().enumerate() {
+                if j > 0 {
+                    out.push(b',');
+                }
+                write_json_str(&mut out, &sanitize_seed_display(seed));
+            }
+            out.extend_from_slice(b"],\"num_nodes_connected\":");
+            write_u64(&mut out, status.num_nodes_connected);
+            out.extend_from_slice(b",\"max_connections_per_cluster\":");
+            write_u64(
+                &mut out,
+                u64::from(remote.max_connections_per_cluster.unwrap_or(3)),
+            );
+        }
         out.extend_from_slice(b",\"initial_connect_timeout\":");
         write_json_str(
             &mut out,
             remote.initial_connect_timeout.as_deref().unwrap_or("30s"),
         );
-        out.extend_from_slice(b",\"use_single_seed\":");
-        write_bool(&mut out, remote.seeds.len() <= 1);
-        if let Some(version) = &status.version {
-            out.extend_from_slice(b",\"version\":");
-            write_json_str(&mut out, version);
-        }
+        out.extend_from_slice(b",\"skip_unavailable\":");
+        write_bool(&mut out, remote.skip_unavailable);
         out.push(b'}');
     }
     out.push(b'}');
