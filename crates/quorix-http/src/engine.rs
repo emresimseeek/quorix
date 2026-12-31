@@ -11908,14 +11908,16 @@ impl SingleNodeEngine {
         let persistence = self.persistence.as_deref();
         let _watch = stats::MergeWatch::begin(shard);
         {
+            // Writes and gets go on while the segment is written and synced: only the refresh
+            // lock is held for that. The merge takes its inputs afterwards, under the state lock.
             let refresh_guard = shard.lock_refresh();
-            let mut state = Self::lock(shard);
-            if crate::indices_ops::is_index_closed(&state.metadata) {
+            if crate::indices_ops::is_index_closed(&Self::lock(shard).metadata) {
                 return Ok(());
             }
             if flush {
                 let flush_started = std::time::Instant::now();
-                Self::refresh_locked(shard, &refresh_guard, &mut state, persistence)?;
+                // The merge that follows stands in for a background merge the refresh may want.
+                Self::run_refresh_with_guard(shard, &refresh_guard, persistence, false)?;
                 shard.flush_total.fetch_add(1, Ordering::Relaxed);
                 shard.stats.on_flush(flush_started.elapsed());
             }

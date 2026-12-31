@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A force merge that flushes first, which is the default, held up every write and get of the shard while the flushed segment
+  was written to the disk. Only a second refresh or flush waits for it now ([#255](https://github.com/emresimseeek/quorix/issues/255)).
 - Disk space of the write-ahead log was not freed after a restart, clean or after a crash: up to two retired log files of
   64 MiB per shard stayed for good, more with every further restart. A shard now removes them when it is opened (#252).
 - A snapshot in a repository of the type `fs` could be gone or incomplete after a power failure although it had answered
