@@ -922,6 +922,7 @@ impl DiskNodePersistence {
                     .with_segment_size(wal_seg_size)
                     .with_max_recycled_segments(DEFAULT_MAX_RECYCLED_WAL_SEGMENTS),
             )?);
+            wal_pool.remove_leftover_recycled().await?;
 
             let committed_min_wal_gen = state.commit_meta.as_ref().map(|meta| meta.min_wal_gen);
             let initial_wal_gen = next_wal_gen(
@@ -1087,6 +1088,7 @@ impl DiskNodePersistence {
                     .with_segment_size(wal_seg_size)
                     .with_max_recycled_segments(DEFAULT_MAX_RECYCLED_WAL_SEGMENTS),
             )?);
+            wal_pool.remove_leftover_recycled().await?;
             let max_frame_bytes = wal_seg_size
                 .min(quorix_storage::DEFAULT_MAX_FRAME_BYTES as u64)
                 .max(PAGE_SIZE as u64) as usize;
@@ -2645,16 +2647,20 @@ mod tests {
 
         // Flush a segment commit referencing the current active WAL gen.
         let ulid = SegmentUlid::from_bytes([1u8; 16]);
-        let qseg_bytes = b"dummy-qseg-bytes-for-wal-recycle-test";
+        let mut writer = QsegWriter::new(ulid, 1).expect("qseg writer");
+        writer
+            .add_section(quorix_index::qseg::SectionKind::Postings, vec![0x5A; 4096])
+            .expect("section");
+        let (qseg_bytes, summary) = writer.into_bytes().expect("qseg bytes");
         persistence
             .on_segment_flushed(
                 "logs",
                 uuid,
                 ulid,
                 1,
-                qseg_bytes,
-                0,
-                &[(ulid, 1, qseg_bytes.len() as u64, 0)],
+                &qseg_bytes,
+                summary.file_xxh3_128,
+                &[(ulid, 1, qseg_bytes.len() as u64, summary.file_xxh3_128)],
                 seq - 1,
                 1,
             )
@@ -2698,6 +2704,24 @@ mod tests {
             )
             .expect("trailing wal batch");
         persistence.shutdown_all_wals().expect("shutdown wals");
+        drop(persistence);
+
+        // The next start does not know the retired files of this run: they must not stay.
+        let restarted =
+            DiskNodePersistence::new(io, buf_pool, handle, vec![dir.clone()], wal_seg_size);
+        tokio::task::block_in_place(|| restarted.recover_existing_index("logs", uuid))
+            .expect("recover");
+        let left: Vec<_> = std::fs::read_dir(&wal_dir)
+            .expect("read wal dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("wal_recycle_"))
+            .collect();
+        assert!(
+            left.is_empty(),
+            "retired WAL files stay after a restart: {left:?}"
+        );
+        restarted.shutdown_all_wals().expect("shutdown wals");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -311,6 +311,27 @@ impl<S: StorageIo> WalSegmentPool<S> {
         Ok(removed_temps)
     }
 
+    /// Removes the retired files that an earlier process left in `wal_dir`. A new pool does not
+    /// know them, so they would stay forever. They are not reused: a log can start again at a
+    /// lower sequence than the one an old file was written with.
+    pub async fn remove_leftover_recycled(&self) -> QuorixResult<()> {
+        let mut removed = false;
+        for path in self.io.read_dir(&self.wal_dir).await? {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_any_recycle_filename)
+            {
+                self.io.remove_file(&path).await?;
+                removed = true;
+            }
+        }
+        if removed {
+            self.io.fsync_dir(&self.wal_dir).await?;
+        }
+        Ok(())
+    }
+
     /// Scans `wal_dir` and returns active `wal_<gen:016x>.qwal` entries sorted ascending by `wal_gen`.
     pub async fn list_active_segments(&self) -> QuorixResult<Vec<(u64, PathBuf)>> {
         list_active_segments_in_dir(self.io.as_ref(), &self.wal_dir).await

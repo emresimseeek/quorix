@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Disk space of the write-ahead log was not freed after a restart, clean or after a crash: up to two retired log files of
+  64 MiB per shard stayed for good, more with every further restart. A shard now removes them when it is opened (#252).
 - A snapshot in a repository of the type `fs` could be gone or incomplete after a power failure although it had answered
   `SUCCESS`: its files were not synced to the disk. Deleting a snapshot now also reaches the disk before its data is removed.
   Repositories in S3, GCS and Azure were not affected. Versions 1.0.0 to 1.3.0 have the fault; snapshots that were written
