@@ -133,6 +133,7 @@ pub struct Gate {
 struct GateState {
     armed: bool,
     held: bool,
+    ran_out: bool,
 }
 
 impl Gate {
@@ -144,7 +145,7 @@ impl Gate {
     pub fn hold(&self) {
         *self.state() = GateState {
             armed: true,
-            held: false,
+            ..GateState::default()
         };
     }
 
@@ -154,11 +155,22 @@ impl Gate {
     }
 
     pub fn release(&self) {
-        *self.state() = GateState::default();
+        let ran_out = self.state().ran_out;
+        *self.state() = GateState {
+            ran_out,
+            ..GateState::default()
+        };
         self.changed.notify_all();
     }
 
-    /// Waits here when the gate is armed. The limit is a guard against a hang only.
+    /// Whether a held sync was let go by its own limit, since the last [`Self::hold`]: what
+    /// was to run meanwhile waited for it.
+    pub fn ran_out(&self) -> bool {
+        self.state().ran_out
+    }
+
+    /// Waits here when the gate is armed. The limit is a guard against a hang only, and shorter
+    /// than that of a request, so that the gate is named and not the request behind it.
     fn pass(&self) {
         let mut state = self.state();
         if !state.armed {
@@ -166,9 +178,13 @@ impl Gate {
         }
         state.armed = false;
         state.held = true;
-        let _ = self
+        let (mut state, ended) = self
             .changed
-            .wait_timeout_while(state, Duration::from_secs(30), |state| state.held);
+            .wait_timeout_while(state, Duration::from_secs(10), |state| state.held)
+            .unwrap_or_else(PoisonError::into_inner);
+        if ended.timed_out() {
+            state.ran_out = true;
+        }
     }
 }
 
