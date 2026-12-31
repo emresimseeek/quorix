@@ -700,6 +700,9 @@ impl Sim {
             }
         }
         self.disk.segment.release();
+        if self.disk.segment.ran_out() {
+            return Err("requests waited for the held sync of a force merge".to_owned());
+        }
         let reply = merge.await.map_err(|e| e.to_string())?;
         let done = matches!(&reply, Ok(Ok(r)) if r.status == 200);
         if !done && !self.faulted && self.power() {
@@ -746,6 +749,9 @@ impl Sim {
             self.disk.cut_after_merge_commit();
         }
         self.disk.merge_segment.release();
+        if self.disk.merge_segment.ran_out() {
+            return Err("requests waited for the held sync of a background merge".to_owned());
+        }
         self.sometimes_die_after_a_merge().await
     }
 
@@ -983,7 +989,7 @@ async fn writes_and_gets_go_on_while_a_force_merge_flushes() {
     assert!(disk.segment.holds(), "the force merge wrote no segment");
 
     // Shorter than the limit of the gate: a request that waits for the held sync gets none.
-    let guard = Duration::from_secs(10);
+    let guard = Duration::from_secs(5);
     let written = tokio::time::timeout(
         guard,
         http_request(addr, "PUT", &format!("/{INDEX}/_doc/during"), r#"{"v":2}"#),
@@ -1010,6 +1016,26 @@ async fn writes_and_gets_go_on_while_a_force_merge_flushes() {
     assert_eq!(count["count"], 2, "{count}");
     sim.stop().await;
     quorix_common::durability::observe(None);
+}
+
+/// A flush that fails leaves its documents buffered, and the flush of the force merge writes
+/// them: with its sync held, the writes the merge is to meet go on all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_go_on_while_a_force_merge_writes_what_a_failed_flush_left() {
+    let dir = TempDir::new(1);
+    let disk = Arc::new(Disk::new(dir.0.clone(), 1, WAL_FILE_BYTES));
+    quorix_common::durability::observe(Some(Arc::clone(&disk) as _));
+    let mut sim = Sim::new(1, dir, Arc::clone(&disk));
+    sim.start_once().await.unwrap();
+    sim.create_index().await.unwrap();
+    sim.bulk_of(false, u64::MAX).await.unwrap();
+    sim.arm_disk_fault();
+    disk.fail_in(1);
+    let result = sim.requests_during_a_force_merge().await;
+    disk.heal();
+    sim.stop().await;
+    quorix_common::durability::observe(None);
+    assert_eq!(result, Ok(()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
