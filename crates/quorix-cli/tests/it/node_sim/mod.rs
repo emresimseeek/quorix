@@ -959,6 +959,59 @@ async fn run_part(part: u64) {
     );
 }
 
+/// The flush of a force merge is written without the shard lock: with its sync held, a write
+/// and a get are answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_and_gets_go_on_while_a_force_merge_flushes() {
+    let dir = TempDir::new(2);
+    let disk = Arc::new(Disk::new(dir.0.clone(), 2, WAL_FILE_BYTES));
+    quorix_common::durability::observe(Some(Arc::clone(&disk) as _));
+    let mut sim = Sim::new(2, dir, Arc::clone(&disk));
+    sim.start_once().await.unwrap();
+    sim.create_index().await.unwrap();
+    let (status, _) = sim
+        .call("PUT", &format!("/{INDEX}/_doc/buffered"), r#"{"v":1}"#)
+        .await;
+    assert_eq!(status, 201);
+    let addr = sim.node.as_ref().unwrap().1;
+    disk.segment.hold();
+    let path = format!("/{INDEX}/_forcemerge?max_num_segments=1");
+    let merge = tokio::spawn(async move { http_request(addr, "POST", &path, "").await });
+    while !disk.segment.holds() && !merge.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert!(disk.segment.holds(), "the force merge wrote no segment");
+
+    // Shorter than the limit of the gate: a request that waits for the held sync gets none.
+    let guard = Duration::from_secs(10);
+    let written = tokio::time::timeout(
+        guard,
+        http_request(addr, "PUT", &format!("/{INDEX}/_doc/during"), r#"{"v":2}"#),
+    )
+    .await;
+    let read = tokio::time::timeout(
+        guard,
+        http_request(addr, "GET", &format!("/{INDEX}/_doc/buffered"), ""),
+    )
+    .await;
+    let merge_waits = !merge.is_finished();
+    disk.segment.release();
+    let merged = merge.await.unwrap().unwrap();
+
+    assert_eq!(
+        written.expect("no write during the flush").unwrap().status,
+        201
+    );
+    assert_eq!(read.expect("no get during the flush").unwrap().status, 200);
+    assert!(merge_waits, "the force merge did not wait for its sync");
+    assert_eq!(merged.status, 200, "{}", merged.body);
+    let (_, _) = sim.call("POST", &format!("/{INDEX}/_refresh"), "").await;
+    let (_, count) = sim.call("GET", &format!("/{INDEX}/_count"), "").await;
+    assert_eq!(count["count"], 2, "{count}");
+    sim.stop().await;
+    quorix_common::durability::observe(None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seeded_node_part_0() {
     run_part(0).await;
