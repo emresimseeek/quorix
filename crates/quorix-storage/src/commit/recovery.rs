@@ -545,6 +545,8 @@ pub struct RecoveredShardState {
     pub commit_meta: Option<CommitMeta>,
     /// WAL entries recovered from `min_wal_gen` (or `0` on a fresh shard).
     pub wal_replay: WalReplayResult,
+    /// Highest LSN of any log file that is there, also of those below `min_wal_gen`.
+    pub highest_lsn: Option<u64>,
     /// Orphan `*.tmp` and `wal_alloc_*.tmp` paths deleted during recovery.
     pub cleaned_tmp_files: Vec<PathBuf>,
     /// Newer corrupt/mismatched `commit_<gen>.qmeta` generations skipped in favor of an older valid one.
@@ -570,7 +572,6 @@ pub async fn recover_shard<S: StorageIo>(
         .read_dir(shard_dir)
         .await
         .map_err(ShardRecoveryError::Io)?;
-    let mut shard_dir_dirty = false;
     let mut commit_candidates: Vec<(u64, PathBuf)> = Vec::new();
 
     for path in shard_entries {
@@ -582,16 +583,15 @@ pub async fn recover_shard<S: StorageIo>(
                 .await
                 .map_err(ShardRecoveryError::Io)?;
             cleaned_tmp_files.push(path);
-            shard_dir_dirty = true;
         } else if let Some(commit_gen) = parse_commit_meta_filename(name) {
             commit_candidates.push((commit_gen, path));
         }
     }
-    if shard_dir_dirty {
-        io.fsync_dir(shard_dir)
-            .await
-            .map_err(ShardRecoveryError::Io)?;
-    }
+    // A commit or log file seen here may be there only in memory: the sync that was to make its
+    // name durable failed. Nothing is built on it before a sync of the directory succeeded.
+    io.fsync_dir(shard_dir)
+        .await
+        .map_err(ShardRecoveryError::Io)?;
 
     // 2. Clean orphan `wal_alloc_*.tmp` files inside wal_dir if it exists.
     let wal_dir_exists = if wal_dir == shard_dir {
@@ -599,7 +599,6 @@ pub async fn recover_shard<S: StorageIo>(
     } else {
         match io.read_dir(wal_dir).await {
             Ok(wal_entries) => {
-                let mut wal_dir_dirty = false;
                 for path in wal_entries {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str())
                         && is_wal_alloc_temp_filename(name)
@@ -608,14 +607,11 @@ pub async fn recover_shard<S: StorageIo>(
                             .await
                             .map_err(ShardRecoveryError::Io)?;
                         cleaned_tmp_files.push(path);
-                        wal_dir_dirty = true;
                     }
                 }
-                if wal_dir_dirty {
-                    io.fsync_dir(wal_dir)
-                        .await
-                        .map_err(ShardRecoveryError::Io)?;
-                }
+                io.fsync_dir(wal_dir)
+                    .await
+                    .map_err(ShardRecoveryError::Io)?;
                 true
             }
             Err(err) if is_not_found_io_error(&err) => false,
@@ -729,10 +725,19 @@ pub async fn recover_shard<S: StorageIo>(
         WalReplayReader::with_options(shard_uuid, wal_options).finish()
     };
 
+    // Files below `min_wal_gen` are not replayed, but their numbers are taken: a log that
+    // continued below them would not replay together with them.
+    let mut highest_lsn = wal_replay.last_lsn;
+    if wal_dir_exists && min_wal_gen > 1 {
+        let all = replay_wal_dir(io, buf_pool, wal_dir, shard_uuid, 0, wal_options).await;
+        highest_lsn = highest_lsn.max(all.ok().and_then(|all| all.last_lsn));
+    }
+
     cleaned_tmp_files.sort();
 
     Ok(RecoveredShardState {
         commit_meta,
+        highest_lsn,
         wal_replay,
         cleaned_tmp_files,
         skipped_corrupt_commits,
@@ -755,8 +760,9 @@ mod tests {
     use quorix_common::{PrimaryTerm, SegmentUlid, SeqNo};
 
     use super::*;
-    use crate::commit::manager::{NoPinnedSegments, ShardCommitManager};
+    use crate::commit::manager::{CommitError, NoPinnedSegments, ShardCommitManager};
     use crate::commit::schema::{commit_meta_filename, commit_meta_temp_filename};
+    use crate::sim::{SimFaultKind, SimFaultOp, SimFaultRule, SimStorageIo};
     use crate::wal::codec::{WalRecord, WalWriteCursor};
     use crate::wal::segment_pool::{wal_alloc_temp_filename, wal_segment_filename};
     use crate::wal::test_io::MemStorageIo;
@@ -813,6 +819,80 @@ mod tests {
         assert_eq!(frames.len(), 1);
         seg[..frames[0].bytes.len()].copy_from_slice(&frames[0].bytes);
         seg
+    }
+
+    #[test]
+    fn a_commit_seen_at_the_open_is_still_there_after_a_loss_of_power() {
+        run_current_thread(async {
+            let io = Arc::new(SimStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let shard_dir = PathBuf::from("/shard/0");
+            let wal_dir = shard_dir.join("wal");
+            let shard_uuid = [0x44; 16];
+            io.create_dir_all(&wal_dir).expect("dirs");
+            for dir in [Path::new("/"), Path::new("/shard"), &shard_dir] {
+                io.fsync_dir(dir).await.expect("sync the directories");
+            }
+            let mgr = ShardCommitManager::new(
+                Arc::clone(&io),
+                Arc::clone(&buf_pool),
+                shard_dir.clone(),
+                shard_uuid,
+                None,
+            );
+            let meta = |generation: u64| {
+                let seq = SeqNo::new(generation).expect("seq");
+                CommitMeta::new(
+                    generation,
+                    shard_uuid,
+                    PrimaryTerm::new(1),
+                    seq,
+                    seq,
+                    generation,
+                    Vec::new(),
+                )
+            };
+            mgr.commit_next(&meta(1), &[], None, &NoPinnedSegments)
+                .await
+                .expect("commit 1");
+            // The second commit gets its name, the sync of the name fails.
+            io.inject_fault(SimFaultRule::one_shot(
+                SimFaultOp::FsyncDir,
+                SimFaultKind::Io,
+            ));
+            assert!(matches!(
+                mgr.commit_next_detailed(&meta(2), &[], None, &NoPinnedSegments)
+                    .await,
+                Err(CommitError::AfterRename(_))
+            ));
+            let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+            let open = || {
+                recover_shard(
+                    io.as_ref(),
+                    &buf_pool,
+                    &shard_dir,
+                    &wal_dir,
+                    shard_uuid,
+                    &verifier,
+                    WalReplayOptions::default(),
+                )
+            };
+
+            // Nothing is opened while the directory cannot be synced.
+            io.inject_fault(SimFaultRule::one_shot(
+                SimFaultOp::FsyncDir,
+                SimFaultKind::Io,
+            ));
+            open()
+                .await
+                .expect_err("opened on a commit that may vanish");
+
+            let seen = open().await.expect("open").commit_meta.expect("a commit");
+            assert_eq!(seen.commit_gen, 2);
+            let _ = io.simulate_power_loss(1);
+            let left = open().await.expect("open after the cut").commit_meta;
+            assert_eq!(left.map(|meta| meta.commit_gen), Some(2));
+        });
     }
 
     #[test]
