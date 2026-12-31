@@ -34,6 +34,7 @@ mod migrate_snapshot_shadow;
 mod ml_key_restart;
 mod node_sim;
 mod periodic_refresh;
+mod raft_stop;
 mod restart_refresh;
 mod security_and_tls_cli;
 mod server_process;

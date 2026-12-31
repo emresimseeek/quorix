@@ -964,6 +964,30 @@ impl QuorixNode {
         self.engine.as_ref()
     }
 
+    /// Waits until the node can no longer do its work and says why. A node without a cluster
+    /// has no such state: its stores report their errors to the requests and go on.
+    pub async fn failed(&self) -> String {
+        match &self.cluster {
+            Some(cluster) => cluster.failed().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Stops taking requests after [`Self::failed`], for a process that is about to end. Nothing
+    /// is flushed or told to the cluster: the disk or the task that failed could hold that up
+    /// for good, and what was confirmed is in the WAL already.
+    pub async fn halt(self, reason: &str, drain_timeout: Duration) {
+        self.ready_flag.stop();
+        self.logger
+            .error("quorix-cli", "node_failed", &[("reason", reason)]);
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        self.server_handle.shutdown_handle().shutdown();
+        if let Some(internal) = &self.internal_server {
+            internal.shutdown_handle().shutdown();
+        }
+        let _ = tokio::time::timeout_at(deadline, self.server_handle.shutdown_and_wait()).await;
+    }
+
     /// Executes the graceful shutdown drain protocol:
     /// 1. Stops accepting new HTTP connections and drains in-flight requests up to `drain_timeout`.
     /// 2. Flushes all open DWPT buffers to immutable `.qseg` bundles + `commit_<gen>.qmeta` + `fsync(dir)`.

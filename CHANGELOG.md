@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A node in a cluster whose Raft core stopped for good, after one failed write or sync of its vote or log, went on running:
+  it no longer took part in the cluster, its copies stayed unassigned or recovering, and the probes of Kubernetes did not
+  notice. The process now logs the reason and ends with exit code 1, so that it is started again
+  ([#259](https://github.com/emresimseeek/quorix/issues/259)).
 - `percolate` reads the percolated document and the stored queries with the analyzers of their fields, multi-fields
   included. Before, every text field was read by the `standard` analyzer, so queries matched or missed documents
   where the field has another one ([#260](https://github.com/emresimseeek/quorix/issues/260)).
