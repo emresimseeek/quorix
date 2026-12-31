@@ -37,7 +37,7 @@ and replace nodes, restart them, and what happens when nodes fail.
   as `STOPPED` as in OpenSearch 3.10.1.
 - **The default is one replica**, so a single node shows `yellow`: the second copy has no node. With three
   nodes it is `green`.
-- **Disk watermarks (`85%` / `90%` / `95%`).** Each node probes every distinct `path.data` volume (not the container root) in the background and reports the cached readings and shard sizes to the cluster manager. Above `85%` (`low`), no new replicas or existing-index moves are placed there (fresh empty primaries are still allowed); above `90%` (`high`), the leader evacuates copies whose size is known toward nodes that stay below `85%` after incoming moves, and if all data nodes are at or above `90%`, creating new indices is blocked via transient `cluster.blocks.create_index` until space returns; at `95%` (`flood_stage`), every index with a copy on that node becomes `read_only_allow_delete` (`429` on writes, `DELETE` still works) and clears automatically below `90%`. Any `index.blocks.read_only_allow_delete` block (including one set manually) is cleared automatically once every hosting node reports disk usage below `high`. **Before upgrading from 1.2.1:** check Docker, Helm, or kind volume usage, because any volume above `95%` turns its indices read-only once all nodes run this version.
+- **Disk watermarks (`85%` / `90%` / `95%`).** Each node probes every distinct `path.data` volume (not the container root) in the background and reports the cached readings and shard sizes to the cluster manager. A node without a cluster (`replicaCount: 1`) checks its own volumes every 30 seconds and applies the same flood-stage and create-index blocks. The values of `quorix.yml` (the chart's `extraConfig`) are the defaults; `PUT /_cluster/settings` replaces them. Above `85%` (`low`), no new replicas or existing-index moves are placed there (fresh empty primaries are still allowed); above `90%` (`high`), the leader evacuates copies whose size is known toward nodes that stay below `85%` after incoming moves, and if all data nodes are at or above `90%`, creating new indices is blocked via transient `cluster.blocks.create_index` until space returns; at `95%` (`flood_stage`), every index with a copy on that node becomes `read_only_allow_delete` (`429` on writes, `DELETE` still works) and clears automatically below `90%`. Any `index.blocks.read_only_allow_delete` block (including one set manually) is cleared automatically once every hosting node reports disk usage below `high`. **Before upgrading from 1.2.1:** check Docker, Helm, or kind volume usage, because any volume above `95%` turns its indices read-only once all nodes run this version.
 - **A majority must be reachable.** Nodes with the role `cluster_manager` (the default) vote. The cluster
   changes its state and accepts writes while more than half of the voters answer. Three voters survive one
   failure, five survive two. Two voters survive none, which is why a Helm release with two nodes is
@@ -356,7 +356,9 @@ Measured with 1.1.0, 15 GB of JSON and a container with 4 CPUs and 6 GB:
 
 When a volume fills past `cluster.routing.allocation.disk.watermark.low` / `high` / `flood_stage`,
 stop writes or delete unneeded indices first, and run `POST /<index>/_forcemerge` if 1.0.8 segments
-were unpacked during an upgrade to 1.1.0. To grow storage:
+were unpacked during an upgrade to 1.1.0. A node that does not start because its volume is completely full (`No space left on
+device`) needs free space on that volume first: grow it, or remove files that do not belong to Quorix; never delete files below
+`path.data` by hand. To grow storage:
 
 - **StorageClass with `allowVolumeExpansion: true`:** patch each PVC's
   `spec.resources.requests.storage` to the larger size (for example

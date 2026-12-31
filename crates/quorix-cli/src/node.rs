@@ -48,6 +48,9 @@ pub struct QuorixNode {
     persistence: Option<Arc<DiskNodePersistence>>,
     refresh_cancel: Option<tokio::sync::watch::Sender<bool>>,
     refresh_task: Option<tokio::task::JoinHandle<()>>,
+    /// Disk watermarks of a node without a cluster; in a cluster the leader checks them.
+    disk_watermarks: Option<Arc<crate::disk_watermarks::Standalone>>,
+    disk_watermark_task: Option<tokio::task::JoinHandle<()>>,
     ready_flag: Arc<quorix_http::ReadinessFlag>,
     readiness_task: Option<tokio::task::JoinHandle<()>>,
     tls_watch_task: Option<tokio::task::JoinHandle<()>>,
@@ -327,6 +330,12 @@ impl QuorixNode {
         if let Some(ref value) = config.auto_create_index {
             engine.set_node_auto_create_index(value.clone())?;
         }
+        let watermarks = &config.disk_watermarks;
+        engine.set_node_disk_watermarks(
+            &watermarks.low,
+            &watermarks.high,
+            &watermarks.flood_stage,
+        )?;
         for remote in config.remote_clusters.values() {
             engine.register_static_remote_cluster(remote.clone())?;
         }
@@ -860,6 +869,20 @@ impl QuorixNode {
             }
         });
 
+        let disk_watermarks = cluster_core.is_none().then(|| {
+            crate::disk_watermarks::Standalone::new(
+                Arc::clone(&engine),
+                Arc::clone(&engine_store),
+                node_id.clone(),
+                config.path_data.clone(),
+                config.disk_watermarks.clone(),
+                logger.clone(),
+            )
+        });
+        let disk_watermark_task = disk_watermarks
+            .as_ref()
+            .map(|monitor| monitor.spawn(refresh_cancel.subscribe()));
+
         let job_runner = quorix_http::job_runner::spawn_job_runner(Arc::clone(&engine));
         let resize_reconciler = match &cluster_core {
             Some(core) => {
@@ -888,6 +911,8 @@ impl QuorixNode {
             persistence: Some(persistence),
             refresh_cancel: Some(refresh_cancel),
             refresh_task: Some(refresh_task),
+            disk_watermarks,
+            disk_watermark_task,
             ready_flag,
             readiness_task,
             tls_watch_task,
@@ -899,6 +924,20 @@ impl QuorixNode {
             local_addr,
             _data_lock: data_lock,
         })
+    }
+
+    /// Replaces how a node without a cluster reads its volumes (used by tests).
+    pub fn set_disk_probe(&self, hook: crate::cluster::core::DiskProbeHook) {
+        if let Some(monitor) = &self.disk_watermarks {
+            monitor.set_probe(hook);
+        }
+    }
+
+    /// Runs the disk check of a node without a cluster now (used by tests).
+    pub async fn check_disk_watermarks_now(&self) {
+        if let Some(monitor) = &self.disk_watermarks {
+            monitor.check().await;
+        }
     }
 
     /// Returns the actual bound HTTP socket address.
@@ -1010,6 +1049,9 @@ impl QuorixNode {
             let _ = cancel.send(true);
         }
         if let Some(task) = self.refresh_task {
+            let _ = task.await;
+        }
+        if let Some(task) = self.disk_watermark_task {
             let _ = task.await;
         }
 

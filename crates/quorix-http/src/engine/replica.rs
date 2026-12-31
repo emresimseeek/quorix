@@ -223,12 +223,7 @@ impl SingleNodeEngine {
     pub fn ops_above_of(&self, key: ShardKey, seq_no: i64) -> QuorixResult<Vec<ReplicatedOp>> {
         let shard = self.shard_by_key(key)?;
         if shard.is_wal_failed() {
-            return Err(QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "shard [{}][{}] failed after a WAL append error",
-                    shard.name, shard.key.shard
-                ),
-            });
+            return Err(shard.wal_failed_error(""));
         }
         let retained = shard.repl.lock_retained();
         retained.above(seq_no)
@@ -254,12 +249,7 @@ impl SingleNodeEngine {
     ) -> QuorixResult<(Vec<ReplicatedOp>, bool)> {
         let shard = self.shard_by_key(key)?;
         if shard.is_wal_failed() {
-            return Err(QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "shard [{}][{}] failed after a WAL append error",
-                    shard.name, shard.key.shard
-                ),
-            });
+            return Err(shard.wal_failed_error(""));
         }
         let retained = shard.repl.lock_retained();
         retained.above_page(seq_no, max_bytes)
@@ -385,6 +375,9 @@ impl SingleNodeEngine {
                             break;
                         }
                         Err(err) => {
+                            if let Ok(shard) = engine.shard_by_key(key) {
+                                shard.note_wal_failure(&err);
+                            }
                             eprintln!(
                                 "level=error component=replication event=wal_reopen_failed shard={} error={err}; retrying in {pause:?}",
                                 key.shard
@@ -559,16 +552,11 @@ impl SingleNodeEngine {
                 "this node is no longer holding [{name}] as opened (layout changed); retry"
             ),
         };
+        if shard.is_wal_failed() {
+            return Err(shard.wal_failed_error(" and is being replaced"));
+        }
         if shard.is_detached() {
             return Err(detached_err(&shard.name));
-        }
-        if shard.is_wal_failed() {
-            return Err(QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "shard [{}][{}] failed after a WAL append error and is being replaced",
-                    shard.name, shard.key.shard
-                ),
-            });
         }
         let Some(hook) = self.replication_hook.get() else {
             return self.check_local_active_copies(batch, shard, opts);
@@ -639,16 +627,11 @@ impl SingleNodeEngine {
         batch.timeout = req_timeout;
         // A layout conversion may detach unit 0 while this writer waited for its permit;
         // drop the permit before writing so nothing lands in a detached shard instance.
+        if shard.is_wal_failed() {
+            return Err(shard.wal_failed_error(" and is being replaced"));
+        }
         if shard.is_detached() {
             return Err(detached_err(&shard.name));
-        }
-        if shard.is_wal_failed() {
-            return Err(QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "shard [{}][{}] failed after a WAL append error and is being replaced",
-                    shard.name, shard.key.shard
-                ),
-            });
         }
         // A copy that was asked by a newer primary has a higher term: this node is deposed and
         // nothing was executed yet.
@@ -682,16 +665,11 @@ impl SingleNodeEngine {
                 "this node is no longer holding [{name}] as opened (layout changed); retry"
             ),
         };
+        if shard.is_wal_failed() {
+            return Err(shard.wal_failed_error(" and is being replaced"));
+        }
         if shard.is_detached() {
             return Err(detached_err(&shard.name));
-        }
-        if shard.is_wal_failed() {
-            return Err(QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "shard [{}][{}] failed after a WAL append error and is being replaced",
-                    shard.name, shard.key.shard
-                ),
-            });
         }
         let Some(hook) = self.replication_hook.get() else {
             return self.check_local_active_copies(batch, shard, &WriteOptions::default());
@@ -707,16 +685,11 @@ impl SingleNodeEngine {
             wait_for_active_shards,
             Some(Duration::ZERO),
         )?;
+        if shard.is_wal_failed() {
+            return Err(shard.wal_failed_error(" and is being replaced"));
+        }
         if shard.is_detached() {
             return Err(detached_err(&shard.name));
-        }
-        if shard.is_wal_failed() {
-            return Err(QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "shard [{}][{}] failed after a WAL append error and is being replaced",
-                    shard.name, shard.key.shard
-                ),
-            });
         }
         if shard.repl.term() > permit.term {
             return Err(QuorixError::Replication {
@@ -956,7 +929,7 @@ impl SingleNodeEngine {
         let mut failed_shards = Vec::new();
         for (key, err) in wal_errors {
             if let Ok(shard) = self.shard_by_key(*key) {
-                if shard.mark_wal_failed() {
+                if shard.mark_wal_failed(err) {
                     eprintln!(
                         "level=error component=replication event=primary_wal_failed index={} shard={} error={err}",
                         shard.name, shard.key.shard
@@ -974,15 +947,7 @@ impl SingleNodeEngine {
                     && let Ok(shard) = self.shard_by_key(*key)
                     && shard.is_wal_failed()
                 {
-                    acks.insert(
-                        *key,
-                        Err(QuorixError::ServiceUnavailable {
-                            reason: format!(
-                                "shard [{}][{}] failed after a WAL append error and is reopening",
-                                shard.name, shard.key.shard
-                            ),
-                        }),
-                    );
+                    acks.insert(*key, Err(shard.wal_failed_error(" and is reopening")));
                 }
             }
             for (shard, _) in &failed_shards {

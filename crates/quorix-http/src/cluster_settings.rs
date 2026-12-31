@@ -686,6 +686,7 @@ fn check_shard_limits(scope: &BTreeMap<String, String>) -> QuorixResult<()> {
 /// whenever any watermark key is touched by `persistent` or `transient` updates (including
 /// setting a key to `null`).
 fn check_merged_watermarks(
+    node: Option<&[String; 3]>,
     merged: &ClusterSettings,
     persistent: &[(String, Option<String>)],
     transient: &[(String, Option<String>)],
@@ -703,10 +704,13 @@ fn check_merged_watermarks(
         return Ok(());
     }
     let low = stored_text(merged, quorix_common::DISK_WATERMARK_LOW)
+        .or_else(|| node.map(|n| n[0].clone()))
         .unwrap_or_else(|| quorix_common::DEFAULT_DISK_WATERMARK_LOW.to_owned());
     let high = stored_text(merged, quorix_common::DISK_WATERMARK_HIGH)
+        .or_else(|| node.map(|n| n[1].clone()))
         .unwrap_or_else(|| quorix_common::DEFAULT_DISK_WATERMARK_HIGH.to_owned());
     let flood = stored_text(merged, quorix_common::DISK_WATERMARK_FLOOD_STAGE)
+        .or_else(|| node.map(|n| n[2].clone()))
         .unwrap_or_else(|| quorix_common::DEFAULT_DISK_WATERMARK_FLOOD_STAGE.to_owned());
     quorix_common::DiskWatermarks::parse(&low, &high, &flood).map_err(illegal)?;
     Ok(())
@@ -728,6 +732,7 @@ pub(crate) fn defaults(
     cluster_name: &str,
     node_attributes: &BTreeMap<String, String>,
     node_auto_create: Option<&str>,
+    node_watermarks: Option<&[String; 3]>,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (name, value) in node_attributes {
@@ -743,10 +748,18 @@ pub(crate) fn defaults(
         if settings.persistent.contains_key(spec.key) || settings.transient.contains_key(spec.key) {
             continue;
         }
+        let watermark = [
+            quorix_common::DISK_WATERMARK_LOW,
+            quorix_common::DISK_WATERMARK_HIGH,
+            quorix_common::DISK_WATERMARK_FLOOD_STAGE,
+        ]
+        .iter()
+        .position(|key| *key == spec.key)
+        .and_then(|i| node_watermarks.map(|n| n[i].as_str()));
         let default = if spec.key == AUTO_CREATE_INDEX {
             node_auto_create.or(spec.default)
         } else {
-            spec.default
+            watermark.or(spec.default)
         };
         let Some(default) = default else {
             continue;
@@ -844,6 +857,16 @@ pub(crate) fn archive_unreadable(stored: BTreeMap<String, String>) -> BTreeMap<S
 }
 
 impl SingleNodeEngine {
+    /// Sets or removes the transient `cluster.blocks.create_index` for the disk check of a node
+    /// without a cluster.
+    pub fn set_create_index_block(&self, value: Option<&str>) -> QuorixResult<()> {
+        let change = (
+            quorix_common::CLUSTER_CREATE_INDEX_BLOCK.to_owned(),
+            value.map(str::to_owned),
+        );
+        self.apply_cluster_settings(&[], &[change]).map(|_| ())
+    }
+
     /// Validates and applies a settings update: transient settings first, then persistent ones,
     /// all or nothing.
     pub(crate) fn apply_cluster_settings(
@@ -889,7 +912,12 @@ impl SingleNodeEngine {
         };
         check_shard_limits(&next.persistent)?;
         check_shard_limits(&next.transient)?;
-        check_merged_watermarks(&next, persistent, transient)?;
+        check_merged_watermarks(
+            self.node_disk_watermarks.get(),
+            &next,
+            persistent,
+            transient,
+        )?;
         let mut next_settings = next;
         if state.placement_version >= quorix_common::INDEX_BALANCE_PLACEMENT_VERSION {
             let diff_ops = |base: &BTreeMap<String, String>,

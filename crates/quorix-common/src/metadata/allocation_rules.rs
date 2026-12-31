@@ -756,6 +756,15 @@ impl AllocationSettings {
         Self { values }
     }
 
+    /// Takes `value` for `key` when no setting of the cluster names it.
+    #[must_use]
+    pub fn or_default(mut self, key: &str, value: &str) -> Self {
+        self.values
+            .entry(key.to_owned())
+            .or_insert_with(|| value.to_owned());
+        self
+    }
+
     /// Reads the routing settings out of the settings documents of the cluster state.
     #[must_use]
     pub fn from_state(state: &ClusterState) -> Self {

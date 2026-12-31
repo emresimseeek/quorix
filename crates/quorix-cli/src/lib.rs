@@ -5,6 +5,7 @@
 pub mod alloc_trim;
 pub mod cluster;
 pub mod config;
+mod disk_watermarks;
 pub mod health;
 pub mod http_client;
 pub mod keystore;
