@@ -139,6 +139,8 @@ pub struct ClusterSettings {
     pub max_request_body: u64,
     /// Interval between leader disk watermark checks (defaults to 30 s).
     pub disk_check_interval: Duration,
+    /// The disk watermarks of the configuration, in force where no cluster setting is set.
+    pub disk_watermarks: crate::config::DiskWatermarks,
 }
 
 impl ClusterSettings {
@@ -180,6 +182,7 @@ impl ClusterSettings {
             manager_timeout: CLUSTER_MANAGER_TIMEOUT,
             max_request_body: config.http_max_content_length,
             disk_check_interval: DEFAULT_DISK_CHECK_INTERVAL,
+            disk_watermarks: config.disk_watermarks.clone(),
         })
     }
 

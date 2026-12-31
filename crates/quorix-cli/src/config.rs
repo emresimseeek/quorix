@@ -1906,19 +1906,22 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
             cfg.readiness_catch_up_timeout = parse_duration(key, s)?;
         }
         "cluster.routing.allocation.disk.watermark.low" => {
-            if let Some(s) = value.as_str() {
-                cfg.disk_watermarks.low = s.to_owned();
-            }
+            value
+                .as_str()
+                .unwrap_or_default()
+                .clone_into(&mut cfg.disk_watermarks.low);
         }
         "cluster.routing.allocation.disk.watermark.high" => {
-            if let Some(s) = value.as_str() {
-                cfg.disk_watermarks.high = s.to_owned();
-            }
+            value
+                .as_str()
+                .unwrap_or_default()
+                .clone_into(&mut cfg.disk_watermarks.high);
         }
         "cluster.routing.allocation.disk.watermark.flood_stage" => {
-            if let Some(s) = value.as_str() {
-                cfg.disk_watermarks.flood_stage = s.to_owned();
-            }
+            value
+                .as_str()
+                .unwrap_or_default()
+                .clone_into(&mut cfg.disk_watermarks.flood_stage);
         }
         other if other.starts_with("node.attr.") && other.len() > "node.attr.".len() => {
             if let Some(v) = value.as_str() {

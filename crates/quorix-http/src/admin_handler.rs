@@ -2059,6 +2059,7 @@ impl<F> AdminHttpHandler<F> {
                 &self.info.cluster_name,
                 &self.engine.local_node().attributes,
                 self.engine.node_auto_create_index().as_deref(),
+                self.engine.node_disk_watermarks.get(),
             );
             if !defaults.is_empty() {
                 out.extend_from_slice(b",\"defaults\":");

@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shortly before a power failure should be taken again (#246).
 - A snapshot whose manifest is empty or damaged can be deleted. Before, it could not, and as long as it was there no other
   snapshot of the repository could be deleted either.
+- The disk watermarks did nothing on a single node without a cluster, the default of the binary, the image and the Helm chart
+  with one replica: writes went on until the volume was full. Such a node now makes its indices read-only at the flood stage
+  (`429 cluster_block_exception`), blocks new indices at the high watermark and takes both back once space is free. **Before
+  you update:** a volume that is 95 % full or more makes the indices read-only (#247).
+- `cluster.routing.allocation.disk.watermark.low`, `high` and `flood_stage` in `quorix.yml` and in the chart's `extraConfig`
+  had no effect, in a cluster too. They are now the defaults, and the cluster settings API replaces them. **Before you
+  update:** check these lines; a node refuses to start with a value that is no watermark, and lower values take effect.
+- Creating an index under the create-index block answers `index_create_block_exception`, as OpenSearch does.
+- A write refused because the write-ahead log failed, for example on a full volume, names the cause, also while the shard is
+  being opened again (#247).
 
 ## [1.3.0] - 2026-12-31
 

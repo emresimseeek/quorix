@@ -827,6 +827,11 @@ impl QuorixError {
             Self::InvalidIndexName { .. } => "invalid_index_name_exception",
             Self::IndexClosed { .. } => "index_closed_exception",
             Self::Unauthorized { .. } | Self::Forbidden { .. } => "security_exception",
+            Self::ClusterBlock { reason, .. }
+                if reason.contains("cluster create-index blocked") =>
+            {
+                "index_create_block_exception"
+            }
             Self::ClusterBlock { .. } => "cluster_block_exception",
             Self::IndexNotFound { .. } => "index_not_found_exception",
             Self::DocumentMissing { .. } => "document_missing_exception",

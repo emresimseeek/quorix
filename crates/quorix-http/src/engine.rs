@@ -2726,6 +2726,8 @@ pub(crate) struct IndexShard {
     /// Set once a bulk WAL append fails on the primary after writing into the DWPT; subsequent
     /// writes, refreshes, flushes, and commits are refused so the poisoned shard is replaced.
     pub(crate) wal_failed: AtomicBool,
+    /// The latest error of the log or of opening it again, for the refusals of the shard.
+    wal_failure: Mutex<String>,
     /// Unique identifier for this shard instance so deferred WAL appends never land in a
     /// reopened replacement shard.
     pub(crate) instance_id: u64,
@@ -2775,12 +2777,33 @@ impl IndexShard {
 
     /// Marks this shard copy failed after a primary WAL append error and stops its merges.
     /// Returns `true` on the first transition.
-    pub(crate) fn mark_wal_failed(&self) -> bool {
+    pub(crate) fn mark_wal_failed(&self, cause: &QuorixError) -> bool {
+        self.note_wal_failure(cause);
         let first = !self.wal_failed.swap(true, Ordering::AcqRel);
         if first {
             self.stop_merges();
         }
         first
+    }
+
+    /// Keeps `cause` as the reason the shard gives from now on.
+    pub(crate) fn note_wal_failure(&self, cause: &QuorixError) {
+        *self.wal_failure.lock().unwrap_or_else(|p| p.into_inner()) = cause.to_string();
+    }
+
+    /// The refusal of a shard whose log failed: `503`, so that clients try again, with the cause.
+    pub(crate) fn wal_failed_error(&self, consequence: &str) -> QuorixError {
+        let cause = self
+            .wal_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        QuorixError::ServiceUnavailable {
+            reason: format!(
+                "shard [{}][{}] failed after a WAL append error{consequence}: {cause}",
+                self.name, self.key.shard
+            ),
+        }
     }
 
     /// `true` once a primary WAL append failed on this shard copy.
@@ -5328,6 +5351,8 @@ pub struct SingleNodeEngine {
     pub(crate) rollup_flag_seen: AtomicU64,
     pub(crate) cluster_settings: RwLock<ClusterSettings>,
     pub(crate) node_auto_create_index: RwLock<Option<String>>,
+    /// Low, high and flood-stage watermark of the node's configuration.
+    pub(crate) node_disk_watermarks: std::sync::OnceLock<[String; 3]>,
     pub(crate) allocation: crate::allocation::Ledger,
     pub(crate) async_searches: crate::async_search::AsyncSearchStore,
     pub(crate) coordinator: LocalSearchCoordinator,
@@ -5472,6 +5497,27 @@ impl SingleNodeEngine {
     /// Sets `cluster.remote.allowlist` for runtime-configured remote cluster addresses.
     pub fn set_remote_cluster_allowlist(&self, patterns: Vec<String>) {
         self.remote_cluster_runtime.set_allowlist(patterns);
+    }
+
+    /// Takes the disk watermarks of the node's configuration: the defaults where no cluster
+    /// setting is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuorixError::IllegalArgument`] for a value that is no watermark, a mix of
+    /// percentages and sizes, or watermarks in the wrong order.
+    pub fn set_node_disk_watermarks(
+        &self,
+        low: &str,
+        high: &str,
+        flood_stage: &str,
+    ) -> QuorixResult<()> {
+        quorix_common::DiskWatermarks::parse(low, high, flood_stage)
+            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+        let _ = self
+            .node_disk_watermarks
+            .set([low, high, flood_stage].map(str::to_owned));
+        Ok(())
     }
 
     /// Sets the node-level default for `action.auto_create_index`.
@@ -6083,6 +6129,7 @@ impl SingleNodeEngine {
             multi_shard_indices: RwLock::new(BTreeSet::new()),
             cluster_settings: RwLock::new(ClusterSettings::default()),
             node_auto_create_index: RwLock::new(None),
+            node_disk_watermarks: std::sync::OnceLock::new(),
             allocation: crate::allocation::Ledger::new(),
             async_searches: crate::async_search::AsyncSearchStore::default(),
             coordinator: LocalSearchCoordinator::new(Arc::clone(&pools)),
@@ -7236,6 +7283,16 @@ impl SingleNodeEngine {
             &[name],
             u64::from(settings.number_of_shards) * (1 + u64::from(settings.number_of_replicas)),
         )?;
+        // In a cluster the metadata store enforces the block, from the placement version on
+        // that all nodes agree on; a node on its own has no such version.
+        if !self.cluster().is_clustered()
+            && quorix_common::cluster_create_index_block(&self.store.current_state()).0
+        {
+            return Err(QuorixError::ClusterBlock {
+                reason: "blocked by: [FORBIDDEN/10/cluster create-index blocked (api)];".to_owned(),
+                index: None,
+            });
+        }
         let uuid = target_uuid.unwrap_or_else(fresh_uuid);
         let split = self.should_split_here(settings.number_of_shards);
         let delta = if let Some(spec) = owner {
@@ -7541,6 +7598,7 @@ impl SingleNodeEngine {
             detached: AtomicBool::new(false),
             translog_async: AtomicBool::new(translog_async),
             wal_failed: AtomicBool::new(false),
+            wal_failure: Mutex::new(String::new()),
             instance_id: {
                 static NEXT_SHARD_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
                 NEXT_SHARD_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
@@ -9656,12 +9714,7 @@ impl SingleNodeEngine {
         commit_live_docs: bool,
     ) -> QuorixResult<()> {
         if shard.is_wal_failed() {
-            return Err(QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "shard [{}][{}] failed after a WAL append error and cannot be refreshed or committed",
-                    shard.name, shard.key.shard
-                ),
-            });
+            return Err(shard.wal_failed_error(" and cannot be refreshed or committed"));
         }
         // The marks are cleared before the cut, so a write that arrives during the refresh sets
         // them again and is not lost; a refresh that leaves work behind or fails restores them.
@@ -9727,12 +9780,7 @@ impl SingleNodeEngine {
         commit_live_docs: bool,
     ) -> QuorixResult<bool> {
         if shard.is_wal_failed() {
-            return Err(QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "shard [{}][{}] failed after a WAL append error and cannot be refreshed or committed",
-                    shard.name, shard.key.shard
-                ),
-            });
+            return Err(shard.wal_failed_error(" and cannot be refreshed or committed"));
         }
         let refresh_started = std::time::Instant::now();
         let had_unrefreshed_writes = shard.has_unrefreshed_writes.swap(false, Ordering::AcqRel);
@@ -30529,7 +30577,11 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(engine.refresh_index("wal_fail").is_err());
+        let refused = engine.refresh_index("wal_fail").expect_err("refused");
+        assert!(
+            refused.to_string().contains("injected WAL append failure"),
+            "the refusal names the cause: {refused}"
+        );
         assert!(engine.flush_index("wal_fail").is_err());
         assert!(engine.ops_above_of(key, -1).is_err());
         assert_eq!(
@@ -30919,7 +30971,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(key);
-        shard.mark_wal_failed();
+        shard.mark_wal_failed(&internal("test"));
         assert!(
             !engine.finish_reopen_or_continue(key),
             "must continue reopening when shard is still wal_failed"

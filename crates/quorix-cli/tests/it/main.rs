@@ -37,6 +37,7 @@ mod restart_refresh;
 mod security_and_tls_cli;
 mod server_process;
 mod shard_units;
+mod single_node_watermarks;
 mod snapshot_data;
 mod split_files;
 #[path = "../../../quorix-http/tests/it/twin_paths.rs"]

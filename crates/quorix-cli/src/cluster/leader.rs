@@ -555,60 +555,30 @@ pub async fn check_disk_watermarks_with_edge(
     shard_sizes: &ShardSizeMap,
     was_enabled: &mut bool,
 ) {
+    use crate::disk_watermarks::{planned, released};
     use quorix_common::metadata::allocation_rules::AllocationSettings;
     use quorix_common::{
-        CLUSTER_CREATE_INDEX_BLOCK, DISK_INCLUDE_RELOCATIONS, DISK_THRESHOLD_ENABLED,
-        DISK_USAGE_CUSTOM_KIND, DiskUsageLevel, DiskWatermarks, INDEX_BALANCE_PLACEMENT_VERSION,
-        NodeDiskUsage, cluster_create_index_block, disk_usage_map, transient_create_index_block,
+        DISK_INCLUDE_RELOCATIONS, DISK_USAGE_CUSTOM_KIND, DiskUsageLevel,
+        INDEX_BALANCE_PLACEMENT_VERSION, NodeDiskUsage, disk_usage_map,
     };
-    use std::collections::BTreeMap;
 
     let mut state = core.state();
     if state.placement_version < INDEX_BALANCE_PLACEMENT_VERSION {
         return;
     }
     let alloc_settings = AllocationSettings::from_state(&state);
-    if !alloc_settings.bool(DISK_THRESHOLD_ENABLED).unwrap_or(true) {
+    let Some(watermarks) =
+        crate::disk_watermarks::watermarks(&state, &core.settings.disk_watermarks)
+    else {
         if *was_enabled {
             // Transition edge `true -> false`: release existing blocks once, then rest so any
             // manual block set afterwards remains untouched.
-            for meta in state.indices.values() {
-                let currently_blocked = meta
-                    .settings
-                    .extra
-                    .get("index.blocks.read_only_allow_delete")
-                    .is_some_and(|v| v == "true");
-                if currently_blocked {
-                    let mut extra = BTreeMap::new();
-                    extra.insert("index.blocks.read_only_allow_delete".to_owned(), None);
-                    let delta = ClusterStateDelta::UpdateSettings {
-                        index_uuid: meta.uuid,
-                        update: quorix_common::IndexSettingsUpdate {
-                            extra,
-                            ..Default::default()
-                        },
-                    };
-                    if let Err(err) = commit_delta(core, delta).await {
-                        core.logger.warn(
-                            "cluster",
-                            "flood_block_update_failed",
-                            &[
-                                ("index_uuid", &meta.uuid.to_string()),
-                                ("error", &err.to_string()),
-                            ],
-                        );
-                    }
-                }
-            }
-            if transient_create_index_block(&state) {
-                set_transient_create_index_block(core, None).await;
-            }
+            commit_blocks(core, released(&state)).await;
             *was_enabled = false;
         }
         return;
-    }
+    };
     *was_enabled = true;
-    let watermarks = DiskWatermarks::from_settings(&alloc_settings);
     let fresh = fresh_disk_samples(
         disk_samples,
         core.clock_now_ms(),
@@ -656,68 +626,15 @@ pub async fn check_disk_watermarks_with_edge(
         state = core.state();
     }
 
-    // Flood stage (`index.blocks.read_only_allow_delete`) applies even on a single data node,
-    // and auto-releases when every hosting node has a known fresh disk report below high.
-    let mut index_updates: Vec<(quorix_common::IndexUuid, Option<String>)> = Vec::new();
-    for meta in state.indices.values() {
+    let blocks = planned(&state, &known_levels, |meta| {
         let mut hosting: HashSet<NodeId> = HashSet::new();
         for (_, alloc) in meta.unit_allocations() {
             hosting.extend(alloc.wanted.iter().cloned());
             hosting.extend(alloc.in_sync.iter().cloned());
         }
-        let currently_blocked = meta
-            .settings
-            .extra
-            .get("index.blocks.read_only_allow_delete")
-            .is_some_and(|v| v == "true");
-        if let Some(next_value) =
-            index_flood_block_action(&hosting, &state, &known_levels, currently_blocked)
-        {
-            index_updates.push((meta.uuid, next_value));
-        }
-    }
-    for (uuid, value) in index_updates {
-        let mut extra = BTreeMap::new();
-        extra.insert("index.blocks.read_only_allow_delete".to_owned(), value);
-        let delta = ClusterStateDelta::UpdateSettings {
-            index_uuid: uuid,
-            update: quorix_common::IndexSettingsUpdate {
-                extra,
-                ..Default::default()
-            },
-        };
-        if let Err(err) = commit_delta(core, delta).await {
-            core.logger.warn(
-                "cluster",
-                "flood_block_update_failed",
-                &[
-                    ("index_uuid", &uuid.to_string()),
-                    ("error", &err.to_string()),
-                ],
-            );
-        }
-    }
-
-    // `handleClusterCreateIndexBlocks`: block index creation via transient setting when every
-    // present data node is at or above high; remove only the transient key on release so a
-    // persistent user setting is never overruled.
-    let present_data: Vec<NodeId> = state
-        .nodes
-        .iter()
-        .filter(|(_, n)| n.present && n.is_data())
-        .map(|(id, _)| id.clone())
-        .collect();
-    if !present_data.is_empty() && present_data.iter().all(|id| known_levels.contains_key(id)) {
-        let all_high = present_data
-            .iter()
-            .all(|id| known_levels[id] >= DiskUsageLevel::High);
-        let (blocked, auto_release) = cluster_create_index_block(&state);
-        if all_high && !blocked {
-            set_transient_create_index_block(core, Some("true")).await;
-        } else if !all_high && auto_release && transient_create_index_block(&state) {
-            set_transient_create_index_block(core, None).await;
-        }
-    }
+        hosting
+    });
+    commit_blocks(core, blocks).await;
 
     // Plan size-aware high-watermark evacuations using the leader's ephemeral shard sizes and
     // commit only the chosen `MoveCopy` decisions.
@@ -751,22 +668,34 @@ pub async fn check_disk_watermarks_with_edge(
             );
         }
     }
-    let _ = CLUSTER_CREATE_INDEX_BLOCK;
 }
 
-async fn set_transient_create_index_block(core: &Arc<ClusterCore>, value: Option<&str>) {
-    use quorix_common::CLUSTER_CREATE_INDEX_BLOCK;
-
-    let delta = ClusterStateDelta::SetTransientClusterSetting {
-        key: CLUSTER_CREATE_INDEX_BLOCK.to_owned(),
-        value: value.map(|v| serde_json::Value::String(v.to_owned()).to_string()),
-    };
-    if let Err(err) = commit_delta(core, delta).await {
-        core.logger.warn(
-            "cluster",
-            "create_index_block_update_failed",
-            &[("error", &err.to_string())],
-        );
+async fn commit_blocks(core: &Arc<ClusterCore>, blocks: crate::disk_watermarks::Blocks) {
+    for (uuid, value) in blocks.indices {
+        let delta = ClusterStateDelta::UpdateSettings {
+            index_uuid: uuid,
+            update: crate::disk_watermarks::block_update(value),
+        };
+        if let Err(err) = commit_delta(core, delta).await {
+            core.logger.warn(
+                "cluster",
+                "flood_block_update_failed",
+                &[
+                    ("index_uuid", &uuid.to_string()),
+                    ("error", &err.to_string()),
+                ],
+            );
+        }
+    }
+    if let Some(value) = blocks.create_index {
+        let delta = crate::disk_watermarks::create_index_delta(value);
+        if let Err(err) = commit_delta(core, delta).await {
+            core.logger.warn(
+                "cluster",
+                "create_index_block_failed",
+                &[("error", &err.to_string())],
+            );
+        }
     }
 }
 
