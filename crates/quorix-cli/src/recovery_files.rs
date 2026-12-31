@@ -268,7 +268,7 @@ pub(crate) fn write_history_id(shard_dir: &Path, history_id: u64) -> QuorixResul
     let marker = shard_dir.join(HISTORY_ID_MARKER);
     let data = format!("{history_id}\n");
     std::fs::write(&tmp, data.as_bytes())?;
-    std::fs::File::open(&tmp)?.sync_all()?;
+    quorix_common::durability::sync_all(&std::fs::File::open(&tmp)?)?;
     std::fs::rename(&tmp, &marker)?;
     sync_dir(shard_dir)?;
     Ok(())
@@ -310,7 +310,7 @@ fn replaced_dir(live: &Path) -> PathBuf {
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+    quorix_common::durability::sync_dir(dir)
 }
 
 fn hash_file(path: &Path) -> QuorixResult<(u64, u128)> {
@@ -694,7 +694,7 @@ impl DiskRecoveryStore {
                         }
                     )));
                 }
-                std::fs::File::open(&target)?.sync_all()?;
+                quorix_common::durability::sync_all(&std::fs::File::open(&target)?)?;
             } else {
                 match existing.get(&file.name) {
                     Some(old) if old == file => {}
@@ -708,7 +708,7 @@ impl DiskRecoveryStore {
                 let source = self.live.join(&file.name);
                 if std::fs::hard_link(&source, &target).is_err() {
                     std::fs::copy(&source, &target)?;
-                    std::fs::File::open(&target)?.sync_all()?;
+                    quorix_common::durability::sync_all(&std::fs::File::open(&target)?)?;
                 }
             }
         }
@@ -741,7 +741,7 @@ impl DiskRecoveryStore {
         let commit_path = self.new.join(commit_meta_filename(meta.commit_gen));
         let tmp_path = sibling(&commit_path, ".tmp");
         std::fs::write(&tmp_path, &encoded)?;
-        std::fs::File::open(&tmp_path)?.sync_all()?;
+        quorix_common::durability::sync_all(&std::fs::File::open(&tmp_path)?)?;
         std::fs::rename(&tmp_path, &commit_path)?;
         std::fs::create_dir_all(self.new.join("wal"))?;
         sync_dir(&self.new.join("wal"))?;
@@ -756,7 +756,7 @@ impl DiskRecoveryStore {
         sync_dir(&self.new)?;
         let marker = self.new.join(SEALED_MARKER);
         std::fs::write(&marker, b"")?;
-        std::fs::File::open(&marker)?.sync_all()?;
+        quorix_common::durability::sync_all(&std::fs::File::open(&marker)?)?;
         sync_dir(&self.new)?;
         if let Some(parent) = self.new.parent() {
             sync_dir(parent)?;

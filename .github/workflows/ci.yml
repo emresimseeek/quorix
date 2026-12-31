@@ -82,6 +82,12 @@ jobs:
       - name: Verify 19-crate acyclic DAG
         run: cargo xtask check-dag
 
+      # The simulator's hooks into the syncs exist only with a feature that no product build turns on.
+      - name: Check that no build of the server has the fault points
+        run: |
+          features="$(cargo tree --workspace -e features,normal)"
+          ! grep -q 'quorix-common feature "fault-points"' <<<"$features"
+
       - name: Check crate licenses and advisories
         run: cargo deny check
 

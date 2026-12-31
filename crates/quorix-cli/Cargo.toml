@@ -71,6 +71,7 @@ mimalloc = { workspace = true, optional = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
+quorix-common = { workspace = true, features = ["fault-points"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [lints]

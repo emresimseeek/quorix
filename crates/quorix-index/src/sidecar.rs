@@ -460,7 +460,7 @@ where
         }
         return Err(err.into());
     }
-    if let Err(err) = file.sync_data() {
+    if let Err(err) = quorix_common::durability::sync_data(&file) {
         if is_disk_fallback_error(&err) {
             return Ok(None);
         }
@@ -481,9 +481,7 @@ where
 }
 
 fn sync_dir_best_effort(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    let _ = quorix_common::durability::sync_dir(dir);
 }
 
 /// Materializes a sidecar file atomically via `writer`, returning `Ok(None)` when disk space or
@@ -555,7 +553,7 @@ where
         reason: format!("sidecar buffer flush failed: {}", err.error()),
         caused_by: None,
     })?;
-    if let Err(err) = file.sync_data() {
+    if let Err(err) = quorix_common::durability::sync_data(&file) {
         if is_disk_fallback_error(&err) {
             return Ok(None);
         }

@@ -798,7 +798,7 @@ impl LocalNodeKeystore {
                 ),
                 caused_by: None,
             })?;
-        file.sync_all().map_err(|err| QuorixError::Internal {
+        quorix_common::durability::sync_all(&file).map_err(|err| QuorixError::Internal {
             reason: format!(
                 "failed to sync keystore temp file [{}]: {err}",
                 tmp_path.display()

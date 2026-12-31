@@ -2379,7 +2379,7 @@ fn write_del_file(shard_dir: &Path, file_name: &str, live: &LiveDocs) -> QuorixR
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&bytes)?;
-        file.sync_all()?;
+        quorix_common::durability::sync_all(&file)?;
         drop(file);
         std::fs::rename(&tmp, &path)
     })();
@@ -2402,7 +2402,7 @@ fn write_qseg_file_and_sync_data(path: &Path, data: &[u8]) -> QuorixResult<()> {
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(data)?;
-        file.sync_data()?;
+        quorix_common::durability::sync_data(&file)?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
@@ -2417,7 +2417,7 @@ fn write_qseg_file_and_sync_data(path: &Path, data: &[u8]) -> QuorixResult<()> {
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        std::fs::File::open(dir)?.sync_all()
+        quorix_common::durability::sync_dir(dir)
     }
     #[cfg(not(unix))]
     {
@@ -2467,7 +2467,7 @@ impl ShardSegmentFiles {
             let file = out
                 .into_inner()
                 .map_err(std::io::IntoInnerError::into_error)?;
-            file.sync_data()?;
+            quorix_common::durability::sync_data(&file)?;
             drop(file);
             summary
         };

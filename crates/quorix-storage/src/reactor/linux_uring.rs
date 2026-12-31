@@ -23,6 +23,7 @@ use std::thread::JoinHandle;
 use crossbeam_queue::ArrayQueue;
 use io_uring::types::{Fd, FsyncFlags};
 use io_uring::{IoUring, opcode, squeue};
+use quorix_common::durability;
 use quorix_common::{QuorixError, QuorixResult};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
@@ -196,6 +197,9 @@ impl StorageIo for LinuxUringStorageIo {
     }
 
     async fn fsync_dir(&self, dir: &Path) -> QuorixResult<()> {
+        if let Some(res) = durability::intercept_dir(dir) {
+            return res.map_err(|err| io_error_with_context("fsync_dir", err));
+        }
         let dir_owned = dir.to_path_buf();
         let dir_fd = run_blocking_io("fsync_dir open", move || -> io::Result<OwnedFd> {
             let dir_file = OpenOptions::new().read(true).open(&dir_owned)?;
@@ -346,12 +350,23 @@ impl RandomReadWrite for LinuxUringFile {
                 buf,
             );
         }
-        self.reactor
-            .write_at(Arc::clone(&self.fd), offset, buf, sync)
-            .await
+        // A test that does the syncs sees the data-sync of a write as one of them.
+        let split = sync == SyncMode::Dsync && durability::intercepting();
+        let at_once = if split { SyncMode::None } else { sync };
+        let (res, buf) = self
+            .reactor
+            .write_at(Arc::clone(&self.fd), offset, buf, at_once)
+            .await;
+        match res {
+            Ok(written) if split => (self.fsync().await.map(|()| written), buf),
+            res => (res, buf),
+        }
     }
 
     async fn fsync(&self) -> QuorixResult<()> {
+        if let Some(res) = durability::intercept_file(&*self.fd) {
+            return res.map_err(|err| io_error_with_context("fsync", err));
+        }
         self.reactor.sync_file(Arc::clone(&self.fd)).await
     }
 
