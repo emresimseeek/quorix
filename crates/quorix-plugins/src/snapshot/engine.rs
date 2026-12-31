@@ -1470,6 +1470,10 @@ impl SnapshotEngine {
         let repo = self.repos.get(repo_name)?;
         let _guard = self.enter(repo_name, true)?;
         self.sync_repo(&repo, true).await?;
+        // An interrupted delete may have left a removed manifest that is not yet on the disk.
+        repo.store
+            .persist_deletes(&repo.object_key("manifests"))
+            .await?;
         let referenced = self.referenced_hashes_for_repo(repo_name);
         Ok(self
             .repos
@@ -1927,6 +1931,22 @@ impl SnapshotEngine {
             )));
         }
         let _guard = self.enter(repo_name, true)?;
+        // A snapshot whose manifest cannot be read can still be removed, or it would block every
+        // delete. Its blobs stay until a cleanup, which knows again what the others use.
+        if validate_snapshot_name(repo_name, snap_name).is_ok() {
+            let key = manifest_object_key(&repo, snap_name);
+            match repo.store.get_bytes(&key).await {
+                Ok((bytes, _)) if SnapshotManifest::from_manifest_json(&bytes).is_err() => {
+                    repo.store.delete(&key).await?;
+                    repo.store
+                        .persist_deletes(&repo.object_key("manifests"))
+                        .await?;
+                    return Ok(());
+                }
+                Ok(_) | Err(ObjectStoreError::NotFound { .. }) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         self.sync_repo(&repo, true).await?;
         let manifest = self.load_manifest(repo_name, snap_name).await?;
         match repo
@@ -1937,6 +1957,10 @@ impl SnapshotEngine {
             Ok(()) | Err(ObjectStoreError::NotFound { .. }) => {}
             Err(err) => return Err(err.into()),
         }
+        // A manifest that came back after a loss of power must still find its blobs.
+        repo.store
+            .persist_deletes(&repo.object_key("manifests"))
+            .await?;
         self.manifests
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

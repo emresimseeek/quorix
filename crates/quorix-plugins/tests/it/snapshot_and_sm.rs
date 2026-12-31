@@ -678,11 +678,12 @@ fn a_manifest_that_cannot_be_read_stops_delete_and_cleanup_before_any_blob_goes(
         );
         assert_eq!(blob_names(&store).await, blobs);
 
-        // Once the damaged manifest is gone the delete works.
-        store
-            .delete("manifests/damaged.json")
+        // The damaged snapshot can be deleted, and the others work again.
+        engine
+            .delete_snapshot("sim-repo", "damaged")
             .await
-            .expect("delete");
+            .expect("delete damaged");
+        assert_eq!(blob_names(&store).await, blobs);
         engine
             .delete_snapshot("sim-repo", "good")
             .await
