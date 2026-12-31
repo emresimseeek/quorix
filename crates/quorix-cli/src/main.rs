@@ -165,14 +165,26 @@ fn main() -> ExitCode {
     }
 }
 
+/// Longest time a failed node waits for its open requests.
+const FAILED_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn run_node(config: NodeConfig) -> quorix_common::QuorixResult<()> {
     let drain_timeout = config.shutdown_drain_timeout;
     // Before the start: a signal that comes while the node starts, or right after it began to
     // listen, stops it in the orderly way too.
     let stop = shutdown_signal();
     let node = QuorixNode::start(config).await?;
-    stop.await;
-    node.shutdown_gracefully(drain_timeout).await
+    let failure = tokio::select! {
+        () = stop => None,
+        reason = node.failed() => Some(reason),
+    };
+    let Some(reason) = failure else {
+        return node.shutdown_gracefully(drain_timeout).await;
+    };
+    node.halt(&reason, drain_timeout.min(FAILED_DRAIN)).await;
+    // Not a return: the runtime would wait for its blocking threads, and one of them may hang on
+    // the disk that failed. The supervisor starts the node again.
+    std::process::exit(1)
 }
 
 /// Takes over the stop signals now; the future ends when one arrived.

@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use openraft::error::Fatal;
+use openraft::type_config::async_runtime::WatchReceiver;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -29,6 +31,8 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 pub struct ClusterRuntime {
     core: Arc<ClusterCore>,
     stop: watch::Sender<bool>,
+    /// Turns `true` when the loop that follows the cluster state panicked.
+    panicked: watch::Receiver<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -47,13 +51,55 @@ impl ClusterRuntime {
         listeners: Vec<Arc<dyn StateListener>>,
     ) -> Self {
         let (stop, rx) = watch::channel(false);
+        let (panic_report, panicked) = watch::channel(false);
         let tasks = vec![
-            state_loop::spawn(Arc::clone(&core), engine, listeners, rx.clone()),
+            state_loop::spawn(
+                Arc::clone(&core),
+                engine,
+                listeners,
+                rx.clone(),
+                panic_report,
+            ),
             leader::spawn(Arc::clone(&core), rx.clone()),
             discovery::spawn(Arc::clone(&core), rx.clone()),
             core.spawn_disk_probe(rx),
         ];
-        Self { core, stop, tasks }
+        Self {
+            core,
+            stop,
+            panicked,
+            tasks,
+        }
+    }
+
+    /// Waits until the node can no longer take part in the cluster and says why: Raft stopped
+    /// for good, as after a failed write of its vote or log, or the loop that follows the
+    /// cluster state panicked. Never ends while the node is well or is shutting down.
+    pub async fn failed(&self) -> String {
+        let mut metrics = self.core.raft.raft().metrics();
+        let mut panicked = self.panicked.clone();
+        loop {
+            if *panicked.borrow() {
+                return "the loop that follows the cluster state panicked".to_owned();
+            }
+            if let Err(fatal) = &metrics.borrow_watched().running_state
+                && !matches!(fatal, Fatal::Stopped)
+                && !self.core.is_shutting_down()
+            {
+                return format!("raft stopped: {fatal}");
+            }
+            tokio::select! {
+                changed = metrics.changed() => {
+                    if changed.is_err() {
+                        if self.core.is_shutting_down() {
+                            std::future::pending::<()>().await;
+                        }
+                        return "the raft core is gone".to_owned();
+                    }
+                }
+                Ok(()) = panicked.changed() => {}
+            }
+        }
     }
 
     /// A receiver that turns `true` when the runtime stops.
