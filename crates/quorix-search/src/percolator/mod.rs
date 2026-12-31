@@ -4,6 +4,7 @@
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks) and zero DOM JSON
 //! parsing (`sonic_rs::parser::Parser` streaming SAX only).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -373,8 +374,34 @@ pub struct PercolatorIndex {
     field_types: HashMap<String, PercolatorFieldType>,
     /// Optional keyword field normalizer filter lists (`field_path -> comma-separated filters`).
     keyword_normalizers: Arc<BTreeMap<String, String>>,
-    /// Default analyzer for text fields (defaults to `"standard"`).
-    default_analyzer: String,
+    analysis: FieldAnalyzers,
+    /// Multi-fields as `(parent, sub-field)`: they read the values of their parent.
+    sub_fields: Vec<(String, String)>,
+}
+
+/// The analyzers of the text fields of a percolated document.
+#[derive(Debug, Clone)]
+struct FieldAnalyzers {
+    /// For a field that has none of its own (defaults to `"standard"`).
+    default: String,
+    /// `field -> (index analyzer, search analyzer)`.
+    fields: HashMap<String, (String, String)>,
+}
+
+impl FieldAnalyzers {
+    /// The analyzer that reads the document.
+    fn index_of(&self, field: &str) -> &str {
+        self.fields
+            .get(field)
+            .map_or(&self.default, |names| &names.0)
+    }
+
+    /// The analyzer that reads the text of a query which names none.
+    fn search_of(&self, field: &str) -> &str {
+        self.fields
+            .get(field)
+            .map_or(&self.default, |names| &names.1)
+    }
 }
 
 impl Default for PercolatorIndex {
@@ -393,7 +420,11 @@ impl PercolatorIndex {
             fallback: Vec::new(),
             field_types: HashMap::new(),
             keyword_normalizers: Arc::new(BTreeMap::new()),
-            default_analyzer: "standard".to_owned(),
+            analysis: FieldAnalyzers {
+                default: "standard".to_owned(),
+                fields: HashMap::new(),
+            },
+            sub_fields: Vec::new(),
         }
     }
 
@@ -419,8 +450,47 @@ impl PercolatorIndex {
 
     /// Sets the default analyzer name used for `Text` fields.
     pub fn with_default_analyzer(mut self, analyzer: impl Into<String>) -> Self {
-        self.default_analyzer = analyzer.into();
+        self.analysis.default = analyzer.into();
         self
+    }
+
+    /// Declares the analyzers of the text field `field`: the one that reads documents and the one
+    /// that reads the text of queries.
+    pub fn register_field_analyzers(
+        &mut self,
+        field: impl Into<String>,
+        index: impl Into<String>,
+        search: impl Into<String>,
+    ) -> &mut Self {
+        self.analysis
+            .fields
+            .insert(field.into(), (index.into(), search.into()));
+        self
+    }
+
+    /// Declares the multi-field `sub_field` of `parent`.
+    pub fn register_sub_field(
+        &mut self,
+        parent: impl Into<String>,
+        sub_field: impl Into<String>,
+    ) -> &mut Self {
+        self.sub_fields.push((parent.into(), sub_field.into()));
+        self
+    }
+
+    /// `doc` with the values of its multi-fields.
+    fn with_sub_fields<'a>(&self, doc: &'a PercolatorDocument) -> Cow<'a, PercolatorDocument> {
+        let mut out = Cow::Borrowed(doc);
+        for (parent, sub_field) in &self.sub_fields {
+            if let Some(values) = doc.fields.get(parent)
+                && !doc.fields.contains_key(sub_field)
+            {
+                out.to_mut()
+                    .fields
+                    .insert(sub_field.clone(), values.clone());
+            }
+        }
+        out
     }
 
     /// Returns the number of registered stored queries.
@@ -451,7 +521,7 @@ impl PercolatorIndex {
         let extracted = extract_candidate_clause(
             &entry.query,
             analyzers,
-            &self.default_analyzer,
+            &self.analysis,
             &self.field_types,
             &self.keyword_normalizers,
         );
@@ -495,11 +565,12 @@ impl PercolatorIndex {
             return Ok(Vec::new());
         }
 
+        let doc = self.with_sub_fields(doc);
         let (segment, doc_terms) = build_single_doc_segment(
-            doc,
+            &doc,
             &self.field_types,
             &self.keyword_normalizers,
-            &self.default_analyzer,
+            &self.analysis,
             analyzers,
         )?;
 
@@ -536,11 +607,12 @@ impl PercolatorIndex {
         if self.queries.is_empty() {
             return Ok(Vec::new());
         }
+        let doc = self.with_sub_fields(doc);
         let (segment, _) = build_single_doc_segment(
-            doc,
+            &doc,
             &self.field_types,
             &self.keyword_normalizers,
-            &self.default_analyzer,
+            &self.analysis,
             analyzers,
         )?;
         let all: Vec<usize> = (0..self.queries.len()).collect();
@@ -597,7 +669,7 @@ fn normalize_keyword_if_configured(
 fn extract_candidate_clause(
     query: &Query,
     analyzers: &AnalyzerRegistry,
-    default_analyzer: &str,
+    analysis: &FieldAnalyzers,
     field_types: &HashMap<String, PercolatorFieldType>,
     keyword_normalizers: &BTreeMap<String, String>,
 ) -> ExtractedClause {
@@ -639,7 +711,10 @@ fn extract_candidate_clause(
             }
         }
         Query::Match(q) => {
-            let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+            let analyzer = q
+                .analyzer
+                .as_deref()
+                .unwrap_or_else(|| analysis.search_of(&q.field));
             let is_keyword = field_types.get(&q.field) == Some(&PercolatorFieldType::Keyword);
             let tokens: Vec<String> = if is_keyword {
                 vec![q.query.clone()]
@@ -667,7 +742,10 @@ fn extract_candidate_clause(
             }
         }
         Query::MatchPhrase(q) => {
-            let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+            let analyzer = q
+                .analyzer
+                .as_deref()
+                .unwrap_or_else(|| analysis.search_of(&q.field));
             let Ok(tokens) = analyze_phrase_tokens(analyzers, analyzer, &q.query) else {
                 return ExtractedClause::Fallback;
             };
@@ -686,7 +764,10 @@ fn extract_candidate_clause(
             ExtractedClause::AnyOf(vec![(q.field.clone(), best)])
         }
         Query::MatchPhrasePrefix(q) => {
-            let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
+            let analyzer = q
+                .analyzer
+                .as_deref()
+                .unwrap_or_else(|| analysis.search_of(&q.field));
             let Ok(tokens) = analyze_phrase_tokens(analyzers, analyzer, &q.query) else {
                 return ExtractedClause::Fallback;
             };
@@ -708,7 +789,7 @@ fn extract_candidate_clause(
                 match extract_candidate_clause(
                     clause,
                     analyzers,
-                    default_analyzer,
+                    analysis,
                     field_types,
                     keyword_normalizers,
                 ) {
@@ -730,7 +811,7 @@ fn extract_candidate_clause(
                     match extract_candidate_clause(
                         clause,
                         analyzers,
-                        default_analyzer,
+                        analysis,
                         field_types,
                         keyword_normalizers,
                     ) {
@@ -750,21 +831,21 @@ fn extract_candidate_clause(
         Query::ConstantScore(q) => extract_candidate_clause(
             &q.filter,
             analyzers,
-            default_analyzer,
+            analysis,
             field_types,
             keyword_normalizers,
         ),
         Query::Boosting(q) => extract_candidate_clause(
             &q.positive,
             analyzers,
-            default_analyzer,
+            analysis,
             field_types,
             keyword_normalizers,
         ),
         Query::FunctionScore(q) => extract_candidate_clause(
             &q.query,
             analyzers,
-            default_analyzer,
+            analysis,
             field_types,
             keyword_normalizers,
         ),
@@ -774,7 +855,7 @@ fn extract_candidate_clause(
                 match extract_candidate_clause(
                     sub,
                     analyzers,
-                    default_analyzer,
+                    analysis,
                     field_types,
                     keyword_normalizers,
                 ) {
@@ -801,7 +882,7 @@ fn build_single_doc_segment(
     doc: &PercolatorDocument,
     field_types: &HashMap<String, PercolatorFieldType>,
     keyword_normalizers: &Arc<BTreeMap<String, String>>,
-    default_analyzer: &str,
+    analysis: &FieldAnalyzers,
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<SingleDocSegment> {
     // Assign a unique ULID to each ephemeral segment so segment-keyed filter caches never reuse
@@ -856,7 +937,8 @@ fn build_single_doc_segment(
 
                 for v in values {
                     if let PercolatorFieldValue::Text(s) = v {
-                        let tokens = analyze_phrase_tokens(analyzers, default_analyzer, s)?;
+                        let tokens =
+                            analyze_phrase_tokens(analyzers, analysis.index_of(field_name), s)?;
                         for tok in tokens {
                             let abs_pos = pos_cursor.saturating_add(tok.rel_pos);
                             doc_terms.insert((field_name.clone(), tok.term.clone()));
@@ -939,7 +1021,7 @@ fn build_single_doc_segment(
                     norms: true,
                     has_positions: true,
                     has_offsets: false,
-                    analyzer: Some(default_analyzer.to_owned()),
+                    analyzer: Some(analysis.search_of(field_name).to_owned()),
                     similarity: None,
                 });
             }

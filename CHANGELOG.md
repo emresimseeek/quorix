@@ -9,46 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `percolate` reads the percolated document and the stored queries with the analyzers of their fields, multi-fields
+  included. Before, every text field was read by the `standard` analyzer, so queries matched or missed documents
+  where the field has another one ([#260](https://github.com/emresimseeek/quorix/issues/260)).
 - A force merge that flushes first, which is the default, held up every write and get of the shard while the flushed segment
   was written to the disk. Only a second refresh or flush waits for it now ([#255](https://github.com/emresimseeek/quorix/issues/255)).
 - Disk space of the write-ahead log was not freed after a restart, clean or after a crash: up to two retired log files of
-  64 MiB per shard stayed for good, more with every further restart. A shard now removes them when it is opened (#252).
+  64 MiB per shard stayed for good, more with every further restart. A shard now removes them when it is opened ([#252](https://github.com/emresimseeek/quorix/issues/252)).
 - A snapshot in a repository of the type `fs` could be gone or incomplete after a power failure although it had answered
   `SUCCESS`: its files were not synced to the disk. Deleting a snapshot now also reaches the disk before its data is removed.
   Repositories in S3, GCS and Azure were not affected. Versions 1.0.0 to 1.3.0 have the fault; snapshots that were written
-  shortly before a power failure should be taken again (#246).
+  shortly before a power failure should be taken again ([#246](https://github.com/emresimseeek/quorix/issues/246)).
 - A snapshot whose manifest is empty or damaged can be deleted. Before, it could not, and as long as it was there no other
   snapshot of the repository could be deleted either.
 - The disk watermarks did nothing on a single node without a cluster, the default of the binary, the image and the Helm chart
   with one replica: writes went on until the volume was full. Such a node now makes its indices read-only at the flood stage
   (`429 cluster_block_exception`), blocks new indices at the high watermark and takes both back once space is free. **Before
-  you update:** a volume that is 95 % full or more makes the indices read-only (#247).
+  you update:** a volume that is 95 % full or more makes the indices read-only ([#247](https://github.com/emresimseeek/quorix/issues/247)).
 - `cluster.routing.allocation.disk.watermark.low`, `high` and `flood_stage` in `quorix.yml` and in the chart's `extraConfig`
   had no effect, in a cluster too. They are now the defaults, and the cluster settings API replaces them. **Before you
   update:** check these lines; a node refuses to start with a value that is no watermark, and lower values take effect.
 - Creating an index under the create-index block answers `index_create_block_exception`, as OpenSearch does.
 - A write refused because the write-ahead log failed, for example on a full volume, names the cause, also while the shard is
-  being opened again (#247).
-- `_reindex?require_alias=true` no longer writes into an index that is not an alias (#249).
+  being opened again ([#247](https://github.com/emresimseeek/quorix/issues/247)).
+- `_reindex?require_alias=true` no longer writes into an index that is not an alias ([#249](https://github.com/emresimseeek/quorix/issues/249)).
 - `_explain` through an alias with a filter says `matched: false` for a document that the filter leaves out, and returns the
-  `stored_fields` that were asked for (#249).
+  `stored_fields` that were asked for ([#249](https://github.com/emresimseeek/quorix/issues/249)).
 - `unsigned_long` sorts show a missing value as `18446744073709551615` or `0`, as OpenSearch does, instead of
-  `9223372036854775807`; `search_after` with that value no longer leaves documents out (#249).
+  `9223372036854775807`; `search_after` with that value no longer leaves documents out ([#249](https://github.com/emresimseeek/quorix/issues/249)).
 - `_shrink`, `_split` and `_clone` add the aliases of the request, and refuse one that cannot be added before the target
-  exists (#249).
-- `_validate/query` calls a query invalid when a date bound or a value of a `query_string` cannot be read (#249).
+  exists ([#249](https://github.com/emresimseeek/quorix/issues/249)).
+- `_validate/query` calls a query invalid when a date bound or a value of a `query_string` cannot be read ([#249](https://github.com/emresimseeek/quorix/issues/249)).
 - The Java clients of OpenSearch work where they were refused: request lines without a leading slash, `mget`, create
   (`version=-4`), `_forcemerge`, `date_histogram`, `matrix_stats`, `if_seq_no` and `doc_as_upsert` in `_update` and
-  `_remote/info` (#249).
+  `_remote/info` ([#249](https://github.com/emresimseeek/quorix/issues/249)).
 - `DELETE /*` of templates, pipelines and snapshot repositories answers `acknowledged` when there is nothing to delete;
-  snapshot repositories and search pipelines can be deleted by pattern (#249).
-- Mapping flags written as text, such as `"doc_values": "false"`, are accepted (#249).
-- A created document is named in the `Location` header (#249).
+  snapshot repositories and search pipelines can be deleted by pattern ([#249](https://github.com/emresimseeek/quorix/issues/249)).
+- Mapping flags written as text, such as `"doc_values": "false"`, are accepted ([#249](https://github.com/emresimseeek/quorix/issues/249)).
+- A created document is named in the `Location` header ([#249](https://github.com/emresimseeek/quorix/issues/249)).
 
 ### Changed
 
 - `_remote/info` returns only the fields of OpenSearch: `http_addresses`, `cluster_name`, `use_single_seed` and `version`
-  are gone (#249).
+  are gone ([#249](https://github.com/emresimseeek/quorix/issues/249)).
 
 ## [1.3.0] - 2026-12-31
 

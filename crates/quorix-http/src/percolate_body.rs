@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use quorix_analysis::AnalyzerRegistry;
 use quorix_common::{FieldType, QuorixError, QuorixResult, SecurityContext};
 use quorix_query::{MatchAllQuery, Query};
 use quorix_search::{
@@ -59,6 +60,39 @@ fn collect_types(
             out.push((path.clone(), kind));
         }
         collect_types(&path, &field.sub_fields, out);
+    }
+}
+
+/// Tells `stored` which analyzers read each text field and which fields are multi-fields.
+fn register_analysis(
+    prefix: &str,
+    fields: &BTreeMap<String, quorix_common::FieldMapping>,
+    parent_has_values: bool,
+    analyzers: &AnalyzerRegistry,
+    stored: &mut PercolatorIndex,
+) {
+    for (name, field) in fields {
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        if parent_has_values {
+            stored.register_sub_field(prefix, path.clone());
+        }
+        let kind = percolator_kind(field.field_type);
+        if kind == Some(PercolatorFieldType::Text) {
+            let index = match &field.analyzer {
+                Some(analyzer) => analyzer.as_str(),
+                None if analyzers.contains_analyzer("default") => "default",
+                None => "standard",
+            };
+            let search = quorix_index::field_search_analyzer(field)
+                .unwrap_or_else(|| analyzers.search_name_for(index));
+            stored.register_field_analyzers(path.clone(), index, search);
+        }
+        // Below an object are its properties, below a field with values its multi-fields.
+        register_analysis(&path, &field.sub_fields, kind.is_some(), analyzers, stored);
     }
 }
 
@@ -383,6 +417,7 @@ impl SingleNodeEngine {
             };
             let rules = crate::field_rules::FieldRules::for_index(self, sec, index);
             let mut types = Vec::new();
+            let mut fields = BTreeMap::new();
             // Only of mapped fields the user sees: a hidden one is treated like an unknown field.
             let mut normalizers = BTreeMap::new();
             {
@@ -404,6 +439,7 @@ impl SingleNodeEngine {
                 }
                 found_field = true;
                 collect_types("", &mapping.fields, &mut types);
+                fields.clone_from(&mapping.fields);
                 normalizers.clone_from(&*shard.readers.keyword_normalizers());
                 normalizers.retain(|name, _| mapping.get_field_path(name).is_some());
             }
@@ -415,6 +451,7 @@ impl SingleNodeEngine {
                 stored.register_keyword_normalizers(normalizers);
             }
             let analyzers = self.analyzers_for_targets(std::slice::from_ref(index));
+            register_analysis("", &fields, false, &analyzers, &mut stored);
             let mut request =
                 SearchRequest::new(index.clone(), Query::MatchAll(MatchAllQuery { boost: 1.0 }));
             request.size = MAX_STORED_QUERIES;

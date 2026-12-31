@@ -1807,6 +1807,68 @@ async fn parallel_bulk_releases_held_permits_before_waiting_on_draining_shard() 
     assert_eq!(search["hits"]["total"]["value"], 90);
 }
 
+/// Stored queries and percolated documents are read by the analyzers of their fields.
+#[tokio::test]
+async fn percolate_analyzes_by_the_analyzers_of_the_fields() {
+    let node = start_node_with_engine(SingleNodeEngine::new().expect("engine")).await;
+    let index = r#"{
+      "settings": {"number_of_replicas": 0, "analysis": {
+        "analyzer": {"tags": {"type": "custom", "tokenizer": "whitespace"},
+          "edges": {"type": "custom", "tokenizer": "edges", "filter": ["lowercase"]}},
+        "tokenizer": {"edges": {"type": "edge_ngram", "min_gram": 2, "max_gram": 10,
+          "token_chars": ["letter"]}}}},
+      "mappings": {"properties": {
+        "q": {"type": "percolator"},
+        "english": {"type": "text", "analyzer": "english"},
+        "tags": {"type": "text", "analyzer": "tags"},
+        "prefix": {"type": "text", "analyzer": "edges", "search_analyzer": "standard"},
+        "multi": {"type": "text", "fields": {"en": {"type": "text", "analyzer": "english"}}},
+        "obj": {"properties": {"title": {"type": "text", "analyzer": "english"}}}}}}"#;
+    let (st, body) = node.send("PUT", "/perc_a", index).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    for (id, query) in [
+        ("en_match", r#"{"match":{"english":"running"}}"#),
+        ("en_phrase", r#"{"match_phrase":{"english":"quick foxes"}}"#),
+        ("tags", r#"{"term":{"tags":"C++"}}"#),
+        ("prefix", r#"{"match":{"prefix":"quo"}}"#),
+        ("prefix_long", r#"{"match":{"prefix":"quorum"}}"#),
+        ("multi", r#"{"match":{"multi.en":"running"}}"#),
+        ("multi_plain", r#"{"match":{"multi":"running"}}"#),
+        ("obj", r#"{"match":{"obj.title":"running"}}"#),
+    ] {
+        let target = format!("/perc_a/_doc/{id}?refresh=true");
+        let (st, body) = node
+            .send("PUT", &target, &format!(r#"{{"q":{query}}}"#))
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+    // What OpenSearch 3.10.1 matches.
+    for (document, expected) in [
+        (
+            r#"{"english":"he runs a quick fox"}"#,
+            &["en_match", "en_phrase"][..],
+        ),
+        (r#"{"tags":"C++ and c"}"#, &["tags"]),
+        (r#"{"prefix":"Quorix engine"}"#, &["prefix"]),
+        (r#"{"multi":"she runs"}"#, &["multi"]),
+        (r#"{"obj":{"title":"runs"}}"#, &["obj"]),
+    ] {
+        let search = format!(
+            r#"{{"query":{{"percolate":{{"field":"q","document":{document}}}}},"size":20}}"#
+        );
+        let (st, body) = node.send("POST", "/perc_a/_search", &search).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let mut matched: Vec<&str> = body["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|hit| hit["_id"].as_str().expect("id"))
+            .collect();
+        matched.sort_unstable();
+        assert_eq!(matched, expected, "{document}");
+    }
+}
+
 #[tokio::test]
 async fn percolate_emits_document_slots_and_highlights() {
     let node = start_node_with_engine(SingleNodeEngine::new().expect("engine")).await;
