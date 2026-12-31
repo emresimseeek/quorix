@@ -900,11 +900,11 @@ struct RawDynamicTemplateDef {
 struct RawMappingBody {
     #[serde(default)]
     dynamic: Option<DynamicMappingMode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     date_detection: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
     dynamic_date_formats: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     numeric_detection: Option<bool>,
     #[serde(default)]
     dynamic_templates: Option<Vec<BTreeMap<String, RawDynamicTemplateDef>>>,
@@ -977,7 +977,7 @@ fn parse_routing_mapping(raw: Option<&serde_json::Value>) -> QuorixResult<Option
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFieldNamesMapping {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     enabled: Option<bool>,
 }
 
@@ -985,7 +985,7 @@ struct RawFieldNamesMapping {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSourceMapping {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     enabled: Option<bool>,
     #[serde(default)]
     includes: Option<Vec<String>>,
@@ -1071,15 +1071,15 @@ struct RawFieldDef {
     fields: Option<BTreeMap<String, RawFieldDef>>,
     #[serde(default)]
     dynamic: Option<DynamicMappingMode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     index: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     doc_values: Option<bool>,
     #[serde(default)]
     max_shingle_size: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     store: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_i64_lenient")]
     ignore_above: Option<i64>,
@@ -1095,21 +1095,21 @@ struct RawFieldDef {
     locale: Option<String>,
     #[serde(default)]
     print_format: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     skip_list: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     enable_position_increments: Option<bool>,
     #[serde(default)]
     search_analyzer: Option<String>,
     #[serde(default)]
     search_quote_analyzer: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     coerce: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     ignore_malformed: Option<bool>,
     #[serde(default)]
     orientation: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     ignore_z_value: Option<bool>,
     #[serde(default)]
     strategy: Option<String>,
@@ -1117,11 +1117,11 @@ struct RawFieldDef {
     tree: Option<String>,
     #[serde(default)]
     precision: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     points_only: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
     scaling_factor: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     positive_score_impact: Option<bool>,
     #[serde(default)]
     value: Option<String>,
@@ -1147,9 +1147,9 @@ struct RawFieldDef {
     method: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "deserialize_opt_contexts")]
     contexts: Option<Vec<RawContextDef>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     preserve_separators: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     preserve_position_increments: Option<bool>,
     #[serde(default, alias = "max_input_len")]
     max_input_length: Option<i64>,

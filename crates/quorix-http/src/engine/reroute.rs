@@ -282,7 +282,7 @@ impl SingleNodeEngine {
     }
 
     /// The refusal of a write with `require_alias` to `index`, which is no alias.
-    fn require_alias_refusal(&self, index: &str) -> QuorixResult<()> {
+    pub(crate) fn require_alias_refusal(&self, index: &str) -> QuorixResult<()> {
         if self.store.current_state().alias(index).is_some() {
             return Ok(());
         }

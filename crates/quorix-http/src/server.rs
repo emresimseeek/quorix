@@ -20,6 +20,8 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+
+use crate::request_target::SlashTarget;
 use quorix_common::{
     BoxFuture, BreakerKind, CircuitBreakerRegistry, MemoryReservation, OpenSearchErrorBody,
     OpenSearchErrorEnvelope, QuorixError, QuorixResult, RootCause, SecurityContext,
@@ -1674,7 +1676,8 @@ impl QuorixHttpServer {
                     else {
                         return;
                     };
-                    let conn = conn_builder.serve_connection(TokioIo::new(tls_stream), service);
+                    let conn = conn_builder
+                        .serve_connection(TokioIo::new(SlashTarget::new(tls_stream)), service);
                     let mut conn = pin!(conn);
 
                     tokio::select! {
@@ -1685,7 +1688,8 @@ impl QuorixHttpServer {
                         }
                     }
                 } else {
-                    let conn = conn_builder.serve_connection(TokioIo::new(stream), service);
+                    let conn = conn_builder
+                        .serve_connection(TokioIo::new(SlashTarget::new(stream)), service);
                     let mut conn = pin!(conn);
 
                     tokio::select! {

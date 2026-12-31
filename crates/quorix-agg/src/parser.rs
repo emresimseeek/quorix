@@ -1729,6 +1729,20 @@ impl<'a> AggParser<'a> {
             .map_err(|_| self.error_at_prev(format!("[{field}] exceeds platform usize maximum")))
     }
 
+    /// The `offset` of a date histogram: a duration, or milliseconds as a number.
+    fn read_offset(&mut self) -> QuorixResult<String> {
+        match self.skip_ws() {
+            Some(b'"') => self.read_string_after_quote(),
+            Some(b) if b == b'-' || b.is_ascii_digit() => {
+                Ok(format!("{}ms", self.read_number_raw(b)?))
+            }
+            Some(_) => Err(self.error_at_prev(
+                "expected duration string or integer ms for [date_histogram.offset]",
+            )),
+            None => Err(self.error("unexpected EOF while reading [date_histogram.offset]")),
+        }
+    }
+
     fn read_bool_value(&mut self, field_name: &str) -> QuorixResult<bool> {
         match self.skip_ws() {
             Some(b't') => {
@@ -2744,24 +2758,7 @@ impl<'a> AggParser<'a> {
                     }
                 }
                 "time_zone" => time_zone = Some(self.read_string()?),
-                "offset" => {
-                    offset = Some(match self.skip_ws() {
-                        Some(b'"') => self.read_string_after_quote()?,
-                        Some(b) if b == b'-' || b.is_ascii_digit() => {
-                            format!("{}ms", self.read_number_raw(b)?)
-                        }
-                        Some(_) => {
-                            return Err(self.error_at_prev(
-                                "expected duration string or integer ms for [date_histogram.offset]",
-                            ));
-                        }
-                        None => {
-                            return Err(
-                                self.error("unexpected EOF while reading [date_histogram.offset]")
-                            );
-                        }
-                    });
-                }
+                "offset" => offset = Some(self.read_offset()?),
                 "min_doc_count" => min_doc_count = self.read_u64_value("min_doc_count")?,
                 "extended_bounds" => {
                     extended_bounds = Some(self.parse_date_bounds("extended_bounds", depth + 1)?);
@@ -5034,7 +5031,7 @@ impl<'a> AggParser<'a> {
                 }
                 "mode" => {
                     let m = self.read_string()?;
-                    spec.mode = match m.as_str() {
+                    spec.mode = match m.to_ascii_lowercase().as_str() {
                         "avg" => MatrixStatsMode::Avg,
                         "min" => MatrixStatsMode::Min,
                         "max" => MatrixStatsMode::Max,
@@ -6350,7 +6347,7 @@ impl<'a> AggParser<'a> {
                                 }
                             }
                             "time_zone" => time_zone = Some(self.read_string()?),
-                            "offset" => offset = Some(self.read_string()?),
+                            "offset" => offset = Some(self.read_offset()?),
                             "format" => dh_format = Some(self.read_date_format()?),
                             "order" => {
                                 order = self.parse_composite_order("composite.date_histogram")?;

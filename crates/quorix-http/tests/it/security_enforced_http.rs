@@ -405,6 +405,47 @@ fn reader_of(index: &str) -> Value {
 }
 
 #[tokio::test]
+async fn a_resize_names_only_aliases_the_user_may_use() {
+    let server = SecuredServer::start().await;
+    server
+        .admin(
+            "PUT",
+            "/mine",
+            r#"{"settings":{"index.blocks.write":true}}"#,
+        )
+        .await;
+    let actions = |allowed: &[&str]| {
+        json!({"cluster_permissions": ["cluster_composite_ops"],
+            "index_permissions": [{"index_patterns": ["mine*"], "allowed_actions": allowed}]})
+    };
+    server.add_user(
+        "maker",
+        actions(&["indices:admin/create", "indices:admin/resize"]),
+    );
+    server.add_user("owner", actions(&["indices_all"]));
+
+    let clone = |user: &'static str, target: &'static str, alias: &'static str| {
+        let body = format!(r#"{{"aliases":{{"{alias}":{{}}}}}}"#);
+        let server = &server;
+        async move {
+            let path = format!("/mine/_clone/{target}");
+            server.call(user, "PUT", &path, &body).await
+        }
+    };
+    // Without the right to manage aliases, and under a name that no role of the user covers.
+    for (user, target, alias) in [("maker", "mine_1", "mine_a"), ("owner", "mine_2", "others")] {
+        let (status, answer) = clone(user, target, alias).await;
+        assert_eq!(status, 403, "{user} {alias}: {answer}");
+        let (status, _) = server.call("admin", "GET", &format!("/{target}"), "").await;
+        assert_eq!(status, 404, "{target}");
+    }
+    let (status, answer) = clone("owner", "mine_3", "mine_b").await;
+    assert_eq!(status, 200, "{answer}");
+
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn roles_limit_which_indices_a_user_reads_and_writes() {
     let server = SecuredServer::start().await;
     server.seed_documents().await;

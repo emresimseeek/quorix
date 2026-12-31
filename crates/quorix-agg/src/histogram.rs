@@ -328,7 +328,9 @@ pub fn parse_offset_ms(offset: Option<&str>) -> QuorixResult<i64> {
     } else {
         (1_i64, s)
     };
-    if rest == "0" {
+    // "0ms", "0d": no interval, but a valid offset.
+    let unit = rest.trim_start_matches('0');
+    if unit.len() < rest.len() && ["", "ms", "s", "m", "h", "d"].contains(&unit) {
         return Ok(0);
     }
     let fi = FixedInterval::parse(rest)

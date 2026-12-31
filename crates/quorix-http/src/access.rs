@@ -594,7 +594,18 @@ fn authorize_body(
             engine.check_no_index_rules(sec, index, "Resize")?;
             let target = ctx.matched.param("target").unwrap_or_default();
             engine.check_no_index_rules(sec, target, "Resize")?;
-            sec.check_index(CREATE_INDEX, &[target])
+            sec.check_index(CREATE_INDEX, &[target])?;
+            // As for `_aliases`: the right to add them to the target, and to each alias name.
+            let body = body()?;
+            if let Some(aliases) = body.get("aliases").and_then(Value::as_object)
+                && !aliases.is_empty()
+            {
+                sec.check_index(ALIASES, &[target])?;
+                for alias in aliases.keys() {
+                    sec.check_index(ALIASES, &[alias])?;
+                }
+            }
+            Ok(())
         }
         "indices.convert_shards" => {
             let index = ctx.matched.param("index").unwrap_or_default();

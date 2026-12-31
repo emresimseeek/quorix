@@ -1466,6 +1466,7 @@ impl SingleNodeEngine {
         let src_meta = self.get_index_metadata(source)?;
         let request = ResizeRequest::parse(body, target)?;
         validate_resize_request_settings(&request.settings)?;
+        self.check_resize_aliases(target, body)?;
         let src_shards = src_meta.settings.number_of_shards;
         let src_routing = src_meta.settings.routing_num_shards;
 
@@ -2100,6 +2101,39 @@ impl SingleNodeEngine {
         Ok((all_indices, result))
     }
 
+    /// Fails where a search of `index` could not build `query` (`dsl` is its JSON).
+    fn check_buildable(
+        &self,
+        index: &str,
+        meta: &IndexMetadata,
+        query: &Query,
+        dsl: &str,
+        sec: &SecurityContext,
+    ) -> QuorixResult<()> {
+        let rules = crate::field_rules::FieldRules::for_index(self, sec, index);
+        let ranges = crate::range_strict::collect(dsl.as_bytes());
+        crate::range_strict::check(&rules.visible_mapping(&meta.mapping), &ranges)?;
+        // A strict query string fails on a value its field cannot hold. The mapping tells the type, also
+        // of documents that no refresh has made searchable yet.
+        let Query::QueryString(strict) = query else {
+            return Ok(());
+        };
+        if strict.lenient != Some(false) {
+            return Ok(());
+        }
+        let analyzers = self.analyzers_for_index(index);
+        let clauses =
+            quorix_query::parse_query_string(strict, &[], rules.as_security_context(), &analyzers)?;
+        quorix_query::reject_unfit_values(&clauses, &|field| {
+            if !rules.is_allowed(field) {
+                return None;
+            }
+            meta.mapping
+                .get_field_path(field)
+                .map(|f| f.field_type.as_str().to_owned())
+        })
+    }
+
     /// Validates a query across `targets` (`GET/POST /_validate/query`). `query_dsl` is the query
     /// JSON, or the message of the failure to read the request.
     pub fn validate_query(
@@ -2248,6 +2282,13 @@ impl SingleNodeEngine {
                 if let Some(meta) = meta.as_deref()
                     && let Err(err) =
                         crate::validate_query::check_against_mapping(meta, &query, &rules)
+                {
+                    return Some(crate::validate_query::exception_text(&err));
+                }
+                // What only building the query finds: date bounds and the values in a query string.
+                if let Some(meta) = meta.as_deref()
+                    && let Ok(dsl) = query_dsl
+                    && let Err(err) = self.check_buildable(idx, meta, &query, dsl, sec)
                 {
                     return Some(crate::validate_query::exception_text(&err));
                 }
@@ -2495,6 +2536,10 @@ impl SingleNodeEngine {
             });
         };
 
+        // Through a filtered alias the document matches only if it passes the filter, as in a search.
+        let target = self.resolve_search_targets(Some(index), false, false)?;
+        query =
+            crate::engine::wrap_query_with_alias_filters(&query, target.filters_for(&shard.name))?;
         let analyzers = self.analyzers_for_index(&meta.name);
         let rules = scope.rules_for(0, sec);
         // The query a search of this index runs.

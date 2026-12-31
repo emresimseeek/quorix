@@ -1006,23 +1006,40 @@ fn mapped_field_type(
     })
 }
 
-/// Reads the `missing` value of every clause as its `numeric_type`, so that documents without the
-/// field compare with the values of the others.
+/// Turns the `missing` of every clause into the value the others compare with: a `missing` given with
+/// `numeric_type` is read as that type, and on `unsigned_long` `_first` and `_last` are the ends of
+/// the unsigned range, as in OpenSearch, so that the value shown also works as a `search_after`.
 pub(crate) fn cast_custom_missing(
     segments: &[std::sync::Arc<dyn SegmentReader>],
     sort_specs: &mut [SortSpec],
     sec: &SecurityContext,
 ) {
     for spec in sort_specs {
-        let (SortField::Field(name), SortMissing::Custom(value), Some(_)) =
-            (&spec.field, &spec.missing, &spec.numeric_type)
-        else {
+        let SortField::Field(name) = &spec.field else {
             continue;
         };
-        let cast = mapped_field_type(segments, name, sec)
-            .and_then(|field_type| NumericCast::of(spec, &field_type))
-            .and_then(|cast| cast.cast_missing(value));
-        if let Some(value) = cast {
+        let value = match &spec.missing {
+            SortMissing::Custom(value) if spec.numeric_type.is_some() => {
+                mapped_field_type(segments, name, sec)
+                    .and_then(|field_type| NumericCast::of(spec, &field_type))
+                    .and_then(|cast| cast.cast_missing(value))
+            }
+            SortMissing::Custom(_) => None,
+            SortMissing::First | SortMissing::Last => (spec.numeric_type.is_none()
+                && mapped_field_type(segments, name, sec)
+                    .or_else(|| spec.unmapped_type.clone())
+                    .as_deref()
+                    == Some("unsigned_long"))
+            .then(|| {
+                let first = matches!(spec.missing, SortMissing::First);
+                SortValue::U64(if (spec.order == SortOrder::Asc) ^ first {
+                    u64::MAX
+                } else {
+                    0
+                })
+            }),
+        };
+        if let Some(value) = value {
             spec.missing = SortMissing::Custom(value);
         }
     }

@@ -323,7 +323,8 @@ pub(crate) fn source_filter_of(value: &Value) -> QuorixResult<SourceFilter> {
 
 fn parse_item(object: &serde_json::Map<String, Value>) -> QuorixResult<MgetItem> {
     let mut item = MgetItem::default();
-    for (key, value) in object {
+    // The Java client writes every option of an item, with `null` for those it does not set.
+    for (key, value) in object.iter().filter(|(_, value)| !value.is_null()) {
         match key.as_str() {
             "_index" => {
                 item.index = match scalar_text(value) {

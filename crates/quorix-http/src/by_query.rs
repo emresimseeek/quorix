@@ -564,6 +564,8 @@ struct Dest {
     version_kind: VersionKind,
     routing: RoutingSpec,
     pipeline: Option<String>,
+    /// `require_alias`: the index written to must be an alias.
+    require_alias: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1193,6 +1195,7 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
     let remote_source = source.get("_source").cloned();
 
     let mut dest = Dest {
+        require_alias: false,
         index: String::new(),
         create: false,
         version_kind: VersionKind::Internal,
@@ -1319,6 +1322,10 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         remote.check_allowed()?;
     }
 
+    dest.require_alias = param_bool(params, "require_alias", false)?;
+    if dest.require_alias {
+        engine.require_alias_refusal(&dest.index)?;
+    }
     let batch_size = usize::try_from(batch.unwrap_or(DEFAULT_BATCH_SIZE as i64).max(1))
         .unwrap_or(DEFAULT_BATCH_SIZE);
     let search_body = serde_json::to_vec(&Value::Object(source))
@@ -2989,6 +2996,8 @@ impl Writer<'_> {
             create_only: dest.create,
             routing,
             pipeline: dest.pipeline.clone(),
+            // A pipeline or a script can change the index: the engine checks the final one.
+            require_alias: dest.require_alias,
             refresh: RefreshPolicy::None,
             wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
             timeout: self.plan.write_timeout,
@@ -5178,6 +5187,7 @@ mod tests {
                 params: BTreeMap::new(),
             }),
             dest: Some(Dest {
+                require_alias: false,
                 index: "rd_dst".to_owned(),
                 create: false,
                 version_kind: vk,
@@ -5343,6 +5353,7 @@ mod tests {
                     params: BTreeMap::new(),
                 }),
                 dest: Some(Dest {
+                    require_alias: false,
                     index: idx.to_owned(),
                     create: script.is_none(),
                     version_kind: VersionKind::Internal,
@@ -5504,6 +5515,7 @@ mod tests {
                 params: BTreeMap::new(),
             }),
             dest: Some(Dest {
+                require_alias: false,
                 index: "dn_dst".to_owned(),
                 create: false,
                 version_kind: VersionKind::External,

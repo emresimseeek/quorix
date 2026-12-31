@@ -3695,7 +3695,9 @@ fn validate_data_stream_timestamp(
     Ok(())
 }
 
-fn parse_inline_aliases(body: &[u8]) -> QuorixResult<Option<BTreeMap<String, AliasDefinition>>> {
+pub(crate) fn parse_inline_aliases(
+    body: &[u8],
+) -> QuorixResult<Option<BTreeMap<String, AliasDefinition>>> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
@@ -8679,6 +8681,46 @@ impl SingleNodeEngine {
         self.store
             .apply_delta_sync(ClusterStateDelta::UpdateAliases { actions })?;
         self.apply_cluster_state()
+    }
+
+    /// Refuses the aliases of a resize request before its target exists: an alias that the
+    /// cluster would not take afterwards would leave an unfinished target behind.
+    pub(crate) fn check_resize_aliases(&self, target: &str, body: &[u8]) -> QuorixResult<()> {
+        let state = self.store.current_state();
+        for (alias, definition) in parse_inline_aliases(body)?.unwrap_or_default() {
+            quorix_common::validate_alias_name(&alias)?;
+            if alias == target || state.index_by_name(&alias).is_some() {
+                return Err(QuorixError::ResourceAlreadyExists {
+                    resource_type: "index_or_alias".to_owned(),
+                    resource_id: alias.clone(),
+                    index_uuid: None,
+                    reason: format!(
+                        "__invalid_alias_name__: Invalid alias name [{alias}], an index exists with the same name as the alias"
+                    ),
+                });
+            }
+            validate_alias_filter(definition.filter.as_deref()).map_err(|_| {
+                QuorixError::IllegalArgument {
+                    reason: format!("failed to parse filter for alias [{alias}]"),
+                }
+            })?;
+            let written = state.alias(&alias).and_then(|bindings| {
+                bindings
+                    .iter()
+                    .find(|(_, def)| def.is_write_index == Some(true))
+                    .map(|(index, _)| index.clone())
+            });
+            if let Some(other) = written
+                && definition.is_write_index == Some(true)
+            {
+                return Err(QuorixError::IllegalState {
+                    reason: format!(
+                        "alias [{alias}] has more than one write index [{target},{other}]"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Returns the current [`IndexMetadata`] of `name`.
@@ -21019,21 +21061,28 @@ impl SingleNodeEngine {
             .collect()
     }
 
-    /// Deletes a search pipeline by ID, returning `404 resource_not_found_exception` if absent.
+    /// Deletes a search pipeline by ID or pattern, returning `404 resource_not_found_exception` if absent.
+    /// The lone `*` may find nothing, as in OpenSearch.
     pub fn delete_search_pipeline(&self, id: &str) -> QuorixResult<()> {
-        let exists = self
+        let kind = crate::durable_state::KIND_SEARCH_PIPELINE;
+        let found: Vec<String> = self
             .store
             .current_state()
-            .custom_value(crate::durable_state::KIND_SEARCH_PIPELINE, id)
-            .is_some();
-        if !exists {
+            .custom_entries(kind)
+            .into_iter()
+            .filter(|(name, _)| wildcard_match(id, name))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        if found.is_empty() && id != "*" {
             return Err(QuorixError::ResourceNotFound {
                 resource_type: String::new(),
                 resource_id: id.to_owned(),
                 reason: format!("pipeline [{id}] is missing"),
             });
         }
-        self.remove_custom(crate::durable_state::KIND_SEARCH_PIPELINE, id)
+        found
+            .iter()
+            .try_for_each(|name| self.remove_custom(kind, name))
     }
 
     /// Resolves `index.search.default_pipeline` from the target indices (returns the first

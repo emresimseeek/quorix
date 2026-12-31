@@ -171,6 +171,40 @@ impl HttpHandler for EchoRouteHandler {
     }
 }
 
+#[tokio::test]
+async fn request_targets_without_a_leading_slash_are_served() {
+    // The Java low-level client sends them; the second request reuses the connection.
+    let handler = Arc::new(EchoRouteHandler {
+        last_reserved: AtomicU64::new(0),
+        slow_notify: None,
+        slow_started: None,
+    });
+    let server = start_server(
+        1024 * 1024,
+        test_breakers_exact(64 * 1024 * 1024, 16 * 1024 * 1024),
+        handler,
+    )
+    .await;
+    let mut stream = TcpStream::connect(server.local_addr())
+        .await
+        .expect("connect");
+    stream
+        .write_all(
+            b"GET _cluster/health HTTP/1.1\r\nHost: a\r\n\r\n\
+              GET _cluster/health HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write requests");
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut raw))
+        .await
+        .expect("answers within 30s")
+        .expect("read answers");
+    let text = String::from_utf8_lossy(&raw);
+    assert_eq!(text.matches("HTTP/1.1 200").count(), 2, "{text:?}");
+    server.shutdown_and_wait().await.expect("shutdown");
+}
+
 async fn start_server(
     max_content_length: u64,
     breakers: CircuitBreakerRegistry,

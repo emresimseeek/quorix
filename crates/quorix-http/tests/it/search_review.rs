@@ -76,6 +76,10 @@ pub(crate) async fn node() -> Node {
 }
 
 impl Node {
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
     pub(crate) async fn call(&self, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
         let (status, value, _raw) = self.call_raw(method, path, body).await;
         (status, value)

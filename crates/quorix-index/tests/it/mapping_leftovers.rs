@@ -339,3 +339,18 @@ fn disable_objects_survives_metadata_reload_and_put_mapping() {
     assert!(meta.mapping.fields.contains_key("c.d"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mapping_flags_written_as_text_are_read() {
+    let body = br#"{"mappings":{"date_detection":"false","properties":{
+        "k":{"type":"keyword","doc_values":"false","store":"true"},
+        "d":{"type":"date","ignore_malformed":"true"},
+        "n":{"type":"integer","coerce":"false"}}}}"#;
+    quorix_index::parse_create_index_mapping("i", body).expect("text flags");
+    for value in [r#""False""#, r#""yes""#, "0"] {
+        let body = format!(
+            r#"{{"mappings":{{"properties":{{"k":{{"type":"keyword","doc_values":{value}}}}}}}}}"#
+        );
+        quorix_index::parse_create_index_mapping("i", body.as_bytes()).expect_err(value);
+    }
+}
