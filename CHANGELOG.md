@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In a cluster, an old version of a document that had been replaced or deleted could come back after a node restarted,
+  when a merge of the shard ran while its log was replayed
+  ([#296](https://github.com/emresimseeek/quorix/issues/296)).
 - `migrate clone-meta` and `reindex` left out parts of the source without a word. Hidden indices, legacy index templates
   and ingest pipelines are now copied. Data streams are not copied: the report names each with the number of its
   documents and the command exits with 2, unless `--skip-data-streams` is given. `migrate verify` names the data streams
