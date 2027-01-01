@@ -340,7 +340,11 @@ impl<'a> Run<'a> {
                 }
             }
         }
-        annotate_mapped_sorts(&mut request.sort, self.mapping);
+        annotate_mapped_sorts(
+            &mut request.sort,
+            self.mapping,
+            &crate::field_rules::FieldRules::from_resolved(rules),
+        );
         convert_sort_missing(&mut request.sort, self.mapping);
 
         let segments = &self.scope.snapshot.segments;
