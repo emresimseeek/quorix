@@ -2473,18 +2473,151 @@ pub(crate) enum FuzzyStep {
     Miss,
 }
 
-/// A Levenshtein automaton over characters, fed with the terms of a sorted dictionary. It keeps
-/// one row of the distance table for every character of the last term, so a term costs only what
-/// it does not share with the one before, and it says how far the dictionary can be skipped when
-/// no term with the prefix just read can match.
-pub(crate) struct FuzzyWalk {
+/// The edit distance table between a query and a text that grows and shrinks one character at a
+/// time, cut to the cells that can still hold `max_edits` or less: the cell of `i` characters of
+/// the text and `j` of the query can only when `i` and `j` differ by `max_edits` at most. A row
+/// has `2 * max_edits + 1` bytes, so what is held and what a character costs do not grow with the
+/// other text.
+pub struct EditBand {
     query: Vec<char>,
-    prefix_chars: usize,
     max_edits: usize,
     transpositions: bool,
-    /// The characters of the last term behind the prefix; `rows[k]` belongs to the first `k`.
     chars: Vec<char>,
-    rows: Vec<Vec<usize>>,
+    /// One row for the empty text and one for each of `chars`. Cell `j - i + max_edits` of row
+    /// `i` belongs to the first `j` characters of the query.
+    cells: Vec<u8>,
+}
+
+impl EditBand {
+    /// `max_edits` is at most 2 for every fuzzy query and suggester.
+    #[must_use]
+    pub fn new(query: Vec<char>, max_edits: usize, transpositions: bool) -> Self {
+        let max_edits = max_edits.min(usize::from(u8::MAX / 2));
+        let mut band = Self {
+            query,
+            max_edits,
+            transpositions,
+            chars: Vec::new(),
+            cells: Vec::new(),
+        };
+        let beyond = band.beyond_reach();
+        band.cells.resize(band.width(), beyond);
+        for j in 0..=max_edits.min(band.query.len()) {
+            band.cells[j + max_edits] = j as u8;
+        }
+        band
+    }
+
+    /// The most bytes that the table of such a query can come to hold, whatever texts it reads.
+    #[must_use]
+    pub fn most_bytes(query_chars: usize, max_edits: usize) -> u64 {
+        let rows = query_chars as u64 + max_edits as u64 + 2;
+        let row = 2 * max_edits as u64 + 1 + std::mem::size_of::<char>() as u64;
+        // A vector may hold twice what is in it.
+        2 * rows * row + (query_chars * std::mem::size_of::<char>()) as u64
+    }
+
+    /// The bytes held now.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.cells.capacity()
+            + (self.chars.capacity() + self.query.capacity()) * std::mem::size_of::<char>()
+    }
+
+    /// The characters of the text.
+    #[must_use]
+    pub fn chars(&self) -> &[char] {
+        &self.chars
+    }
+
+    /// Keeps the first `len` characters of the text.
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.chars.len() {
+            self.chars.truncate(len);
+            self.cells.truncate((len + 1) * self.width());
+        }
+    }
+
+    /// Adds a character to the text. `false` when no text that starts like this one is within
+    /// reach: no later row holds less than the smallest number of this one. A swap reads an older
+    /// row, but an entry there that could still count would have left one within reach in this
+    /// row.
+    pub fn push(&mut self, c: char) -> bool {
+        let (k, width, beyond) = (self.max_edits, self.width(), self.beyond_reach());
+        let i = self.chars.len() + 1;
+        let row = self.cells.len();
+        self.cells.resize(row + width, beyond);
+        let mut alive = false;
+        // `j` runs from `i - k` to `i + k`, within the query.
+        for at in k.saturating_sub(i)..width.min((self.query.len() + k + 1).saturating_sub(i)) {
+            let j = i + at - k;
+            let best = if j == 0 {
+                i as u8
+            } else {
+                let above = row - width;
+                let mut best =
+                    self.cells[above + at].saturating_add(u8::from(c != self.query[j - 1]));
+                if at + 1 < width {
+                    best = best.min(self.cells[above + at + 1].saturating_add(1));
+                }
+                if at > 0 {
+                    best = best.min(self.cells[row + at - 1].saturating_add(1));
+                }
+                if self.transpositions
+                    && i > 1
+                    && j > 1
+                    && c == self.query[j - 2]
+                    && self.chars[i - 2] == self.query[j - 1]
+                {
+                    best = best.min(self.cells[above - width + at].saturating_add(1));
+                }
+                best.min(beyond)
+            };
+            self.cells[row + at] = best;
+            alive |= usize::from(best) <= k;
+        }
+        self.chars.push(c);
+        alive
+    }
+
+    /// The distance between the query and the text, if it is within reach.
+    #[must_use]
+    pub fn distance(&self) -> Option<usize> {
+        let (i, n) = (self.chars.len(), self.query.len());
+        if i.abs_diff(n) > self.max_edits {
+            return None;
+        }
+        let cell = self.cells[i * self.width() + n + self.max_edits - i];
+        (usize::from(cell) <= self.max_edits).then_some(usize::from(cell))
+    }
+
+    /// The cells of the last row that are within reach: characters of the query and edits.
+    fn last_row(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (i, k) = (self.chars.len(), self.max_edits);
+        self.cells[i * self.width()..]
+            .iter()
+            .enumerate()
+            .filter(move |&(_, &edits)| usize::from(edits) <= k)
+            .map(move |(at, &edits)| (i + at - k, usize::from(edits)))
+    }
+
+    fn width(&self) -> usize {
+        2 * self.max_edits + 1
+    }
+
+    fn beyond_reach(&self) -> u8 {
+        self.max_edits as u8 + 1
+    }
+}
+
+/// A Levenshtein automaton over characters, fed with the terms of a sorted dictionary. It keeps
+/// the [`EditBand`] of the last term, so a term costs only what it does not share with the one
+/// before, and it says how far the dictionary can be skipped when no term with the prefix just
+/// read can match.
+pub(crate) struct FuzzyWalk {
+    prefix_chars: usize,
+    /// The query behind the prefix against the characters of the last term behind it.
+    pub(crate) band: EditBand,
 }
 
 impl FuzzyWalk {
@@ -2497,15 +2630,9 @@ impl FuzzyWalk {
         transpositions: bool,
     ) -> Self {
         let prefix_chars = prefix_chars.min(query.len());
-        let query = query[prefix_chars..].to_vec();
-        let first = (0..=query.len()).collect();
         Self {
-            query,
             prefix_chars,
-            max_edits,
-            transpositions,
-            chars: Vec::new(),
-            rows: vec![first],
+            band: EditBand::new(query[prefix_chars..].to_vec(), max_edits, transpositions),
         }
     }
 
@@ -2519,13 +2646,13 @@ impl FuzzyWalk {
             start += c.len_utf8();
         }
         let shared = self
-            .chars
+            .band
+            .chars()
             .iter()
             .zip(rest.clone())
             .take_while(|(a, b)| **a == *b)
             .count();
-        self.chars.truncate(shared);
-        self.rows.truncate(shared + 1);
+        self.band.truncate(shared);
         let mut end = start;
         let mut term_chars = self.prefix_chars;
         for (k, c) in rest.enumerate() {
@@ -2534,66 +2661,31 @@ impl FuzzyWalk {
             if k < shared {
                 continue;
             }
-            self.push(c);
-            if self.is_dead() {
+            if !self.band.push(c) {
                 return self.beyond(&term[..end], c);
             }
         }
-        let distance = self.rows[self.chars.len()][self.query.len()];
-        if distance <= self.max_edits {
-            FuzzyStep::Match {
+        match self.band.distance() {
+            Some(distance) => FuzzyStep::Match {
                 distance,
                 term_chars,
-            }
-        } else {
-            FuzzyStep::Miss
+            },
+            None => FuzzyStep::Miss,
         }
-    }
-
-    fn push(&mut self, c: char) {
-        let k = self.chars.len() + 1;
-        let mut row = Vec::with_capacity(self.query.len() + 1);
-        row.push(k);
-        let prev = &self.rows[k - 1];
-        for j in 1..=self.query.len() {
-            let mut best = (prev[j] + 1)
-                .min(row[j - 1] + 1)
-                .min(prev[j - 1] + usize::from(c != self.query[j - 1]));
-            if self.transpositions
-                && k > 1
-                && j > 1
-                && c == self.query[j - 2]
-                && self.chars[k - 2] == self.query[j - 1]
-            {
-                best = best.min(self.rows[k - 2][j - 2] + 1);
-            }
-            row.push(best);
-        }
-        self.chars.push(c);
-        self.rows.push(row);
-    }
-
-    /// Whether no term that starts with the characters read so far can match: no later row holds
-    /// less than the smallest number of this one. A swap reads an older row, but an entry there
-    /// that could still count would have left one within reach in this row.
-    fn is_dead(&self) -> bool {
-        self.rows[self.chars.len()]
-            .iter()
-            .all(|&d| d > self.max_edits)
     }
 
     /// Where to read on after the dead prefix `dead`, whose last character is `last`. With no
     /// edit left in the row before, only a few characters keep a term alive, and the walk jumps
     /// to the next of them.
     fn beyond(&mut self, dead: &[u8], last: char) -> FuzzyStep {
-        self.chars.pop();
-        self.rows.pop();
-        let row = &self.rows[self.chars.len()];
+        self.band.truncate(self.band.chars().len() - 1);
         let parent = &dead[..dead.len() - last.len_utf8()];
-        if row.iter().all(|&d| d >= self.max_edits) {
-            let next = (0..self.query.len())
-                .filter(|&j| row[j] <= self.max_edits)
-                .map(|j| self.query[j])
+        let max_edits = self.band.max_edits;
+        if self.band.last_row().all(|(_, edits)| edits >= max_edits) {
+            let next = self
+                .band
+                .last_row()
+                .filter_map(|(j, _)| self.band.query.get(j).copied())
                 .filter(|&c| c > last)
                 .min();
             if let Some(next) = next {
@@ -2737,6 +2829,8 @@ pub fn expand_fuzzy_terms_with_cancel_and_breakers(
     };
 
     let q_len = query_chars.len();
+    let mut walk_bytes = RequestBytesGuard::new(breakers);
+    walk_bytes.grow(EditBand::most_bytes(q_len - eff_prefix_len, max_edits))?;
     let mut walk = FuzzyWalk::new(&query_chars, eff_prefix_len, max_edits, transpositions);
     let mut visited = 0_usize;
 
