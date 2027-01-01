@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A node could refuse to start for good, although its confirmed writes were on the disk: after a sync of a shard directory had
+  failed, the shard was opened again on a commit that a later loss of power took away, and its log then did not replay
+  (`WAL corruption ... non-monotonic WAL LSN`). A shard is now opened only after its directories were synced. 1.3.0 has the
+  fault. **A node that already refuses to start with this error:** the update does not repair it. The
+  process ends at the start, so there is no API to ask. Copy the data directory, then move the log file that the error names
+  out of the shard's `wal` directory and start again; if the error then names another one, move that too. The node opens
+  with what the older files hold. What was written after the shard had been opened again is lost with the moved files
+  ([#262](https://github.com/emresimseeek/quorix/issues/262)).
 - A node in a cluster whose Raft core stopped for good, after one failed write or sync of its vote or log, went on running:
   it no longer took part in the cluster, its copies stayed unassigned or recovering, and the probes of Kubernetes did not
   notice. The process now logs the reason and ends with exit code 1, so that it is started again

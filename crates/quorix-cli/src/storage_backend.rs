@@ -930,8 +930,7 @@ impl DiskNodePersistence {
                 committed_min_wal_gen,
             );
             let initial_lsn = state
-                .wal_replay
-                .last_lsn
+                .highest_lsn
                 .unwrap_or(0)
                 .saturating_add(1)
                 .max(1);
