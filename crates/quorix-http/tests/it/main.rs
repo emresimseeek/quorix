@@ -17,6 +17,7 @@ mod core_crud_bulk_search;
 mod crash_doubles;
 mod data_streams_and_rollover;
 mod diff_random_queries;
+mod disconnect;
 mod document_refusals;
 mod durable_config_restart;
 mod dynamic_limits_http;

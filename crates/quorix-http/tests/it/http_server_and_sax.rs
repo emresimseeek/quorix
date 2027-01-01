@@ -393,19 +393,22 @@ async fn send_h1_content_length_early_reject(
         while written < total_len {
             let len = chunk_size.min(total_len - written);
             tokio::select! {
-                () = stop_clone.notified() => break,
+                () = stop_clone.notified() => return,
                 res = writer.write_all(&chunk[..len]) => {
                     if res.is_err() {
-                        break;
+                        return;
                     }
                     if writer.flush().await.is_err() {
-                        break;
+                        return;
                     }
                     written += len;
                     sent_clone.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
+        // Dropping the writer here would close the client's side, and the server answers no
+        // client that has gone.
+        stop_clone.notified().await;
     });
 
     let mut raw = Vec::new();
@@ -938,50 +941,6 @@ async fn oversized_content_length_and_streaming_body_return_413_early() {
 // ---------------------------------------------------------------------------
 // 4. CircuitBreakerRegistry in_flight_requests and parent trips (429)
 // ---------------------------------------------------------------------------
-
-/// A client may shut down its write side right after sending a complete request and keep
-/// waiting for the answer. The server must still deliver the response instead of dropping the
-/// connection when it sees the end of the request stream.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn response_is_delivered_after_client_half_closes_its_write_side() {
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let handler = Arc::new(EchoRouteHandler {
-        last_reserved: AtomicU64::new(0),
-        slow_notify: Some(Arc::clone(&release)),
-        slow_started: Some(Arc::clone(&started)),
-    });
-    let server = start_server(
-        10 * 1024 * 1024,
-        test_breakers_exact(64 * 1024 * 1024, 16 * 1024 * 1024),
-        handler,
-    )
-    .await;
-    let addr = server.local_addr();
-
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
-    stream
-        .write_all(b"GET /_cluster/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .await
-        .expect("write request");
-    stream.shutdown().await.expect("half close");
-    tokio::time::timeout(Duration::from_secs(30), started.notified())
-        .await
-        .expect("handler started");
-    release.notify_one();
-
-    let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut raw))
-        .await
-        .expect("response within 30s")
-        .expect("read response");
-    let text = String::from_utf8_lossy(&raw);
-    assert!(
-        text.starts_with("HTTP/1.1 200"),
-        "response lost after client half-close: {text:?}"
-    );
-    server.shutdown_and_wait().await.expect("shutdown");
-}
 
 #[tokio::test]
 async fn circuit_breaker_in_flight_and_parent_trips_return_429_and_leak_zero() {
