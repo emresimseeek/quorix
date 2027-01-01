@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Damage inside the metadata log (the start of a record, or its length) cut off every confirmed change behind it
   without an error ([#275](https://github.com/emresimseeek/quorix/issues/275)). The node now refuses to start, names
   the place and how many whole records stand behind it, and leaves the file as it is.
+- A damaged entry in the middle of the cluster's log (`raft_log.bin`) cut off every entry behind it without an error,
+  also committed ones ([#276](https://github.com/emresimseeek/quorix/issues/276)). The node now refuses to start, names
+  the file, the place and the way out, and leaves the file as it is. It also refuses a log that lacks an entry recorded
+  as committed. A torn last write is cut as before. The log can still be read by 1.3.0.
 - Confirmed operations were also dropped without an error when a run of zeros longer than 1 MB stood in a log file
   before whole records. Such a shard is closed now. To see it, the start reads each log file to its end.
 - A single node lost confirmed documents without an error in two cases. When the newest commit of a shard could not be
@@ -1167,6 +1171,9 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
   `_plugins/_ml` are refused; remote models work.
 - Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
   `quorix migrate` copies the data of a running cluster ([#214](https://github.com/emresimseeek/quorix/issues/214)).
+- In a cluster, a damaged entry of the cluster's log with nothing whole behind it is cut like a torn write, unless it
+  is recorded as committed. Entries that 1.3.0 wrote do not say which write they belong to: damage among them is cut
+  as long as only such entries follow.
 - The end of the write-ahead log is judged by what is on disk. When its last records are damaged, cut off or their
   file is removed and nothing later is there, or the oldest log file that a commit needs is removed, this looks like a
   state that a crash can leave: the shard opens without

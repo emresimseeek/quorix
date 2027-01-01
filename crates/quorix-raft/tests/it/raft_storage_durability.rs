@@ -443,11 +443,17 @@ async fn checksum_corruption_detection_vote_committed_purged_snapshot_and_log() 
     assert!(report.checksum_mismatch_offset.is_some());
     assert!(report.torn_tail_bytes > 0);
 
-    // Reopen cleanly truncates the torn/corrupt tail without panicking.
-    let recovered = QuorixRaftLogStorage::open(Arc::clone(&storage), dir)
+    // The damaged entry is recorded as committed: nothing is cut.
+    let err = QuorixRaftLogStorage::open(Arc::clone(&storage), dir.clone())
         .await
-        .expect("recover log with torn tail");
-    assert!(recovered.last_recovery_torn_bytes().await > 0);
+        .err()
+        .expect("a committed entry is not cut");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("recorded as committed"), "{err}");
+    assert_eq!(
+        storage.snapshot_durable_files()[&dir.join(LOG_FILENAME)],
+        bad_log
+    );
 }
 
 #[test]
@@ -473,4 +479,128 @@ fn raft_command_protobuf_roundtrip() {
 
     let err = RaftCommand::decode_proto(&[0x08, 0x63]).expect_err("unknown kind must fail");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+async fn entries_of(log_store: &mut QuorixRaftLogStorage<SimStorageIo>) -> Vec<(u64, QLogId)> {
+    log_store
+        .get_log_reader()
+        .await
+        .try_get_log_entries(..)
+        .await
+        .expect("entries")
+        .into_iter()
+        .map(|entry| (entry.log_id.index, entry.log_id))
+        .collect()
+}
+
+/// A log against its model. Batches are appended, cut after and purged; then the last batch is
+/// torn as a loss of power tears it (any of its sectors lost, any shorter length), which leaves
+/// every earlier entry, or one bit of an earlier one is flipped, which is refused or harmless.
+#[tokio::test]
+async fn a_harmed_log_never_opens_without_an_entry_of_an_earlier_write() {
+    const SECTOR: usize = 512;
+    let dir = PathBuf::from("/raft");
+    let path = dir.join(LOG_FILENAME);
+    let mut torn_failures = Vec::new();
+    let mut bit_failures = Vec::new();
+    for seed in 1..=16_u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut below = move |limit: usize| (next_u64(&mut rng) % limit.max(1) as u64) as usize;
+        let storage = Arc::new(SimStorageIo::new());
+        storage.create_dir_all(&dir).expect("create_dir_all");
+        let mut log_store = QuorixRaftLogStorage::open(Arc::clone(&storage), dir.clone())
+            .await
+            .expect("open");
+        let mut next = 1_u64;
+        let mut term = 1;
+        let batch = |next: &mut u64, term: u64, below: &mut dyn FnMut(usize) -> usize| {
+            (0..1 + below(4))
+                .map(|_| {
+                    *next += 1;
+                    make_put_entry(term, 1, *next - 1, "k", vec![b'v'; below(700)])
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..3 + below(4) {
+            let entries = batch(&mut next, term, &mut below);
+            append_acked(&mut log_store, entries).await.expect("append");
+            let held = entries_of(&mut log_store).await;
+            if held.len() > 3 && below(4) == 0 {
+                let keep = held[held.len() - 2].1;
+                log_store
+                    .truncate_after(Some(keep))
+                    .await
+                    .expect("truncate");
+                next = keep.index + 1;
+                term += 1;
+            } else if held.len() > 3 && below(5) == 0 {
+                log_store.purge(held[1].1).await.expect("purge");
+            }
+        }
+        let earlier = entries_of(&mut log_store).await;
+        log_store
+            .save_committed(earlier.last().map(|(_, id)| *id))
+            .await
+            .expect("committed");
+        let synced = storage.snapshot_durable_files()[&path].clone();
+        let last = batch(&mut next, term, &mut below);
+        append_acked(&mut log_store, last)
+            .await
+            .expect("last append");
+        let whole = storage.snapshot_durable_files()[&path].clone();
+        let all = entries_of(&mut log_store).await;
+        drop(log_store);
+
+        let sectors: Vec<usize> = (synced.len() / SECTOR..=(whole.len() - 1) / SECTOR).collect();
+        for case in 0..30 {
+            let mut torn = whole.clone();
+            for sector in &sectors {
+                if below(2) == 0 {
+                    let from = (sector * SECTOR).max(synced.len());
+                    let to = ((sector + 1) * SECTOR).min(torn.len());
+                    torn[from..to].fill(0);
+                }
+            }
+            if case % 2 == 0 {
+                torn.truncate(synced.len() + below(whole.len() - synced.len()));
+            }
+            write_raw_file(storage.as_ref(), &path, &torn).await;
+            match QuorixRaftLogStorage::open(Arc::clone(&storage), dir.clone()).await {
+                Ok(mut opened) => {
+                    let found = entries_of(&mut opened).await;
+                    if found.len() < earlier.len() || all.get(..found.len()) != Some(&found[..]) {
+                        torn_failures.push(format!("seed {seed} case {case}: {found:?}"));
+                    }
+                }
+                Err(err) => torn_failures.push(format!("seed {seed} case {case}: {err}")),
+            }
+        }
+        for case in 0..40 {
+            let mut flipped = whole.clone();
+            let at = below(synced.len());
+            flipped[at] ^= 1 << below(8);
+            write_raw_file(storage.as_ref(), &path, &flipped).await;
+            match QuorixRaftLogStorage::open(Arc::clone(&storage), dir.clone()).await {
+                Ok(mut opened) => {
+                    let found = entries_of(&mut opened).await;
+                    if found.get(..earlier.len()) != Some(&earlier[..]) {
+                        bit_failures.push(format!(
+                            "seed {seed} byte {at} case {case}: {} of {} entries",
+                            found.len(),
+                            earlier.len()
+                        ));
+                    }
+                }
+                Err(_) => assert_eq!(storage.snapshot_durable_files()[&path], flipped),
+            }
+        }
+    }
+    assert!(
+        torn_failures.is_empty() && bit_failures.is_empty(),
+        "torn last batch: {} cases, flipped bit: {} cases; {:?} {:?}",
+        torn_failures.len(),
+        bit_failures.len(),
+        torn_failures.first(),
+        bit_failures.first()
+    );
 }
