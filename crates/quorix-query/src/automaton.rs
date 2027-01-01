@@ -2461,6 +2461,165 @@ pub fn bounded_edit_distance(
     (dist <= max_edits).then_some(dist)
 }
 
+/// What [`FuzzyWalk::step`] says about one dictionary term.
+pub(crate) enum FuzzyStep {
+    /// The term is within the allowed distance.
+    Match { distance: usize, term_chars: usize },
+    /// The term is not, and no term before this one is: the dictionary is read on from here.
+    Seek(Vec<u8>),
+    /// Neither this term nor any after it can match.
+    End,
+    /// The term is not a match.
+    Miss,
+}
+
+/// A Levenshtein automaton over characters, fed with the terms of a sorted dictionary. It keeps
+/// one row of the distance table for every character of the last term, so a term costs only what
+/// it does not share with the one before, and it says how far the dictionary can be skipped when
+/// no term with the prefix just read can match.
+pub(crate) struct FuzzyWalk {
+    query: Vec<char>,
+    prefix_chars: usize,
+    max_edits: usize,
+    transpositions: bool,
+    /// The characters of the last term behind the prefix; `rows[k]` belongs to the first `k`.
+    chars: Vec<char>,
+    rows: Vec<Vec<usize>>,
+}
+
+impl FuzzyWalk {
+    /// `query` is the whole query term; the first `prefix_chars` of it, which every term walked
+    /// shares, count towards no distance.
+    pub(crate) fn new(
+        query: &[char],
+        prefix_chars: usize,
+        max_edits: usize,
+        transpositions: bool,
+    ) -> Self {
+        let prefix_chars = prefix_chars.min(query.len());
+        let query = query[prefix_chars..].to_vec();
+        let first = (0..=query.len()).collect();
+        Self {
+            query,
+            prefix_chars,
+            max_edits,
+            transpositions,
+            chars: Vec::new(),
+            rows: vec![first],
+        }
+    }
+
+    pub(crate) fn step(&mut self, term: &[u8]) -> FuzzyStep {
+        let Ok(text) = std::str::from_utf8(term) else {
+            return FuzzyStep::Miss;
+        };
+        let mut rest = text.chars();
+        let mut start = 0;
+        for c in rest.by_ref().take(self.prefix_chars) {
+            start += c.len_utf8();
+        }
+        let shared = self
+            .chars
+            .iter()
+            .zip(rest.clone())
+            .take_while(|(a, b)| **a == *b)
+            .count();
+        self.chars.truncate(shared);
+        self.rows.truncate(shared + 1);
+        let mut end = start;
+        let mut term_chars = self.prefix_chars;
+        for (k, c) in rest.enumerate() {
+            end += c.len_utf8();
+            term_chars += 1;
+            if k < shared {
+                continue;
+            }
+            self.push(c);
+            if self.is_dead() {
+                return self.beyond(&term[..end], c);
+            }
+        }
+        let distance = self.rows[self.chars.len()][self.query.len()];
+        if distance <= self.max_edits {
+            FuzzyStep::Match {
+                distance,
+                term_chars,
+            }
+        } else {
+            FuzzyStep::Miss
+        }
+    }
+
+    fn push(&mut self, c: char) {
+        let k = self.chars.len() + 1;
+        let mut row = Vec::with_capacity(self.query.len() + 1);
+        row.push(k);
+        let prev = &self.rows[k - 1];
+        for j in 1..=self.query.len() {
+            let mut best = (prev[j] + 1)
+                .min(row[j - 1] + 1)
+                .min(prev[j - 1] + usize::from(c != self.query[j - 1]));
+            if self.transpositions
+                && k > 1
+                && j > 1
+                && c == self.query[j - 2]
+                && self.chars[k - 2] == self.query[j - 1]
+            {
+                best = best.min(self.rows[k - 2][j - 2] + 1);
+            }
+            row.push(best);
+        }
+        self.chars.push(c);
+        self.rows.push(row);
+    }
+
+    /// Whether no term that starts with the characters read so far can match: no later row holds
+    /// less than the smallest number of this one. A swap reads an older row, but an entry there
+    /// that could still count would have left one within reach in this row.
+    fn is_dead(&self) -> bool {
+        self.rows[self.chars.len()]
+            .iter()
+            .all(|&d| d > self.max_edits)
+    }
+
+    /// Where to read on after the dead prefix `dead`, whose last character is `last`. With no
+    /// edit left in the row before, only a few characters keep a term alive, and the walk jumps
+    /// to the next of them.
+    fn beyond(&mut self, dead: &[u8], last: char) -> FuzzyStep {
+        self.chars.pop();
+        self.rows.pop();
+        let row = &self.rows[self.chars.len()];
+        let parent = &dead[..dead.len() - last.len_utf8()];
+        if row.iter().all(|&d| d >= self.max_edits) {
+            let next = (0..self.query.len())
+                .filter(|&j| row[j] <= self.max_edits)
+                .map(|j| self.query[j])
+                .filter(|&c| c > last)
+                .min();
+            if let Some(next) = next {
+                let mut target = parent.to_vec();
+                target.extend_from_slice(next.encode_utf8(&mut [0; 4]).as_bytes());
+                return FuzzyStep::Seek(target);
+            }
+            return after_prefix(parent);
+        }
+        after_prefix(dead)
+    }
+}
+
+/// The smallest byte string after every term that starts with `prefix`. A byte of UTF-8 is never
+/// `0xFF`, so the last one can always be raised.
+fn after_prefix(prefix: &[u8]) -> FuzzyStep {
+    let mut target = prefix.to_vec();
+    match target.last_mut() {
+        Some(last) => {
+            *last += 1;
+            FuzzyStep::Seek(target)
+        }
+        None => FuzzyStep::End,
+    }
+}
+
 /// Computes OpenSearch's fuzzy term boost factor for an edit distance match:
 /// `1.0 - edit_distance / min(query_len, term_len)`.
 #[inline]
@@ -2570,7 +2729,6 @@ pub fn expand_fuzzy_terms_with_cancel_and_breakers(
 
     let eff_prefix_len = prefix_length.min(query_chars.len());
     let prefix_str: String = query_chars[..eff_prefix_len].iter().collect();
-    let query_suffix = &query_chars[eff_prefix_len..];
 
     let mut iter = if prefix_str.is_empty() {
         dict.iter_all()
@@ -2579,7 +2737,7 @@ pub fn expand_fuzzy_terms_with_cancel_and_breakers(
     };
 
     let q_len = query_chars.len();
-    let mut cand_chars: Vec<char> = Vec::with_capacity(query_chars.len() + max_edits + 2);
+    let mut walk = FuzzyWalk::new(&query_chars, eff_prefix_len, max_edits, transpositions);
     let mut visited = 0_usize;
 
     if max_expansions < usize::MAX {
@@ -2595,21 +2753,19 @@ pub fn expand_fuzzy_terms_with_cancel_and_breakers(
             {
                 tok.check()?;
             }
-            let Ok(term_str) = std::str::from_utf8(term_bytes) else {
-                continue;
+            let (dist, term_chars) = match walk.step(term_bytes) {
+                FuzzyStep::Match {
+                    distance,
+                    term_chars,
+                } => (distance, term_chars),
+                FuzzyStep::Seek(target) => {
+                    iter.seek(&target)?;
+                    continue;
+                }
+                FuzzyStep::End => break,
+                FuzzyStep::Miss => continue,
             };
-            cand_chars.clear();
-            cand_chars.extend(term_str.chars());
-            if cand_chars.len() < eff_prefix_len {
-                continue;
-            }
-            let cand_suffix = &cand_chars[eff_prefix_len..];
-            let Some(dist) =
-                bounded_edit_distance(query_suffix, cand_suffix, max_edits, transpositions)
-            else {
-                continue;
-            };
-            let term_boost = fuzzy_term_boost(dist, q_len, cand_chars.len());
+            let term_boost = fuzzy_term_boost(dist, q_len, term_chars);
             heap.push(term_boost, term_bytes, || Ok((meta, dist, term_boost)))?;
         }
         let (entries, reservation) = heap.into_sorted_entries();
@@ -2638,19 +2794,17 @@ pub fn expand_fuzzy_terms_with_cancel_and_breakers(
         {
             tok.check()?;
         }
-        let Ok(term_str) = std::str::from_utf8(term_bytes) else {
-            continue;
-        };
-        cand_chars.clear();
-        cand_chars.extend(term_str.chars());
-        if cand_chars.len() < eff_prefix_len {
-            continue;
-        }
-        let cand_suffix = &cand_chars[eff_prefix_len..];
-        let Some(dist) =
-            bounded_edit_distance(query_suffix, cand_suffix, max_edits, transpositions)
-        else {
-            continue;
+        let (dist, term_chars) = match walk.step(term_bytes) {
+            FuzzyStep::Match {
+                distance,
+                term_chars,
+            } => (distance, term_chars),
+            FuzzyStep::Seek(target) => {
+                iter.seek(&target)?;
+                continue;
+            }
+            FuzzyStep::End => break,
+            FuzzyStep::Miss => continue,
         };
         let bytes = (std::mem::size_of::<FuzzyExpandedTerm>() + term_bytes.len()) as u64;
         guard.grow(bytes)?;
@@ -2658,7 +2812,7 @@ pub fn expand_fuzzy_terms_with_cancel_and_breakers(
             term: term_bytes.to_vec(),
             meta,
             edit_distance: dist,
-            term_boost: fuzzy_term_boost(dist, q_len, cand_chars.len()),
+            term_boost: fuzzy_term_boost(dist, q_len, term_chars),
         });
     }
     rank_expanded_terms(&mut best, max_expansions, |t| (t.term_boost, &t.term));

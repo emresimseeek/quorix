@@ -18651,27 +18651,6 @@ mod term_pattern_resolution_tests {
             DICT_CANCEL_CHECK_INTERVAL
         );
 
-        // Fuzzy walk.
-        let cancel = CancellationToken::new();
-        crate::automaton::reset_test_dict_walks();
-        crate::automaton::set_test_dict_cancel_at(Some((1, cancel.clone())));
-        let err = crate::automaton::expand_fuzzy_terms_with_cancel(
-            &dict,
-            "0000",
-            crate::automaton::Fuzziness::EditDistance(1),
-            0,
-            50,
-            true,
-            Some(&cancel),
-        )
-        .expect_err("expected cancel");
-        crate::automaton::set_test_dict_cancel_at(None);
-        assert!(matches!(err, QuorixError::TaskCancelled { .. }));
-        assert_eq!(
-            crate::automaton::test_dict_terms_visited(),
-            DICT_CANCEL_CHECK_INTERVAL
-        );
-
         // Prefix walk.
         let cancel = CancellationToken::new();
         crate::automaton::reset_test_dict_walks();

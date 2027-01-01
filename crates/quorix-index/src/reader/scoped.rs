@@ -471,6 +471,11 @@ pub struct ScopedTermDictIter<'a> {
 }
 
 impl ScopedTermDictIter<'_> {
+    /// Moves forward so that the next visible pair is the first one at or after `target`.
+    pub fn seek(&mut self, target: &[u8]) -> QuorixResult<()> {
+        Ok(self.inner.seek(target)?)
+    }
+
     /// Advances to the next visible `(term, meta)` pair without allocating per term.
     pub fn next_ref(&mut self) -> QuorixResult<Option<(&[u8], TermMeta)>> {
         self.next_ref_with_cancel(None)

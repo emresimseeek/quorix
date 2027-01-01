@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A search with `fuzziness` compared the word with every term of the field, so it grew slower with the number of distinct
+  words. Only the parts of the term dictionary that can hold a match are read now; the terms found and their scores are
+  the same ([#298](https://github.com/emresimseeek/quorix/issues/298)).
 - In a cluster, an old version of a document that had been replaced or deleted could come back after a node restarted,
   when a merge of the shard ran while its log was replayed
   ([#296](https://github.com/emresimseeek/quorix/issues/296)).
