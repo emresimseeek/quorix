@@ -775,6 +775,211 @@ mod wal_fs_tests {
     }
 
     #[test]
+    fn a_record_torn_across_sectors_is_cut_and_damage_before_a_record_is_not() {
+        let dir = TempDir::new("torn-sectors");
+        let wal_path = dir.path.join("metadata.qwal");
+        let open = || {
+            LocalWalMetadataStore::open_with_options(
+                &wal_path,
+                uuid(0xAB),
+                "wal-cluster",
+                Arc::new(SimClock::new(1000)),
+            )
+        };
+        let store = open().expect("open");
+        store
+            .apply_delta_sync(create_index_delta(0x01, "alpha", IndexSettings::new(1, 0)))
+            .expect("create alpha");
+        let first = fs::metadata(&wal_path).expect("length").len() as usize;
+        store
+            .apply_delta_sync(create_index_delta(0x02, "beta", IndexSettings::new(1, 0)))
+            .expect("create beta");
+        drop(store);
+        let whole = fs::read(&wal_path).expect("read");
+
+        // A loss of power during an append: the file has its new length, the sector with most
+        // of the header reads as zeros, and a later sector of the record is there.
+        let mut torn = whole.clone();
+        torn.extend_from_slice(b"QMWL\x01");
+        torn.resize(whole.len() + 512, 0);
+        torn.extend_from_slice(&[b'x'; 512]);
+        fs::write(&wal_path, &torn).expect("write");
+        let store = open().expect("the torn record is cut off");
+        assert_eq!(store.current_state().index_count(), 2);
+        assert_eq!(store.recovery_stats().truncated_tail_bytes, 1024);
+        drop(store);
+
+        // The same harm to a record that has a confirmed one behind it: nothing is cut.
+        for damaged in [0, 12] {
+            let mut bytes = whole.clone();
+            bytes[damaged..damaged + 4].fill(0);
+            assert!(damaged < first);
+            fs::write(&wal_path, &bytes).expect("write");
+            let err = open().expect_err("a record stands behind the damage");
+            assert!(err.to_string().contains("metadata WAL"), "{err}");
+            assert_eq!(fs::read(&wal_path).expect("read"), bytes, "left as it is");
+        }
+    }
+
+    /// Settings with a value of `length` bytes, which sets the size of the record.
+    fn noted(length: usize) -> IndexSettings {
+        let mut settings = IndexSettings::new(1, 0);
+        settings
+            .extra
+            .insert("index.note".to_owned(), "n".repeat(length));
+        settings
+    }
+
+    /// Numbers that repeat from their seed.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % limit.max(1) as u64) as usize
+        }
+    }
+
+    /// A log against its model: the records that were confirmed. The last append is harmed as a
+    /// loss of power harms it (any of its sectors lost, any shorter length), which leaves exactly
+    /// the confirmed ones; a byte of an earlier record is damaged, which is refused or harmless.
+    #[test]
+    fn a_harmed_log_never_opens_with_fewer_records_than_were_confirmed() {
+        const SECTOR: usize = 512;
+        let dir = TempDir::new("harmed");
+        let wal_path = dir.path.join("metadata.qwal");
+        let open = || {
+            LocalWalMetadataStore::open_with_options(
+                &wal_path,
+                uuid(0xAC),
+                "wal-cluster",
+                Arc::new(SimClock::new(1000)),
+            )
+        };
+        let mut failures: Vec<String> = Vec::new();
+        for seed in 1..=12_u64 {
+            let mut numbers = Numbers(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let _ = fs::remove_file(&wal_path);
+            let store = open().expect("open");
+            let confirmed = 2 + numbers.below(3);
+            let mut ends = vec![0];
+            // What a record takes besides its note, learnt from the first one.
+            let mut overhead = 0;
+            for record in 0..=confirmed {
+                let mut note = 1 + numbers.below(1800);
+                // Every other log ends its confirmed records a few bytes before a sector, so
+                // that the header of the next one lies over the boundary.
+                if seed % 2 == 0 && record + 1 == confirmed {
+                    let end = ends[record];
+                    let gap = 1 + numbers.below(19);
+                    note = (2 * SECTOR - gap - (end + overhead) % SECTOR) % SECTOR + SECTOR;
+                }
+                let settings = noted(note);
+                store
+                    .apply_delta_sync(create_index_delta(
+                        record as u8 + 1,
+                        &format!("index-{record}"),
+                        settings,
+                    ))
+                    .expect("create");
+                ends.push(fs::metadata(&wal_path).expect("length").len() as usize);
+                if record == 0 {
+                    overhead = ends[1] - note;
+                }
+            }
+            drop(store);
+            let whole = fs::read(&wal_path).expect("read");
+            let synced = ends[confirmed];
+            let records = |bytes: &[u8]| {
+                fs::write(&wal_path, bytes).expect("write");
+                open().map(|store| store.current_state().index_count())
+            };
+
+            let sectors: Vec<usize> = (synced / SECTOR..=(whole.len() - 1) / SECTOR).collect();
+            for case in 0..120 {
+                let length = synced + 1 + numbers.below(whole.len() - synced);
+                let mut torn = whole.clone();
+                for sector in &sectors {
+                    if numbers.below(2) == 0 {
+                        // What was there before: nothing, so zeros.
+                        let from = (sector * SECTOR).max(synced);
+                        let to = ((sector + 1) * SECTOR).min(torn.len());
+                        torn[from..to].fill(0);
+                    }
+                }
+                torn.truncate(if case % 2 == 0 { whole.len() } else { length });
+                let expected = confirmed + usize::from(torn == whole);
+                match records(&torn) {
+                    Ok(found) if found == expected => {}
+                    other => failures.push(format!("seed {seed} torn {case}: {other:?}")),
+                }
+            }
+            // The last confirmed record is the end of the log without the next append.
+            for case in 0..120 {
+                let mut harmed = whole[..synced].to_vec();
+                let at = numbers.below(ends[confirmed - 1]);
+                harmed[at] ^= 1 << numbers.below(8);
+                match records(&harmed) {
+                    Ok(found) if found >= confirmed => {}
+                    Err(_) => assert_eq!(fs::read(&wal_path).expect("read"), harmed),
+                    Ok(found) => failures.push(format!(
+                        "seed {seed} byte {at} case {case}: {found} of {confirmed}"
+                    )),
+                }
+            }
+        }
+        let torn = failures.iter().filter(|f| f.contains(" torn ")).count();
+        assert!(
+            failures.is_empty(),
+            "{} cases, {torn} of them torn last records; the first: {:?}",
+            failures.len(),
+            &failures[..failures.len().min(3)]
+        );
+    }
+
+    /// What a failed append of a long record leaves behind a shorter one at the same place.
+    #[test]
+    fn the_rest_of_a_longer_record_behind_a_shorter_one_is_cut() {
+        let dir = TempDir::new("leftover");
+        let wal_path = dir.path.join("metadata.qwal");
+        let write = |note: usize| {
+            let _ = fs::remove_file(&wal_path);
+            let store = LocalWalMetadataStore::open_with_options(
+                &wal_path,
+                uuid(0xAD),
+                "wal-cluster",
+                Arc::new(SimClock::new(1000)),
+            )
+            .expect("open");
+            let settings = noted(note);
+            store
+                .apply_delta_sync(create_index_delta(0x01, "alpha", settings))
+                .expect("create");
+            drop(store);
+            fs::read(&wal_path).expect("read")
+        };
+        let long = write(3000);
+        let short = write(10);
+        let mut left = short.clone();
+        left.extend_from_slice(&long[short.len()..]);
+        fs::write(&wal_path, &left).expect("write");
+        let store = LocalWalMetadataStore::open_with_options(
+            &wal_path,
+            uuid(0xAD),
+            "wal-cluster",
+            Arc::new(SimClock::new(1000)),
+        )
+        .expect("the rest is no record");
+        assert_eq!(store.current_state().index_count(), 1);
+        assert_eq!(
+            store.recovery_stats().truncated_tail_bytes as usize,
+            long.len() - short.len()
+        );
+    }
+
+    #[test]
     fn wal_restart_recovery_truncates_torn_tails_and_rejects_mid_file_corruption() {
         let dir = TempDir::new("recovery");
         let wal_path = dir.path.join("metadata.qwal");

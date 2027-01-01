@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A node did not start after a loss of power when the header of the last, unanswered change of the metadata log lay
+  over two disk sectors and one of them was lost ([#274](https://github.com/emresimseeek/quorix/issues/274)). Such a
+  record is cut off.
+- Damage inside the metadata log (the start of a record, or its length) cut off every confirmed change behind it
+  without an error ([#275](https://github.com/emresimseeek/quorix/issues/275)). The node now refuses to start, names
+  the place and how many whole records stand behind it, and leaves the file as it is.
 - Confirmed operations were also dropped without an error when a run of zeros longer than 1 MB stood in a log file
   before whole records. Such a shard is closed now. To see it, the start reads each log file to its end.
 - A single node lost confirmed documents without an error in two cases. When the newest commit of a shard could not be
@@ -1171,9 +1177,6 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
 - Fields of the type `semantic`: `fixed_char_length` snaps to the next UTF-8 character boundary when `char_limit` lands inside a surrogate pair (for example emoji), whereas OpenSearch 3.10.1 splits unpaired UTF-16 surrogates. With `skip_existing_embedding: true`, the embedding is reused when the node handling the request holds a copy of the document.
 - Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after` and `_shard_doc`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)). `_shard_doc` visits every document once across clusters, where OpenSearch 3.10.1 can lose documents at page boundaries; as in OpenSearch 3.10.1, `GET/DELETE /_search/point_in_time/_all` handles local and mixed contexts only. An idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive; ask for a `scroll` time that is longer than one cluster can deliver alone, or use a point in time with `search_after`.
-- On a mapped field that no document of a shard has a value for, a numeric sort returns `null` in `sort` where OpenSearch returns the
-  value that stands for a missing one, and `significant_terms` leaves out `doc_count` and `bg_count`
-  ([#241](https://github.com/emresimseeek/quorix/issues/241)).
 - Targets of `_split`, `_shrink` or `_clone` that 1.1.2 or older left unfinished stay blocked for reads and writes; delete them and
   run the operation again.
 - With field rules or masking, `collapse` with `inner_hits` on a masked field answers `400`.
