@@ -458,6 +458,15 @@ impl Sim {
     }
 
     async fn step(&mut self) -> Result<(), String> {
+        // A replica stays killed until its step comes, and armed faults can take the other two
+        // meanwhile. With every node down the only thing to do is to start them all, and what
+        // was confirmed has to be there.
+        if self.running().is_empty() {
+            self.count("all_down");
+            self.note("every node is down: start them and check".to_owned());
+            self.heal().await?;
+            self.verify().await?;
+        }
         let down: Vec<usize> = (0..self.members.len())
             .filter(|at| self.members[*at].node.is_none())
             .collect();
@@ -840,6 +849,68 @@ async fn run_seed(seed: u64, steps: u64) -> (Result<(), String>, BTreeMap<&'stat
 }
 
 /// `None` when the node gave no answer.
+/// With the commit of a flush held on the primary or on a replica, writes are taken by all
+/// copies, and a copy that comes back meanwhile is recovered and holds the same in the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_take_writes_and_recover_while_a_commit_is_held() {
+    let mut sim = simulation(1);
+    sim.start().await.unwrap();
+    for n in 0..4 {
+        sim.write_to(0, n, false).await;
+    }
+    for held_primary in [true, false] {
+        let primary = sim.primary().expect("a primary");
+        let [held, away] = {
+            let mut replicas = (0..3).filter(|at| *at != primary);
+            let first = replicas.next().expect("two replicas");
+            let second = replicas.next().expect("two replicas");
+            if held_primary {
+                [primary, second]
+            } else {
+                [first, second]
+            }
+        };
+        let image = sim.members[away].disk.image();
+        sim.kill(away, image).await;
+        assert!(
+            sim.copies_in_sync(primary, 2).await,
+            "the copy is not removed"
+        );
+        // Something for the flush to commit, and for the returning copy to catch up.
+        sim.write_to(primary, 4, false).await;
+        let disk = Arc::clone(&sim.members[held].disk);
+        disk.commit.hold();
+        let to: SocketAddr = addr(sim.members[held].node.as_ref().expect("runs"));
+        let path = format!("/{INDEX}/_flush");
+        let flush = tokio::spawn(async move { send(to, "POST", &path, "").await });
+        while !disk.commit.holds() && !flush.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(disk.commit.holds(), "the flush wrote no commit");
+        sim.revive(away).await.unwrap();
+        for (n, delete) in [(5, false), (1, true), (2, false), (6, false)] {
+            let (method, path, body, content) = sim.request(n, delete);
+            let reply = sim.call(primary, method, &path, &body).await;
+            // The second round deletes what the first one has deleted already.
+            assert!(
+                matches!(reply, Some((200 | 201, _))) || delete && matches!(reply, Some((404, _))),
+                "{method} {path} during the held commit: {reply:?}"
+            );
+            sim.record(primary, n, content, &reply);
+        }
+        assert!(
+            !disk.commit.ran_out(),
+            "a write waited for the held commit (primary held: {held_primary})"
+        );
+        disk.commit.release();
+        flush.await.unwrap();
+        sim.heal().await.unwrap();
+        sim.verify().await.unwrap();
+    }
+    sim.stop().await;
+    observe(None);
+}
+
 async fn send(to: SocketAddr, method: &str, path: &str, body: &str) -> Option<(u16, Value)> {
     let reply = tokio::time::timeout(REQUEST, http_request(to, method, path, body))
         .await

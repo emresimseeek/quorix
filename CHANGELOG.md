@@ -50,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also committed ones ([#276](https://github.com/emresimseeek/quorix/issues/276)). The node now refuses to start, names
   the file, the place and the way out, and leaves the file as it is. It also refuses a log that lacks an entry recorded
   as committed. A torn last write is cut as before. The log can still be read by 1.3.0.
+- Writes and gets of a shard waited while its commit was synced, at every flush, refresh and end of a merge, and a write
+  with `refresh=true` held up the others of the shard for the same time. The commit is now written beside them
+  ([#256](https://github.com/emresimseeek/quorix/issues/256)).
 - Confirmed operations were also dropped without an error when a run of zeros longer than 1 MB stood in a log file
   before whole records. Such a shard is closed now. To see it, the start reads each log file to its end.
 - A single node lost confirmed documents without an error in two cases. When the newest commit of a shard could not be
