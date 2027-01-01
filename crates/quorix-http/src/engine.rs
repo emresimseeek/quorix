@@ -72,6 +72,7 @@ use crate::replication::{
 use crate::sax::{ArenaValue, DedupObject, DocArenaPool, SourceCodecPath, parse_document_dedup};
 use crate::segment_sink::{SearchSegmentSink, SegmentFileStore};
 
+mod closed;
 mod index_field;
 mod partial_aggs;
 pub(crate) use partial_aggs::PartialAggsRun;
@@ -755,6 +756,17 @@ pub trait NodePersistence: Send + Sync {
         Err(QuorixError::IllegalState {
             reason: "this persistence cannot receive the files of an index".to_owned(),
         })
+    }
+
+    /// Reads the files of a shard that a node without a cluster left closed. Changes no more
+    /// than a start does. Returns `None` when this persistence cannot do it.
+    fn recover_closed_shard(
+        &self,
+        _meta: &IndexMetadata,
+        _key: ShardKey,
+        _node: &quorix_common::NodeId,
+    ) -> Option<QuorixResult<RecoveredIndexData>> {
+        None
     }
 
     /// Reopens a shard from its durable state on disk after a tragic primary WAL append error.
@@ -5465,6 +5477,11 @@ pub struct SingleNodeEngine {
     #[cfg(test)]
     test_before_pressure_flush: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     started: Instant,
+    /// Shards that could not be opened when the node started, with the reason. Their files stay
+    /// as they are, and no empty shard takes their place.
+    closed_shards: RwLock<BTreeMap<(IndexUuid, u32), closed::ClosedShard>>,
+    /// Held by a try to open a closed shard and by the removal of its files.
+    closed_attempt: Mutex<()>,
 }
 
 impl std::fmt::Debug for SingleNodeEngine {
@@ -6133,6 +6150,8 @@ impl SingleNodeEngine {
             node_auto_create_index: RwLock::new(None),
             node_disk_watermarks: std::sync::OnceLock::new(),
             allocation: crate::allocation::Ledger::new(),
+            closed_shards: RwLock::default(),
+            closed_attempt: Mutex::default(),
             async_searches: crate::async_search::AsyncSearchStore::default(),
             coordinator: LocalSearchCoordinator::new(Arc::clone(&pools)),
             pools: Arc::clone(&pools),
@@ -6754,6 +6773,7 @@ impl SingleNodeEngine {
             Err(QuorixError::NoLocalCopy { .. }) => {
                 self.apply_cluster_state()?;
                 self.shard_units(name)
+                    .map_err(|err| self.refused_write(name, err))
             }
             found => found,
         }
@@ -6839,6 +6859,7 @@ impl SingleNodeEngine {
             Err(QuorixError::NoLocalCopy { .. }) => {
                 self.apply_cluster_state()?;
                 self.shard(name)
+                    .map_err(|err| self.refused_write(name, err))
             }
             found => found,
         }
@@ -7900,6 +7921,11 @@ impl SingleNodeEngine {
     /// The copy to write `name` to, created when the index does not exist. Called outside all
     /// engine locks: another request may have created the index a moment ago.
     fn ensure_index(&self, name: &str) -> QuorixResult<Arc<IndexShard>> {
+        self.open_or_create_index(name)
+            .map_err(|err| self.refused_write(name, err))
+    }
+
+    fn open_or_create_index(&self, name: &str) -> QuorixResult<Arc<IndexShard>> {
         if let Some(target) = self.resolve_write_alias_target(name)? {
             return self.shard_to_write(&target);
         }
@@ -13581,7 +13607,8 @@ impl SingleNodeEngine {
                 Ok(units) => units,
                 Err(QuorixError::IndexNotFound { .. } | QuorixError::NoLocalCopy { .. }) => {
                     let first = self.ensure_index(name)?;
-                    self.shard_units(&first.name)?
+                    self.shard_units(&first.name)
+                        .map_err(|err| self.refused_write(&first.name, err))?
                 }
                 Err(err) => return Err(err),
             }
@@ -16291,7 +16318,14 @@ impl SingleNodeEngine {
                         self.check_primaries_for_read(meta)
                     }
                 }) {
-                    Ok(()) => kept.push(name),
+                    Ok(()) => {
+                        // A closed shard of a split index is one the search does not reach.
+                        let closed = self.failed_shards_of(meta.uuid).len();
+                        resolved.unassigned_shards = resolved
+                            .unassigned_shards
+                            .saturating_add(u32::try_from(closed).unwrap_or(u32::MAX));
+                        kept.push(name);
+                    }
                     Err(err)
                         if wildcard_only
                             && crate::indices_ops::is_closed_error(&err)
@@ -26088,7 +26122,7 @@ mod tests {
 
             fn node_http(
                 &self,
-                _node: &NodeId,
+                _node: &quorix_common::NodeId,
                 _request: NodeHttpRequest,
             ) -> BoxFuture<'_, QuorixResult<NodeHttpResponse>> {
                 Box::pin(std::future::ready(Err(QuorixError::ServiceUnavailable {

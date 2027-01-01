@@ -604,7 +604,7 @@ impl DiskNodePersistence {
         index_name: &str,
         key: ShardKey,
     ) -> QuorixResult<RecoveredIndexData> {
-        self.recover_index_inner(index_name, key, false, false)
+        self.recover_index_inner(index_name, key, false, false, false)
     }
 
     /// Like [`Self::recover_index`], but refuses missing, bare, or unreadable directories without
@@ -614,7 +614,7 @@ impl DiskNodePersistence {
         index_name: &str,
         key: ShardKey,
     ) -> QuorixResult<RecoveredIndexData> {
-        self.recover_index_inner(index_name, key, true, false)
+        self.recover_index_inner(index_name, key, true, false, false)
     }
 
     /// Like [`Self::recover_existing_index`], and when `accept_data_loss` is `true` (explicit
@@ -627,7 +627,7 @@ impl DiskNodePersistence {
         key: ShardKey,
         accept_data_loss: bool,
     ) -> QuorixResult<RecoveredIndexData> {
-        self.recover_index_inner(index_name, key, true, accept_data_loss)
+        self.recover_index_inner(index_name, key, true, accept_data_loss, false)
     }
 
     fn recover_index_inner(
@@ -636,6 +636,8 @@ impl DiskNodePersistence {
         key: ShardKey,
         require_existing: bool,
         accept_data_loss: bool,
+        // Report a file that could not be read as an I/O error, not as corruption.
+        tell_io_apart: bool,
     ) -> QuorixResult<RecoveredIndexData> {
         let shard_dir = self.shard_dir_for(index_name, key);
         // A swap of directories that a crash interrupted is completed first.
@@ -715,7 +717,16 @@ impl DiskNodePersistence {
                 wal_opts,
             )
             .await
-            .map_err(QuorixError::from)?;
+            .map_err(|err| {
+                if tell_io_apart && err.may_pass() {
+                    QuorixError::Io {
+                        reason: err.to_string(),
+                        caused_by: None,
+                    }
+                } else {
+                    QuorixError::from(err)
+                }
+            })?;
 
             if require_existing
                 && state.commit_meta.is_none()
@@ -1756,6 +1767,38 @@ impl NodePersistence for DiskNodePersistence {
             .flat_map(|batch| batch.records.iter().map(|record| record.seq_no))
             .min()
             .and_then(|seq| i64::try_from(seq).ok())
+    }
+
+    fn recover_closed_shard(
+        &self,
+        meta: &quorix_common::IndexMetadata,
+        key: ShardKey,
+        node: &quorix_common::NodeId,
+    ) -> Option<QuorixResult<RecoveredIndexData>> {
+        let refused = |reason: String| {
+            Some(Err(QuorixError::StorageCorruption {
+                reason,
+                caused_by: None,
+            }))
+        };
+        let layout =
+            crate::split_files::inspect_index_layout(&self.index_dir_for(&meta.name, key.uuid));
+        match layout.map(|l| crate::split_files::reconcile_disk_layout(l, meta, node)) {
+            Ok(
+                crate::split_files::LayoutAction::Open | crate::split_files::LayoutAction::Absent,
+            ) => {}
+            Ok(_) => return refused("its files do not fit the index".to_owned()),
+            Err(err) => return Some(Err(err)),
+        }
+        // A missing directory may be a disk that is not there: never an empty shard for it.
+        if let Err(err) = std::fs::read_dir(self.shard_dir_for(&meta.name, key)) {
+            return Some(Err(err.into()));
+        }
+        self.async_wal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|batch| batch.key != key);
+        Some(self.recover_index_inner(&meta.name, key, false, false, true))
     }
 
     fn reopen_shard_data(

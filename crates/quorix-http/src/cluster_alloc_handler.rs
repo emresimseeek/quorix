@@ -378,6 +378,21 @@ fn op_allocation_explain(
         .iter()
         .find(|p| p.index == index && p.shard_id == shard && p.primary == primary)
         .map(|p| (p.node_id.clone(), p.state));
+    let closed = if primary {
+        engine.failed_shards_of(known.uuid)
+    } else {
+        Vec::new()
+    };
+    let failed = closed
+        .into_iter()
+        .find(|(unit, _)| *unit == shard)
+        .map(|(_, closed)| (closed.reason, closed.tries));
+    if failed.is_some() {
+        explanation.can_allocate = "no".to_owned();
+        explanation.unassigned_info = Some("ALLOCATION_FAILED".to_owned());
+        explanation.allocate_explanation = "cannot allocate because allocation is not permitted to any of the nodes that hold an in-sync shard copy".to_owned();
+    }
+
     let mut out = Vec::with_capacity(512);
     write_explanation_json(
         &mut out,
@@ -386,7 +401,12 @@ fn op_allocation_explain(
         current.as_ref(),
         include_disk,
         include_yes,
-        refused,
+        (
+            refused || failed.is_some(),
+            failed
+                .as_ref()
+                .map(|(reason, tries)| (reason.as_str(), *tries)),
+        ),
     );
     Ok(ok_json(StatusCode::OK, out))
 }
@@ -457,6 +477,11 @@ async fn op_reroute(
     let dry_run = query_bool(ctx.uri.query(), "dry_run", false);
     let retry_failed = query_bool(ctx.uri.query(), "retry_failed", false);
     let explain = query_bool(ctx.uri.query(), "explain", false);
+
+    // Before the answer is built, which then shows what the try has opened.
+    if retry_failed && !dry_run && !engine.cluster().is_clustered() {
+        engine.retry_closed_shards().await?;
+    }
 
     let mut commands = Vec::new();
     if !ctx.body.is_empty() {
@@ -719,7 +744,6 @@ async fn op_reroute(
         out.push(b']');
     }
     out.push(b'}');
-    let _ = retry_failed;
     Ok(ok_json(StatusCode::OK, out))
 }
 
@@ -861,6 +885,34 @@ fn resolve_index_and_unit(
     Ok((meta.uuid, unit))
 }
 
+/// No command changes a shard this node could not open: an empty primary would replace its
+/// files, and a stale one cannot be read from them.
+fn refuse_closed_shard(
+    engine: &SingleNodeEngine,
+    state: &quorix_common::ClusterState,
+    command: &RerouteCommand,
+) -> Result<(), String> {
+    let (RerouteCommand::Move { index, shard, .. }
+    | RerouteCommand::Cancel { index, shard, .. }
+    | RerouteCommand::AllocateReplica { index, shard, .. }
+    | RerouteCommand::AllocateStalePrimary { index, shard, .. }
+    | RerouteCommand::AllocateEmptyPrimary { index, shard, .. }) = command;
+    let Some(meta) = state.index_by_name(index) else {
+        return Ok(());
+    };
+    match engine
+        .failed_shards_of(meta.uuid)
+        .into_iter()
+        .find(|(unit, _)| unit == shard)
+    {
+        Some((_, closed)) => Err(format!(
+            "[{index}][{shard}] could not be opened: {}. Delete the index and load it again, or repair its files and use retry_failed",
+            closed.reason
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Validates and turns one reroute command into its cluster-state delta and YES explanation.
 async fn prepare_command(
     engine: &SingleNodeEngine,
@@ -871,6 +923,8 @@ async fn prepare_command(
 ) -> Result<(quorix_common::ClusterStateDelta, RerouteDecision), RerouteFailure> {
     use quorix_common::ClusterStateDelta;
     let decider = default_decider_name(command);
+    refuse_closed_shard(engine, state, command)
+        .map_err(|reason| RerouteFailure::illegal(decider, reason))?;
     match command {
         RerouteCommand::Move {
             index,
@@ -1292,7 +1346,7 @@ fn write_explanation_json(
     current: Option<&(quorix_common::NodeId, ShardAllocationState)>,
     include_disk: bool,
     include_yes: bool,
-    attempted: bool,
+    (attempted, closed): (bool, Option<(&str, u32)>),
 ) {
     use quorix_cluster::DeciderDecision;
     out.push(b'{');
@@ -1330,6 +1384,14 @@ fn write_explanation_json(
         out.push(b',');
         write_key(out, "at");
         write_json_str(out, &iso_utc(crate::cluster_report::now_millis()));
+        if let Some((details, tries)) = closed {
+            out.push(b',');
+            write_key(out, "failed_allocation_attempts");
+            out.extend_from_slice(tries.to_string().as_bytes());
+            out.push(b',');
+            write_key(out, "details");
+            write_json_str(out, details);
+        }
         out.push(b',');
         write_key(out, "last_allocation_status");
         write_json_str(out, if attempted { "no" } else { "no_attempt" });

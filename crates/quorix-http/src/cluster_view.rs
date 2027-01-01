@@ -23,6 +23,8 @@ pub(crate) struct IndexView {
     pub allocation: IndexAllocation,
     /// Allocations of units `1..n` for a split index; empty for a whole index.
     pub shard_allocations: Vec<IndexAllocation>,
+    /// Shards this node could not open.
+    pub failed: std::collections::BTreeSet<u32>,
 }
 
 impl IndexView {
@@ -84,13 +86,21 @@ impl ClusterView {
         // `primary_open_reports()` already refreshes this node's own report via its registered
         // hook, avoiding a second scan of local shards per view.
         let reports = cluster.primary_open_reports();
-        Self::from_parts_with_reports(
+        let mut view = Self::from_parts_with_reports(
             engine.metadata_store().current_state(),
             local,
             cluster.cluster_manager(),
             Some(&engine.placement()),
             &reports,
-        )
+        );
+        for index in &mut view.indices {
+            index.failed = engine
+                .failed_shards_of(index.uuid)
+                .into_iter()
+                .map(|(unit, _)| unit)
+                .collect();
+        }
+        view
     }
 
     /// Builds the view of `state` as seen from `local`.
@@ -205,6 +215,7 @@ impl ClusterView {
                 routing,
                 allocation,
                 shard_allocations,
+                failed: std::collections::BTreeSet::new(),
             });
         }
         indices.sort_by(|a, b| a.name.cmp(&b.name));
