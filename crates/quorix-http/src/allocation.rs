@@ -283,6 +283,13 @@ pub(crate) fn with_request_timeout(
     }
 }
 
+impl Ledger {
+    /// Has the placement worked out again although the cluster state did not change.
+    pub(crate) fn forget(&self) {
+        *self.current.write().unwrap_or_else(|p| p.into_inner()) = Arc::default();
+    }
+}
+
 impl SingleNodeEngine {
     /// Where the primaries are for the current state, worked out again when the state changed.
     pub(crate) fn placement(&self) -> Arc<Placement> {
@@ -355,12 +362,13 @@ impl SingleNodeEngine {
             })
             .unwrap_or_default();
         let node = NodeFacts::of(&self.local_node());
-        let active = inner.reconcile(
+        let mut active = inner.reconcile(
             &state,
             &allocation_settings(&cluster),
             &node,
             self.allocation.started_ms,
         );
+        self.leave_failed_shards_out(&state, &mut active);
         let next = Arc::new(Placement {
             version: state.state_version,
             active,
@@ -371,6 +379,34 @@ impl SingleNodeEngine {
             .write()
             .unwrap_or_else(|p| p.into_inner()) = Arc::clone(&next);
         next
+    }
+
+    /// A shard that could not be opened is not active. The shards of an index that was not
+    /// split into units share their files, so all of them fail together.
+    fn leave_failed_shards_out(
+        &self,
+        state: &ClusterState,
+        active: &mut Arc<HashMap<IndexUuid, Vec<bool>>>,
+    ) {
+        for (uuid, meta) in state.indices.iter() {
+            let failed = self.failed_shards_of(*uuid);
+            if failed.is_empty() {
+                continue;
+            }
+            let count = meta.settings.number_of_shards.max(1) as usize;
+            let shards = Arc::make_mut(active)
+                .entry(*uuid)
+                .or_insert_with(|| vec![true; count]);
+            if meta.is_split() {
+                for (unit, _) in failed {
+                    if let Some(shard) = shards.get_mut(unit as usize) {
+                        *shard = false;
+                    }
+                }
+            } else {
+                shards.fill(false);
+            }
+        }
     }
 
     /// Whether the node may hold a copy of an index with these settings; used for

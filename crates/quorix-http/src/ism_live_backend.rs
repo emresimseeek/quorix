@@ -716,10 +716,16 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         let Some(engine) = self.engine() else {
             return Vec::new();
         };
+        // No action of a policy touches an index with a shard that could not be opened.
         engine
             .list_indices()
             .into_iter()
             .map(|summary| summary.name)
+            .filter(|name| {
+                !engine
+                    .get_index_metadata(name)
+                    .is_ok_and(|meta| !engine.failed_shards_of(meta.uuid).is_empty())
+            })
             .collect()
     }
 }

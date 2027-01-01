@@ -542,7 +542,10 @@ pub(crate) fn shard_rows(
             }
             if routing.node_id.is_none() {
                 let alloc = index.unit_allocation(routing.shard_id.as_u32());
-                let reason = if routing.primary || alloc.in_sync.is_empty() {
+                let reason = if routing.primary && index.failed.contains(&routing.shard_id.as_u32())
+                {
+                    "ALLOCATION_FAILED"
+                } else if routing.primary || alloc.in_sync.is_empty() {
                     "INDEX_CREATED"
                 } else {
                     "NODE_LEFT"
@@ -1001,7 +1004,9 @@ fn write_routing_entry(out: &mut Vec<u8>, index: &IndexView, routing: &ShardRout
             out.push(b'}');
         }
         None => {
-            let reason = if index
+            let reason = if routing.primary && index.failed.contains(&routing.shard_id.as_u32()) {
+                "ALLOCATION_FAILED"
+            } else if index
                 .unit_allocation(routing.shard_id.as_u32())
                 .in_sync
                 .is_empty()

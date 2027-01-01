@@ -479,6 +479,11 @@ impl QuorixNode {
         }
         for (key, index_name) in cluster_indices {
             if skip_uuids.contains(&key.uuid) {
+                if !clustered {
+                    let reason =
+                        "its files do not fit the index; see index_layout_mismatch in the log";
+                    engine.fail_shard(&index_name, key, reason.to_owned());
+                }
                 continue;
             }
             // In a cluster, a shard whose copies are on other nodes has no files here. A node
@@ -490,8 +495,31 @@ impl QuorixNode {
                 .index_by_uuid(&key.uuid)
                 .and_then(|meta| meta.unit_allocation(key.shard))
                 .is_none_or(|alloc| without_other_copies(alloc, &node_id));
-            let (segments, records) =
-                restore_local_index(&engine, &persistence, &index_name, key, complete_holes)?;
+            let (segments, records) = match restore_local_index(
+                &engine,
+                &persistence,
+                &index_name,
+                key,
+                complete_holes,
+            ) {
+                Ok(recovered) => recovered,
+                // A node that runs alone goes on without the shard: ending here would take
+                // every other index with it, and the requests that could repair or delete it.
+                Err(err) if !clustered => {
+                    logger.error(
+                        "quorix-cli",
+                        "shard_recovery_failed",
+                        &[
+                            ("index", &index_name),
+                            ("shard", &key.shard.to_string()),
+                            ("error", &err.to_string()),
+                        ],
+                    );
+                    engine.fail_shard(&index_name, key, err.to_string());
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             // Standalone has no promoter; keep the reopened shard term at least at state term.
             if !clustered
                 && let Some(state_term) = cluster_state
@@ -505,6 +533,9 @@ impl QuorixNode {
             recovered_segments += segments;
             replayed_wal_records += records;
             recovered_indices += 1;
+        }
+        if !clustered {
+            engine.spawn_closed_shard_retry();
         }
         logger.info(
             "quorix-cli",

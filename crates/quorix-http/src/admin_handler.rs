@@ -1694,7 +1694,13 @@ impl<F> AdminHttpHandler<F> {
                 let mut unit_rows = match engine.stats_data_units(&name, with_fields) {
                     Ok(rows) => rows,
                     // A node that holds no copy of the index has no numbers of its own.
-                    Err(_) if engine.cluster().is_clustered() => Vec::new(),
+                    // Nor has one whose shards are closed.
+                    Err(_)
+                        if engine.cluster().is_clustered()
+                            || !engine.failed_shards_of(meta.uuid).is_empty() =>
+                    {
+                        Vec::new()
+                    }
                     Err(err) => return Err(err),
                 };
                 let iv = view.index(&name);
@@ -1921,6 +1927,10 @@ impl<F> AdminHttpHandler<F> {
             if !entries.is_empty() {
                 return Json::Obj(entries);
             }
+        }
+        // A closed shard has no copy to list.
+        if unit_rows.is_empty() && view.index(name).is_some_and(|i| !i.failed.is_empty()) {
+            return Json::Obj(Vec::new());
         }
         let data = unit_rows.first().map_or(fallback_data, |(_, d)| d);
         let primary = view.index(name).is_none_or(|i| {
@@ -3897,6 +3907,7 @@ mod tests {
             ],
             allocation: IndexAllocation::default(),
             shard_allocations: vec![IndexAllocation::default(), IndexAllocation::default()],
+            failed: std::collections::BTreeSet::new(),
         };
         let roles = local_split_unit_roles(Some(&iv), &n1).expect("roles");
         assert_eq!(roles.len(), 2);

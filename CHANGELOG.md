@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it no longer took part in the cluster, its copies stayed unassigned or recovering, and the probes of Kubernetes did not
   notice. The process now logs the reason and ends with exit code 1, so that it is started again
   ([#259](https://github.com/emresimseeek/quorix/issues/259)).
+- A single node started not at all when the files of one shard could not be read. It now starts and leaves that shard
+  closed: health is red, `_cat/shards` and `_cluster/allocation/explain` name it with the reason, the other indices
+  work, and its files are not touched. A shard closed by an error that can pass (I/O error, disk full, too many open
+  files) is tried again every 1 to 60 seconds and opens without a restart. Damaged files are not tried in a loop: put
+  them back and call `POST /_cluster/reroute?retry_failed=true`, or delete the index and load it again. An index whose
+  directories do not fit its layout is reported the same way instead of as green
+  ([#264](https://github.com/emresimseeek/quorix/issues/264)).
 - `percolate` reads the percolated document and the stored queries with the analyzers of their fields, multi-fields
   included. Before, every text field was read by the `standard` analyzer, so queries matched or missed documents
   where the field has another one ([#260](https://github.com/emresimseeek/quorix/issues/260)).

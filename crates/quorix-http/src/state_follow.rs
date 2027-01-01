@@ -850,6 +850,8 @@ impl SingleNodeEngine {
         deferred_deletes: &mut BTreeMap<ShardKey, String>,
         deferred_history_ops: &mut bool,
     ) -> QuorixResult<()> {
+        // First, as it waits for a try that may still add a unit of a deleted index.
+        let discarded = self.discard_deleted_failed_shards(state);
         let local: Vec<Vec<Arc<IndexShard>>> = self
             .indices
             .read()
@@ -858,7 +860,7 @@ impl SingleNodeEngine {
             .cloned()
             .collect();
         let mut present: HashSet<ShardKey> = HashSet::new();
-        let mut first_error: Option<QuorixError> = None;
+        let mut first_error: Option<QuorixError> = discarded.err();
         for units in local {
             let mut dropped_keys = Vec::new();
             let mut index_name = None;

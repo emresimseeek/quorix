@@ -506,6 +506,32 @@ pub enum ShardRecoveryError {
     Io(QuorixError),
 }
 
+impl ShardRecoveryError {
+    /// Whether a later try may succeed although nothing repaired the files: an I/O error, or
+    /// a file that could not be opened or read.
+    #[must_use]
+    pub fn may_pass(&self) -> bool {
+        match self {
+            Self::Io(_) => true,
+            Self::QuarantineRequired {
+                corrupted_commits,
+                corrupted_segments,
+                ..
+            } => {
+                corrupted_commits.iter().any(|(_, why)| {
+                    why.starts_with("open failed") || why.starts_with("read failed")
+                }) || corrupted_segments.iter().any(|segment| {
+                    matches!(
+                        segment,
+                        SegmentCorruption::MissingOrUnreadableFile { .. }
+                            | SegmentCorruption::MissingAuxiliaryFile { .. }
+                    )
+                })
+            }
+        }
+    }
+}
+
 impl fmt::Display for ShardRecoveryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
