@@ -71,7 +71,7 @@ Answers are compared with a real OpenSearch 3.10.1 node before each release. The
 [changelog](CHANGELOG.md#known-differences):
 
 - indices created before 1.0.6 are not split over nodes until `POST /{index}/_convert_shards` is run in a cluster; on those unsplit indices, each copy is complete, the same `_id` written with two routings is one document, and `_cat/shards` shows the index document count on every shard
-- index files are Quorix segments: OpenSearch data directories and snapshots are not read (`quorix migrate` copies the data of a running cluster), and JVM plugins do not load
+- index files are Quorix segments: OpenSearch data directories are not read (`quorix migrate snapshot-import` imports the documents of a snapshot of OpenSearch 2.19 or 3.10.1; only a file system repository was tried, not S3, `quorix migrate reindex` copies the data of a running cluster), and JVM plugins do not load
 - Painless leaves out Java classes that scripts rarely need: `Bidi`, `BreakIterator`, `Collator`, `Normalizer`, `AttributedString`,
   `ChoiceFormat`, `MessageFormat`, `Currency`, `Formatter`, `DateTimeFormatterBuilder`, `ZoneRules`, `Spliterator`,
   `Character.UnicodeBlock`, `Character.UnicodeScript`, `StackTraceElement`, and calendars other than ISO; texts of dates and

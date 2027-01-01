@@ -1,0 +1,39 @@
+{"_id": "1", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox ", "n": 1, "tags": ["a", "b1"], "title": "item 1 of routed"}}
+{"_id": "10", "_routing": "r1", "_source": {"body": "the quick brown fox ", "n": 10, "tags": ["a", "b3"], "title": "item 10 of routed"}}
+{"_id": "11", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox ", "n": 11, "tags": ["a", "b4"], "title": "item 11 of routed"}}
+{"_id": "12", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox ", "n": 12, "tags": ["a", "b5"], "title": "item 12 of routed"}}
+{"_id": "13", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 13, "tags": ["a", "b6"], "title": "item 13 of routed"}}
+{"_id": "14", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 14, "tags": ["a", "b0"], "title": "item 14 of routed"}}
+{"_id": "15", "_routing": "r0", "_source": {"body": "the quick brown fox ", "n": 15, "tags": ["a", "b1"], "title": "item 15 of routed"}}
+{"_id": "16", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox ", "n": 16, "tags": ["a", "b2"], "title": "item 16 of routed"}}
+{"_id": "17", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox ", "n": 17, "tags": ["a", "b3"], "title": "item 17 of routed"}}
+{"_id": "18", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 18, "tags": ["a", "b4"], "title": "item 18 of routed"}}
+{"_id": "19", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 19, "tags": ["a", "b5"], "title": "item 19 of routed"}}
+{"_id": "2", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox ", "n": 2, "tags": ["a", "b2"], "title": "item 2 of routed"}}
+{"_id": "20", "_routing": "r2", "_source": {"body": "the quick brown fox ", "n": 20, "tags": ["a", "b6"], "title": "item 20 of routed"}}
+{"_id": "21", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox ", "n": 21, "tags": ["a", "b0"], "title": "item 21 of routed"}}
+{"_id": "22", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox ", "n": 22, "tags": ["a", "b1"], "title": "item 22 of routed"}}
+{"_id": "23", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 23, "tags": ["a", "b2"], "title": "item 23 of routed"}}
+{"_id": "24", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 24, "tags": ["a", "b3"], "title": "item 24 of routed"}}
+{"_id": "25", "_routing": "r1", "_source": {"body": "the quick brown fox ", "n": 25, "tags": ["a", "b4"], "title": "item 25 of routed"}}
+{"_id": "26", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox ", "n": 26, "tags": ["a", "b5"], "title": "item 26 of routed"}}
+{"_id": "27", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox ", "n": 27, "tags": ["a", "b6"], "title": "item 27 of routed"}}
+{"_id": "28", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 28, "tags": ["a", "b0"], "title": "item 28 of routed"}}
+{"_id": "29", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 29, "tags": ["a", "b1"], "title": "item 29 of routed"}}
+{"_id": "3", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 3, "tags": ["a", "b3"], "title": "item 3 of routed"}}
+{"_id": "30", "_routing": "r0", "_source": {"body": "the quick brown fox ", "n": 30, "tags": ["a", "b2"], "title": "item 30 of routed"}}
+{"_id": "31", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox ", "n": 31, "tags": ["a", "b3"], "title": "item 31 of routed"}}
+{"_id": "32", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox ", "n": 32, "tags": ["a", "b4"], "title": "item 32 of routed"}}
+{"_id": "33", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 33, "tags": ["a", "b5"], "title": "item 33 of routed"}}
+{"_id": "34", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 34, "tags": ["a", "b6"], "title": "item 34 of routed"}}
+{"_id": "35", "_routing": "r2", "_source": {"body": "the quick brown fox ", "n": 35, "tags": ["a", "b0"], "title": "item 35 of routed"}}
+{"_id": "36", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox ", "n": 36, "tags": ["a", "b1"], "title": "item 36 of routed"}}
+{"_id": "37", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox ", "n": 37, "tags": ["a", "b2"], "title": "item 37 of routed"}}
+{"_id": "38", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 38, "tags": ["a", "b3"], "title": "item 38 of routed"}}
+{"_id": "39", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 39, "tags": ["a", "b4"], "title": "item 39 of routed"}}
+{"_id": "4", "_routing": "r1", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 4, "tags": ["a", "b4"], "title": "item 4 of routed"}}
+{"_id": "40", "_routing": "r1", "_source": {"body": "the quick brown fox ", "n": 40, "tags": ["a", "b5"], "title": "item 40 of routed"}}
+{"_id": "5", "_routing": "r2", "_source": {"body": "the quick brown fox ", "n": 5, "tags": ["a", "b5"], "title": "item 5 of routed"}}
+{"_id": "6", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox ", "n": 6, "tags": ["a", "b6"], "title": "item 6 of routed"}}
+{"_id": "8", "_routing": "r2", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 8, "tags": ["a", "b1"], "title": "item 8 of routed"}}
+{"_id": "9", "_routing": "r0", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 9, "tags": ["a", "b2"], "title": "item 9 of routed"}}

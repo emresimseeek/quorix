@@ -51,6 +51,9 @@ prost = { workspace = true }
 rustls = { workspace = true, default-features = false, features = ["ring", "std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+flate2 = "1.1.11"
+zstd = "0.14.5"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 zeroize.workspace = true
 tokio = { workspace = true, features = [

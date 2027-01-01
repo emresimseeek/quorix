@@ -11,6 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+quorix-cli = { path = "../crates/quorix-cli" }
 quorix-http = { path = "../crates/quorix-http" }
 quorix-index = { path = "../crates/quorix-index" }
 quorix-painless = { path = "../crates/quorix-painless" }
@@ -63,6 +64,13 @@ bench = false
 [[bin]]
 name = "fuzz_wasm_host"
 path = "fuzz_targets/fuzz_wasm_host.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_opensearch"
+path = "fuzz_targets/fuzz_opensearch.rs"
 test = false
 doc = false
 bench = false
