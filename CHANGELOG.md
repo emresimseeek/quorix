@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `quorix migrate clone-meta --include-ism` copied only the first 20 ISM policies of the source, without an error, and
+  `migrate preflight` looked at no more ([#290](https://github.com/emresimseeek/quorix/issues/290)). All are read now.
 - In a cluster, a node that built a snapshot of the cluster state while it received one from the
   leader could be left with a file it cannot read, or with an older state than its log allows. Such a
   node did not start again ([#279](https://github.com/emresimseeek/quorix/issues/279)). The two writes now run one after the other, and an older snapshot never

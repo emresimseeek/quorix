@@ -246,7 +246,7 @@ fn blue_preflight_handler(expected_auth: Option<String>, include_red: bool) -> M
                     "catalog": { "aliases": { "catalog_read": {} } }
                 }),
             ),
-            ("GET", "/_plugins/_ism/policies") => {
+            ("GET", "/_plugins/_ism/policies?size=1000&from=0") => {
                 let mut actions = vec![
                     json!({ "rollover": { "min_index_age": "1d" } }),
                     json!({ "read_only": {} }),
@@ -413,7 +413,7 @@ async fn clone_meta_dry_run_and_apply_to_live_quorix_node() {
                 "orders": { "aliases": { "orders_live": {} } }
             }),
         ),
-        ("GET", "/_plugins/_ism/policies") => (
+        ("GET", "/_plugins/_ism/policies?size=1000&from=0") => (
             200,
             json!({
                 "policies": [{
@@ -898,4 +898,61 @@ async fn a_write_during_a_reindex_gets_the_default_pipeline_and_the_copies_do_no
     node.shutdown_gracefully(Duration::from_secs(5))
         .await
         .expect("shutdown");
+}
+
+/// A source with 25 ISM policies that gives them ten at a time, whatever size is asked for.
+fn source_with_many_policies() -> MockHandler {
+    Arc::new(|method, path, _auth, _body| {
+        let Some(query) = path.strip_prefix("/_plugins/_ism/policies?") else {
+            return match (method, path) {
+                ("GET", _) => (200, json!({})),
+                _ => (404, json!({})),
+            };
+        };
+        let from: usize = query
+            .split('&')
+            .find_map(|part| part.strip_prefix("from="))
+            .and_then(|from| from.parse().ok())
+            .unwrap_or(0);
+        let policies: Vec<Value> = (from..25.min(from + 10))
+            .map(|i| json!({"_id": format!("p{i:02}"), "policy": {"states": []}}))
+            .collect();
+        (200, json!({"policies": policies, "total_policies": 25}))
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_page_of_the_ism_policies_is_read() {
+    let source = spawn_mock_server(source_with_many_policies()).await;
+    let url = source.url.clone();
+    let (clone, preflight) = tokio::task::spawn_blocking(move || {
+        let run = |args: &[&str]| {
+            let out = Command::new(BIN).args(args).output().expect("migrate");
+            serde_json::from_slice::<Value>(&out.stdout).expect("report")
+        };
+        (
+            run(&[
+                "migrate",
+                "clone-meta",
+                "--from",
+                &url,
+                "--to",
+                &url,
+                "--include-ism",
+                "--dry-run",
+                "--json",
+            ]),
+            run(&["migrate", "preflight", "--from", &url, "--json"]),
+        )
+    })
+    .await
+    .expect("join");
+    let planned = clone["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .filter(|op| op["kind"] == "ism_policy")
+        .count();
+    assert_eq!(planned, 25, "{clone}");
+    assert_eq!(preflight["ism_policy_count"], 25, "{preflight}");
 }

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::clone_meta::{CloneMetaArgs, CloneMetaReport, clone_metadata, is_dashboard_index};
 use super::deferred;
@@ -380,6 +380,8 @@ async fn reindex_one_index(
         }
     };
 
+    let slices = usable_slices(slices, before, held.as_ref());
+    result.slices = slices;
     let copy = Arc::new(Copy {
         source: source.clone(),
         target: target.clone(),
@@ -468,6 +470,26 @@ async fn reindex_one_index(
 
     result.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     result
+}
+
+/// The slices a source takes for an index. OpenSearch cuts a shard into parts by `_id`, which a
+/// shard without documents does not have: it refuses such a search. With no more slices than shards
+/// each slice has whole shards. An index without documents is read by one scroll, which is not
+/// sliced and still gives what arrived since the count.
+fn usable_slices(wanted: usize, documents: u64, settings: Option<&Map<String, Value>>) -> usize {
+    if documents == 0 {
+        return 1;
+    }
+    // A name without settings of its own, such as an alias, has shards that are not known.
+    match settings
+        .and_then(|settings| settings.get("index.number_of_shards"))
+        .and_then(Value::as_str)
+        .and_then(|shards| shards.parse::<usize>().ok())
+    {
+        Some(1) => wanted,
+        Some(shards) => wanted.min(shards),
+        None => 1,
+    }
 }
 
 /// The documents a search of `index` sees now.
@@ -799,4 +821,23 @@ pub fn format_reindex_report(report: &ReindexReport) -> String {
         out.push_str("\nResult: FAIL\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_is_not_asked_for_more_slices_than_it_takes() {
+        let shards = |n: &str| {
+            let mut settings = Map::new();
+            settings.insert("index.number_of_shards".to_owned(), json!(n));
+            settings
+        };
+        assert_eq!(usable_slices(4, 0, Some(&shards("1"))), 1);
+        assert_eq!(usable_slices(4, 9, Some(&shards("1"))), 4);
+        assert_eq!(usable_slices(4, 9, Some(&shards("3"))), 3);
+        assert_eq!(usable_slices(2, 9, Some(&shards("5"))), 2);
+        assert_eq!(usable_slices(4, 9, None), 1);
+    }
 }

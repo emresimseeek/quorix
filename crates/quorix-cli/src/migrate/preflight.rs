@@ -338,7 +338,7 @@ pub async fn run_preflight_with_client(
 
     // 6. ISM policies (`GET /_plugins/_ism/policies`, gracefully ignore 403/404).
     let mut ism_policy_count = 0usize;
-    if let Ok((ism_status, ism_json)) = client.get_json("/_plugins/_ism/policies").await {
+    if let Ok((ism_status, ism_json)) = super::clone_meta::ism_policies(client).await {
         if ism_status.is_success() {
             ism_policy_count = inspect_ism_policies(&ism_json, &mut findings, &mut seen);
         } else if !ism_status.is_forbidden() && !ism_status.is_not_found() {
