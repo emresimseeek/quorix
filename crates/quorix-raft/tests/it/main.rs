@@ -11,3 +11,4 @@ mod membership_and_streaming_snapshots;
 mod openraft_metadata_store;
 mod phi_accrual_liveness;
 mod raft_storage_durability;
+mod snapshot_file;
