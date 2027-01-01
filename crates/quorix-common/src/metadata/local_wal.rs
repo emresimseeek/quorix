@@ -230,7 +230,7 @@ impl LocalWalMetadataStore {
             fsync_parent_dir(&path)?;
             (0u64, WalRecoveryStats::default())
         } else {
-            replay_wal(&mut file, &mut state)?
+            replay_wal(&path, &mut file, &mut state)?
         };
 
         let now_ms = clock.now_unix_ms();
@@ -843,12 +843,87 @@ fn append_and_sync_frame(file: &mut File, offset: u64, frame: &[u8]) -> io::Resu
     crate::durability::sync_all(file)
 }
 
-fn replay_wal(file: &mut File, state: &mut ClusterState) -> QuorixResult<(u64, WalRecoveryStats)> {
+fn refused(path: &Path, why: String, behind: usize) -> QuorixError {
+    QuorixError::StorageCorruption {
+        reason: format!(
+            "{why}; whole records behind it: {behind}; [{}] is left as it is",
+            path.display()
+        ),
+        caused_by: None,
+    }
+}
+
+fn read_rest(file: &mut File, offset: u64) -> QuorixResult<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut rest = Vec::new();
+    Read::by_ref(file)
+        .take((WAL_HEADER_LEN + MAX_WAL_RECORD_BYTES) as u64)
+        .read_to_end(&mut rest)?;
+    Ok(rest)
+}
+
+/// The payload length of a record that could start at `at`: magic, version, flags and a length
+/// that fits.
+fn frame_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let header = bytes.get(at..at.checked_add(WAL_HEADER_LEN)?)?;
+    if header[0..4] != WAL_MAGIC
+        || u16::from_le_bytes([header[4], header[5]]) == 0
+        || header[6..8] != [0, 0]
+    {
+        return None;
+    }
+    let length = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+    (length <= bytes.len() - at - WAL_HEADER_LEN).then_some(length)
+}
+
+/// The length of the whole record at `at`, whose checksum matches.
+fn record_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let length = frame_at(bytes, at)?;
+    let header = &bytes[at..at + WAL_HEADER_LEN];
+    let payload = &bytes[at + WAL_HEADER_LEN..at + WAL_HEADER_LEN + length];
+    let stored = u64::from_le_bytes(header[12..20].try_into().ok()?);
+    (compute_frame_checksum(&header[0..12], payload) == stored).then_some(WAL_HEADER_LEN + length)
+}
+
+/// The whole records that start after the first byte of `rest`. What is summed over is bounded:
+/// a record is JSON and holds no header, so more than a few times the bytes means bytes made to
+/// look like headers, and then nothing is cut.
+fn records_behind(rest: &[u8]) -> usize {
+    let mut budget = rest.len().saturating_mul(4);
+    let mut found = 0;
+    let mut at = 1;
+    while at < rest.len() {
+        let Some(length) = frame_at(rest, at) else {
+            at += 1;
+            continue;
+        };
+        let Some(left) = budget.checked_sub(WAL_HEADER_LEN + length) else {
+            return found.max(1);
+        };
+        budget = left;
+        match record_at(rest, at) {
+            Some(record) => {
+                found += 1;
+                at += record;
+            }
+            None => at += 1,
+        }
+    }
+    found
+}
+
+fn replay_wal(
+    path: &Path,
+    file: &mut File,
+    state: &mut ClusterState,
+) -> QuorixResult<(u64, WalRecoveryStats)> {
     let file_len = file.metadata()?.len();
     file.seek(SeekFrom::Start(0))?;
 
     let mut valid_offset = 0u64;
     let mut replayed_records = 0u64;
+    // Why the bytes at `valid_offset` are no record.
+    let mut broken: Option<String> = None;
 
     while valid_offset < file_len {
         let remaining = file_len - valid_offset;
@@ -861,29 +936,32 @@ fn replay_wal(file: &mut File, state: &mut ClusterState) -> QuorixResult<(u64, W
         file.read_exact(&mut header)?;
 
         if header[0..4] != WAL_MAGIC {
-            // Torn or trailing non-frame bytes at tail.
+            broken = Some(format!(
+                "invalid metadata WAL magic at offset {valid_offset}"
+            ));
             break;
         }
 
         let version = u16::from_le_bytes([header[4], header[5]]);
         let flags = u16::from_le_bytes([header[6], header[7]]);
         if version != WAL_VERSION || flags != 0 {
-            return Err(QuorixError::StorageCorruption {
-                reason: format!(
-                    "unsupported metadata WAL header at offset {valid_offset}: version={version}, flags={flags}"
-                ),
-                caused_by: None,
-            });
+            broken = Some(format!(
+                "unsupported metadata WAL header at offset {valid_offset}: version={version}, flags={flags}"
+            ));
+            // A whole record of a later format is no torn write: cutting it would lose what a
+            // newer version wrote.
+            if version > WAL_VERSION && record_at(&read_rest(file, valid_offset)?, 0).is_some() {
+                return Err(refused(path, broken.take().unwrap_or_default(), 0));
+            }
+            break;
         }
 
         let payload_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
         if payload_len as usize > MAX_WAL_RECORD_BYTES {
-            return Err(QuorixError::StorageCorruption {
-                reason: format!(
-                    "metadata WAL payload_len {payload_len} at offset {valid_offset} exceeds max {MAX_WAL_RECORD_BYTES}"
-                ),
-                caused_by: None,
-            });
+            broken = Some(format!(
+                "metadata WAL payload_len {payload_len} at offset {valid_offset} exceeds max {MAX_WAL_RECORD_BYTES}"
+            ));
+            break;
         }
 
         let Some(record_end) = valid_offset
@@ -897,7 +975,9 @@ fn replay_wal(file: &mut File, state: &mut ClusterState) -> QuorixResult<(u64, W
         };
 
         if record_end > file_len {
-            // Torn trailing payload bytes.
+            broken = Some(format!(
+                "metadata WAL record at offset {valid_offset} ends past the file"
+            ));
             break;
         }
 
@@ -910,16 +990,10 @@ fn replay_wal(file: &mut File, state: &mut ClusterState) -> QuorixResult<(u64, W
         ]);
         let actual_checksum = compute_frame_checksum(&header[0..12], &payload);
         if actual_checksum != expected_checksum {
-            if record_end == file_len {
-                // Torn final record write.
-                break;
-            }
-            return Err(QuorixError::StorageCorruption {
-                reason: format!(
-                    "metadata WAL checksum mismatch at offset {valid_offset}: expected {expected_checksum:#018x}, got {actual_checksum:#018x}"
-                ),
-                caused_by: None,
-            });
+            broken = Some(format!(
+                "metadata WAL checksum mismatch at offset {valid_offset}: expected {expected_checksum:#018x}, got {actual_checksum:#018x}"
+            ));
+            break;
         }
 
         let record: WalRecord =
@@ -951,6 +1025,20 @@ fn replay_wal(file: &mut File, state: &mut ClusterState) -> QuorixResult<(u64, W
         *state = transition.next_state;
         valid_offset = record_end;
         replayed_records = replayed_records.saturating_add(1);
+    }
+
+    // One append is written and synced at a time, so a loss of power leaves at most the last
+    // record in pieces, in any order of its sectors. A whole record further on was confirmed:
+    // then what stands before it is damage, and cutting there would lose confirmed changes.
+    if let Some(why) = broken {
+        // More than one record can take is not the rest of one append.
+        if file_len - valid_offset > (WAL_HEADER_LEN + MAX_WAL_RECORD_BYTES) as u64 {
+            return Err(refused(path, why, 1));
+        }
+        let behind = records_behind(&read_rest(file, valid_offset)?);
+        if behind > 0 {
+            return Err(refused(path, why, behind));
+        }
     }
 
     let truncated_tail_bytes = file_len.saturating_sub(valid_offset);
