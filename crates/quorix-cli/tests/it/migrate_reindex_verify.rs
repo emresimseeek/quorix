@@ -676,3 +676,238 @@ plugins.custom.unknown_setting: true
             .any(|e| e["key"] == "bootstrap.memory_lock" && e["kind"] == "ignored_jvm_only")
     );
 }
+
+async fn reindex(source: &str, target: &str, more: &[&str]) -> (Option<i32>, Value) {
+    let mut args = vec![
+        s("migrate"),
+        s("reindex"),
+        s("--source"),
+        s(source),
+        s("--target"),
+        s(target),
+        s("--json"),
+    ];
+    args.extend(more.iter().map(|arg| s(arg)));
+    let out = run_cli(args).await;
+    let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+        panic!("{err}: {}", String::from_utf8_lossy(&out.stderr));
+    });
+    (out.status.code(), report)
+}
+
+async fn source_of(client: &MigrateHttpClient, path: &str) -> Value {
+    let (status, reply) = client.get_json(path).await.expect("GET");
+    assert!(status.is_success(), "{path}: {status}: {reply}");
+    reply["_source"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reindex_copies_routing_and_runs_no_pipeline_twice() {
+    let (source_node, _source_tmp, source_url, source) = start_node("routed-source").await;
+    let (target_node, _target_tmp, target_url, target) = start_node("routed-target").await;
+
+    // A template with a final pipeline, which clone-meta brings to the target before the index.
+    for client in [&source, &target] {
+        must_put(
+            client,
+            "/_ingest/pipeline/tally",
+            &json!({"processors": [{"append": {"field": "tally", "value": "x"}}]}),
+        )
+        .await;
+    }
+    must_put(
+        &source,
+        "/_index_template/piped",
+        &json!({"index_patterns": ["piped*"],
+                "template": {"settings": {"index.final_pipeline": "tally"}}}),
+    )
+    .await;
+    must_put(
+        &source,
+        "/piped",
+        &json!({"settings": {"number_of_shards": 3, "number_of_replicas": 0}}),
+    )
+    .await;
+    let mut bulk = String::new();
+    for i in 0..60 {
+        bulk.push_str(&format!(
+            "{{\"index\":{{\"_index\":\"piped\",\"_id\":\"{i}\",\"routing\":\"r{}\"}}}}\n{{\"n\":{i}}}\n",
+            i % 5
+        ));
+    }
+    // One `_id` with two routings that lie on different shards: two documents.
+    for routing in ["r0", "r2"] {
+        bulk.push_str(&format!(
+            "{{\"index\":{{\"_index\":\"piped\",\"_id\":\"same\",\"routing\":\"{routing}\"}}}}\n{{\"at\":\"{routing}\"}}\n"
+        ));
+    }
+    must_bulk(&source, &bulk).await;
+    must_post(&source, "/piped/_refresh", &json!({})).await;
+    let (_, count) = source.get_json("/piped/_count").await.expect("count");
+    let count = count["count"].as_u64().expect("count");
+    must_put(
+        &source,
+        "/piped/_settings",
+        &json!({"index.blocks.write": true}),
+    )
+    .await;
+
+    let (code, report) = reindex(
+        &source_url,
+        &target_url,
+        &["--batch-size", "7", "--slices", "2"],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["docs_copied"], count, "{report}");
+    for (id, routing) in [("7", "r2"), ("same", "r0"), ("same", "r2"), ("59", "r4")] {
+        let path = format!("/piped/_doc/{id}?routing={routing}");
+        assert_eq!(
+            source_of(&target, &path).await,
+            source_of(&source, &path).await,
+            "{path}"
+        );
+    }
+    let (_, settings) = target
+        .get_json("/piped/_settings?flat_settings=true")
+        .await
+        .expect("settings");
+    let settings = &settings["piped"]["settings"];
+    assert_eq!(settings["index.final_pipeline"], "tally", "{settings}");
+    assert_eq!(settings["index.blocks.write"], "true", "{settings}");
+    assert!(
+        settings.get("index.default_pipeline").is_none(),
+        "{settings}"
+    );
+
+    source_node
+        .shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+    target_node
+        .shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_reindex_leaves_what_the_target_has_unless_told_to_overwrite() {
+    let (source_node, _source_tmp, source_url, source) = start_node("again-source").await;
+    let (target_node, _target_tmp, target_url, target) = start_node("again-target").await;
+    must_bulk(
+        &source,
+        "{\"index\":{\"_index\":\"plain\",\"_id\":\"1\"}}\n{\"v\":\"old\"}\n\
+         {\"index\":{\"_index\":\"plain\",\"_id\":\"2\"}}\n{\"v\":\"old\"}\n",
+    )
+    .await;
+    must_post(&source, "/plain/_refresh", &json!({})).await;
+
+    // A dual write has put a newer document there.
+    must_put(&target, "/plain/_doc/1", &json!({"v": "new"})).await;
+    let (code, report) = reindex(&source_url, &target_url, &[]).await;
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["docs_copied"], 1, "{report}");
+    assert_eq!(report["docs_present"], 1, "{report}");
+    assert_eq!(source_of(&target, "/plain/_doc/1").await["v"], "new");
+
+    let (code, report) = reindex(&source_url, &target_url, &["--overwrite"]).await;
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["docs_copied"], 2, "{report}");
+    assert_eq!(source_of(&target, "/plain/_doc/1").await["v"], "old");
+
+    source_node
+        .shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+    target_node
+        .shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_compares_every_document_by_id_and_routing() {
+    let (source_node, _source_tmp, source_url, source) = start_node("verify-source").await;
+    let (target_node, _target_tmp, target_url, target) = start_node("verify-target").await;
+    must_put(
+        &source,
+        "/many",
+        &json!({"settings": {"number_of_shards": 3, "number_of_replicas": 0}}),
+    )
+    .await;
+    // More than two pages, on three shards, which no page of 1000 divides evenly.
+    let mut bulk = String::new();
+    for i in 0..2500 {
+        bulk.push_str(&format!(
+            "{{\"index\":{{\"_index\":\"many\",\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"
+        ));
+    }
+    bulk.push_str(
+        "{\"index\":{\"_index\":\"many\",\"_id\":\"routed\",\"routing\":\"r0\"}}\n{\"n\":-1}\n",
+    );
+    must_bulk(&source, &bulk).await;
+    must_post(&source, "/many/_refresh", &json!({})).await;
+    let (code, report) = reindex(&source_url, &target_url, &[]).await;
+    assert_eq!(code, Some(0), "{report}");
+
+    let verify = async || {
+        let out = run_cli(vec![
+            s("migrate"),
+            s("verify"),
+            s("--source"),
+            source_url.clone(),
+            s("--target"),
+            target_url.clone(),
+            s("--json"),
+        ])
+        .await;
+        let report: Value = serde_json::from_slice(&out.stdout).expect("verify report");
+        (out.status.code(), report)
+    };
+    let (code, report) = verify().await;
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["source_hash_checks"][0]["sampled"], 2501, "{report}");
+
+    for (method, path, body) in [
+        ("delete", "/many/_doc/7", json!(null)),
+        ("put", "/many/_doc/8", json!({"n": 80})),
+        ("put", "/many/_doc/extra", json!({"n": 1})),
+        ("delete", "/many/_doc/routed?routing=r0", json!(null)),
+        ("put", "/many/_doc/routed?routing=r2", json!({"n": -1})),
+    ] {
+        let (status, reply) = if method == "put" {
+            target.put_json(path, &body).await.expect("write")
+        } else {
+            target.delete_json(path, None).await.expect("delete")
+        };
+        assert!(status.is_success(), "{path}: {reply}");
+    }
+    must_post(&target, "/many/_refresh", &json!({})).await;
+    let (code, report) = verify().await;
+    assert_eq!(code, Some(2), "{report}");
+    let ids = &report["doc_id_checks"][0];
+    assert_eq!(
+        ids["missing_in_target"],
+        json!(["7", "routed (routing r0)"]),
+        "{ids}"
+    );
+    assert_eq!(
+        ids["extra_in_target"],
+        json!(["extra", "routed (routing r2)"]),
+        "{ids}"
+    );
+    let named = report["source_hash_checks"][0]["mismatches"].to_string();
+    assert!(
+        named.contains("source hash mismatch for document [8]"),
+        "{named}"
+    );
+
+    source_node
+        .shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+    target_node
+        .shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+}

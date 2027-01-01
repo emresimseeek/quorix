@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::clone_meta::is_dashboard_index;
+use super::scroll::Scroll;
+
+const VERIFY_PAGE_SIZE: usize = 1000;
 use super::http_client::{HttpClientConfig, MigrateHttpClient, MigrateHttpError};
 
 /// Parsed CLI flags for `quorix migrate verify`.
@@ -407,101 +410,42 @@ pub async fn run_verify_with_clients_and_options(
             diffs: mapping_diffs,
         });
 
-        // 3a. Exact document ID set parity.
-        let source_ids = collect_doc_ids(blue, idx).await?;
-        let target_ids = collect_doc_ids(green, idx).await?;
-        let source_set: BTreeSet<&String> = source_ids.iter().collect();
-        let target_set: BTreeSet<&String> = target_ids.iter().collect();
-        let missing_in_target: Vec<String> = source_set
-            .difference(&target_set)
-            .map(|id| (*id).clone())
-            .collect();
-        let extra_in_target: Vec<String> = target_set
-            .difference(&source_set)
-            .map(|id| (*id).clone())
-            .collect();
-        doc_id_checks.push(DocIdParity {
-            index: idx.clone(),
-            source_doc_count: source_ids.len(),
-            target_doc_count: target_ids.len(),
-            matched: missing_in_target.is_empty() && extra_in_target.is_empty(),
-            missing_in_target,
-            extra_in_target,
-        });
-
-        // 3b. Seeded random-sampled `_source` canonical hash parity.
-        let sampled = sample_ids(&source_ids, options.seed, options.sample_size);
-        let mut hash_mismatches = Vec::new();
-        for doc_id in &sampled {
-            let path = format!("/{idx}/_source/{}", encode_path_segment(doc_id));
-            let (bs, bj) = blue.get_json(&path).await?;
-            let (gs, gj) = green.get_json(&path).await?;
-            if !bs.is_success() && !gs.is_success() {
-                continue;
-            }
-            if bs.is_success() && !gs.is_success() {
-                let source_hash = fnv1a_hex(&canonical_json(&bj));
-                hash_mismatches.push(SourceHashMismatch {
-                    doc_id: doc_id.clone(),
-                    source_hash: Some(source_hash),
-                    target_hash: None,
-                    detail: format!(
-                        "missing document [{doc_id}] in index [{idx}] on target (HTTP {gs})"
-                    ),
-                });
-            } else if !bs.is_success() && gs.is_success() {
-                let target_hash = fnv1a_hex(&canonical_json(&gj));
-                hash_mismatches.push(SourceHashMismatch {
-                    doc_id: doc_id.clone(),
-                    source_hash: None,
-                    target_hash: Some(target_hash),
-                    detail: format!(
-                        "unexpected document [{doc_id}] in index [{idx}] on target (HTTP {bs} on source)"
-                    ),
-                });
-            } else {
-                let source_hash = fnv1a_hex(&canonical_json(&bj));
-                let target_hash = fnv1a_hex(&canonical_json(&gj));
-                if source_hash != target_hash {
-                    hash_mismatches.push(SourceHashMismatch {
-                        doc_id: doc_id.clone(),
-                        source_hash: Some(source_hash.clone()),
-                        target_hash: Some(target_hash.clone()),
-                        detail: format!(
-                            "source hash mismatch for document [{doc_id}] in index [{idx}]: source={source_hash} target={target_hash}"
-                        ),
-                    });
-                }
-            }
-        }
+        // 3a. Every document of both sides, by `_id` and routing: its presence and its source.
+        let documents = compare_documents(
+            blue,
+            green,
+            idx,
+            source_indices.contains(idx),
+            target_indices.contains(idx),
+        )
+        .await?;
+        doc_id_checks.push(documents.ids);
         source_hash_checks.push(SourceHashParity {
             index: idx.clone(),
             seed: options.seed,
             sample_size: options.sample_size,
-            sampled: sampled.len(),
-            matched: hash_mismatches.is_empty(),
-            mismatches: hash_mismatches,
+            sampled: documents.compared,
+            matched: documents.mismatches.is_empty(),
+            mismatches: documents.mismatches,
         });
 
-        // 3c. Sample search Top-10 ranking parity.
-        let sort_field =
-            choose_sort_field(&source_fields).or_else(|| choose_sort_field(&target_fields));
-        let body = match &sort_field {
-            Some(field) => {
-                let mut sort_clause = serde_json::Map::new();
-                sort_clause.insert(field.clone(), json!({ "order": "asc", "missing": "_last" }));
-                json!({
-                    "size": 10,
-                    "query": { "match_all": {} },
-                    "sort": [Value::Object(sort_clause)]
-                })
-            }
-            None => json!({
-                "size": 10,
-                "query": { "match_all": {} },
-                "sort": [{ "_doc": "asc" }]
-            }),
+        // 3b. Top-10 ranking parity, by a field of the documents. Without one there is no order
+        // that two clusters share: `_doc` is where each of them stored a document.
+        let Some(sort_field) =
+            choose_sort_field(&source_fields).or_else(|| choose_sort_field(&target_fields))
+        else {
+            continue;
         };
+        let mut sort_clause = serde_json::Map::new();
+        sort_clause.insert(
+            sort_field.clone(),
+            json!({ "order": "asc", "missing": "_last" }),
+        );
+        let body = json!({
+            "size": 10,
+            "query": { "match_all": {} },
+            "sort": [Value::Object(sort_clause)]
+        });
         let (bs, bj) = blue.post_json(&format!("/{idx}/_search"), &body).await?;
         let (gs, gj) = green.post_json(&format!("/{idx}/_search"), &body).await?;
         if bs.is_success() || gs.is_success() {
@@ -536,7 +480,7 @@ pub async fn run_verify_with_clients_and_options(
             }
             ranking_checks.push(RankingParity {
                 index: idx.clone(),
-                sort_field,
+                sort_field: Some(sort_field),
                 source_top_ids,
                 target_top_ids,
                 matched,
@@ -663,59 +607,142 @@ async fn collect_indices(
     Ok(())
 }
 
-async fn collect_doc_ids(
+/// Documents by `_id` and routing, with a hash of their source.
+type Documents = BTreeMap<(String, Option<String>), u64>;
+
+struct Compared {
+    ids: DocIdParity,
+    compared: usize,
+    mismatches: Vec<SourceHashMismatch>,
+}
+
+fn key_and_hash(hit: &Value) -> ((String, Option<String>), u64) {
+    let id = hit["_id"].as_str().unwrap_or_default().to_owned();
+    let routing = hit["_routing"].as_str().map(str::to_owned);
+    ((id, routing), fnv1a_64(&canonical_json(&hit["_source"])))
+}
+
+/// What a report calls a document.
+fn name((id, routing): &(String, Option<String>)) -> String {
+    match routing {
+        Some(routing) => format!("{id} (routing {routing})"),
+        None => id.clone(),
+    }
+}
+
+/// Calls `each` for every document of `index`.
+async fn for_each_document(
     client: &MigrateHttpClient,
     index: &str,
-) -> Result<Vec<String>, MigrateHttpError> {
-    let mut ids = Vec::new();
-    let mut search_after: Option<Value> = None;
-    for _page in 0..1_000_000 {
-        let mut body = json!({
-            "size": 1000,
-            "query": { "match_all": {} },
-            "sort": [{ "_doc": "asc" }],
-            "_source": false,
-            "track_total_hits": false
-        });
-        if let Some(cursor) = &search_after {
-            body["search_after"] = cursor.clone();
-        }
-        let (status, resp) = client
-            .post_json(&format!("/{index}/_search"), &body)
-            .await?;
-        if status.is_not_found() {
-            return Ok(ids);
-        }
-        if !status.is_success() {
-            return Err(MigrateHttpError::Protocol(format!(
-                "enumerate document IDs for [{index}] returned HTTP {status}"
-            )));
-        }
-        let hits = resp
-            .pointer("/hits/hits")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if hits.is_empty() {
-            break;
-        }
-        for hit in &hits {
-            if let Some(id) = hit.get("_id").and_then(Value::as_str) {
-                ids.push(id.to_owned());
+    mut each: impl FnMut((String, Option<String>), u64),
+) -> Result<(), MigrateHttpError> {
+    let mut scroll = Scroll::new(client, index, VERIFY_PAGE_SIZE, None);
+    let mut seen = 0u64;
+    let read = async {
+        while let Some(hits) = scroll.next().await? {
+            for hit in &hits {
+                let (key, hash) = key_and_hash(hit);
+                each(key, hash);
+                seen += 1;
             }
         }
-        if hits.len() < 1000 {
-            break;
-        }
-        let last_sort = hits.last().and_then(|h| h.get("sort")).cloned();
-        match last_sort {
-            Some(cursor) if Some(&cursor) != search_after.as_ref() => search_after = Some(cursor),
-            _ => break,
+        match scroll.total() {
+            total if total == seen => Ok(()),
+            total => Err(format!("the scroll gave {seen} of its {total} documents")),
         }
     }
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
+    .await;
+    scroll.close().await;
+    read.map_err(|why| {
+        MigrateHttpError::Protocol(format!(
+            "documents of [{index}] on {}: {why}",
+            client.base_url()
+        ))
+    })
+}
+
+/// Holds the documents of the source, by their hashes, and takes each one of the target off them.
+async fn compare_documents(
+    blue: &MigrateHttpClient,
+    green: &MigrateHttpClient,
+    index: &str,
+    in_source: bool,
+    in_target: bool,
+) -> Result<Compared, MigrateHttpError> {
+    let mut wanted = Documents::new();
+    if in_source {
+        for_each_document(blue, index, |key, hash| {
+            wanted.insert(key, hash);
+        })
+        .await?;
+    }
+    let source_doc_count = wanted.len();
+    let mut target_doc_count = 0;
+    let mut compared = 0;
+    let mut extra_in_target = Vec::new();
+    let mut mismatches = Vec::new();
+    let hex = |hash: u64| format!("{hash:016x}");
+    if in_target {
+        for_each_document(green, index, |key, target_hash| {
+            target_doc_count += 1;
+            let doc_id = key.0.clone();
+            let named = name(&key);
+            match wanted.remove(&key) {
+                Some(source_hash) => {
+                    compared += 1;
+                    if source_hash != target_hash {
+                        let (source, target) = (hex(source_hash), hex(target_hash));
+                        mismatches.push(SourceHashMismatch {
+                            doc_id,
+                            detail: format!(
+                                "source hash mismatch for document [{named}] in index [{index}]: \
+                                 source={source} target={target}"
+                            ),
+                            source_hash: Some(source),
+                            target_hash: Some(target),
+                        });
+                    }
+                }
+                None => {
+                    mismatches.push(SourceHashMismatch {
+                        doc_id,
+                        source_hash: None,
+                        target_hash: Some(hex(target_hash)),
+                        detail: format!(
+                            "unexpected document [{named}] in index [{index}] on target"
+                        ),
+                    });
+                    extra_in_target.push(named);
+                }
+            }
+        })
+        .await?;
+    }
+    for (key, source_hash) in &wanted {
+        mismatches.push(SourceHashMismatch {
+            doc_id: key.0.clone(),
+            source_hash: Some(hex(*source_hash)),
+            target_hash: None,
+            detail: format!(
+                "missing document [{}] in index [{index}] on target",
+                name(key)
+            ),
+        });
+    }
+    let missing_in_target: Vec<String> = wanted.keys().map(name).collect();
+    extra_in_target.sort();
+    Ok(Compared {
+        ids: DocIdParity {
+            index: index.to_owned(),
+            source_doc_count,
+            target_doc_count,
+            matched: missing_in_target.is_empty() && extra_in_target.is_empty(),
+            missing_in_target,
+            extra_in_target,
+        },
+        compared,
+        mismatches,
+    })
 }
 
 fn extract_mapping_fields(resp: &Value, index: &str) -> BTreeMap<String, String> {
@@ -807,37 +834,6 @@ fn extract_top_sort_keys(resp: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn sample_ids(ids: &[String], seed: u64, sample_size: usize) -> Vec<String> {
-    if sample_size == 0 || ids.is_empty() {
-        return Vec::new();
-    }
-    let mut pool: Vec<String> = ids.to_vec();
-    let take = sample_size.min(pool.len());
-    let mut rng = SplitMix64 { state: seed };
-    for i in 0..take {
-        let span = pool.len() - i;
-        let j = i + (rng.next_u64() as usize % span);
-        pool.swap(i, j);
-    }
-    let mut selected = pool[..take].to_vec();
-    selected.sort();
-    selected
-}
-
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-}
-
 fn canonical_json(value: &Value) -> String {
     let mut out = String::new();
     write_canonical(value, &mut out);
@@ -879,25 +875,13 @@ fn write_canonical(value: &Value, out: &mut String) {
     }
 }
 
-fn fnv1a_hex(text: &str) -> String {
+fn fnv1a_64(text: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in text.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3u64);
     }
-    format!("{hash:016x}")
-}
-
-fn encode_path_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+    hash
 }
 
 struct SearchSummary {
@@ -1215,22 +1199,10 @@ mod tests {
     }
 
     #[test]
-    fn canonical_json_and_sampling_are_deterministic() {
+    fn canonical_json_does_not_depend_on_the_order_of_keys() {
         let a = json!({"b": 1, "a": [3, 2, 1]});
         let b = json!({"a": [3, 2, 1], "b": 1});
         assert_eq!(canonical_json(&a), canonical_json(&b));
-        assert_eq!(
-            fnv1a_hex(&canonical_json(&a)),
-            fnv1a_hex(&canonical_json(&b))
-        );
-
-        let ids: Vec<String> = (0..20).map(|i| format!("doc-{i}")).collect();
-        let s1 = sample_ids(&ids, 7, 5);
-        let s2 = sample_ids(&ids, 7, 5);
-        let s3 = sample_ids(&ids, 8, 5);
-        assert_eq!(s1, s2);
-        assert_eq!(s1.len(), 5);
-        assert_ne!(s1, s3);
     }
 
     #[test]

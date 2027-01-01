@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::deferred;
 use super::http_client::{HttpClientConfig, MigrateHttpClient, MigrateHttpError};
 
 /// System-managed index settings stripped during `clone-meta`.
@@ -130,6 +131,17 @@ pub async fn run_clone_meta_with_clients(
     to: &MigrateHttpClient,
     args: &CloneMetaArgs,
 ) -> Result<CloneMetaReport, MigrateHttpError> {
+    clone_metadata(from, to, args, false).await
+}
+
+/// `documents_follow` creates each index without its pipelines and blocks, which the caller sets
+/// once it has copied the documents.
+pub(super) async fn clone_metadata(
+    from: &MigrateHttpClient,
+    to: &MigrateHttpClient,
+    args: &CloneMetaArgs,
+    documents_follow: bool,
+) -> Result<CloneMetaReport, MigrateHttpError> {
     let mut ops = Vec::new();
 
     // 1. Composable `_index_template` definitions.
@@ -166,7 +178,12 @@ pub async fn run_clone_meta_with_clients(
     }
 
     // 2. Index settings + mappings (stripping read-only system settings).
-    let (set_status, set_json) = from.get_json("/*/_settings").await?;
+    let settings_path = if documents_follow {
+        "/*/_settings?flat_settings=true"
+    } else {
+        "/*/_settings"
+    };
+    let (set_status, set_json) = from.get_json(settings_path).await?;
     let (map_status, map_json) = from.get_json("/*/_mapping").await?;
     let settings_map = if set_status.is_success() {
         set_json.as_object()
@@ -187,7 +204,10 @@ pub async fn run_clone_meta_with_clients(
         indices.sort();
         for idx in indices {
             let raw_settings = smap.get(idx).and_then(|v| v.get("settings"));
-            let cleaned_settings = raw_settings.map(strip_readonly_settings);
+            let mut cleaned_settings = raw_settings.map(strip_readonly_settings);
+            if documents_follow && let Some(Value::Object(settings)) = cleaned_settings.as_mut() {
+                deferred::hold_back(settings);
+            }
             let mappings = mappings_map
                 .and_then(|m| m.get(idx))
                 .and_then(|v| v.get("mappings"));

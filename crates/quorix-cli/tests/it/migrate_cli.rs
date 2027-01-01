@@ -693,3 +693,209 @@ async fn verify_passes_on_parity_and_detects_mismatches() {
     assert!(fail_text.contains("top-K _id mismatch"));
     assert!(fail_text.contains("highlight mismatch"));
 }
+
+/// A source of one index of three documents whose scroll gives `given` of them, with `failed`
+/// shards missing from its answer. It notes whether its scroll was cleared.
+fn short_source(given: usize, failed: u64, cleared: Arc<Mutex<bool>>) -> MockHandler {
+    let pages = Arc::new(Mutex::new(0usize));
+    Arc::new(move |method, path, _auth, _body| {
+        let page = |hits: usize| {
+            let hits: Vec<Value> = (0..hits)
+                .map(|i| json!({"_id": i.to_string(), "_source": {"n": i}}))
+                .collect();
+            json!({
+                "_scroll_id": "cursor",
+                "_shards": {"total": 3, "failed": failed},
+                "hits": {"total": {"value": given}, "hits": hits}
+            })
+        };
+        match (method, path) {
+            ("GET", "/short/_count") => (200, json!({"count": 3, "_shards": {"failed": 0}})),
+            ("POST", "/short/_search?scroll=5m") => (200, page(given)),
+            ("POST", "/_search/scroll") => {
+                *pages.lock().expect("lock") += 1;
+                (200, page(0))
+            }
+            ("DELETE", "/_search/scroll") => {
+                *cleared.lock().expect("lock") = true;
+                (200, json!({}))
+            }
+            ("GET", _) => (200, json!({})),
+            _ => (404, json!({})),
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reindex_fails_when_the_source_gives_fewer_documents_than_it_has() {
+    let tmp = TempDir::new("short");
+    let node = QuorixNode::start(NodeConfig {
+        network_host: "127.0.0.1".to_owned(),
+        http_port: 0,
+        path_data: vec![tmp.path.clone()],
+        ..NodeConfig::default()
+    })
+    .await
+    .expect("node");
+    let target = format!("http://{}", node.local_addr());
+    for (given, failed, says) in [
+        (
+            2,
+            0,
+            "the scroll of the source gave 2 documents, and it had 3 before",
+        ),
+        (3, 1, "the cluster answered in part"),
+    ] {
+        let cleared = Arc::new(Mutex::new(false));
+        let source = spawn_mock_server(short_source(given, failed, Arc::clone(&cleared))).await;
+        let (url, target) = (source.url.clone(), target.clone());
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(BIN)
+                .args(["migrate", "reindex", "--source", &url, "--target", &target])
+                .args([
+                    "--indices",
+                    "short",
+                    "--slices",
+                    "1",
+                    "--overwrite",
+                    "--json",
+                ])
+                .output()
+                .expect("reindex")
+        })
+        .await
+        .expect("join");
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(2), "{report}");
+        assert!(report.contains(says), "{report}");
+        assert!(*cleared.lock().expect("lock"), "the scroll stays open");
+    }
+    node.shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+}
+
+/// A request to a node from inside a mock's handler, which is not async.
+fn write_to(url: &str, method: &str, path: &str, body: &str) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(url.trim_start_matches("http://")).expect("node");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: node\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).expect("send");
+    // The status line says that the write is done.
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).expect("reply");
+    assert!(status.starts_with(b"HTTP/1.1 20"), "{status:?}");
+}
+
+/// An index with a default pipeline, of two documents on two pages. Between them the application
+/// writes one of its own to the target.
+fn source_with_a_writer(target: String) -> MockHandler {
+    let pages = Arc::new(Mutex::new(0usize));
+    Arc::new(move |method, path, _auth, _body| {
+        let settings = json!({"app": {"settings": {
+            "index.number_of_shards": "1",
+            "index.number_of_replicas": "0",
+            "index.default_pipeline": "stamp"
+        }}});
+        let page = |ids: &[&str]| {
+            let hits: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({"_id": id, "_source": {"from": "copy"}}))
+                .collect();
+            json!({
+                "_scroll_id": "cursor",
+                "_shards": {"total": 1, "failed": 0},
+                "hits": {"total": {"value": 2}, "hits": hits}
+            })
+        };
+        match (method, path) {
+            ("GET", "/*/_settings?flat_settings=true" | "/app/_settings?flat_settings=true") => {
+                (200, settings)
+            }
+            ("GET", "/app/_count") => (200, json!({"count": 2, "_shards": {"failed": 0}})),
+            ("POST", "/app/_search?scroll=5m") => (200, page(&["1"])),
+            ("POST", "/_search/scroll") => {
+                let mut seen = pages.lock().expect("lock");
+                *seen += 1;
+                if *seen > 1 {
+                    return (200, page(&[]));
+                }
+                // The node answers on this runtime, so its worker is handed over meanwhile.
+                tokio::task::block_in_place(|| {
+                    write_to(
+                        &target,
+                        "PUT",
+                        "/app/_doc/live",
+                        r#"{"from":"application"}"#,
+                    );
+                });
+                (200, page(&["2"]))
+            }
+            ("DELETE", "/_search/scroll") => (200, json!({})),
+            ("GET", _) => (200, json!({})),
+            _ => (404, json!({})),
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_during_a_reindex_gets_the_default_pipeline_and_the_copies_do_not() {
+    let tmp = TempDir::new("writer");
+    let node = QuorixNode::start(NodeConfig {
+        network_host: "127.0.0.1".to_owned(),
+        http_port: 0,
+        path_data: vec![tmp.path.clone()],
+        ..NodeConfig::default()
+    })
+    .await
+    .expect("node");
+    let target = format!("http://{}", node.local_addr());
+    let client = MigrateHttpClient::new(HttpClientConfig::new(&target)).expect("client");
+    let (status, reply) = client
+        .put_json(
+            "/_ingest/pipeline/stamp",
+            &json!({"processors": [{"set": {"field": "stamped", "value": true}}]}),
+        )
+        .await
+        .expect("pipeline");
+    assert!(status.is_success(), "{reply}");
+    let source = spawn_mock_server(source_with_a_writer(target.clone())).await;
+    let (url, to) = (source.url.clone(), target.clone());
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args(["migrate", "reindex", "--source", &url, "--target", &to])
+            .args([
+                "--indices",
+                "app",
+                "--slices",
+                "1",
+                "--batch-size",
+                "1",
+                "--json",
+            ])
+            .output()
+            .expect("reindex")
+    })
+    .await
+    .expect("join");
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    for (id, expected) in [
+        ("live", json!({"from": "application", "stamped": true})),
+        ("1", json!({"from": "copy"})),
+        ("2", json!({"from": "copy"})),
+    ] {
+        let (_, doc) = client
+            .get_json(&format!("/app/_doc/{id}"))
+            .await
+            .expect("document");
+        assert_eq!(doc["_source"], expected, "{id}: {doc}");
+    }
+    node.shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+}
