@@ -247,6 +247,8 @@ pub enum Kind {
     Hold,
     /// The next call fails as if the connection broke in the middle; then the rule is gone.
     BreakOnce,
+    /// The next call is kept until [`Net::lift_all`], while those after it pass.
+    HoldNext,
 }
 
 struct Rule {
@@ -261,6 +263,8 @@ struct NetState {
     rules: Vec<Rule>,
     /// Calls that wait on a [`Kind::Hold`] rule right now: sender, receiver, method.
     held: Vec<(NodeId, NodeId, String)>,
+    /// How often every rule was lifted.
+    lifted: u64,
 }
 
 /// The rules of all links. Every node asks it before it runs a call it received.
@@ -325,7 +329,10 @@ impl Net {
 
     /// Lifts every rule.
     pub fn lift_all(&self) {
-        self.lock().rules.clear();
+        let mut state = self.lock();
+        state.rules.clear();
+        state.lifted += 1;
+        drop(state);
         self.changed();
     }
 
@@ -338,14 +345,11 @@ impl Net {
             .map(|r| r.kind)
     }
 
-    /// Takes away a [`Kind::BreakOnce`] rule; `false` when another call was faster.
-    fn take_break(&self, from: &NodeId, to: &NodeId, method: &str) -> bool {
+    /// Takes away a rule that is for one call; `false` when another call was faster.
+    fn take_once(&self, kind: Kind, from: &NodeId, to: &NodeId, method: &str) -> bool {
         let mut state = self.lock();
         let at = state.rules.iter().position(|r| {
-            matches!(r.kind, Kind::BreakOnce)
-                && r.from == *from
-                && r.to == *to
-                && method.starts_with(&r.prefix)
+            r.kind == kind && r.from == *from && r.to == *to && method.starts_with(&r.prefix)
         });
         at.map(|at| state.rules.remove(at)).is_some()
     }
@@ -424,10 +428,19 @@ impl CallGate for NodeGate {
                         ));
                     }
                     Some(Kind::BreakOnce) => {
-                        if self.net.take_break(from, &self.me, method) {
+                        if self.net.take_once(Kind::BreakOnce, from, &self.me, method) {
                             return Err(NodeCallError::cut("the test broke the connection"));
                         }
                         continue;
+                    }
+                    Some(Kind::HoldNext) => {
+                        let lifted = self.net.lock().lifted;
+                        if !self.net.take_once(Kind::HoldNext, from, &self.me, method) {
+                            continue;
+                        }
+                        let _held = self.net.enter_hold(from, &self.me, method);
+                        while self.net.lock().lifted == lifted && rx.changed().await.is_ok() {}
+                        return Ok(());
                     }
                     Some(Kind::Hold) => {
                         if hold.is_none() {

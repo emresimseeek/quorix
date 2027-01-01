@@ -20,6 +20,7 @@ mod cluster_retry;
 mod cluster_safety;
 mod cluster_search;
 mod cluster_semantic_highlight;
+mod cluster_sim;
 mod cluster_snapshot;
 mod cluster_spread;
 mod cluster_sql;
