@@ -14,8 +14,9 @@ use quorix_common::{
 use quorix_index::{ScopedTermDict, ScopedTermDictIter, SegmentReader};
 
 use crate::automaton::{
-    DICT_CANCEL_CHECK_INTERVAL, Dfa, FuzzyStep, FuzzyWalk, RequestBytesGuard, RewriteMode,
-    TopTermsHeap, compile_regexp, compile_wildcard, fuzzy_term_boost, too_many_clauses_error,
+    DICT_CANCEL_CHECK_INTERVAL, Dfa, EditBand, FuzzyStep, FuzzyWalk, RequestBytesGuard,
+    RewriteMode, TopTermsHeap, compile_regexp, compile_wildcard, fuzzy_term_boost,
+    too_many_clauses_error,
 };
 use crate::dsl::{
     BoolQuery, ConstantScoreQuery, MatchBoolPrefixQuery, MatchOperator, MatchQuery,
@@ -337,6 +338,7 @@ fn matching_terms(
     };
 
     let mut is_fuzzy = false;
+    let mut walk_bytes = RequestBytesGuard::new(breakers);
     let (prefix_bytes, exact_only, mut matcher) = match query {
         Query::Prefix(q) => (q.value.as_bytes().to_vec(), false, TermMatcher::All),
         Query::Fuzzy(q) => {
@@ -349,6 +351,10 @@ fn matching_terms(
                 is_fuzzy = true;
                 let eff_prefix_len = q.prefix_length.min(query_chars.len());
                 let prefix: String = query_chars[..eff_prefix_len].iter().collect();
+                walk_bytes.grow(EditBand::most_bytes(
+                    query_chars.len() - eff_prefix_len,
+                    max_edits,
+                ))?;
                 (
                     prefix.into_bytes(),
                     false,
@@ -937,6 +943,104 @@ mod fuzzy_walk_tests {
                 assert_eq!(got, expected, "{label}");
             }
         }
+    }
+
+    /// Texts a few edits from the query, with lengths on both sides of the band edges, give the
+    /// distance that comparing each one alone gives.
+    #[test]
+    fn the_band_gives_the_distance_of_each_term_alone() {
+        const FEW: [char; 4] = ['a', 'b', 'é', '𝒳'];
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for round in 0..4_000 {
+            let query: Vec<char> = (0..rng.below(12)).map(|_| FEW[rng.below(4)]).collect();
+            let max_edits = 1 + rng.below(2);
+            let transpositions = rng.below(2) == 0;
+            let mut terms: Vec<String> = (0..8)
+                .map(|_| {
+                    let mut term = query.clone();
+                    for _ in 0..rng.below(max_edits + 3) {
+                        let at = rng.below(term.len() + 1);
+                        match rng.below(4) {
+                            0 => term.insert(at, FEW[rng.below(4)]),
+                            1 if at < term.len() => drop(term.remove(at)),
+                            2 if at < term.len() => term[at] = FEW[rng.below(4)],
+                            _ if at + 1 < term.len() => term.swap(at, at + 1),
+                            _ => term.push(FEW[rng.below(4)]),
+                        }
+                    }
+                    term.into_iter().collect()
+                })
+                .collect();
+            terms.sort();
+            let mut walk = FuzzyWalk::new(&query, 0, max_edits, transpositions);
+            for term in &terms {
+                let chars: Vec<char> = term.chars().collect();
+                let alone = bounded_edit_distance(&query, &chars, max_edits, transpositions);
+                let walked = match walk.step(term.as_bytes()) {
+                    FuzzyStep::Match { distance, .. } => Some(distance),
+                    // A walk over a dictionary would skip to the target: no term before it may
+                    // match.
+                    FuzzyStep::Seek(target) => {
+                        for skipped in &terms {
+                            if skipped > term && skipped.as_bytes() < target.as_slice() {
+                                let chars: Vec<char> = skipped.chars().collect();
+                                assert_eq!(
+                                    bounded_edit_distance(
+                                        &query,
+                                        &chars,
+                                        max_edits,
+                                        transpositions
+                                    ),
+                                    None,
+                                    "round {round}: {query:?} passes over {skipped:?}"
+                                );
+                            }
+                        }
+                        None
+                    }
+                    FuzzyStep::End => {
+                        for skipped in terms.iter().filter(|t| *t > term) {
+                            let chars: Vec<char> = skipped.chars().collect();
+                            assert_eq!(
+                                bounded_edit_distance(&query, &chars, max_edits, transpositions),
+                                None,
+                                "round {round}: {query:?} ends before {skipped:?}"
+                            );
+                        }
+                        None
+                    }
+                    FuzzyStep::Miss => None,
+                };
+                assert_eq!(
+                    walked, alone,
+                    "round {round}: {query:?} {term:?} {max_edits} {transpositions}"
+                );
+            }
+        }
+    }
+
+    /// A long term and a long query hold a few bytes for each character, not one for each pair.
+    #[test]
+    fn a_long_term_and_query_hold_a_narrow_band() {
+        const LENGTH: usize = 50_000;
+        let query: Vec<char> = "ab".chars().cycle().take(LENGTH).collect();
+        let term: String = query.iter().collect();
+        let mut walk = FuzzyWalk::new(&query, 0, 2, true);
+        assert!(matches!(
+            walk.step(term.as_bytes()),
+            FuzzyStep::Match { distance: 0, .. }
+        ));
+        assert!(matches!(
+            walk.step(format!("{term}cc").as_bytes()),
+            FuzzyStep::Match { distance: 2, .. }
+        ));
+        let most = EditBand::most_bytes(LENGTH, 2);
+        assert!(most < 2_000_000, "{most}");
+        assert!(
+            walk.band.held_bytes() as u64 <= most,
+            "{}",
+            walk.band.held_bytes()
+        );
     }
 
     /// The cost follows the terms that can match, not the size of the dictionary.

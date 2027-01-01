@@ -11,6 +11,7 @@ use std::sync::Arc;
 use hashbrown::HashMap;
 use quorix_common::{BitsetView, InternalSystemPrivilege, QuorixResult, SecurityContext};
 use quorix_index::{ScopedTermDict, SegmentReader, TermMeta};
+use quorix_query::EditBand;
 use serde::{Deserialize, Serialize};
 
 /// Document and total term frequency of one term.
@@ -220,28 +221,21 @@ struct Similar {
 /// Edit distances from one text to the terms of a sorted walk. Neighbours share most of their
 /// characters, so the rows of the shared part are kept, and terms that begin with a part that is
 /// already too far away are passed over.
-struct EditRows<'q> {
-    query: &'q [char],
-    max_edits: usize,
-    /// Term the rows belong to.
+struct EditRows {
+    band: EditBand,
+    /// The start of the last term that the rows belong to.
     term: Vec<u8>,
-    chars: Vec<char>,
     /// Byte length of the term after each row.
     ends: Vec<usize>,
-    /// One row per character of the term, after a first row for the empty term.
-    rows: Vec<usize>,
     dead: bool,
 }
 
-impl<'q> EditRows<'q> {
-    fn new(query: &'q [char], max_edits: usize) -> Self {
+impl EditRows {
+    fn new(query: &[char], max_edits: usize) -> Self {
         Self {
-            query,
-            max_edits,
+            band: EditBand::new(query.to_vec(), max_edits, true),
             term: Vec::new(),
-            chars: Vec::new(),
             ends: vec![0],
-            rows: (0..=query.len()).collect(),
             dead: false,
         }
     }
@@ -261,54 +255,41 @@ impl<'q> EditRows<'q> {
         while self.ends.last().is_some_and(|end| *end > shared) {
             self.ends.pop();
         }
-        let width = self.query.len() + 1;
-        self.chars.truncate(self.ends.len() - 1);
-        self.rows.truncate(self.ends.len() * width);
-        self.term.clear();
-        self.term.extend_from_slice(term);
+        self.band.truncate(self.ends.len() - 1);
         self.dead = false;
         let mut end = self.ends.last().copied().unwrap_or(0);
         for c in text[end..].chars() {
             end += c.len_utf8();
-            if self.push(c, end) > self.max_edits {
+            let alive = self.band.push(c);
+            self.ends.push(end);
+            if !alive {
                 self.dead = true;
-                return None;
+                break;
             }
         }
-        let edits = *self.rows.last()?;
-        (edits <= self.max_edits).then_some((edits, self.chars.len()))
+        // Only what has a row: the rest of a long term is not kept.
+        self.term.clear();
+        self.term.extend_from_slice(&term[..end]);
+        if self.dead {
+            return None;
+        }
+        Some((self.band.distance()?, self.band.chars().len()))
     }
 
     /// The length of the start of `term`, just given to [`Self::distance`], that no term within
     /// the allowed distance begins with.
     fn dead_prefix(&self, term: &[u8]) -> Option<usize> {
-        (self.dead && self.term == term)
+        (self.dead && term.starts_with(&self.term))
             .then(|| self.ends.last().copied())
             .flatten()
             .filter(|length| *length > 0)
     }
 
-    /// Adds the row of one more character and returns its smallest distance.
-    fn push(&mut self, c: char, end: usize) -> usize {
-        let width = self.query.len() + 1;
-        let i = self.chars.len() + 1;
-        let (last, before) = ((i - 1) * width, i.saturating_sub(2) * width);
-        self.rows.push(i);
-        let mut smallest = i;
-        for j in 1..width {
-            let cost = usize::from(self.query[j - 1] != c);
-            let mut best = (self.rows[last + j] + 1)
-                .min(self.rows[i * width + j - 1] + 1)
-                .min(self.rows[last + j - 1] + cost);
-            if i > 1 && j > 1 && self.query[j - 2] == c && self.query[j - 1] == self.chars[i - 2] {
-                best = best.min(self.rows[before + j - 2] + 1);
-            }
-            smallest = smallest.min(best);
-            self.rows.push(best);
-        }
-        self.chars.push(c);
-        self.ends.push(end);
-        smallest
+    #[cfg(test)]
+    fn held_bytes(&self) -> usize {
+        self.band.held_bytes()
+            + self.term.capacity()
+            + self.ends.capacity() * std::mem::size_of::<usize>()
     }
 }
 
@@ -764,6 +745,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A long term and a long word hold a few bytes for each character, not one for each pair.
+    #[test]
+    fn a_long_term_and_word_hold_a_narrow_band() {
+        const LENGTH: usize = 50_000;
+        let query: Vec<char> = "ab".chars().cycle().take(LENGTH).collect();
+        let term: String = query.iter().collect();
+        let mut rows = EditRows::new(&query, 2);
+        assert_eq!(rows.distance(term.as_bytes()), Some((0, LENGTH)));
+        assert_eq!(
+            rows.distance(format!("{term}cc").as_bytes()),
+            Some((2, LENGTH + 2))
+        );
+        assert!(rows.held_bytes() < 2_000_000, "{}", rows.held_bytes());
     }
 
     /// A keyword field `k` with one term for each document.

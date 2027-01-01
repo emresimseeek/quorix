@@ -67,9 +67,9 @@ pub use suggest_tokens::{
 
 pub use automaton::{
     DEFAULT_FUZZY_AUTO_HIGH, DEFAULT_FUZZY_AUTO_LOW, DEFAULT_FUZZY_MAX_EXPANSIONS,
-    DEFAULT_MAX_DETERMINIZED_STATES, Dfa, DfaState, Fuzziness, FuzzyExpandedTerm, RegexpFlags,
-    RewriteMode, bounded_edit_distance, compile_regexp, compile_wildcard, expand_fuzzy_terms,
-    extract_wildcard_pattern_trigrams, fuzzy_term_boost,
+    DEFAULT_MAX_DETERMINIZED_STATES, Dfa, DfaState, EditBand, Fuzziness, FuzzyExpandedTerm,
+    RegexpFlags, RewriteMode, bounded_edit_distance, compile_regexp, compile_wildcard,
+    expand_fuzzy_terms, extract_wildcard_pattern_trigrams, fuzzy_term_boost,
 };
 pub use batch::{
     ActiveDocIds, Bm25NormLut, HOT_WORKING_SET_BYTES, HOT_WORKING_SET_MAX_BYTES, MICRO_BATCH_DOCS,
