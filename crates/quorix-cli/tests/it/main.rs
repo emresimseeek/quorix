@@ -40,6 +40,7 @@ mod security_and_tls_cli;
 mod server_process;
 mod shard_units;
 mod single_node_watermarks;
+mod single_write_reopen;
 mod snapshot_data;
 mod split_files;
 #[path = "../../../quorix-http/tests/it/twin_paths.rs"]

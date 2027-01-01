@@ -14444,11 +14444,12 @@ impl SingleNodeEngine {
             raw_source: stored_source,
         };
         let _write = pool.begin_write();
+        let log_failed = std::sync::atomic::AtomicBool::new(false);
         let wal_record = |seq_no: SeqNo, term: PrimaryTerm, version: u64| -> QuorixResult<()> {
             let Some(p) = &self.persistence else {
                 return Ok(());
             };
-            p.on_wal_record(
+            let appended = p.on_wal_record(
                 &shard.name,
                 shard.key,
                 &WalOp {
@@ -14460,7 +14461,9 @@ impl SingleNodeEngine {
                     id: &doc_id_string,
                     source: canonical,
                 },
-            )
+            );
+            log_failed.store(appended.is_err(), Ordering::Release);
+            appended
         };
         let outcome = match mode {
             WriteMode::Replicated { stamp, .. } => {
@@ -14493,6 +14496,9 @@ impl SingleNodeEngine {
             Ok(res) => res,
             Err(err) => {
                 self.record_burned_seq_nos(shard);
+                if log_failed.load(Ordering::Acquire) {
+                    self.close_log_of_failed_write(shard, &err);
+                }
                 return Err(err);
             }
         };
@@ -14757,13 +14763,14 @@ impl SingleNodeEngine {
         let primary_term = PrimaryTerm::new(shard.repl.term());
         let vmap = shard.pool.live_version_map();
         let pool = Arc::clone(&shard.pool);
+        let log_failed = std::sync::atomic::AtomicBool::new(false);
         let res = match &self.persistence {
             Some(p) if persist_wal => pool.delete_document_with_pre_wal(
                 id,
                 primary_term,
                 concurrency,
                 |seq_no, term, version| {
-                    p.on_wal_record(
+                    let appended = p.on_wal_record(
                         &shard.name,
                         shard.key,
                         &WalOp {
@@ -14775,7 +14782,9 @@ impl SingleNodeEngine {
                             id,
                             source: &[],
                         },
-                    )
+                    );
+                    log_failed.store(appended.is_err(), Ordering::Release);
+                    appended
                 },
             ),
             _ => pool.delete_document(id, primary_term, concurrency),
@@ -14784,6 +14793,9 @@ impl SingleNodeEngine {
             Ok(res) => res,
             Err(err) => {
                 self.record_burned_seq_nos(shard);
+                if log_failed.load(Ordering::Acquire) {
+                    self.close_log_of_failed_write(shard, &err);
+                }
                 return Err(err);
             }
         };

@@ -341,6 +341,26 @@ impl SingleNodeEngine {
         Ok(all_ops)
     }
 
+    /// A write of a single document that the log did not take, on a node without a cluster: the
+    /// shard is closed and opened again, as after a failed `_bulk`. In a cluster the
+    /// replication of the write sees to it.
+    pub(crate) fn close_log_of_failed_write(&self, shard: &IndexShard, err: &QuorixError) {
+        // The record is appended before the document is buffered, so after an error that left
+        // the log usable nothing has to be thrown away. A log that closed itself answers `503`.
+        if self.replication_hook.get().is_some()
+            || !matches!(err, QuorixError::ServiceUnavailable { .. })
+        {
+            return;
+        }
+        if shard.mark_wal_failed(err) {
+            eprintln!(
+                "level=error component=replication event=primary_wal_failed index={} shard={} error={err}",
+                shard.name, shard.key.shard
+            );
+        }
+        self.spawn_reopen_wal_failed(shard.key);
+    }
+
     /// Spawns a single background reopen attempt loop for `key` after a tragic primary WAL append
     /// error. Retries with growing pauses (100 ms to 5 s); at most one loop runs per shard.
     pub fn spawn_reopen_wal_failed(&self, key: ShardKey) {

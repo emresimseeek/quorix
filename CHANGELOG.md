@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On a node without a cluster, a shard whose WAL had failed, for example on a disk that was full for a moment, was opened
+  again only after a `_bulk` request. A client that writes single documents got `503` until the node was restarted. Every
+  failed write now has the shard opened again ([#263](https://github.com/emresimseeek/quorix/issues/263)).
 - A node could refuse to start for good, although its confirmed writes were on the disk: after a sync of a shard directory had
   failed, the shard was opened again on a commit that a later loss of power took away, and its log then did not replay
   (`WAL corruption ... non-monotonic WAL LSN`). A shard is now opened only after its directories were synced. 1.3.0 has the
