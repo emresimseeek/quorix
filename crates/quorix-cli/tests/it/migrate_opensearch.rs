@@ -470,7 +470,15 @@ async fn pipelines_and_blocks_come_after_the_documents_which_arrive_as_stored() 
         for run in ["first", "again"] {
             let report = run_snapshot_import(&args).await.expect(run);
             assert!(report.errors.is_empty(), "{run}: {:?}", report.errors);
-            assert!(report.warnings.is_empty(), "{run}: {:?}", report.warnings);
+            // The one thing to know: others wrote without the final pipeline meanwhile.
+            assert!(
+                report
+                    .warnings
+                    .iter()
+                    .all(|w| run == "first" && w.contains("went without")),
+                "{run}: {:?}",
+                report.warnings
+            );
         }
         client
             .post_json("/piped/_refresh", &json!({}))

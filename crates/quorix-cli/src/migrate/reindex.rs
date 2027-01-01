@@ -1,7 +1,6 @@
 //! Sliced parallel document reindexing from OpenSearch to Quorix
 //! (`quorix migrate reindex`).
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,10 +9,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::clone_meta::{
-    CloneMetaArgs, CloneMetaReport, is_dashboard_index, run_clone_meta_with_clients,
-};
+use super::clone_meta::{CloneMetaArgs, CloneMetaReport, clone_metadata, is_dashboard_index};
+use super::deferred;
 use super::http_client::{HttpClientConfig, MigrateHttpClient, MigrateHttpError};
+use super::scroll::Scroll;
 
 /// Default number of parallel reindex slices.
 pub const DEFAULT_REINDEX_SLICES: usize = 4;
@@ -21,8 +20,8 @@ pub const DEFAULT_REINDEX_SLICES: usize = 4;
 pub const DEFAULT_REINDEX_BATCH_SIZE: usize = 500;
 /// Maximum retry attempts for a failed bulk batch.
 pub const MAX_REINDEX_RETRIES: usize = 5;
-const ID_SCAN_PAGE_SIZE: usize = 1000;
-const DOC_FETCH_ATTEMPTS: usize = 3;
+/// The most slices a source takes by default (`index.max_slices_per_scroll`).
+const MAX_SLICES: usize = 1024;
 
 /// Parsed CLI flags for `quorix migrate reindex`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +46,8 @@ pub struct ReindexArgs {
     pub include_dashboards: bool,
     /// Report planned metadata + document copy without mutating target.
     pub dry_run: bool,
+    /// Replace documents that the target already has (`--overwrite`), else leave them.
+    pub overwrite: bool,
     /// Optional explicit index allowlist (`--indices <csv>`).
     pub indices: Option<Vec<String>>,
     /// Emit structured JSON output (`--json`).
@@ -58,6 +59,9 @@ pub struct ReindexArgs {
 pub struct ReindexIndexResult {
     pub index: String,
     pub docs_copied: u64,
+    /// Documents that the target already had and that were left as they are.
+    #[serde(default)]
+    pub docs_present: u64,
     pub batches: u64,
     pub slices: usize,
     pub slices_completed: usize,
@@ -66,6 +70,9 @@ pub struct ReindexIndexResult {
     pub elapsed_ms: u64,
     pub planned: bool,
     pub errors: Vec<String>,
+    /// What an operator should know of a copy that succeeded.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Full report produced by [`run_reindex`].
@@ -78,6 +85,8 @@ pub struct ReindexReport {
     pub meta: CloneMetaReport,
     pub indices: Vec<ReindexIndexResult>,
     pub docs_copied: u64,
+    #[serde(default)]
+    pub docs_present: u64,
     pub docs_per_sec: f64,
     pub slices_completed: u64,
     pub total_slices: u64,
@@ -123,7 +132,7 @@ pub async fn run_reindex_with_clients(
     args: &ReindexArgs,
 ) -> Result<ReindexReport, MigrateHttpError> {
     let started = Instant::now();
-    let slices = args.slices.max(1);
+    let slices = args.slices.clamp(1, MAX_SLICES);
     let batch_size = args.batch_size.clamp(1, 10_000);
 
     // 1. Clone templates, mappings, settings, and aliases using the shared clone-meta path.
@@ -141,7 +150,7 @@ pub async fn run_reindex_with_clients(
         include_dashboards: args.include_dashboards,
         indices: args.indices.clone(),
     };
-    let meta = run_clone_meta_with_clients(source, target, &clone_args).await?;
+    let meta = clone_metadata(source, target, &clone_args, true).await?;
 
     // 2. Resolve the index set to reindex.
     let indices = resolve_indices(source, args).await?;
@@ -159,6 +168,7 @@ pub async fn run_reindex_with_clients(
             index_results.push(ReindexIndexResult {
                 index,
                 docs_copied: 0,
+                docs_present: 0,
                 batches: 0,
                 slices,
                 slices_completed: 0,
@@ -167,6 +177,7 @@ pub async fn run_reindex_with_clients(
                 elapsed_ms: 0,
                 planned: true,
                 errors: vec![format!("planned: {count} document(s) to copy")],
+                warnings: Vec::new(),
             });
         }
         return Ok(ReindexReport {
@@ -177,6 +188,7 @@ pub async fn run_reindex_with_clients(
             meta,
             indices: index_results,
             docs_copied: 0,
+            docs_present: 0,
             docs_per_sec: 0.0,
             slices_completed: 0,
             total_slices: planned_total_slices,
@@ -187,19 +199,30 @@ pub async fn run_reindex_with_clients(
         });
     }
 
-    // 3. Reindex each selected index using sliced parallel search_after -> _bulk pipeline.
+    // 3. Copy each selected index: one scroll per slice into `_bulk`.
     let progress = Arc::new(ProgressState::new(started));
     let mut index_results = Vec::with_capacity(indices.len());
     let mut total_errors = Vec::new();
     let mut total_docs = 0u64;
+    let mut total_present = 0u64;
     let mut total_retries = 0u64;
     let mut total_failed = 0u64;
     let mut total_slices_completed = 0u64;
     let mut total_slices = 0u64;
 
     for index in indices {
-        let result = reindex_one_index(source, target, &index, slices, batch_size, &progress).await;
+        let result = reindex_one_index(
+            source,
+            target,
+            &index,
+            slices,
+            batch_size,
+            args.overwrite,
+            &progress,
+        )
+        .await;
         total_docs = total_docs.saturating_add(result.docs_copied);
+        total_present = total_present.saturating_add(result.docs_present);
         total_retries = total_retries.saturating_add(result.retries);
         total_failed = total_failed.saturating_add(result.failed);
         total_slices_completed =
@@ -221,6 +244,7 @@ pub async fn run_reindex_with_clients(
         meta,
         indices: index_results,
         docs_copied: total_docs,
+        docs_present: total_present,
         docs_per_sec: total_docs as f64 / elapsed_secs,
         slices_completed: total_slices_completed,
         total_slices,
@@ -301,8 +325,12 @@ impl ProgressState {
     }
 }
 
+#[derive(Default)]
 struct SliceOutcome {
     docs_copied: u64,
+    docs_present: u64,
+    /// Documents that the slice of the source has when its scroll is opened.
+    total: u64,
     batches: u64,
     retries: u64,
     failed: u64,
@@ -315,319 +343,279 @@ async fn reindex_one_index(
     index: &str,
     slices: usize,
     batch_size: usize,
+    overwrite: bool,
     progress: &Arc<ProgressState>,
 ) -> ReindexIndexResult {
     let started = Instant::now();
-    let mut errors = Vec::new();
-    let ids = match collect_doc_ids(source, index).await {
-        Ok(ids) => ids,
-        Err(err) => {
-            return ReindexIndexResult {
-                index: index.to_owned(),
-                docs_copied: 0,
-                batches: 0,
-                slices,
-                slices_completed: 0,
-                retries: 0,
-                failed: 1,
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                planned: false,
-                errors: vec![format!("failed to enumerate source documents: {err}")],
-            };
+    let mut result = ReindexIndexResult {
+        index: index.to_owned(),
+        docs_copied: 0,
+        docs_present: 0,
+        batches: 0,
+        slices,
+        slices_completed: 0,
+        retries: 0,
+        failed: 0,
+        elapsed_ms: 0,
+        planned: false,
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
+    // The source's pipelines and blocks, which the target gets after the documents.
+    let held = async {
+        let held = deferred::settings_of(source, index).await?;
+        deferred::writable(target, index).await?;
+        // Taken before the scrolls open: they must not give fewer.
+        let before = count(source, index).await?;
+        Ok::<_, String>((held, before))
+    }
+    .await;
+    let (held, before) = match held {
+        Ok(held) => held,
+        Err(why) => {
+            result.failed = 1;
+            result.errors.push(why);
+            result.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return result;
         }
     };
 
-    // Deterministic hash partition of source document IDs into slices.
-    let mut buckets: Vec<Vec<String>> = vec![Vec::new(); slices];
-    for id in ids {
-        let bucket = (fnv1a_64(id.as_bytes()) as usize) % slices;
-        buckets[bucket].push(id);
-    }
-
+    let copy = Arc::new(Copy {
+        source: source.clone(),
+        target: target.clone(),
+        index: index.to_owned(),
+        slices,
+        batch_size,
+        overwrite,
+        progress: Arc::clone(progress),
+    });
     let mut handles = Vec::with_capacity(slices);
-    for (slice_id, bucket) in buckets.into_iter().enumerate() {
-        let source = source.clone();
-        let target = target.clone();
-        let index_owned = index.to_owned();
-        let progress = Arc::clone(progress);
+    for slice_id in 0..slices {
+        let copy = Arc::clone(&copy);
         handles.push(tokio::spawn(async move {
-            let outcome = run_slice(
-                &source,
-                &target,
-                &index_owned,
-                bucket,
-                slice_id,
-                slices,
-                batch_size,
-                &progress,
-            )
-            .await;
-            progress.slices_completed.fetch_add(1, Ordering::Relaxed);
-            progress.emit(&index_owned, slice_id, slices);
+            let outcome = run_slice(&copy, slice_id).await;
+            copy.progress
+                .slices_completed
+                .fetch_add(1, Ordering::Relaxed);
+            copy.progress.emit(&copy.index, slice_id, copy.slices);
             outcome
         }));
     }
 
-    let mut docs_copied = 0u64;
-    let mut batches = 0u64;
-    let mut retries = 0u64;
-    let mut failed = 0u64;
-    let mut slices_completed = 0usize;
+    let mut total = 0u64;
     for handle in handles {
         match handle.await {
             Ok(outcome) => {
-                docs_copied = docs_copied.saturating_add(outcome.docs_copied);
-                batches = batches.saturating_add(outcome.batches);
-                retries = retries.saturating_add(outcome.retries);
-                failed = failed.saturating_add(outcome.failed);
-                errors.extend(outcome.errors);
-                slices_completed += 1;
+                result.docs_copied = result.docs_copied.saturating_add(outcome.docs_copied);
+                result.docs_present = result.docs_present.saturating_add(outcome.docs_present);
+                total = total.saturating_add(outcome.total);
+                result.batches = result.batches.saturating_add(outcome.batches);
+                result.retries = result.retries.saturating_add(outcome.retries);
+                result.failed = result.failed.saturating_add(outcome.failed);
+                result.errors.extend(outcome.errors);
+                result.slices_completed += 1;
             }
             Err(join_err) => {
-                failed = failed.saturating_add(1);
-                errors.push(format!("slice task failed: {join_err}"));
+                result.failed = result.failed.saturating_add(1);
+                result.errors.push(format!("slice task failed: {join_err}"));
             }
         }
     }
+    let arrived = result.docs_copied.saturating_add(result.docs_present);
+    if arrived < total {
+        result.failed = result.failed.max(total - arrived);
+        result.errors.push(format!(
+            "{arrived} of {total} documents that the scroll of the source gave arrived \
+             ({} written, {} present)",
+            result.docs_copied, result.docs_present
+        ));
+    }
+    if total < before && result.errors.is_empty() {
+        result.failed = result.failed.max(before - total);
+        result.errors.push(format!(
+            "the scroll of the source gave {total} documents, and it had {before} before; \
+             documents that the application deleted meanwhile do this too"
+        ));
+    }
 
     // Make all copied documents searchable on target before verify runs.
-    if docs_copied > 0
+    if result.docs_copied > 0
         && let Ok((status, resp)) = target
             .post_json(&format!("/{index}/_refresh"), &json!({}))
             .await
         && !status.is_success()
     {
-        errors.push(format!(
+        result.errors.push(format!(
             "POST /{index}/_refresh returned HTTP {status}: {resp}"
         ));
     }
 
-    ReindexIndexResult {
-        index: index.to_owned(),
-        docs_copied,
-        batches,
-        slices,
-        slices_completed,
-        retries,
-        failed,
-        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        planned: false,
-        errors,
+    // Only a complete copy gets them: another run could not write past a block.
+    if result.errors.is_empty()
+        && let Some(held) = &held
+    {
+        let mut warnings = Vec::new();
+        let done = async {
+            deferred::set_pipelines(target, index, held, &mut warnings).await?;
+            deferred::set_blocks(target, index, held, &mut warnings).await
+        }
+        .await;
+        if let Err(why) = done {
+            result.errors.push(why);
+        }
+        result.warnings = warnings;
     }
+
+    result.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_slice(
-    source: &MigrateHttpClient,
-    target: &MigrateHttpClient,
-    index: &str,
-    ids: Vec<String>,
-    slice_id: usize,
-    slice_count: usize,
-    batch_size: usize,
-    progress: &Arc<ProgressState>,
-) -> SliceOutcome {
-    let mut docs_copied = 0u64;
-    let mut batches = 0u64;
-    let mut retries = 0u64;
-    let mut failed = 0u64;
-    let mut errors = Vec::new();
+/// The documents a search of `index` sees now.
+async fn count(client: &MigrateHttpClient, index: &str) -> Result<u64, String> {
+    let (status, reply) = client
+        .get_json(&format!("/{index}/_count"))
+        .await
+        .map_err(|err| err.to_string())?;
+    reply["count"]
+        .as_u64()
+        .filter(|_| status.is_success() && reply["_shards"]["failed"] == 0)
+        .ok_or_else(|| format!("counting the source returned HTTP {status}: {reply}"))
+}
 
-    for chunk in ids.chunks(batch_size) {
-        batches += 1;
-        match fetch_docs(source, index, chunk).await {
-            Ok((docs, missing)) => {
-                for missing_id in missing {
-                    failed += 1;
-                    errors.push(format!(
-                        "source document [{missing_id}] missing in index [{index}]"
+/// A document as a scroll of the source returns it.
+struct Document {
+    id: String,
+    routing: Option<String>,
+    source: Value,
+}
+
+/// What the slices of one index share.
+struct Copy {
+    source: MigrateHttpClient,
+    target: MigrateHttpClient,
+    index: String,
+    slices: usize,
+    batch_size: usize,
+    overwrite: bool,
+    progress: Arc<ProgressState>,
+}
+
+/// One slice: a scroll sees each of its documents once, as they were when it was opened.
+async fn run_slice(copy: &Copy, slice_id: usize) -> SliceOutcome {
+    let mut outcome = SliceOutcome::default();
+    let mut scroll = Scroll::new(
+        &copy.source,
+        &copy.index,
+        copy.batch_size,
+        Some((slice_id, copy.slices)),
+    );
+    if let Err(why) = copy_slice(copy, slice_id, &mut scroll, &mut outcome).await {
+        outcome.failed = outcome.failed.saturating_add(1);
+        outcome.errors.push(format!(
+            "index [{}] slice {slice_id}/{}: {why}",
+            copy.index, copy.slices
+        ));
+    }
+    scroll.close().await;
+    outcome
+}
+
+async fn copy_slice(
+    copy: &Copy,
+    slice_id: usize,
+    scroll: &mut Scroll<'_>,
+    outcome: &mut SliceOutcome,
+) -> Result<(), String> {
+    let Copy {
+        target,
+        index,
+        slices: slice_count,
+        overwrite,
+        progress,
+        ..
+    } = copy;
+    let (slice_count, overwrite) = (*slice_count, *overwrite);
+    while let Some(hits) = scroll.next().await? {
+        outcome.total = scroll.total();
+        outcome.batches += 1;
+        let mut docs = Vec::with_capacity(hits.len());
+        for mut hit in hits {
+            let id = hit["_id"].as_str().unwrap_or_default().to_owned();
+            let routing = hit["_routing"].as_str().map(str::to_owned);
+            match hit["_source"].take() {
+                Value::Null => {
+                    outcome.failed += 1;
+                    outcome.errors.push(format!(
+                        "document [{id}] of index [{index}] has no `_source`"
                     ));
                 }
-                if docs.is_empty() {
-                    continue;
-                }
-                match bulk_write_with_retries(target, index, &docs).await {
-                    Ok(outcome) => {
-                        docs_copied = docs_copied.saturating_add(outcome.succeeded);
-                        progress
-                            .docs_copied
-                            .fetch_add(outcome.succeeded, Ordering::Relaxed);
-                        retries = retries.saturating_add(outcome.retries);
-                        failed = failed.saturating_add(outcome.failures.len() as u64);
-                        for (id, err) in outcome.failures {
-                            errors.push(format!(
-                                "bulk write failed for document [{id}] in index [{index}]: {err}"
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        failed = failed.saturating_add(docs.len() as u64);
-                        errors.push(format!(
-                            "bulk request failed for index [{index}] slice {slice_id}/{slice_count}: {err}"
-                        ));
-                    }
-                }
+                source => docs.push(Document {
+                    id,
+                    routing,
+                    source,
+                }),
             }
-            Err(err) => {
-                failed = failed.saturating_add(chunk.len() as u64);
-                errors.push(format!(
-                    "fetch failed for index [{index}] slice {slice_id}/{slice_count}: {err}"
+        }
+        if !docs.is_empty() {
+            let written = bulk_write_with_retries(target, index, docs, overwrite)
+                .await
+                .map_err(|err| err.to_string())?;
+            outcome.docs_copied = outcome.docs_copied.saturating_add(written.succeeded);
+            outcome.docs_present = outcome.docs_present.saturating_add(written.present);
+            progress
+                .docs_copied
+                .fetch_add(written.succeeded, Ordering::Relaxed);
+            outcome.retries = outcome.retries.saturating_add(written.retries);
+            outcome.failed = outcome.failed.saturating_add(written.failures.len() as u64);
+            for (id, err) in written.failures {
+                outcome.errors.push(format!(
+                    "bulk write failed for document [{id}] in index [{index}]: {err}"
                 ));
             }
         }
         progress.emit(index, slice_id, slice_count);
     }
-
-    SliceOutcome {
-        docs_copied,
-        batches,
-        retries,
-        failed,
-        errors,
-    }
-}
-
-async fn collect_doc_ids(
-    client: &MigrateHttpClient,
-    index: &str,
-) -> Result<Vec<String>, MigrateHttpError> {
-    let mut ids = Vec::new();
-    let mut search_after: Option<Value> = None;
-    for _page in 0..1_000_000 {
-        let mut body = json!({
-            "size": ID_SCAN_PAGE_SIZE,
-            "query": { "match_all": {} },
-            "sort": [{ "_doc": "asc" }],
-            "_source": false,
-            "track_total_hits": false
-        });
-        if let Some(cursor) = &search_after {
-            body["search_after"] = cursor.clone();
-        }
-        let (status, resp) = client
-            .post_json(&format!("/{index}/_search"), &body)
-            .await?;
-        if !status.is_success() {
-            return Err(MigrateHttpError::Protocol(format!(
-                "enumerate document IDs for [{index}] returned HTTP {status}"
-            )));
-        }
-        let hits = resp
-            .pointer("/hits/hits")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if hits.is_empty() {
-            break;
-        }
-        for hit in &hits {
-            if let Some(id) = hit.get("_id").and_then(Value::as_str) {
-                ids.push(id.to_owned());
-            }
-        }
-        if hits.len() < ID_SCAN_PAGE_SIZE {
-            break;
-        }
-        let last_sort = hits.last().and_then(|h| h.get("sort")).cloned();
-        match last_sort {
-            Some(cursor) if Some(&cursor) != search_after.as_ref() => search_after = Some(cursor),
-            _ => break,
-        }
-    }
-    Ok(ids)
-}
-
-async fn fetch_docs(
-    client: &MigrateHttpClient,
-    index: &str,
-    ids: &[String],
-) -> Result<(Vec<(String, Value)>, Vec<String>), MigrateHttpError> {
-    let mut remaining: Vec<String> = ids.to_vec();
-    let mut found_docs: BTreeMap<String, Value> = BTreeMap::new();
-    for attempt in 0..DOC_FETCH_ATTEMPTS {
-        if remaining.is_empty() {
-            break;
-        }
-        let body = json!({
-            "size": remaining.len(),
-            "query": { "ids": { "values": remaining } },
-            "_source": true
-        });
-        let (status, resp) = client
-            .post_json(&format!("/{index}/_search"), &body)
-            .await?;
-        if !status.is_success() {
-            if attempt + 1 == DOC_FETCH_ATTEMPTS {
-                return Err(MigrateHttpError::Protocol(format!(
-                    "fetch documents for [{index}] returned HTTP {status}"
-                )));
-            }
-            tokio::time::sleep(retry_backoff(attempt)).await;
-            continue;
-        }
-        let hits = resp
-            .pointer("/hits/hits")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for hit in hits {
-            let Some(id) = hit.get("_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(source) = hit.get("_source")
-                && !source.is_null()
-            {
-                found_docs.insert(id.to_owned(), source.clone());
-            }
-        }
-        remaining.retain(|id| !found_docs.contains_key(id));
-    }
-    let mut docs = Vec::with_capacity(found_docs.len());
-    let mut missing = Vec::new();
-    for id in ids {
-        if let Some(source) = found_docs.remove(id) {
-            docs.push((id.clone(), source));
-        } else {
-            missing.push(id.clone());
-        }
-    }
-    Ok((docs, missing))
+    outcome.total = scroll.total();
+    Ok(())
 }
 
 struct BulkOutcome {
     succeeded: u64,
+    present: u64,
     retries: u64,
     failures: Vec<(String, String)>,
 }
 
 struct PendingDoc {
-    id: String,
-    source: Value,
+    doc: Document,
     last_error: String,
 }
 
 async fn bulk_write_with_retries(
     target: &MigrateHttpClient,
     index: &str,
-    docs: &[(String, Value)],
+    docs: Vec<Document>,
+    overwrite: bool,
 ) -> Result<BulkOutcome, MigrateHttpError> {
     let mut pending: Vec<PendingDoc> = docs
-        .iter()
-        .map(|(id, source)| PendingDoc {
-            id: id.clone(),
-            source: source.clone(),
+        .into_iter()
+        .map(|doc| PendingDoc {
+            doc,
             last_error: String::new(),
         })
         .collect();
     let mut succeeded = 0u64;
+    let mut present = 0u64;
     let mut retries = 0u64;
 
     for attempt in 0..=MAX_REINDEX_RETRIES {
         if pending.is_empty() {
             break;
         }
-        let payload = build_bulk_ndjson(index, &pending)?;
-        let (status, resp) = target.post_ndjson("/_bulk", &payload).await?;
+        let payload = build_bulk_ndjson(index, &pending, overwrite)?;
+        let (status, resp) = target
+            .post_ndjson("/_bulk?pipeline=_none", &payload)
+            .await?;
         if !status.is_success() {
             for doc in &mut pending {
                 doc.last_error = format!("HTTP {status}: {resp}");
@@ -668,6 +656,8 @@ async fn bulk_write_with_retries(
                 .unwrap_or(0);
             if (200..300).contains(&status_code) {
                 succeeded += 1;
+            } else if status_code == 409 && !overwrite {
+                present += 1;
             } else {
                 let reason = op_obj
                     .and_then(|v| v.get("error"))
@@ -678,8 +668,7 @@ async fn bulk_write_with_retries(
                     })
                     .unwrap_or_else(|| format!("bulk item status {status_code}"));
                 next_pending.push(PendingDoc {
-                    id: doc.id,
-                    source: doc.source,
+                    doc: doc.doc,
                     last_error: reason,
                 });
             }
@@ -699,21 +688,32 @@ async fn bulk_write_with_retries(
 
     let failures = pending
         .into_iter()
-        .map(|doc| (doc.id, doc.last_error))
+        .map(|pending| (pending.doc.id, pending.last_error))
         .collect();
     Ok(BulkOutcome {
         succeeded,
+        present,
         retries,
         failures,
     })
 }
 
-fn build_bulk_ndjson(index: &str, docs: &[PendingDoc]) -> Result<Vec<u8>, MigrateHttpError> {
+fn build_bulk_ndjson(
+    index: &str,
+    docs: &[PendingDoc],
+    overwrite: bool,
+) -> Result<Vec<u8>, MigrateHttpError> {
+    // `create` leaves a document that is there: it may be newer than what the scroll saw.
+    let operation = if overwrite { "index" } else { "create" };
     let mut out = Vec::with_capacity(docs.len() * 128);
-    for doc in docs {
-        let action = json!({
-            "index": { "_index": index, "_id": doc.id }
+    for pending in docs {
+        let doc = &pending.doc;
+        let mut action = json!({
+            operation: { "_index": index, "_id": doc.id }
         });
+        if let Some(routing) = &doc.routing {
+            action[operation]["routing"] = json!(routing);
+        }
         serde_json::to_writer(&mut out, &action)
             .map_err(|e| MigrateHttpError::Json(format!("serialize bulk action: {e}")))?;
         out.push(b'\n');
@@ -728,15 +728,6 @@ fn retry_backoff(attempt: usize) -> Duration {
     Duration::from_millis(50 * (attempt as u64 + 1))
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for b in bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3u64);
-    }
-    hash
-}
-
 /// Renders a concise human-readable report for [`ReindexReport`].
 #[must_use]
 pub fn format_reindex_report(report: &ReindexReport) -> String {
@@ -746,12 +737,13 @@ pub fn format_reindex_report(report: &ReindexReport) -> String {
          Source: {}\n\
          Target: {}\n\
          Metadata operations: {} total | {} failed\n\
-         Documents copied: {} | docs/sec: {:.1} | slices completed: {}/{} | elapsed: {} ms\n\n",
+         Documents copied: {} | present and left: {} | docs/sec: {:.1} | slices completed: {}/{} | elapsed: {} ms\n\n",
         report.source,
         report.target,
         report.meta.total,
         report.meta.failed,
         report.docs_copied,
+        report.docs_present,
         report.docs_per_sec,
         report.slices_completed,
         report.total_slices,
@@ -766,9 +758,10 @@ pub fn format_reindex_report(report: &ReindexReport) -> String {
             "FAIL"
         };
         out.push_str(&format!(
-            "  [{status}] {}: docs_copied={} batches={} slices={}/{} retries={} failed={} elapsed={}ms\n",
+            "  [{status}] {}: docs_copied={} docs_present={} batches={} slices={}/{} retries={} failed={} elapsed={}ms\n",
             idx.index,
             idx.docs_copied,
+            idx.docs_present,
             idx.batches,
             idx.slices_completed,
             idx.slices,
@@ -778,6 +771,9 @@ pub fn format_reindex_report(report: &ReindexReport) -> String {
         ));
         for err in &idx.errors {
             out.push_str(&format!("         detail: {err}\n"));
+        }
+        for warning in &idx.warnings {
+            out.push_str(&format!("         warning: {warning}\n"));
         }
     }
     if report.meta.failed > 0 || !report.meta.operations.is_empty() {
@@ -791,6 +787,11 @@ pub fn format_reindex_report(report: &ReindexReport) -> String {
     }
     for err in &report.errors {
         out.push_str(&format!("error: {err}\n"));
+    }
+    if report.docs_present > 0 {
+        out.push_str(
+            "Documents that the target already had were left as they are; --overwrite replaces them.\n",
+        );
     }
     if report.exit_code() == 0 {
         out.push_str("\nResult: PASS\n");

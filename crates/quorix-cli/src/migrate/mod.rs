@@ -4,17 +4,20 @@
 //!
 //! 1. **Dual-write** — mirror live writes into Quorix while OpenSearch remains the source of truth.
 //! 2. **Backfill** — `quorix migrate reindex --source <os-url> --target <quorix-url>` copies the
-//!    documents that were there before. Without a running OpenSearch, `snapshot-import` reads them
+//!    documents that were there before, and leaves those that the target already has. A document
+//!    deleted by the application during the copy can come back. Without a running OpenSearch, `snapshot-import` reads them
 //!    from a snapshot repository of OpenSearch 2.19 or 3.10.1.
 //! 3. **Shadow-diff** — `quorix migrate shadow-diff --source <os-url> --target <quorix-url> --queries <ndjson-path> --sample-rate 0.1`
 //!    replays 1%–100% of production traffic concurrently; gate on hit parity, Top-10 match, and Kendall tau ≈ 1.0.
 //! 4. **Cutover** — `quorix migrate verify --source <os-url> --target <quorix-url> --json`, then switch clients and retire dual-write.
 
 pub mod clone_meta;
+mod deferred;
 pub mod http_client;
 pub mod opensearch;
 pub mod preflight;
 pub mod reindex;
+mod scroll;
 pub mod shadow_diff;
 pub mod snapshot_import;
 pub mod verify;
@@ -87,7 +90,7 @@ pub fn migrate_help_text() -> &'static str {
      USAGE:\n\
        quorix migrate preflight       --from <URL> [--user <u:p>] [--ca-cert <PEM>] [--insecure] [--json]\n\
        quorix migrate clone-meta      --from <URL> --to <URL> [--user <u:p>] [--from-user <u:p>] [--to-user <u:p>] [--ca-cert <PEM>] [--insecure] [--dry-run] [--include-security] [--include-ism] [--include-dashboards] [--indices <csv>] [--json]\n\
-       quorix migrate reindex         --source <URL> --target <URL> [--user <u:p>] [--source-user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--slices <N>] [--batch-size <N>] [--include-dashboards] [--dry-run] [--indices <csv>] [--json]\n\
+       quorix migrate reindex         --source <URL> --target <URL> [--user <u:p>] [--source-user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--slices <N>] [--batch-size <N>] [--include-dashboards] [--dry-run] [--overwrite] [--indices <csv>] [--json]\n\
        quorix migrate snapshot-import --repo <FS_PATH|FS_URL|S3_URL> --snapshot <NAME> --target <URL> [--indices <csv>] [--user <u:p>] [--ca-cert <PEM>] [--insecure] [--batch-size <N>] [--work-dir <DIR>] [--state <FILE>] [--dry-run] [--json]\n\
        quorix migrate shadow-diff     --source <URL> --target <URL> [--queries <NDJSON>] [--sample-rate <0.01..1.0>] [--concurrency <N>] [--limit <N>] [--seed <N>] [--user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--json]\n\
        quorix migrate verify          --source <URL> --target <URL> [--blue <URL> --green <URL>] [--user <u:p>] [--source-user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--include-dashboards] [--indices <csv>] [--seed <N>] [--sample-size <N>] [--queries <FILE>] [--json]\n\
@@ -95,14 +98,20 @@ pub fn migrate_help_text() -> &'static str {
      ZERO-DOWNTIME CUTOVER RUNBOOK (4 steps):\n\
        1. Dual-write: mirror live writes to Quorix while OpenSearch stays the source of truth.\n\
        2. Backfill: quorix migrate reindex --source <os-url> --target <quorix-url>\n\
-          Copies the documents that were there before. Without a running OpenSearch, snapshot-import reads them from a snapshot\n\
+          Copies the documents that were there before, with their routing. A document that the target has is left as it is\n\
+          (a dual write may have made it newer); --overwrite replaces it, which a second run without dual writes needs to\n\
+          bring changes over. A document that the application deletes during the copy can come back: migrate verify shows\n\
+          it. The final pipeline and the blocks of an index are set after its documents, so what others write during the copy\n\
+          goes without the final pipeline; an index that has a final pipeline or a write block is not written to. Without a running OpenSearch, snapshot-import reads them from a snapshot\n\
           repository of OpenSearch 2.19 or 3.10.1 (--dry-run lists what would be imported). Documents that the target has are\n\
-          kept as they are; with --state a stopped import goes on behind its last finished segment. One state file is for one\n\
+          kept as they are too; with --state a stopped import goes on behind its last finished segment. One state file is for one\n\
           target and snapshot. `_version` and `_seq_no` are not carried over: a writer with external versions starts from 1.\n\
-          Pipelines and blocks of an index are set after its documents; an index that has a final pipeline is not written to.\n\
+          The final pipeline and the blocks of an index are set after its documents; an index that has a final pipeline\n\
+          is not written to.\n\
        3. Shadow-diff: quorix migrate shadow-diff --source <os-url> --target <quorix-url> --queries <ndjson> --sample-rate 0.1\n\
           Replays 1%-100% of production searches concurrently; gate cutover on exact hit-count parity, Top-10 match, Kendall tau ~= 1.0, and zero errors.\n\
-       4. Cutover: quorix migrate verify --source <os-url> --target <quorix-url> --json, switch clients to Quorix, and retire dual-write.\n"
+       4. Cutover (verify compares every document, by `_id` and routing; `--sample-size` and `--seed` no longer choose\n\
+          among them): quorix migrate verify --source <os-url> --target <quorix-url> --json, switch clients to Quorix, and retire dual-write.\n"
 }
 
 /// Parses arguments after `quorix migrate`.
@@ -280,6 +289,7 @@ fn parse_reindex_args(mut iter: impl Iterator<Item = String>) -> QuorixResult<Re
     let mut batch_size = reindex::DEFAULT_REINDEX_BATCH_SIZE;
     let mut include_dashboards = false;
     let mut dry_run = false;
+    let mut overwrite = false;
     let mut indices = None;
     let mut json = false;
 
@@ -324,6 +334,7 @@ fn parse_reindex_args(mut iter: impl Iterator<Item = String>) -> QuorixResult<Re
             }
             "--include-dashboards" => include_dashboards = true,
             "--dry-run" => dry_run = true,
+            "--overwrite" => overwrite = true,
             "--indices" => indices = Some(parse_csv(&next_flag_val(&mut iter, "--indices")?)),
             "--json" => json = true,
             other => {
@@ -351,6 +362,7 @@ fn parse_reindex_args(mut iter: impl Iterator<Item = String>) -> QuorixResult<Re
         batch_size,
         include_dashboards,
         dry_run,
+        overwrite,
         indices,
         json,
     })

@@ -35,6 +35,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values of OpenSearch 3.10.1 for a missing value, which `search_after` reads back. `significant_terms` over such a field
   left out `doc_count` and `bg_count`, and over several indices it did not count the documents of those without a value
   ([#241](https://github.com/emresimseeek/quorix/issues/241)).
+- `quorix migrate reindex` left out documents without an error when the source was written to during the copy, or had a
+  number of shards that does not divide 1,000. It now reads each slice with a scroll, which gives every document once, and
+  fails when fewer arrive than the scroll gave, or when the scroll gave fewer than the source had before it
+  ([#284](https://github.com/emresimseeek/quorix/issues/284)).
+- `migrate reindex` dropped the routing of documents, so a read with it found nothing and two documents with one `_id`
+  became one. It ran the ingest pipelines of the index over the stored documents a second time, and an index with a write
+  block could not be copied. The copy now passes the default pipeline by; the final pipeline and the blocks are set after
+  the documents, so what others write during the copy goes without the final pipeline; an index that has a final pipeline or
+  a write block on the target is not written to ([#285](https://github.com/emresimseeek/quorix/issues/285)).
+- `migrate verify` read the ids of each index the same faulty way, reported exact copies as different and could miss
+  lost documents. It looked at the source of 10 documents of an index, without their routing. It now compares every
+  document of both sides by `_id` and routing, and checks a ranking only by a field of the documents
+  ([#287](https://github.com/emresimseeek/quorix/issues/287)).
+- `migrate reindex` put the copy of a document over a newer one that a dual write had made. A document that the target
+  has is now left as it is, and the report counts them; `--overwrite` replaces them, as before. A document that the
+  application deletes during the copy can come back; `migrate verify` shows it
+  ([#286](https://github.com/emresimseeek/quorix/issues/286)).
 - `quorix migrate snapshot-import` imports from the snapshot repository that OpenSearch 2.19 or 3.10.1 writes in a
   directory (`s3://` is accepted and was not tried against an S3 server). It creates each index with the mappings and
   settings of the snapshot, copies the documents with their `_id` and routing, and adds the aliases; `--dry-run` lists what it would do. It answered `snapshot was not found`
@@ -42,8 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   import goes on behind its last finished segment. `--work-dir` needs room for the largest segment. The repository is only
   read. Indices without `_source` or with a hardware codec of `index.codec` are named and nothing is written; data
   streams, templates and the cluster state are not imported. `_version` and `_seq_no` are not carried over: a writer
-  with external versions starts from 1. Ingest pipelines and blocks of an index are set after its documents, which
-  arrive as they were stored; a pipeline that the target does not have is named as a warning
+  with external versions starts from 1. The documents arrive as they were stored; the final pipeline and the blocks
+  of an index are set after them; a pipeline that the target does not have is named as a warning
   ([#214](https://github.com/emresimseeek/quorix/issues/214)).
 - On a node without a cluster, a shard whose WAL had failed, for example on a disk that was full for a moment, was opened
   again only after a `_bulk` request. A client that writes single documents got `503` until the node was restarted. Every
@@ -1194,7 +1211,7 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
   no line at all.
 - Index files are Quorix segments: data directories of OpenSearch are not read, snapshots of OpenSearch cannot be
   restored, and JVM plugins do not load. `quorix migrate snapshot-import` imports the documents of a snapshot;
-  `quorix migrate reindex` copies the data of a running cluster ([#214](https://github.com/emresimseeek/quorix/issues/214)).
+  `quorix migrate reindex` copies the data of a running cluster.
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
 - Fields of the type `semantic`: `fixed_char_length` snaps to the next UTF-8 character boundary when `char_limit` lands inside a surrogate pair (for example emoji), whereas OpenSearch 3.10.1 splits unpaired UTF-16 surrogates. With `skip_existing_embedding: true`, the embedding is reused when the node handling the request holds a copy of the document.

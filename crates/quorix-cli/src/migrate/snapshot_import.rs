@@ -21,9 +21,10 @@ use quorix_storage::{
     CloudObjectStore, ObjectStoreBackendConfig, ObjectStoreError, QuorixObjectStore,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::clone_meta::strip_readonly_settings;
+use super::deferred;
 use super::http_client::{HttpClientConfig, MigrateHttpClient, MigrateHttpError};
 use super::opensearch::fetch::{self, Fetched};
 use super::opensearch::{self, Blobs, document, lucene};
@@ -508,7 +509,7 @@ async fn import_index(
                 continue;
             }
             if !checked {
-                writable(target, &index.name).await?;
+                deferred::writable(target, &index.name).await?;
                 checked = true;
             }
             // Said before the first write: a segment that is begun and not finished may stand
@@ -531,13 +532,6 @@ async fn import_index(
     complete(target, index, warnings).await
 }
 
-/// The settings that wait until the documents are there: a pipeline would change them a second
-/// time, and a block would refuse them.
-fn is_deferred(key: &str) -> bool {
-    matches!(key, "index.default_pipeline" | "index.final_pipeline")
-        || key.starts_with("index.blocks.")
-}
-
 async fn cluster_uuid(target: &MigrateHttpClient) -> Result<String, String> {
     let (status, reply) = target.get_json("/").await.map_err(|err| err.to_string())?;
     reply["cluster_uuid"]
@@ -545,115 +539,6 @@ async fn cluster_uuid(target: &MigrateHttpClient) -> Result<String, String> {
         .filter(|_| status.is_success())
         .map(str::to_owned)
         .ok_or_else(|| format!("the target does not say which cluster it is: HTTP {status}"))
-}
-
-/// The settings the target index has now, by their flat keys.
-async fn target_settings(
-    target: &MigrateHttpClient,
-    index: &str,
-) -> Result<Map<String, Value>, String> {
-    let (status, reply) = target
-        .get_json(&format!("/{index}/_settings?flat_settings=true"))
-        .await
-        .map_err(|err| err.to_string())?;
-    reply[index]["settings"]
-        .as_object()
-        .filter(|_| status.is_success())
-        .cloned()
-        .ok_or_else(|| format!("reading its settings failed with HTTP {status}: {reply}"))
-}
-
-/// Whether documents can be written to the index as they were stored.
-async fn writable(target: &MigrateHttpClient, index: &str) -> Result<(), String> {
-    let settings = target_settings(target, index).await?;
-    let text = |key: &str| settings.get(key).and_then(Value::as_str);
-    if let Some(pipeline) = text("index.final_pipeline").filter(|p| *p != "_none") {
-        return Err(format!(
-            "it has the final pipeline [{pipeline}], which no request can pass by and which would \
-             run over the stored documents again; remove `index.final_pipeline` for the import and \
-             set it again"
-        ));
-    }
-    for block in ["write", "read_only", "read_only_allow_delete"] {
-        let key = format!("index.blocks.{block}");
-        if text(&key) == Some("true") {
-            return Err(format!(
-                "it has `{key}`; remove it for the import and set it again"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Gives the index, now that its documents are there, what the snapshot had and was left out:
-/// pipelines, then aliases, then blocks, which could refuse the other two.
-async fn complete(
-    target: &MigrateHttpClient,
-    index: &opensearch::Index,
-    warnings: &mut Vec<String>,
-) -> Result<(), String> {
-    let have = target_settings(target, &index.name).await?;
-    let missing = |blocks: bool| -> Map<String, Value> {
-        index
-            .settings
-            .iter()
-            .filter(|(key, _)| {
-                is_deferred(key)
-                    && key.starts_with("index.blocks.") == blocks
-                    && !have.contains_key(*key)
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect()
-    };
-    for key in ["index.default_pipeline", "index.final_pipeline"] {
-        let Some(pipeline) = index.settings.get(key).and_then(Value::as_str) else {
-            continue;
-        };
-        if pipeline == "_none" {
-            continue;
-        }
-        let found = match opensearch::url_name(pipeline) {
-            Ok(id) => target
-                .get_json(&format!("/_ingest/pipeline/{id}"))
-                .await
-                .map_err(|err| err.to_string())?
-                .0
-                .is_success(),
-            Err(_) => false,
-        };
-        if !found {
-            warnings.push(format!(
-                "index [{}]: `{key}` names the pipeline [{pipeline}], which the target does not \
-                 have; create it before anything else writes to the index",
-                index.name
-            ));
-        }
-    }
-    put_settings(target, &index.name, missing(false), warnings).await?;
-    add_aliases(target, index).await?;
-    put_settings(target, &index.name, missing(true), warnings).await
-}
-
-async fn put_settings(
-    target: &MigrateHttpClient,
-    index: &str,
-    settings: Map<String, Value>,
-    warnings: &mut Vec<String>,
-) -> Result<(), String> {
-    if settings.is_empty() {
-        return Ok(());
-    }
-    let keys = settings.keys().cloned().collect::<Vec<_>>().join(", ");
-    let (status, reply) = target
-        .put_json(&format!("/{index}/_settings"), &Value::Object(settings))
-        .await
-        .map_err(|err| err.to_string())?;
-    if !status.is_success() {
-        warnings.push(format!(
-            "index [{index}]: setting {keys} failed with HTTP {status}: {reply}"
-        ));
-    }
-    Ok(())
 }
 
 /// Writes the live documents of one segment and returns how many there were.
@@ -699,6 +584,17 @@ fn has_nested(mappings: &Value) -> bool {
     }
 }
 
+/// Gives the index, now that its documents are there, what the snapshot had and was left out.
+async fn complete(
+    target: &MigrateHttpClient,
+    index: &opensearch::Index,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    deferred::set_pipelines(target, &index.name, &index.settings, warnings).await?;
+    add_aliases(target, index).await?;
+    deferred::set_blocks(target, &index.name, &index.settings, warnings).await
+}
+
 async fn create_index(target: &MigrateHttpClient, index: &opensearch::Index) -> Result<(), String> {
     let path = format!("/{}", index.name);
     if target
@@ -709,7 +605,7 @@ async fn create_index(target: &MigrateHttpClient, index: &opensearch::Index) -> 
         return Ok(());
     }
     let mut kept = index.settings.clone();
-    kept.retain(|key, _| !is_deferred(key));
+    deferred::hold_back(&mut kept);
     let settings = strip_readonly_settings(&Value::Object(kept));
     let body = json!({ "settings": settings, "mappings": index.mappings });
     let (status, reply) = target
