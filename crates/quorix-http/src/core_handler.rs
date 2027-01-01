@@ -136,6 +136,30 @@ impl<F> CoreHttpHandler<F> {
 
 type Resp = Response<FullBytesBody>;
 
+/// Cancels a search whose request is dropped before it finished: its client has gone. The work
+/// itself runs on a blocking thread, which only the token stops.
+pub(crate) struct CancelOnDrop {
+    token: quorix_common::CancellationToken,
+    pub(crate) finished: bool,
+}
+
+impl CancelOnDrop {
+    pub(crate) const fn new(token: quorix_common::CancellationToken) -> Self {
+        Self {
+            token,
+            finished: false,
+        }
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.token.cancel();
+        }
+    }
+}
+
 async fn blocking<T, Fun>(f: Fun) -> QuorixResult<T>
 where
     T: Send + 'static,
@@ -965,21 +989,7 @@ impl<F> CoreHttpHandler<F> {
             crate::by_query::registry().register(spec, &sec)
         };
         let task_cancel = task_guard.token().clone();
-        struct CancelOnDrop {
-            token: quorix_common::CancellationToken,
-            finished: bool,
-        }
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                if !self.finished {
-                    self.token.cancel();
-                }
-            }
-        }
-        let mut cancel_on_drop = CancelOnDrop {
-            token: task_cancel.clone(),
-            finished: false,
-        };
+        let mut cancel_on_drop = CancelOnDrop::new(task_cancel.clone());
         let result = if step.is_none()
             && let Some(pit_id) = crate::remote_clusters::extract_cross_pit_id(&payload)
             && let Some(cursor) =
@@ -1270,6 +1280,8 @@ impl<F> CoreHttpHandler<F> {
         let payload = ctx.effective_body.clone();
         let engine = Arc::clone(&self.engine);
         let sec = ctx.security_context.clone();
+        let cancel = quorix_common::CancellationToken::new();
+        let mut cancel_on_drop = CancelOnDrop::new(cancel.clone());
         let result: QuorixResult<Result<Vec<u8>, OpenSearchErrorEnvelope>> = async {
             let started = Instant::now();
             if payload.is_empty() {
@@ -1328,6 +1340,7 @@ impl<F> CoreHttpHandler<F> {
                 {
                     let eng = Arc::clone(&engine);
                     let sec_for_local = sec.clone();
+                    let cancel = cancel.clone();
                     crate::remote_clusters::execute_pit_search_with_local(
                         &engine,
                         &pit_id,
@@ -1340,19 +1353,22 @@ impl<F> CoreHttpHandler<F> {
                         move |fwd_body, fwd_params| {
                             let eng = Arc::clone(&eng);
                             let sec_for_local = sec_for_local.clone();
+                            let cancel = cancel.clone();
                             async move {
                                 blocking(move || {
-                                    let mut item_out = Vec::with_capacity(512);
-                                    run_search(
-                                        &eng,
-                                        None,
-                                        &fwd_body,
-                                        &fwd_params,
-                                        &sec_for_local,
-                                        &mut item_out,
-                                        Some(200),
-                                    )?;
-                                    Ok(item_out)
+                                    crate::engine::with_search_cancel(cancel, || {
+                                        let mut item_out = Vec::with_capacity(512);
+                                        run_search(
+                                            &eng,
+                                            None,
+                                            &fwd_body,
+                                            &fwd_params,
+                                            &sec_for_local,
+                                            &mut item_out,
+                                            Some(200),
+                                        )?;
+                                        Ok(item_out)
+                                    })
                                 })
                                 .await
                             }
@@ -1374,6 +1390,7 @@ impl<F> CoreHttpHandler<F> {
                         Ok(split) => {
                             let eng = Arc::clone(&engine);
                             let sec_for_local = sec.clone();
+                            let cancel = cancel.clone();
                             crate::remote_clusters::execute_search_with_options(
                                 &engine,
                                 &split,
@@ -1386,19 +1403,22 @@ impl<F> CoreHttpHandler<F> {
                                 move |local_expr, fwd_body, fwd_params| {
                                     let eng = Arc::clone(&eng);
                                     let sec_for_local = sec_for_local.clone();
+                                    let cancel = cancel.clone();
                                     async move {
                                         blocking(move || {
-                                            let mut item_out = Vec::with_capacity(512);
-                                            run_search(
-                                                &eng,
-                                                local_expr.as_deref(),
-                                                &fwd_body,
-                                                &fwd_params,
-                                                &sec_for_local,
-                                                &mut item_out,
-                                                Some(200),
-                                            )?;
-                                            Ok(item_out)
+                                            crate::engine::with_search_cancel(cancel, || {
+                                                let mut item_out = Vec::with_capacity(512);
+                                                run_search(
+                                                    &eng,
+                                                    local_expr.as_deref(),
+                                                    &fwd_body,
+                                                    &fwd_params,
+                                                    &sec_for_local,
+                                                    &mut item_out,
+                                                    Some(200),
+                                                )?;
+                                                Ok(item_out)
+                                            })
                                         })
                                         .await
                                     }
@@ -1413,18 +1433,21 @@ impl<F> CoreHttpHandler<F> {
                     let eng = Arc::clone(&engine);
                     let sec_local = sec.clone();
                     let body_local = item.body.clone();
+                    let cancel = cancel.clone();
                     blocking(move || {
-                        let mut item_out = Vec::with_capacity(512);
-                        run_search(
-                            &eng,
-                            expr.as_deref(),
-                            &body_local,
-                            &merged,
-                            &sec_local,
-                            &mut item_out,
-                            Some(200),
-                        )?;
-                        Ok(item_out)
+                        crate::engine::with_search_cancel(cancel, || {
+                            let mut item_out = Vec::with_capacity(512);
+                            run_search(
+                                &eng,
+                                expr.as_deref(),
+                                &body_local,
+                                &merged,
+                                &sec_local,
+                                &mut item_out,
+                                Some(200),
+                            )?;
+                            Ok(item_out)
+                        })
                     })
                     .await
                 };
@@ -1452,6 +1475,7 @@ impl<F> CoreHttpHandler<F> {
             Ok(Ok(final_out))
         }
         .await;
+        cancel_on_drop.finished = true;
         match result {
             Ok(Ok(body)) => Ok(ok_json(StatusCode::OK, body)),
             Ok(Err(envelope)) => Ok(error_envelope_response(&envelope)),

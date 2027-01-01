@@ -1597,9 +1597,10 @@ impl QuorixHttpServer {
         builder
             .http1()
             .timer(TokioTimer::new())
-            // A client may shut down its write side after a complete request and still wait for
-            // the answer; without this hyper drops the in-flight response on that EOF.
-            .half_close(true)
+            // A client that closes its side of the connection is gone, as in OpenSearch: hyper
+            // drops the request in flight, which cancels a search. Every other request runs in a
+            // task of its own and goes on.
+            .half_close(false)
             .header_read_timeout(config.header_read_timeout);
         let builder = Arc::new(builder);
 
@@ -1639,9 +1640,14 @@ impl QuorixHttpServer {
             let mut conn_shutdown = shutdown.subscribe();
 
             join_set.spawn(async move {
+                // Both are held until the last request of this connection has ended, so that a
+                // client that leaves does not make room for more work.
                 let _permit = permit;
                 let _open = crate::node_measure::OpenConnection::open();
+                // Each request holds a sender; `idle` ends when all of them are gone.
+                let (running, mut idle) = tokio::sync::mpsc::channel::<Infallible>(1);
                 let service = service_fn(move |req: Request<Incoming>| {
+                    let running = running.clone();
                     let req_handler = Arc::clone(&conn_handler);
                     let req_breakers = conn_breakers.clone();
                     let req_config = Arc::clone(&conn_config);
@@ -1650,7 +1656,8 @@ impl QuorixHttpServer {
                     let req_freshness_guard = conn_freshness_guard.clone();
                     let req_observability = conn_observability.clone();
                     async move {
-                        let resp = handle_request(
+                        let tied = ends_with_connection(req.method(), req.uri().path());
+                        let answer = handle_request(
                             req,
                             client_ip,
                             router,
@@ -1661,8 +1668,16 @@ impl QuorixHttpServer {
                             req_security,
                             req_freshness_guard,
                             req_observability,
-                        )
-                        .await;
+                        );
+                        let answer = async move {
+                            let _running = running;
+                            answer.await
+                        };
+                        let resp = if tied {
+                            answer.await
+                        } else {
+                            detached(answer).await
+                        };
                         Ok::<Response<FullBytesBody>, Infallible>(resp)
                     }
                 });
@@ -1700,12 +1715,47 @@ impl QuorixHttpServer {
                         }
                     }
                 }
+                // The connection has ended; requests that do not end with it may still run.
+                let _ = idle.recv().await;
             });
         }
 
         drop(self.listener);
         while join_set.join_next().await.is_some() {}
         Ok(())
+    }
+}
+
+/// Whether a request is cancelled when its client goes: the ones OpenSearch cancels too, which
+/// only read (`RestCancellableNodeClient`: search, multi search, PPL and the ML model search).
+/// Everything else is carried out to the end.
+fn ends_with_connection(method: &Method, path: &str) -> bool {
+    if !matches!(*method, Method::GET | Method::POST) {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match segments.as_slice() {
+        ["_search" | "_msearch"] => true,
+        [index, "_search" | "_msearch"] => !index.starts_with('_') || *index == "_all",
+        ["_plugins" | "_opendistro", "_ppl"]
+        | ["_plugins" | "_opendistro", "_ppl", "_explain"]
+        | ["_plugins", "_ml", "models", "_search"] => true,
+        _ => false,
+    }
+}
+
+/// Runs `answer` in a task of its own: dropping the returned future, as hyper does when a
+/// connection or stream ends, leaves the task running.
+async fn detached(
+    answer: impl std::future::Future<Output = Response<FullBytesBody>> + Send + 'static,
+) -> Response<FullBytesBody> {
+    match tokio::spawn(answer).await {
+        Ok(response) => response,
+        Err(err) => match err.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // The runtime is shutting down.
+            Err(_) => probe_response(StatusCode::SERVICE_UNAVAILABLE),
+        },
     }
 }
 

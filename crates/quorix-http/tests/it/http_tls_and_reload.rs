@@ -25,19 +25,19 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-struct TestCa {
+pub(crate) struct TestCa {
     params: CertificateParams,
     key: KeyPair,
-    pem: String,
+    pub(crate) pem: String,
 }
 
-struct LeafCert {
-    cert_pem: String,
-    key_pem: String,
+pub(crate) struct LeafCert {
+    pub(crate) cert_pem: String,
+    pub(crate) key_pem: String,
     fingerprint: String,
 }
 
-fn make_ca(cn: &str) -> TestCa {
+pub(crate) fn make_ca(cn: &str) -> TestCa {
     let key = KeyPair::generate().expect("ca key");
     let mut params = CertificateParams::new(Vec::new()).expect("ca params");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -53,7 +53,7 @@ fn make_ca(cn: &str) -> TestCa {
     }
 }
 
-fn sign_leaf(ca: &TestCa, cn: &str) -> LeafCert {
+pub(crate) fn sign_leaf(ca: &TestCa, cn: &str) -> LeafCert {
     let key = KeyPair::generate().expect("leaf key");
     let mut params = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
         .expect("params");
@@ -91,7 +91,10 @@ fn test_breakers() -> CircuitBreakerRegistry {
     )
 }
 
-fn build_client_config(ca_pem: &str, client_cert: Option<&LeafCert>) -> rustls::ClientConfig {
+pub(crate) fn build_client_config(
+    ca_pem: &str,
+    client_cert: Option<&LeafCert>,
+) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     let ca_certs = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()

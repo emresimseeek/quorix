@@ -13,7 +13,8 @@ use quorix_cli::cluster::write_gate::check_lease;
 use quorix_cli::http_request;
 use quorix_http::WriteOptions;
 
-use super::cluster_support::{Cluster, Kind, NAMES, wait_for};
+use super::cluster_support::{Cluster, Kind, NAMES, addr, wait_for};
+use tokio::io::AsyncWriteExt;
 
 fn others(cluster: &Cluster, not: &str) -> Vec<&'static str> {
     cluster
@@ -1905,5 +1906,156 @@ async fn history_floor_order4_stale_disk_return_stays_red() {
     })
     .await;
 
+    cluster.shutdown().await;
+}
+
+/// A bulk sent over HTTP/1.1, as the client writes it.
+fn http1_bulk(path: &str, body: &str) -> Vec<u8> {
+    format!(
+        "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/x-ndjson\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn http2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut frame = u32::try_from(payload.len()).expect("small").to_be_bytes()[1..].to_vec();
+    frame.extend_from_slice(&[kind, flags]);
+    frame.extend_from_slice(&stream.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// The same bulk as stream 1 of a new HTTP/2 connection without TLS.
+fn http2_bulk(path: &str, body: &str) -> Vec<u8> {
+    let mut headers = vec![0x83, 0x86]; // POST, http
+    for (name, value) in [(4_u8, path), (1, "x")] {
+        headers.push(name);
+        headers.push(u8::try_from(value.len()).expect("short"));
+        headers.extend_from_slice(value.as_bytes());
+    }
+    // content-type, entry 31 of the static table.
+    let value = "application/x-ndjson";
+    headers.extend_from_slice(&[0x0f, 0x10, u8::try_from(value.len()).expect("short")]);
+    headers.extend_from_slice(value.as_bytes());
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend(http2_frame(4, 0, 0, &[])); // SETTINGS
+    out.extend(http2_frame(1, 0x4, 1, &headers)); // HEADERS, END_HEADERS
+    out.extend(http2_frame(0, 0x1, 1, body.as_bytes())); // DATA, END_STREAM
+    out
+}
+
+/// A client that leaves in the middle of a bulk, by closing, by resetting its connection or its
+/// HTTP/2 stream, changes nothing about what is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bulk_whose_client_has_gone_is_written_to_every_copy() {
+    let cluster = Cluster::start("bulk-client-gone").await;
+    cluster.create("a", "items", 2).await;
+    let primary = cluster.wait_in_sync("items", 3).await;
+    let via = others(&cluster, primary)[0];
+    let (from, to) = (cluster.id(via), cluster.id(primary));
+    let mut written = Vec::new();
+
+    for how in ["closes", "resets", "resets its HTTP/2 stream"] {
+        let ids = ids(&format!("{}-", written.len()), 20);
+        let body: String = ids
+            .iter()
+            .map(|id| format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"n\":1}}\n"))
+            .collect();
+        cluster.net.set(&from, &to, "cluster.http", Kind::Hold);
+        let mut client = tokio::net::TcpStream::connect(addr(cluster.node(via)))
+            .await
+            .expect("connect");
+        let http2 = how.contains("HTTP/2");
+        let request = if http2 {
+            http2_bulk("/items/_bulk", &body)
+        } else {
+            http1_bulk("/items/_bulk", &body)
+        };
+        client.write_all(&request).await.expect("send");
+        cluster.net.wait_held(&to, "cluster.http").await;
+        if http2 {
+            let cancel = 8_u32.to_be_bytes();
+            client
+                .write_all(&http2_frame(3, 0, 1, &cancel))
+                .await
+                .expect("reset");
+        } else {
+            if how == "resets" {
+                client.set_zero_linger().expect("linger");
+            }
+            drop(client);
+        }
+        // Nothing shows that the node has seen the client go, so it gets a moment to.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        cluster.net.lift(&from, &to, "cluster.http");
+
+        wait_for(&format!("the bulk of a client that {how}"), || async {
+            cluster.alive().iter().all(|node| {
+                ids.iter()
+                    .all(|id| cluster.doc_on(node, "items", id).is_some())
+            })
+        })
+        .await;
+        written.extend(ids);
+    }
+
+    assert_eq!(
+        cluster.assert_copies_equal(&cluster.alive(), "items", &written),
+        written.len()
+    );
+    cluster.shutdown().await;
+}
+
+/// The shards of a search run on other nodes than the one the client asked. They stop too when
+/// the client goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_search_stops_on_the_nodes_that_hold_the_shards() {
+    let cluster = Cluster::start("search-client-gone").await;
+    let settings = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0}}"#;
+    let reply = cluster.http("a", "PUT", "/items", settings).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    cluster.wait_health("a", "items", "green").await;
+    let via = "a";
+    // Minutes of script work: longer than this test waits.
+    let body: String = (0..60_000)
+        .map(|n| format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{{\"n\":{n}}}\n"))
+        .collect();
+    let reply = cluster
+        .http(via, "POST", "/items/_bulk?refresh=true", &body)
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+
+    let search = r#"{"track_total_hits":true,"query":{"bool":{"filter":{"script":{"script":"long s = 1; for (int i = 0; i < 999999; i++) { s = (s * 31 + i) % 1000003 } return s >= 0"}}}}}"#;
+    let request = format!(
+        "POST /items/_search HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{search}",
+        search.len()
+    );
+    let mut client = tokio::net::TcpStream::connect(addr(cluster.node(via)))
+        .await
+        .expect("connect");
+    client.write_all(request.as_bytes()).await.expect("send");
+
+    // The nodes of this test share one process and so one task registry: every search task in the
+    // list is one of this search, wherever it runs.
+    let running = || async {
+        let reply = cluster.http(via, "GET", "/_tasks", "").await;
+        let tasks: serde_json::Value = serde_json::from_str(&reply.body).expect("tasks");
+        tasks["nodes"]
+            .as_object()
+            .into_iter()
+            .flat_map(|nodes| nodes.values())
+            .filter_map(|node| node["tasks"].as_object())
+            .flat_map(|tasks| tasks.values())
+            .filter(|task| task["action"] == "indices:data/read/search")
+            .count()
+    };
+    // One for the shard of each node.
+    wait_for("the search on every shard", || async {
+        running().await >= 3
+    })
+    .await;
+    drop(client);
+    wait_for("no search left", || async { running().await == 0 }).await;
     cluster.shutdown().await;
 }

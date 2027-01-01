@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A search with `fuzziness` compared the word with every term of the field, so it grew slower with the number of distinct
   words. Only the parts of the term dictionary that can hold a match are read now; the terms found and their scores are
   the same ([#298](https://github.com/emresimseeek/quorix/issues/298)).
+- A search went on after its client had closed the connection. It is now cancelled, as in OpenSearch, also on the other
+  nodes of a cluster. Every other request is now carried out to the end when its connection ends: before, a bulk in a
+  cluster whose HTTP/2 stream was reset could be left unwritten. A client that closes only its side of the connection
+  gets no answer, as in OpenSearch ([#299](https://github.com/emresimseeek/quorix/issues/299)).
 - In a cluster, an old version of a document that had been replaced or deleted could come back after a node restarted,
   when a merge of the shard ran while its log was replayed
   ([#296](https://github.com/emresimseeek/quorix/issues/296)).
