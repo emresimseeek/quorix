@@ -202,6 +202,8 @@ impl Sim {
     /// Stops the node, puts `image` in place and starts again, sometimes with a second fault
     /// during the recovery.
     async fn crash(&mut self, image: Image) -> Check {
+        // A power cut that struck before the process was killed decides what is left.
+        let image = self.disk.take_after_cut().unwrap_or(image);
         // An armed fault must not fire while the old node stops.
         self.disk.heal();
         self.stop().await;

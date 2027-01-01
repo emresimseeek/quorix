@@ -417,12 +417,20 @@ impl Disk {
 
     /// Puts `image` in place of the directory.
     pub fn restore(&self, image: &Image) {
+        // The node starts on a disk without faults: nothing that was armed or struck before
+        // reaches it.
+        self.merge_segment.release();
+        self.segment.release();
         let mut s = self.lock();
         s.files.clear();
         s.held.clear();
         s.dirs.clear();
         s.cut_at = None;
         s.fail_at = None;
+        s.cut_after_merge = false;
+        s.merge_committing = false;
+        s.full = false;
+        s.after_cut = None;
         let _ = fs::remove_dir_all(&s.root);
         s.restores += 1;
         s.root = self.base.join(s.restores.to_string());
