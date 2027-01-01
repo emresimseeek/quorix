@@ -428,6 +428,47 @@ async fn sort_missing_is_read_as_the_type_of_the_field() {
     n.shutdown().await;
 }
 
+// A field that is mapped but that no document has a value for is in no segment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mapped_field_without_values_sorts_and_counts_as_its_type() {
+    let n = node().await;
+    for index in ["v1", "v2"] {
+        put(
+            &n,
+            index,
+            json!({"settings": {"number_of_replicas": 0},
+                   "mappings": {"properties": {
+                       "l": {"type": "long"}, "i": {"type": "integer"}, "d": {"type": "double"},
+                       "at": {"type": "date"}, "k": {"type": "keyword"}}}}),
+        )
+        .await;
+        bulk(&n, index, &[("1".into(), r#"{"z":1}"#.into())]).await;
+    }
+    let sort = json!([{"l": "asc"}, {"i": "desc"}, {"d": "asc"}, {"at": "desc"}, {"k": "asc"}]);
+    let (_, reply) = search(&n, "v1", json!({ "sort": sort })).await;
+    let shown = reply["hits"]["hits"][0]["sort"].clone();
+    assert_eq!(
+        shown,
+        json!([i64::MAX, i32::MIN, "Infinity", i64::MIN, Value::Null])
+    );
+    // The shown values lead past the document they came from.
+    let (_, reply) = search(&n, "v1", json!({"sort": sort, "search_after": shown})).await;
+    assert_eq!(reply["hits"]["hits"], json!([]), "{reply}");
+
+    let significant = json!({"size": 0, "aggs": {"s": {"significant_terms": {"field": "l"}}}});
+    let (_, reply) = search(&n, "v1", significant.clone()).await;
+    assert_eq!(
+        reply["aggregations"]["s"],
+        json!({"doc_count": 1, "bg_count": 1, "buckets": []})
+    );
+    // An index with values and one without: both count.
+    bulk(&n, "v2", &[("2".into(), r#"{"l":7}"#.into())]).await;
+    let (_, reply) = search(&n, "v1,v2", significant).await;
+    assert_eq!(reply["aggregations"]["s"]["doc_count"], 3, "{reply}");
+    assert_eq!(reply["aggregations"]["s"]["bg_count"], 3, "{reply}");
+    n.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dynamic_nested_fields_respect_their_limit() {
     let n = node().await;

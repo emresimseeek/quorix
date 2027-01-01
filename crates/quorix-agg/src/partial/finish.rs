@@ -274,9 +274,14 @@ impl Finish<'_> {
                     shard_size: s.shard_size,
                     hash_order: true,
                 };
-                // The totals are left out when no index has the field.
+                // The totals are left out when no index has the field. An index that maps it
+                // counts its documents even when none of them has a value.
                 let mapped = crate::value_source::slot_field(&spec.kind, 0)
-                    .is_some_and(|field| self.columns.contains_key(&field));
+                    .is_some_and(|field| self.columns.contains_key(&field))
+                    || buckets
+                        .extra
+                        .get(1)
+                        .is_some_and(|background| *background > 0);
                 self.significant(spec, &limits, mapped, buckets, tracker)
                     .map(AggResult::SignificantTerms)
             }

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A sort over a mapped number, date or boolean field that no document has a value for showed `null`. It now shows the
+  values of OpenSearch 3.10.1 for a missing value, which `search_after` reads back. `significant_terms` over such a field
+  left out `doc_count` and `bg_count`, and over several indices it did not count the documents of those without a value
+  ([#241](https://github.com/emresimseeek/quorix/issues/241)).
 - On a node without a cluster, a shard whose WAL had failed, for example on a disk that was full for a moment, was opened
   again only after a `_bulk` request. A client that writes single documents got `503` until the node was restarted. Every
   failed write now has the shard opened again ([#263](https://github.com/emresimseeek/quorix/issues/263)).

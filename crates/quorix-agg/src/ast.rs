@@ -719,6 +719,10 @@ pub struct SignificantTermsSpec {
     /// Optional custom background filter query (defaults to all live/permitted documents).
     #[serde(skip)]
     pub background_filter: Option<quorix_query::Query>,
+    /// Indices whose mapping has the field (set by the engine). Their documents count in the
+    /// totals even when none of them has a value, so that no segment has the field.
+    #[serde(skip)]
+    pub mapped_by: Vec<String>,
 }
 
 impl SignificantTermsSpec {
@@ -735,6 +739,7 @@ impl SignificantTermsSpec {
             include: None,
             exclude: None,
             background_filter: None,
+            mapped_by: Vec::new(),
         }
     }
 

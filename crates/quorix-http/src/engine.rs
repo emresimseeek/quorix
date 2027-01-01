@@ -17200,7 +17200,7 @@ impl SingleNodeEngine {
                 }
             }
         }
-        annotate_scaled_float_sorts(&mut req.sort, &mapping);
+        annotate_mapped_sorts(&mut req.sort, &mapping);
         convert_sort_missing(&mut req.sort, &mapping);
         if let Some(field) = &mut req.collapse {
             *field = resolve_alias_with_rules(&mapping, field, Some(rules))?.to_owned();
@@ -22198,18 +22198,18 @@ fn alias_field_targets(mapping: &IndexMapping) -> BTreeMap<String, String> {
     out
 }
 
-/// Records the mapped `scaling_factor` on every sort clause over a `scaled_float` field so the
-/// search layer can exchange its sort values and `search_after` cursors as decoded doubles.
-pub(crate) fn annotate_scaled_float_sorts(
-    sort: &mut [quorix_search::SortSpec],
-    mapping: &IndexMapping,
-) {
+/// Records on every sort clause over a mapped field what the search layer cannot read from the
+/// segments: the type, and the `scaling_factor` of a `scaled_float` field, whose sort values and
+/// `search_after` cursors are exchanged as decoded doubles.
+pub(crate) fn annotate_mapped_sorts(sort: &mut [quorix_search::SortSpec], mapping: &IndexMapping) {
     for spec in sort {
         if let quorix_search::SortField::Field(name) = &spec.field
             && let Some(f) = lookup_mapping_field(mapping, name)
-            && f.field_type == FieldType::ScaledFloat
         {
-            spec.scaled_float_factor = Some(f.scaling_factor.unwrap_or(1.0));
+            spec.mapped_type = Some(f.field_type.as_str().to_owned());
+            if f.field_type == FieldType::ScaledFloat {
+                spec.scaled_float_factor = Some(f.scaling_factor.unwrap_or(1.0));
+            }
         }
     }
 }
@@ -23021,6 +23021,22 @@ fn mark_mapped_sort_fields(tree: &mut quorix_agg::AggTree, mapping: &IndexMappin
             }
         }
         mark_mapped_sort_fields(&mut spec.sub_aggs, mapping);
+    }
+}
+
+/// Records on every `significant_terms` that the index `index` maps its field.
+fn mark_mapped_significant_fields(
+    tree: &mut quorix_agg::AggTree,
+    mapping: &IndexMapping,
+    index: &str,
+) {
+    for spec in tree.aggs.values_mut() {
+        if let quorix_agg::AggKind::SignificantTerms(significant) = &mut spec.kind
+            && lookup_mapping_field(mapping, &significant.field).is_some()
+        {
+            significant.mapped_by.push(index.to_owned());
+        }
+        mark_mapped_significant_fields(&mut spec.sub_aggs, mapping, index);
     }
 }
 

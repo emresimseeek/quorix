@@ -23,9 +23,8 @@ use serde_json::{Map, Value};
 
 use crate::core_handler::hit_request;
 use crate::engine::{
-    EngineSearchResult, SearchScope, SingleNodeEngine, annotate_scaled_float_sorts,
-    convert_sort_missing, lookup_mapping_field, resolve_alias_with_rules,
-    rewrite_query_for_index_with_rules,
+    EngineSearchResult, SearchScope, SingleNodeEngine, annotate_mapped_sorts, convert_sort_missing,
+    lookup_mapping_field, resolve_alias_with_rules, rewrite_query_for_index_with_rules,
 };
 use crate::search_dsl::{ParsedSearch, parse_inner_hits_body, write_hits};
 
@@ -341,7 +340,7 @@ impl<'a> Run<'a> {
                 }
             }
         }
-        annotate_scaled_float_sorts(&mut request.sort, self.mapping);
+        annotate_mapped_sorts(&mut request.sort, self.mapping);
         convert_sort_missing(&mut request.sort, self.mapping);
 
         let segments = &self.scope.snapshot.segments;

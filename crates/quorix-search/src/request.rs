@@ -212,6 +212,9 @@ pub struct SortSpec {
     /// Sort values and `search_after` cursors of such a field are exchanged as decoded doubles,
     /// while the stored column holds the scaled long.
     pub scaled_float_factor: Option<f64>,
+    /// Type of the field in the mapping (set by the engine). A field that no document has a value
+    /// for is in no segment, and its missing values still show as its type does.
+    pub mapped_type: Option<String>,
     /// `unmapped_type` of the clause: the type that an unmapped field sorts as.
     pub unmapped_type: Option<String>,
     /// `numeric_type` of the clause: the type that the values of a number field are read as.
@@ -230,6 +233,7 @@ impl SortSpec {
             mode: default_mode(order),
             nested: None,
             scaled_float_factor: None,
+            mapped_type: None,
             unmapped_type: None,
             numeric_type: None,
         }
