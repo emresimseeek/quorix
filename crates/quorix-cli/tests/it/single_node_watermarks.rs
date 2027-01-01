@@ -50,6 +50,9 @@ async fn a_node_alone_blocks_writes_at_flood_stage_and_releases_below_high() {
         node.check_disk_watermarks_now().await;
     };
 
+    // The node checks its real disk as soon as it runs. A round of our own behind it takes back
+    // what a full disk of this machine has blocked.
+    check(10).await;
     let (status, body) = send(&node, "PUT", "/events", "").await;
     assert_eq!(status, 200, "{body}");
     check(96).await;
@@ -113,17 +116,22 @@ async fn the_configuration_gives_the_watermarks_until_a_setting_replaces_them() 
         );
     }
     let node = QuorixNode::start(config("80%")).await.expect("start node");
-    node.set_disk_probe(Arc::new(|| {
+    let used = Arc::new(AtomicU64::new(10));
+    let probed = Arc::clone(&used);
+    node.set_disk_probe(Arc::new(move || {
         let total = 100u64 << 30;
         Some(vec![VolumeDiskSpace {
             device_id: 1,
             total_bytes: total,
-            available_bytes: total * 18 / 100,
+            available_bytes: total * (100 - probed.load(Ordering::Acquire)) / 100,
         }])
     }));
+    // As above: first take back what the real disk has blocked.
+    node.check_disk_watermarks_now().await;
 
     let (status, body) = send(&node, "PUT", "/events", "").await;
     assert_eq!(status, 200, "{body}");
+    used.store(82, Ordering::Release);
     node.check_disk_watermarks_now().await;
     let (status, body) = send(&node, "PUT", "/events/_doc/1", r#"{"k":1}"#).await;
     assert_eq!(status, 429, "{body}");
