@@ -15,6 +15,7 @@
 #![deny(unsafe_code)]
 #![cfg(not(miri))]
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry, FlsPolicy, SecurityContext};
+use quorix_http::search_dsl::parse_search_request;
 use quorix_http::term_vectors::TermVectorsRequest;
 use quorix_http::{
     FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, SingleNodeEngine,
@@ -717,5 +719,60 @@ async fn validate_query_explain_and_termvectors_with_fls() {
     assert!(tv_fls.term_vectors.iter().any(|f| f.field == "body"));
     assert!(!tv_fls.term_vectors.iter().any(|f| f.field == "secret"));
 
+    node.shutdown().await;
+}
+
+// A sort or a `significant_terms` over a field that field level security hides tells nothing about
+// it, not even its type.
+#[tokio::test]
+async fn a_hidden_field_without_values_answers_like_a_missing_one() {
+    let node = Node::start().await;
+    for (path, body) in [
+        (
+            "/hid",
+            r#"{"mappings":{"properties":{"secret":{"type":"long"},"when":{"type":"date"}}}}"#,
+        ),
+        ("/hid/_doc/1?refresh=true", r#"{"z":1}"#),
+    ] {
+        let reply = node.send(Method::PUT, path, body).await;
+        assert!(reply.status.is_success(), "{path}: {:?}", reply.json());
+    }
+    let sec = SecurityContext::unrestricted().with_fls(FlsPolicy::Exclude(vec![
+        "secret".to_owned(),
+        "when".to_owned(),
+    ]));
+    let answer = |secret: &str, when: &str| {
+        let body = json!({
+            "sort": [
+                {secret: {"order": "asc", "unmapped_type": "keyword"}},
+                {when: {"order": "desc", "unmapped_type": "keyword", "missing": "_first"}}
+            ],
+            "aggs": {"s": {"significant_terms": {"field": secret}}}
+        })
+        .to_string();
+        let request = parse_search_request(body.as_bytes(), &BTreeMap::new()).expect("request");
+        let found = node
+            .engine
+            .resolve_search_targets(Some("hid"), false, false)
+            .and_then(|targets| node.engine.open_search_scope(targets))
+            .and_then(|scope| {
+                node.engine.search_scope_with_aggs(
+                    &scope,
+                    &request.request,
+                    request.aggs.as_ref(),
+                    None,
+                    None,
+                    &sec,
+                    false,
+                )
+            });
+        found
+            .map(|found| {
+                let sorts: Vec<_> = found.response.hits.iter().map(|h| h.sort.clone()).collect();
+                format!("{sorts:?} {:?}", found.aggregations_json)
+            })
+            .map_err(|err| err.to_string().replace(secret, "F").replace(when, "G"))
+    };
+    assert_eq!(answer("secret", "when"), answer("nosuch", "nothing"));
     node.shutdown().await;
 }

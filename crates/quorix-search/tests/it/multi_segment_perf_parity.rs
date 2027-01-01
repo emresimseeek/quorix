@@ -457,6 +457,7 @@ fn multi_segment_parallel_search_sort_and_agg_parity() {
         scaled_float_factor: None,
         numeric_type: None,
         unmapped_type: None,
+        mapped_type: None,
     }];
     let sorted = coord
         .search(

@@ -140,6 +140,9 @@ impl SingleNodeEngine {
             let visible = rules.visible_mapping(&raw);
             check_aggs_against_mapping(&tree, visible.as_mapping(), derived, &rules)?;
             mark_mapped_sort_fields(&mut tree, visible.as_mapping());
+            if let Some(index) = scope.resolved.indices.get(owner) {
+                mark_mapped_significant_fields(&mut tree, visible.as_mapping(), index);
+            }
         }
         Ok(tree)
     }

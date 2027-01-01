@@ -1439,6 +1439,7 @@ where
     // A field no segment maps answers with an empty bucket list and no totals. In a partial run
     // another part may map it, and then these documents count too.
     if ctx.partial().is_none()
+        && spec.mapped_by.is_empty()
         && !segments.is_empty()
         && segments
             .iter()
@@ -1465,7 +1466,15 @@ where
         .filter(|(_, segment)| segment.field_id_by_name(&spec.field, sec).is_some())
         .map(|(at, _)| ctx.owner(at))
         .collect();
-    let counts = |at: usize| with_field.contains(&ctx.owner(at));
+    let counts = |at: usize| {
+        let owner = ctx.owner(at);
+        with_field.contains(&owner)
+            || match ctx.index_name(owner) {
+                Some(name) => spec.mapped_by.iter().any(|index| index == name),
+                // A run without names is over one index.
+                None => !spec.mapped_by.is_empty(),
+            }
+    };
     let mut fg_seg_docs = collect_masked_doc_ids(segments, sec, fill_mask);
     for (at, docs) in fg_seg_docs.iter_mut().enumerate() {
         if !counts(at) {
