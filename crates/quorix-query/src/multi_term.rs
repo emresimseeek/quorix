@@ -14,9 +14,8 @@ use quorix_common::{
 use quorix_index::{ScopedTermDict, ScopedTermDictIter, SegmentReader};
 
 use crate::automaton::{
-    DICT_CANCEL_CHECK_INTERVAL, Dfa, RequestBytesGuard, RewriteMode, TopTermsHeap,
-    bounded_edit_distance, compile_regexp, compile_wildcard, fuzzy_term_boost,
-    too_many_clauses_error,
+    DICT_CANCEL_CHECK_INTERVAL, Dfa, FuzzyStep, FuzzyWalk, RequestBytesGuard, RewriteMode,
+    TopTermsHeap, compile_regexp, compile_wildcard, fuzzy_term_boost, too_many_clauses_error,
 };
 use crate::dsl::{
     BoolQuery, ConstantScoreQuery, MatchBoolPrefixQuery, MatchOperator, MatchQuery,
@@ -199,42 +198,33 @@ pub(crate) fn shared_doc_freq(
 enum TermMatcher<'a> {
     All,
     Dfa(&'a Dfa),
-    Fuzzy {
-        query_chars: Vec<char>,
-        eff_prefix_len: usize,
-        max_edits: usize,
-        transpositions: bool,
-        cand_chars: Vec<char>,
-    },
+    Fuzzy { walk: FuzzyWalk, query_len: usize },
+}
+
+enum Matched {
+    Yes(f32),
+    No,
+    /// No term before this one matches.
+    Seek(Vec<u8>),
+    /// Nor does any after this one.
+    End,
 }
 
 impl TermMatcher<'_> {
-    /// Returns `Some(boost)` when `term` matches.
-    fn match_term(&mut self, term: &[u8]) -> Option<f32> {
+    fn match_term(&mut self, term: &[u8]) -> Matched {
         match self {
-            Self::All => Some(1.0),
-            Self::Dfa(dfa) => dfa.matches(term).then_some(1.0),
-            Self::Fuzzy {
-                query_chars,
-                eff_prefix_len,
-                max_edits,
-                transpositions,
-                cand_chars,
-            } => {
-                let s = std::str::from_utf8(term).ok()?;
-                cand_chars.clear();
-                cand_chars.extend(s.chars());
-                if cand_chars.len() < *eff_prefix_len {
-                    return None;
-                }
-                let dist = bounded_edit_distance(
-                    &query_chars[*eff_prefix_len..],
-                    &cand_chars[*eff_prefix_len..],
-                    *max_edits,
-                    *transpositions,
-                )?;
-                Some(fuzzy_term_boost(dist, query_chars.len(), cand_chars.len()))
-            }
+            Self::All => Matched::Yes(1.0),
+            Self::Dfa(dfa) if dfa.matches(term) => Matched::Yes(1.0),
+            Self::Dfa(_) => Matched::No,
+            Self::Fuzzy { walk, query_len } => match walk.step(term) {
+                FuzzyStep::Match {
+                    distance,
+                    term_chars,
+                } => Matched::Yes(fuzzy_term_boost(distance, *query_len, term_chars)),
+                FuzzyStep::Seek(target) => Matched::Seek(target),
+                FuzzyStep::End => Matched::End,
+                FuzzyStep::Miss => Matched::No,
+            },
         }
     }
 }
@@ -290,10 +280,15 @@ fn next_matching<'a>(
         {
             tok.check()?;
         }
-        if let Some(boost) = matcher.match_term(term) {
-            let bytes = (std::mem::size_of::<CursorHead>() + term.len()) as u64;
-            merge_guard.grow(bytes)?;
-            return Ok(Some((term.to_vec(), meta.doc_freq, boost)));
+        match matcher.match_term(term) {
+            Matched::Yes(boost) => {
+                let bytes = (std::mem::size_of::<CursorHead>() + term.len()) as u64;
+                merge_guard.grow(bytes)?;
+                return Ok(Some((term.to_vec(), meta.doc_freq, boost)));
+            }
+            Matched::No => {}
+            Matched::Seek(target) => iter.seek(&target)?,
+            Matched::End => break,
         }
     }
     *cursor = SegCursor::Done;
@@ -354,16 +349,17 @@ fn matching_terms(
                 is_fuzzy = true;
                 let eff_prefix_len = q.prefix_length.min(query_chars.len());
                 let prefix: String = query_chars[..eff_prefix_len].iter().collect();
-                let q_len = query_chars.len();
                 (
                     prefix.into_bytes(),
                     false,
                     TermMatcher::Fuzzy {
-                        query_chars,
-                        eff_prefix_len,
-                        max_edits,
-                        transpositions: q.transpositions,
-                        cand_chars: Vec::with_capacity(q_len + max_edits + 2),
+                        walk: FuzzyWalk::new(
+                            &query_chars,
+                            eff_prefix_len,
+                            max_edits,
+                            q.transpositions,
+                        ),
+                        query_len: query_chars.len(),
                     },
                 )
             }
@@ -699,4 +695,292 @@ fn combine_clauses(
         MatchOperator::Or => out.should = clauses,
     }
     Query::Bool(out)
+}
+
+#[cfg(test)]
+mod fuzzy_walk_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use quorix_common::{FieldId, SegmentUlid};
+    use quorix_index::{
+        FieldInfoEntry, FieldInfosProto, LiveDocs, PostingInput, PostingsSectionWriter, QsegReader,
+        QsegSegmentReader, QsegWriter, SectionKind, TermDictSectionWriter, TermMeta,
+    };
+
+    use super::*;
+    use crate::automaton::{
+        Fuzziness, bounded_edit_distance, expand_fuzzy_terms, expand_fuzzy_terms_with_cancel,
+        rank_expanded_terms, reset_test_dict_walks, set_test_dict_cancel_at,
+        test_dict_terms_visited,
+    };
+    use crate::dsl::FuzzyQuery;
+
+    const LETTERS: [char; 8] = ['a', 'b', 'c', '0', 'é', 'ß', '漢', '😀'];
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn word(&mut self, longest: usize) -> String {
+            let len = self.below(longest + 1);
+            // Few letters in most words, so that many terms lie close to each other.
+            let letters = if self.below(4) == 0 { 8 } else { 3 };
+            (0..len).map(|_| LETTERS[self.below(letters)]).collect()
+        }
+    }
+
+    /// A segment whose keyword field `k` holds one term for each document.
+    fn segment(byte: u8, terms: &[String], deleted: &BTreeSet<u32>) -> QsegSegmentReader {
+        let docs = terms.len() as u32;
+        let id = SegmentUlid::from_bytes([byte; 16]);
+        let mut qseg = QsegWriter::new(id, docs).expect("qseg");
+        qseg.add_field_infos(&FieldInfosProto {
+            schema_version: 1,
+            fields: vec![FieldInfoEntry {
+                field_id: 1,
+                name: "k".to_owned(),
+                field_type: "keyword".to_owned(),
+                multi_valued: false,
+                indexed: true,
+                doc_values: false,
+                stored: false,
+                norms: false,
+                has_positions: false,
+                has_offsets: false,
+                analyzer: None,
+                similarity: None,
+            }],
+        })
+        .expect("field infos");
+        let mut postings = PostingsSectionWriter::new();
+        let mut entries: BTreeMap<&[u8], TermMeta> = BTreeMap::new();
+        for (doc, term) in terms.iter().enumerate() {
+            let written = postings
+                .write_term(&[PostingInput::new(doc as u32, 1, 0)], false)
+                .expect("postings");
+            entries.insert(term.as_bytes(), TermMeta::from(&written));
+        }
+        let mut dict = TermDictSectionWriter::new();
+        dict.write_field(
+            1,
+            u64::from(docs),
+            entries.iter().map(|(term, meta)| (*term, *meta)),
+        )
+        .expect("term dict");
+        let (bytes, _) = dict.finish().expect("finish");
+        qseg.add_section(SectionKind::TermDictFst, bytes)
+            .expect("dict section");
+        qseg.add_section(SectionKind::Postings, postings.finish())
+            .expect("postings section");
+        let (bundle, _) = qseg.into_bytes().expect("bytes");
+        let reader = Arc::new(QsegReader::open_bytes(bundle).expect("open"));
+        let live = (!deleted.is_empty()).then(|| {
+            let mut live = LiveDocs::new_all_live(id, docs).expect("live docs");
+            for &doc in deleted {
+                live.delete(doc).expect("delete");
+            }
+            Arc::new(live)
+        });
+        QsegSegmentReader::from_qseg(reader, live, None).expect("segment")
+    }
+
+    struct Case {
+        value: String,
+        edits: usize,
+        prefix: usize,
+        transpositions: bool,
+        size: usize,
+    }
+
+    /// The expansion that compares every term of the dictionary, as the reference.
+    fn every_term(dict: &ScopedTermDict<'_>, case: &Case) -> Vec<(Vec<u8>, u32, usize, f32)> {
+        let query: Vec<char> = case.value.chars().collect();
+        let max_edits = Fuzziness::EditDistance(case.edits).resolve_max_edits(query.len());
+        let prefix = case.prefix.min(query.len());
+        let mut out = Vec::new();
+        let mut terms = dict.iter_all();
+        while let Some((bytes, meta)) = terms.next_ref().expect("term") {
+            let term: Vec<char> = std::str::from_utf8(bytes).expect("utf8").chars().collect();
+            if term.len() < prefix || term[..prefix] != query[..prefix] {
+                continue;
+            }
+            let Some(distance) = bounded_edit_distance(
+                &query[prefix..],
+                &term[prefix..],
+                max_edits,
+                case.transpositions,
+            ) else {
+                continue;
+            };
+            let boost = fuzzy_term_boost(distance, query.len(), term.len());
+            out.push((bytes.to_vec(), meta.doc_freq, distance, boost));
+        }
+        rank_expanded_terms(&mut out, case.size, |t| (t.3, &t.0));
+        out
+    }
+
+    /// Reading only the parts of a dictionary that can match finds the same terms, in the same
+    /// order and with the same boosts, as comparing every term: on one segment and merged over
+    /// the segments of a shard.
+    #[test]
+    fn fuzzy_expansion_equals_the_comparison_with_every_term() {
+        let sec = SecurityContext::unrestricted();
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..6_u8 {
+            let size = [40, 300, 3_000][usize::from(round) % 3];
+            let mut segments = Vec::new();
+            let mut all = Vec::new();
+            for part in 0..3_u8 {
+                let terms: BTreeSet<String> = (0..size).map(|_| rng.word(7)).collect();
+                let terms: Vec<String> = terms.into_iter().collect();
+                let deleted = (0..terms.len() as u32)
+                    .filter(|_| round % 2 == 1 && rng.below(5) == 0)
+                    .collect();
+                segments.push(segment(round * 3 + part + 1, &terms, &deleted));
+                all.extend(terms);
+            }
+            let dicts: Vec<ScopedTermDict<'_>> = segments
+                .iter()
+                .map(|s| s.term_dict(FieldId::new(1), &sec).expect("dict"))
+                .collect();
+            let readers: Vec<&dyn SegmentReader> =
+                segments.iter().map(|s| s as &dyn SegmentReader).collect();
+
+            for n in 0..150 {
+                let mut value = match n % 3 {
+                    0 => rng.word(8),
+                    _ => all[rng.below(all.len())].clone(),
+                };
+                if n % 3 == 2 {
+                    let mut chars: Vec<char> = value.chars().collect();
+                    chars.insert(rng.below(chars.len() + 1), LETTERS[rng.below(8)]);
+                    if chars.len() > 2 {
+                        let at = rng.below(chars.len() - 1);
+                        chars.swap(at, at + 1);
+                    }
+                    value = chars.into_iter().collect();
+                }
+                let case = Case {
+                    value,
+                    edits: 1 + rng.below(2),
+                    prefix: [0, 0, 1, 2, 9][rng.below(5)],
+                    transpositions: rng.below(2) == 0,
+                    size: [1, 3, 10, 50, usize::MAX][rng.below(5)],
+                };
+                let label = format!(
+                    "round {round}: {:?} edits {} prefix {} transpositions {} size {}",
+                    case.value, case.edits, case.prefix, case.transpositions, case.size
+                );
+
+                for dict in &dicts {
+                    let got: Vec<_> = expand_fuzzy_terms(
+                        dict,
+                        &case.value,
+                        Fuzziness::EditDistance(case.edits),
+                        case.prefix,
+                        case.size,
+                        case.transpositions,
+                    )
+                    .expect("expand")
+                    .into_iter()
+                    .map(|t| (t.term, t.meta.doc_freq, t.edit_distance, t.term_boost))
+                    .collect();
+                    assert_eq!(got, every_term(dict, &case), "{label}");
+                }
+
+                // Over the shard a term counts once, with the documents of all segments.
+                let mut merged: BTreeMap<Vec<u8>, (u64, f32)> = BTreeMap::new();
+                for dict in &dicts {
+                    let every = Case {
+                        value: case.value.clone(),
+                        size: usize::MAX,
+                        ..case
+                    };
+                    for (term, doc_freq, _, boost) in every_term(dict, &every) {
+                        merged.entry(term).or_insert((0, boost)).0 += u64::from(doc_freq);
+                    }
+                }
+                let mut expected: Vec<(Vec<u8>, u64, f32)> = merged
+                    .into_iter()
+                    .map(|(term, (doc_freq, boost))| (term, doc_freq, boost))
+                    .collect();
+                let max_edits = Fuzziness::EditDistance(case.edits)
+                    .resolve_max_edits(case.value.chars().count());
+                if max_edits == 0 {
+                    continue;
+                }
+                let size = case.size.min(100_000);
+                rank_expanded_terms(&mut expected, size, |t| (t.2, &t.0));
+                let query = Query::Fuzzy(FuzzyQuery {
+                    field: "k".to_owned(),
+                    value: case.value.clone(),
+                    fuzziness: Fuzziness::EditDistance(case.edits),
+                    prefix_length: case.prefix,
+                    max_expansions: size,
+                    transpositions: case.transpositions,
+                    rewrite: RewriteMode::TopTerms(size),
+                    boost: 1.0,
+                });
+                let got: Vec<_> =
+                    matching_terms(&query, "k", Some(size), 100_000, &readers, &sec, None, None)
+                        .expect("shard terms")
+                        .into_iter()
+                        .map(|t| (t.text.into_bytes(), t.doc_freq, t.boost))
+                        .collect();
+                assert_eq!(got, expected, "{label}");
+            }
+        }
+    }
+
+    /// The cost follows the terms that can match, not the size of the dictionary.
+    #[test]
+    fn fuzzy_expansion_reads_a_small_part_of_a_large_dictionary() {
+        let sec = SecurityContext::unrestricted();
+        let terms: BTreeSet<String> = (0_u64..20_000)
+            .map(|n| format!("{:016x}", n.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect();
+        let terms: Vec<String> = terms.into_iter().collect();
+        let reader = segment(1, &terms, &BTreeSet::new());
+        let dict = reader.term_dict(FieldId::new(1), &sec).expect("dict");
+        reset_test_dict_walks();
+        let found = expand_fuzzy_terms(&dict, &terms[777], Fuzziness::EditDistance(1), 0, 50, true)
+            .expect("expand");
+        assert!(found.iter().any(|t| t.term == terms[777].as_bytes()));
+        let read = test_dict_terms_visited();
+        assert!(read < terms.len() / 10, "read {read} of {}", terms.len());
+    }
+
+    /// A walk that does read many terms still ends when the search is cancelled.
+    #[test]
+    fn a_long_fuzzy_walk_ends_on_cancel() {
+        let sec = SecurityContext::unrestricted();
+        // Every term is one edit from the query, so the walk reads all of them.
+        let terms: Vec<String> = (0x4E00_u32..0x4E00 + 5_000)
+            .map(|c| format!("word{}", char::from_u32(c).expect("a CJK ideograph")))
+            .collect();
+        let reader = segment(2, &terms, &BTreeSet::new());
+        let dict = reader.term_dict(FieldId::new(1), &sec).expect("dict");
+        let cancel = CancellationToken::new();
+        reset_test_dict_walks();
+        set_test_dict_cancel_at(Some((1, cancel.clone())));
+        let result = expand_fuzzy_terms_with_cancel(
+            &dict,
+            "word",
+            Fuzziness::EditDistance(1),
+            0,
+            50,
+            true,
+            Some(&cancel),
+        );
+        set_test_dict_cancel_at(None);
+        assert!(matches!(result, Err(QuorixError::TaskCancelled { .. })));
+        assert_eq!(test_dict_terms_visited(), DICT_CANCEL_CHECK_INTERVAL);
+    }
 }

@@ -1792,6 +1792,8 @@ pub struct TermDictIter<'a> {
     entries_in_block_read: usize,
     pos: usize,
     cur_term: Vec<u8>,
+    /// Terms below this are passed over; set by [`Self::seek`].
+    skip_below: Vec<u8>,
 }
 
 impl<'a> TermDictIter<'a> {
@@ -1810,7 +1812,25 @@ impl<'a> TermDictIter<'a> {
             entries_in_block_read: 0,
             pos: 0,
             cur_term: Vec::new(),
+            skip_below: Vec::new(),
         }
+    }
+
+    /// Moves forward so that the next pair is the first one at or after `target`, jumping over
+    /// the blocks in between. A `target` behind the iterator changes nothing.
+    pub fn seek(&mut self, target: &[u8]) -> Result<(), TermDictError> {
+        if self.done || target <= self.skip_below.as_slice() {
+            return Ok(());
+        }
+        self.skip_below.clear();
+        self.skip_below.extend_from_slice(target);
+        if self.initialized
+            && let Some(block_idx) = self.reader.fst_predecessor_block(target)?
+            && block_idx > self.block_idx
+        {
+            self.load_block(block_idx)?;
+        }
+        Ok(())
     }
 
     /// Advances to the next `(term, meta)` pair, borrowing the term bytes from the internal buffer
@@ -1883,7 +1903,9 @@ impl<'a> TermDictIter<'a> {
                     };
 
                     let prefix = self.prefix.as_deref().expect("checked Some");
-                    if self.cur_term.as_slice() < prefix {
+                    if self.cur_term.as_slice() < prefix
+                        || self.cur_term.as_slice() < self.skip_below.as_slice()
+                    {
                         continue;
                     }
                     if !self.cur_term.starts_with(prefix) {
@@ -1925,6 +1947,9 @@ impl<'a> TermDictIter<'a> {
             {
                 self.done = true;
                 return Ok(None);
+            }
+            if self.cur_term.as_slice() < self.skip_below.as_slice() {
+                continue;
             }
             return Ok(Some((self.cur_term.as_slice(), meta)));
         }
