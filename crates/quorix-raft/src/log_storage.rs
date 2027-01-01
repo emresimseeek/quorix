@@ -96,6 +96,10 @@ struct LogEntryProto {
     /// JSON-encoded `openraft::EntryPayload` for lossless round-trip across OpenRaft versions.
     #[prost(bytes = "vec", tag = "4")]
     payload_json: Vec<u8>,
+    /// The first index of the write this entry was synced with. Frames of earlier versions
+    /// have none, and they skip a field they do not know.
+    #[prost(uint64, optional, tag = "5")]
+    first_index_of_write: Option<u64>,
 }
 
 /// Diagnostic summary produced by [`inspect_log_file`].
@@ -107,6 +111,8 @@ pub struct LogScanReport {
     pub torn_tail_bytes: usize,
     /// Byte offset where a checksum mismatch occurred, if any.
     pub checksum_mismatch_offset: Option<u64>,
+    /// The frame there has a right checksum and an entry this version cannot read.
+    pub unreadable_whole_frame: bool,
 }
 
 fn encode_vote(vote: &QVote) -> io::Result<Vec<u8>> {
@@ -169,7 +175,7 @@ fn decode_optional_log_id(magic: &[u8; 4], bytes: &[u8]) -> io::Result<Option<QL
     }
 }
 
-fn encode_log_frame(entry: &QEntry) -> io::Result<Vec<u8>> {
+fn encode_log_frame(entry: &QEntry, first_index_of_write: u64) -> io::Result<Vec<u8>> {
     let payload_json = serde_json::to_vec(&entry.payload).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -181,6 +187,7 @@ fn encode_log_frame(entry: &QEntry) -> io::Result<Vec<u8>> {
         leader_node_id: entry.log_id.leader_id.node_id,
         index: entry.log_id.index,
         payload_json,
+        first_index_of_write: Some(first_index_of_write),
     };
     let payload = proto.encode_to_vec();
     let payload_len = u32::try_from(payload.len()).map_err(|_| {
@@ -247,11 +254,13 @@ fn scan_log_bytes(bytes: &[u8]) -> (Vec<QEntry>, usize, LogScanReport) {
         }
 
         let Ok(proto) = LogEntryProto::decode(&bytes[payload_start..checksum_start]) else {
+            report.unreadable_whole_frame = true;
             report.checksum_mismatch_offset = Some(offset as u64);
             report.torn_tail_bytes = remaining;
             break;
         };
         let Ok(payload) = serde_json::from_slice(&proto.payload_json) else {
+            report.unreadable_whole_frame = true;
             report.checksum_mismatch_offset = Some(offset as u64);
             report.torn_tail_bytes = remaining;
             break;
@@ -269,6 +278,100 @@ fn scan_log_bytes(bytes: &[u8]) -> (Vec<QEntry>, usize, LogScanReport) {
     }
 
     (entries, offset, report)
+}
+
+/// The way out when the log of a node is damaged.
+const WAY_OUT: &str = "restore the file, or stop the node and empty its whole data directory so that it joins as a new node (shard copies that only this node has are lost then); do not delete single files of it, the node would forget its vote";
+
+fn refused(dir: &std::path::Path, offset: usize, why: String) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{why}; [{}] at offset {offset} is left as it is: {WAY_OUT}",
+            dir.join(LOG_FILENAME).display()
+        ),
+    )
+}
+
+/// The entry of the whole frame at `at` of `bytes`, whose checksum matches.
+fn frame_at(bytes: &[u8], at: usize) -> Option<(usize, Option<LogEntryProto>)> {
+    let header = bytes.get(at..at.checked_add(LOG_FRAME_HEADER_LEN)?)?;
+    if header[..4] != LOG_FRAME_MAGIC {
+        return None;
+    }
+    let length = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+    let end = (at + LOG_FRAME_HEADER_LEN).checked_add(length)?;
+    let stored = bytes.get(end..end.checked_add(LOG_FRAME_TRAILER_LEN)?)?;
+    let total = end + LOG_FRAME_TRAILER_LEN - at;
+    let entry = (xxh3_64(&bytes[at..end]).to_le_bytes() == stored)
+        .then(|| LogEntryProto::decode(&bytes[at + LOG_FRAME_HEADER_LEN..end]).ok())
+        .flatten();
+    Some((total, entry))
+}
+
+/// Why what stands from the first bad byte on is more than the torn end of the last write.
+/// `next` is the index the entry there would have. A write is synced before the next begins, so
+/// a whole entry further on that was written from a later index on proves that the bad one was
+/// synced, and damaged afterwards.
+fn damage(rest: &[u8], next: u64, report: &LogScanReport) -> Option<String> {
+    if report.unreadable_whole_frame {
+        return Some(format!("entry {next} is whole and cannot be read"));
+    }
+    // Checksums are over what a header claims: bounded, whatever the bytes say.
+    let mut budget = rest.len().saturating_mul(4);
+    let mut at = 1;
+    let mut behind = 0;
+    let mut later = false;
+    while at + LOG_FRAME_HEADER_LEN <= rest.len() {
+        if rest[at..at + 4] != LOG_FRAME_MAGIC {
+            at += 1;
+            continue;
+        }
+        let claimed = u32::from_le_bytes([rest[at + 4], rest[at + 5], rest[at + 6], rest[at + 7]]);
+        let cost = (claimed as usize).min(rest.len());
+        let Some(left) = budget.checked_sub(cost) else {
+            return Some(format!(
+                "entry {next} is damaged and what follows cannot be judged"
+            ));
+        };
+        budget = left;
+        match frame_at(rest, at) {
+            Some((length, Some(entry))) => {
+                behind += 1;
+                later |= entry.first_index_of_write.is_some_and(|first| first > next);
+                at += length;
+            }
+            _ => at += 1,
+        }
+    }
+    later.then(|| {
+        format!("entry {next} is damaged, and {behind} whole entries stand behind it, written after it was synced")
+    })
+}
+
+/// The first entry up to the committed one that is not there. Entries are committed only after
+/// they were synced here, so none may be missing.
+fn missing_committed(
+    entries: &BTreeMap<u64, QEntry>,
+    purged: Option<QLogId>,
+    committed: Option<QLogId>,
+) -> Option<u64> {
+    let committed = committed?.index;
+    let mut next = purged.map_or(0, |id| id.index + 1);
+    // A log that was never purged may begin at 0 or at 1.
+    if purged.is_none() && entries.keys().next() == Some(&1) {
+        next = 1;
+    }
+    for index in entries.keys() {
+        if next > committed {
+            return None;
+        }
+        if *index > next {
+            break;
+        }
+        next = *index + 1;
+    }
+    (next <= committed).then_some(next)
 }
 
 /// Inspects `raft_log.bin` inside `dir` and verifies every frame checksum without mutating disk.
@@ -293,13 +396,15 @@ struct LogStorageInner<S: StorageIo> {
     log_end_offset: u64,
     log_file_exists: bool,
     last_recovery_torn_bytes: usize,
+    /// A write failed: the file may hold more than its entries.
+    unclean: bool,
 }
 
 impl<S: StorageIo> LogStorageInner<S> {
     async fn rewrite_log_atomically(&mut self) -> io::Result<()> {
         let mut raw = Vec::new();
         for entry in self.entries.values() {
-            let frame = encode_log_frame(entry)?;
+            let frame = encode_log_frame(entry, entry.log_id.index)?;
             raw.extend_from_slice(&frame);
         }
         write_atomic_file(
@@ -373,6 +478,20 @@ impl<S: StorageIo> QuorixRaftLogStorage<S> {
                 .await?
                 .unwrap_or_default();
             let (decoded, valid_end, report) = scan_log_bytes(&raw);
+            if report.torn_tail_bytes > 0 {
+                let next = decoded
+                    .last()
+                    .map(|entry| entry.log_id.index + 1)
+                    .or_else(|| last_purged_log_id.map(|id| id.index + 1))
+                    .unwrap_or(0);
+                if let Some(why) = damage(&raw[valid_end..], next, &report) {
+                    return Err(refused(&dir, valid_end, why));
+                }
+                eprintln!(
+                    "level=warn component=raft event=torn_log_tail_cut offset={valid_end} bytes={} next_index={next}",
+                    report.torn_tail_bytes
+                );
+            }
             last_recovery_torn_bytes = report.torn_tail_bytes;
             if report.torn_tail_bytes > 0 {
                 needs_rewrite = true;
@@ -390,6 +509,14 @@ impl<S: StorageIo> QuorixRaftLogStorage<S> {
             log_end_offset = valid_end as u64;
         }
 
+        if let Some(missing) = missing_committed(&entries, last_purged_log_id, committed) {
+            return Err(refused(
+                &dir,
+                log_end_offset as usize,
+                format!("the log lacks entry {missing}, which is recorded as committed"),
+            ));
+        }
+
         let mut inner = LogStorageInner {
             storage,
             dir,
@@ -400,6 +527,7 @@ impl<S: StorageIo> QuorixRaftLogStorage<S> {
             log_end_offset,
             log_file_exists,
             last_recovery_torn_bytes,
+            unclean: false,
         };
 
         if needs_rewrite {
@@ -519,9 +647,17 @@ impl<S: StorageIo> RaftLogStorage<QuorixRaftTypeConfig> for QuorixRaftLogStorage
             return Ok(());
         }
 
+        // What a failed write left behind the end must not stand there when a shorter one
+        // follows: whole frames of it would be read as entries.
+        if guard.unclean {
+            guard.rewrite_log_atomically().await?;
+            guard.unclean = false;
+        }
+
+        let first = collected[0].log_id.index;
         let mut encoded_batch = Vec::new();
         for entry in &collected {
-            let frame = encode_log_frame(entry)?;
+            let frame = encode_log_frame(entry, first)?;
             encoded_batch.extend_from_slice(&frame);
         }
 
@@ -534,6 +670,7 @@ impl<S: StorageIo> RaftLogStorage<QuorixRaftTypeConfig> for QuorixRaftLogStorage
             .map_err(to_io_error)?;
 
         let write_offset = guard.log_end_offset;
+        guard.unclean = true;
         write_all_at(&file, write_offset, &encoded_batch).await?;
         file.fsync().await.map_err(to_io_error)?;
         if created_new {
@@ -545,6 +682,7 @@ impl<S: StorageIo> RaftLogStorage<QuorixRaftTypeConfig> for QuorixRaftLogStorage
             guard.log_file_exists = true;
         }
 
+        guard.unclean = false;
         guard.log_end_offset = write_offset + encoded_batch.len() as u64;
         for entry in collected {
             guard.entries.insert(entry.log_id.index, entry);
