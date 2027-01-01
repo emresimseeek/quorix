@@ -1738,15 +1738,30 @@ impl SingleNodeEngine {
             }
             retained.mark_recovered();
         }
+        // A shard that recovers may already be refreshed and merged, and the replay queues
+        // deletes of segments. Held to the end: a merge that published meanwhile would retire a
+        // segment whose deletes are still queued, and the documents would be back.
+        let refresh_guard = shard.lock_refresh();
         let mut pending_dels: BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)> = BTreeMap::new();
         for op in by_seq.into_values() {
             if i64::try_from(op.seq_no).is_ok_and(|seq| seq > committed_max_seq_no) {
-                self.replay_op(shard, &op, &mut pending_dels)?;
+                self.replay_op(shard, &refresh_guard, &op, &mut pending_dels)?;
+            }
+        }
+        #[cfg(test)]
+        {
+            let pause = shard
+                .replay_pause
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(pause) = pause {
+                pause();
             }
         }
         if !pending_dels.is_empty() {
             let mut guard = Self::lock(shard);
-            Self::apply_recovered_segment_deletes(shard, &mut guard, pending_dels)?;
+            Self::apply_recovered_segment_deletes(shard, &refresh_guard, &mut guard, pending_dels)?;
         }
         if complete_holes {
             vmap.complete_holes();
@@ -1757,7 +1772,6 @@ impl SingleNodeEngine {
             || vmap.tombstone_count() > 0
             || shard.pool.has_unflushed_documents()
         {
-            let refresh_guard = shard.lock_refresh();
             let mut guard = Self::lock(shard);
             Self::refresh_locked(
                 shard,
@@ -1773,6 +1787,7 @@ impl SingleNodeEngine {
     fn replay_op(
         &self,
         shard: &Arc<IndexShard>,
+        refresh_guard: &RefreshGuard<'_>,
         op: &ReplicatedOp,
         pending_dels: &mut BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)>,
     ) -> QuorixResult<()> {
@@ -1846,6 +1861,7 @@ impl SingleNodeEngine {
                 if !pending_dels.is_empty() {
                     Self::apply_recovered_segment_deletes(
                         shard,
+                        refresh_guard,
                         &mut guard,
                         std::mem::take(pending_dels),
                     )?;

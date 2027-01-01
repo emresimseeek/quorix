@@ -2676,6 +2676,13 @@ pub(crate) struct RefreshGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a,
 
 impl IndexShard {
     pub(crate) fn lock_refresh(&self) -> RefreshGuard<'_> {
+        #[cfg(test)]
+        if matches!(
+            self.refresh_lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            self.refresh_waiters.fetch_add(1, Ordering::AcqRel);
+        }
         RefreshGuard(self.refresh_lock.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
@@ -2703,6 +2710,12 @@ pub(crate) struct IndexShard {
     /// Serializes refreshes on this shard so `pool.refresh_with_cut()` can run without holding
     /// `state`. Always acquire before `state`, never after.
     pub(crate) refresh_lock: Mutex<()>,
+    /// How often somebody had to wait for `refresh_lock`.
+    #[cfg(test)]
+    pub(crate) refresh_waiters: std::sync::atomic::AtomicUsize,
+    /// Runs once, when a replay has queued its deletes and not applied them.
+    #[cfg(test)]
+    pub(crate) replay_pause: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) state: Mutex<ShardState>,
     pub(crate) readers: Arc<PublishedReaders>,
     pub(crate) has_unrefreshed_writes: std::sync::atomic::AtomicBool,
@@ -7586,6 +7599,10 @@ impl SingleNodeEngine {
             pool,
             registry: RwLock::new(registry),
             refresh_lock: Mutex::new(()),
+            #[cfg(test)]
+            refresh_waiters: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            replay_pause: Mutex::new(None),
             state: Mutex::new(ShardState {
                 metadata,
                 scratch: MappingScratch::new(),
@@ -7878,6 +7895,8 @@ impl SingleNodeEngine {
     /// Applies batched tombstones discovered during WAL replay to the recovered segment live docs.
     fn apply_recovered_segment_deletes(
         shard: &IndexShard,
+        // Held so that no merge publishes between the queuing of a delete and here.
+        _refresh_guard: &RefreshGuard<'_>,
         state: &mut ShardState,
         pending_dels: BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)>,
     ) -> QuorixResult<()> {
@@ -10906,6 +10925,8 @@ impl SingleNodeEngine {
                 if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
                     return Ok(MergeStep::Stopped);
                 }
+                // A replay holds the refresh lock while it has deletes of segments queued.
+                let _order = shard.lock_refresh();
                 let mut state = Self::lock(shard);
                 if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
                     return Ok(MergeStep::Stopped);
@@ -11047,6 +11068,8 @@ impl SingleNodeEngine {
                     }
                 };
 
+                // A replay holds the refresh lock while it has deletes of segments queued.
+                let _order = shard.lock_refresh();
                 let mut state = Self::lock(shard);
                 if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
                     drop(state);
@@ -27143,6 +27166,103 @@ mod tests {
         );
         let last_replaced = *p.state().replaced.last().expect("commit coverage");
         assert!(last_replaced >= 211, "coverage advanced: {last_replaced}");
+    }
+
+    // A shard that still replays its log can already be merged. The merge must not retire a
+    // segment before the replay has applied the deletes it queued for it.
+    #[test]
+    fn a_merge_during_a_replay_keeps_its_deletes() {
+        let p = FaultyPersistence::new(false);
+        let engine = faulty_engine(&p);
+        let uuid = engine
+            .create_index(
+                "s",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create")
+            .uuid;
+        for (id, doc) in [
+            ("a", br#"{"v":1}"#),
+            ("b", br#"{"v":1}"#),
+            ("a", br#"{"v":2}"#),
+        ] {
+            engine
+                .index_doc("s", Some(id), doc, &WriteOptions::default())
+                .expect("index");
+            engine.flush_index("s").expect("flush");
+        }
+        // Restored without the live docs, as from a commit that could not write them yet: both
+        // versions of `a` are live, and the replay has to delete the older one.
+        let committed = p.state().committed_segments.clone();
+        let bytes = p.state().segments.clone();
+        let segments: Vec<(SegmentUlid, std::path::PathBuf, u64, u128)> = committed
+            .iter()
+            .map(|u| {
+                let len = bytes.get(u).map_or(0, |b| b.len() as u64);
+                (*u, std::path::PathBuf::from(u.to_string()), len, 0)
+            })
+            .collect();
+        assert_eq!(segments.len(), 3);
+        engine
+            .restore_unit_from_storage(
+                "s",
+                ShardKey::whole(uuid),
+                segments,
+                BTreeMap::new(),
+                |path| {
+                    let ulid = path.to_string_lossy().parse::<SegmentUlid>().expect("ulid");
+                    let bytes = bytes.get(&ulid).cloned().expect("segment bytes");
+                    Ok(Arc::new(QsegReader::open_bytes(bytes)?))
+                },
+            )
+            .expect("restore unit");
+        let shard = engine.shard("s").expect("shard");
+
+        let (pausing, paused) = std::sync::mpsc::channel::<()>();
+        let (go_on, released) = std::sync::mpsc::channel::<()>();
+        *shard.replay_pause.lock().expect("pause") = Some(Box::new(move || {
+            pausing.send(()).expect("the test waits");
+            released.recv().expect("released");
+        }));
+        std::thread::scope(|scope| {
+            let replay = scope.spawn(|| {
+                let op = ReplicatedOp {
+                    seq_no: 5,
+                    primary_term: 1,
+                    version: 3,
+                    id: "a".to_owned(),
+                    kind: OpKind::Delete,
+                };
+                engine.finish_unit_recovery("s", 0, 1, 1, None, vec![op], false)
+            });
+            paused.recv().expect("the replay queues a delete");
+            // What a background merge does: take its inputs, then publish. It leaves out the
+            // segment with the newer version, so it cannot tell that the older one is stale.
+            let merge = scope.spawn(|| {
+                let snapshot = {
+                    let state = SingleNodeEngine::lock(&shard);
+                    SingleNodeEngine::snapshot_merge_inputs(&shard, &state, &[0, 1])
+                        .expect("inputs")
+                        .expect("the first two segments")
+                };
+                SingleNodeEngine::merge_snapshot(
+                    &shard,
+                    engine.persistence.as_deref(),
+                    snapshot,
+                    &CompactionOptions::default(),
+                )
+            });
+            // Until the merge has ended or waits for the replay.
+            while !merge.is_finished() && shard.refresh_waiters.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            go_on.send(()).expect("the replay waits");
+            replay.join().expect("replay thread").expect("replay");
+            merge.join().expect("merge thread").expect("merge");
+        });
+        engine.refresh_index("s").expect("refresh");
+        // `b` is left: both versions of `a` are gone.
+        assert_eq!(count_hits(&engine, "s", r#"{"match_all":{}}"#), 1);
     }
 
     #[test]
