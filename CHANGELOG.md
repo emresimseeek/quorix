@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The term suggester with `prefix_length` 0, and the candidate search of the phrase suggester, compared the word with
+  every term of the field. They now skip the parts of the term dictionary that cannot hold a suggestion
+  ([#302](https://github.com/emresimseeek/quorix/issues/302)).
 - A search with `fuzziness` compared the word with every term of the field, so it grew slower with the number of distinct
   words. Only the parts of the term dictionary that can hold a match are read now; the terms found and their scores are
   the same ([#298](https://github.com/emresimseeek/quorix/issues/298)).
