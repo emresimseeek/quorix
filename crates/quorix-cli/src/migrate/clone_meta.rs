@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::deferred;
-use super::http_client::{HttpClientConfig, MigrateHttpClient, MigrateHttpError};
+use super::http_client::{HttpClientConfig, MigrateHttpClient, MigrateHttpError, StatusCode};
 
 /// System-managed index settings stripped during `clone-meta`.
 const READ_ONLY_INDEX_SETTINGS: &[&str] = &[
@@ -20,6 +20,8 @@ const READ_ONLY_INDEX_SETTINGS: &[&str] = &[
     "store.type",
     "resize.source",
 ];
+
+const ISM_PAGE_SIZE: usize = 1000;
 
 /// Parsed CLI flags for `quorix migrate clone-meta`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,7 +317,7 @@ pub(super) async fn clone_metadata(
 
     // 4. ISM policies (`--include-ism`).
     if args.include_ism {
-        let (ism_status, ism_json) = from.get_json("/_plugins/_ism/policies").await?;
+        let (ism_status, ism_json) = ism_policies(from).await?;
         if ism_status.is_success()
             && let Some(policies) = ism_json.get("policies").and_then(Value::as_array)
         {
@@ -389,6 +391,31 @@ pub(super) async fn clone_metadata(
         failed,
         operations: ops,
     })
+}
+
+/// Every ISM policy of the cluster: the list gives 20 of them unless it is asked for page by page.
+/// Returns the list as one answer, or the answer that was no list.
+pub(super) async fn ism_policies(
+    client: &MigrateHttpClient,
+) -> Result<(StatusCode, Value), MigrateHttpError> {
+    let mut all = Vec::new();
+    loop {
+        let path = format!(
+            "/_plugins/_ism/policies?size={ISM_PAGE_SIZE}&from={}",
+            all.len()
+        );
+        let (status, mut reply) = client.get_json(&path).await?;
+        let page = match reply["policies"].take() {
+            Value::Array(page) if status.is_success() => page,
+            _ => return Ok((status, reply)),
+        };
+        let more = !page.is_empty();
+        all.extend(page);
+        let total = reply["total_policies"].as_u64().unwrap_or(0);
+        if !more || all.len() as u64 >= total {
+            return Ok((status, json!({ "policies": all })));
+        }
+    }
 }
 
 async fn clone_security_map(
