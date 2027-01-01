@@ -24,14 +24,28 @@ pub trait StateListener: Send + Sync + 'static {
     fn state_applied(&self, state: &Arc<ClusterState>);
 }
 
+/// Says so when the loop ends by a panic: a node that no longer follows the cluster state must
+/// not go on as if it did.
+struct PanicReport(watch::Sender<bool>);
+
+impl Drop for PanicReport {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send(true);
+        }
+    }
+}
+
 /// Starts the loop; it ends when `shutdown` turns `true`.
 pub fn spawn(
     core: Arc<ClusterCore>,
     engine: Arc<dyn EnginePort>,
     listeners: Vec<Arc<dyn StateListener>>,
     mut shutdown: watch::Receiver<bool>,
+    panicked: watch::Sender<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let _report = PanicReport(panicked);
         let mut versions = core.raft.subscribe();
         let mut applied: Option<(u64, bool)> = None;
         let mut saved_uuid = String::new();
