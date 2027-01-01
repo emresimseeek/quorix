@@ -1896,17 +1896,9 @@ impl WalReplayReader {
     ) -> ProbeOutcome {
         let mut out = ProbeOutcome::default();
         let start = cut_local.saturating_add(WAL_BLOCK_SIZE);
-        // An intact frame behind one damaged frame starts at most one maximum frame length
-        // further on (plus one block). Wider damage at the very end of the log (with no later
-        // generation continuing with a higher LSN) cannot be distinguished from an empty file.
-        let max_probe_frame = self
-            .options
-            .max_frame_bytes
-            .min(crate::wal::group_commit::DEFAULT_MAX_FRAME_BYTES);
-        let probe_limit = cut_local
-            .saturating_add(max_probe_frame)
-            .saturating_add(WAL_BLOCK_SIZE)
-            .min(data.len());
+        // To the end of the file: damage can be of any width, and whole frames behind it show
+        // that the log did not end here.
+        let probe_limit = data.len();
         let mut last_nonzero_end = cut_local.min(probe_limit);
         let mut probe = cut_local;
         while probe < probe_limit {
@@ -1987,19 +1979,9 @@ impl WalReplayReader {
         let _ = from_zero_tail;
         let mut out = ProbeOutcome::default();
         let start = offset.saturating_add(WAL_BLOCK_SIZE as u64);
-        // An intact frame behind one damaged frame starts at most one maximum frame length
-        // further on (plus one block). Bound the scan so opening shards with 64 MB preallocated
-        // tails does not read tens of megabytes of zeros; if a later generation continues with a
-        // higher LSN, the LSN continuity rule catches the gap. Damage wider than this window at
-        // the very end of the log (with no later generation) cannot be distinguished from empty.
-        let max_probe_frame =
-            self.options
-                .max_frame_bytes
-                .min(crate::wal::group_commit::DEFAULT_MAX_FRAME_BYTES) as u64;
-        let probe_limit = offset
-            .saturating_add(max_probe_frame)
-            .saturating_add(WAL_BLOCK_SIZE as u64)
-            .min(file_len);
+        // To the end of the file, also through the zeros a segment is made with: damage can be
+        // of any width, and whole frames behind it show that the log did not end here.
+        let probe_limit = file_len;
         let mut last_nonzero_end = offset;
         let mut pos = offset;
         while pos < probe_limit {
@@ -2214,6 +2196,45 @@ mod tests {
                 found: 1,
             })
         );
+    }
+
+    #[test]
+    fn a_frame_behind_a_wide_run_of_zeros_is_seen() {
+        let shard = [0x5A; 16];
+        let frame = |offset: u64, lsn: u64| {
+            let record = WalRecord::index(
+                SeqNo::new(lsn).expect("seq"),
+                PrimaryTerm::new(1),
+                1,
+                None,
+                "d",
+                b"{}".to_vec(),
+            );
+            let mut payload = Vec::new();
+            record.encode_into(&mut payload).expect("payload");
+            let context = WalFrameContext {
+                shard_uuid: shard,
+                wal_gen: 1,
+                frame_offset: offset,
+            };
+            let meta = WalFrameMeta {
+                flags: FLAG_NONE,
+                record_count: 1,
+                lsn,
+                term: 1,
+            };
+            encode_frame_to_vec(context, meta, &payload).expect("frame")
+        };
+        let mut segment = frame(0, 1);
+        segment.resize(3 * 1024 * 1024, 0);
+        let behind = segment.len() as u64;
+        segment.extend(frame(behind, 2));
+
+        let result = replay_slices(shard, [(1, segment.as_slice())]).expect("replay");
+        let cut = result
+            .truncation
+            .expect("the log does not end at the zeros");
+        assert!(cut.is_interior_corruption, "{cut:?}");
     }
 
     #[test]

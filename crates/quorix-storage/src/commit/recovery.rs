@@ -751,6 +751,24 @@ pub async fn recover_shard<S: StorageIo>(
         WalReplayReader::with_options(shard_uuid, wal_options).finish()
     };
 
+    // An older commit in the place of an unreadable newer one is whole only if the log still
+    // has everything since it: the log is retired up to what the newest commit needs, and
+    // opening the older one then would lose confirmed operations without a trace.
+    if let Some(chosen) = &commit_meta
+        && !skipped_corrupt_commits.is_empty()
+        && wal_replay.segments.first().map(|segment| segment.wal_gen)
+            != Some(chosen.min_wal_gen.max(1))
+    {
+        return Err(ShardRecoveryError::QuarantineRequired {
+            reason: format!(
+                "a newer commit is unreadable and the log no longer reaches back to commit gen {}",
+                chosen.commit_gen
+            ),
+            corrupted_commits: skipped_corrupt_commits,
+            corrupted_segments: Vec::new(),
+        });
+    }
+
     // Files below `min_wal_gen` are not replayed, but their numbers are taken: a log that
     // continued below them would not replay together with them.
     let mut highest_lsn = wal_replay.last_lsn;
@@ -1096,6 +1114,50 @@ mod tests {
             assert_eq!(recovered.wal_replay.last_lsn, Some(10));
             assert!(!recovered.wal_replay.is_clean());
             assert_eq!(buf_pool.stats().checked_out, 0);
+        });
+    }
+
+    #[test]
+    fn an_older_commit_is_not_opened_when_the_log_since_it_was_retired() {
+        run_current_thread(async {
+            let io = Arc::new(MemStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let shard_dir = PathBuf::from("/shard/0");
+            let wal_dir = shard_dir.join("wal");
+            let shard_uuid = [0xD4; 16];
+            let older = CommitMeta::new(
+                1,
+                shard_uuid,
+                PrimaryTerm::new(1),
+                SeqNo::new(5).expect("cp"),
+                SeqNo::new(5).expect("max"),
+                1,
+                Vec::new(),
+            );
+            io.seed_file(
+                shard_dir.join(commit_meta_filename(1)),
+                crate::commit::schema::encode_commit_meta(&older).expect("encode"),
+            );
+            io.seed_file(shard_dir.join(commit_meta_filename(2)), b"bad".to_vec());
+            // The newer commit let generation 1 of the log be retired.
+            io.seed_file(
+                wal_dir.join(wal_segment_filename(2)),
+                build_wal_segment(shard_uuid, 2, 6, 10),
+            );
+
+            let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+            let err = recover_shard(
+                io.as_ref(),
+                &buf_pool,
+                &shard_dir,
+                &wal_dir,
+                shard_uuid,
+                &verifier,
+                WalReplayOptions::default(),
+            )
+            .await
+            .expect_err("operations between the commits are gone");
+            assert!(err.to_string().contains("no longer reaches back"), "{err}");
         });
     }
 

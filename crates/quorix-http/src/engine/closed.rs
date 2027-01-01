@@ -43,6 +43,13 @@ impl SingleNodeEngine {
         self.allocation.forget();
     }
 
+    pub(crate) fn is_closed_shard(&self, key: ShardKey) -> bool {
+        self.closed_shards
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&(key.uuid, key.shard))
+    }
+
     /// The closed shards of the index `uuid`.
     pub(crate) fn failed_shards_of(&self, uuid: IndexUuid) -> Vec<(u32, ClosedShard)> {
         self.closed_shards
