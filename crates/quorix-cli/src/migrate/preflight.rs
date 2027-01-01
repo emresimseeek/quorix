@@ -271,7 +271,9 @@ pub async fn run_preflight_with_client(
 
     // 5. Indices inventory, mappings, settings, and aliases.
     let mut index_count = 0usize;
-    let (cat_status, cat_json) = client.get_json("/_cat/indices?format=json").await?;
+    let (cat_status, cat_json) = client
+        .get_json("/_cat/indices?format=json&expand_wildcards=all")
+        .await?;
     if cat_status.is_success()
         && let Some(rows) = cat_json.as_array()
     {
@@ -282,7 +284,7 @@ pub async fn run_preflight_with_client(
             .count();
     }
 
-    if let Ok((map_status, map_json)) = client.get_json("/*/_mapping").await
+    if let Ok((map_status, map_json)) = client.get_json("/*/_mapping?expand_wildcards=all").await
         && map_status.is_success()
         && let Some(obj) = map_json.as_object()
     {
@@ -297,7 +299,7 @@ pub async fn run_preflight_with_client(
         }
     }
 
-    if let Ok((set_status, set_json)) = client.get_json("/*/_settings").await
+    if let Ok((set_status, set_json)) = client.get_json("/*/_settings?expand_wildcards=all").await
         && set_status.is_success()
         && let Some(obj) = set_json.as_object()
     {
@@ -312,7 +314,7 @@ pub async fn run_preflight_with_client(
         }
     }
 
-    if let Ok((alias_status, alias_json)) = client.get_json("/*/_alias").await
+    if let Ok((alias_status, alias_json)) = client.get_json("/*/_alias?expand_wildcards=all").await
         && alias_status.is_success()
         && let Some(obj) = alias_json.as_object()
     {

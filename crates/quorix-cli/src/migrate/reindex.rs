@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::clone_meta::{CloneMetaArgs, CloneMetaReport, clone_metadata, is_dashboard_index};
+use super::clone_meta::{
+    CloneMetaArgs, CloneMetaReport, cat_indices, clone_metadata, is_dashboard_index,
+};
 use super::deferred;
 use super::http_client::{HttpClientConfig, MigrateHttpClient, MigrateHttpError};
 use super::scroll::Scroll;
@@ -44,6 +46,8 @@ pub struct ReindexArgs {
     pub batch_size: usize,
     /// Include `.opensearch-dashboards*` / `.kibana*` saved-object indices.
     pub include_dashboards: bool,
+    /// Data streams of the source are left behind on purpose (`--skip-data-streams`).
+    pub skip_data_streams: bool,
     /// Report planned metadata + document copy without mutating target.
     pub dry_run: bool,
     /// Replace documents that the target already has (`--overwrite`), else leave them.
@@ -148,12 +152,22 @@ pub async fn run_reindex_with_clients(
         include_ism: false,
         json: false,
         include_dashboards: args.include_dashboards,
+        skip_data_streams: args.skip_data_streams,
         indices: args.indices.clone(),
     };
     let meta = clone_metadata(source, target, &clone_args, true).await?;
 
-    // 2. Resolve the index set to reindex.
-    let indices = resolve_indices(source, args).await?;
+    // 2. Resolve the index set to reindex. Where the mappings of the source could not be read no
+    // index was made, and a bulk request would make one with mappings of its own.
+    let unmapped = meta
+        .operations
+        .iter()
+        .any(|op| op.kind == "mapping" && op.action == "failed");
+    let indices = if unmapped {
+        Vec::new()
+    } else {
+        resolve_indices(source, args).await?
+    };
 
     if args.dry_run {
         let planned_total_slices = (indices.len() as u64).saturating_mul(slices as u64);
@@ -265,28 +279,18 @@ async fn resolve_indices(
         out.dedup();
         return Ok(out);
     }
-    let (status, json) = source.get_json("/_cat/indices?format=json").await?;
-    if !status.is_success() {
-        return Err(MigrateHttpError::Protocol(format!(
-            "GET /_cat/indices?format=json returned HTTP {status}"
-        )));
-    }
-    let mut out = Vec::new();
-    if let Some(rows) = json.as_array() {
-        for row in rows {
-            let Some(name) = row.get("index").and_then(Value::as_str) else {
-                continue;
-            };
-            let include = if name.starts_with('.') {
-                args.include_dashboards && is_dashboard_index(name)
-            } else {
-                true
-            };
-            if include {
-                out.push(name.to_owned());
-            }
-        }
-    }
+    let rows = cat_indices(source)
+        .await?
+        .map_err(MigrateHttpError::Protocol)?;
+    // A closed index is named by the metadata report, and has nothing to read.
+    let mut out: Vec<String> = rows
+        .into_iter()
+        .filter(|(name, closed)| {
+            !closed
+                && (!name.starts_with('.') || args.include_dashboards && is_dashboard_index(name))
+        })
+        .map(|(name, _)| name)
+        .collect();
     out.sort();
     out.dedup();
     Ok(out)

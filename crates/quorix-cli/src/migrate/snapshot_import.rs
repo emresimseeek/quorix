@@ -271,6 +271,11 @@ async fn run_snapshot_import_with_reader(
         .await
         .map_err(MigrateHttpError::Io)?;
     let mut chosen = Vec::new();
+    if args.indices.is_none() {
+        report
+            .warnings
+            .extend(left_out(snapshot.indices.keys().map(String::as_str)));
+    }
     for name in snapshot.indices.keys() {
         // System indices are the cluster's own, not the user's data.
         let wanted = match args.indices.as_deref() {
@@ -700,6 +705,40 @@ async fn send(
     }
 }
 
+/// What an import of every index leaves out: the indices whose name starts with a dot, which
+/// hold the data of data streams or are the cluster's own.
+fn left_out<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut streams = BTreeSet::new();
+    let mut system = Vec::new();
+    for name in names.filter(|name| name.starts_with('.')) {
+        // A backing index of a data stream is `.ds-<stream>-<six digits>`.
+        let stream = name
+            .strip_prefix(".ds-")
+            .and_then(|rest| rest.rsplit_once('-'))
+            .filter(|(_, number)| number.bytes().all(|b| b.is_ascii_digit()));
+        match stream {
+            Some((stream, _)) => {
+                streams.insert(stream);
+            }
+            None => system.push(name),
+        }
+    }
+    let mut left: Vec<String> = streams
+        .into_iter()
+        .map(|stream| {
+            format!("data stream [{stream}] is not imported: data streams are not migrated")
+        })
+        .collect();
+    if !system.is_empty() {
+        left.push(format!(
+            "indices whose name starts with a dot are not imported: {}; name one with --indices to \
+             import it",
+            system.join(", ")
+        ));
+    }
+    left
+}
+
 fn index_selected(name: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|pattern| {
         if pattern.contains('*') || pattern.contains('?') {
@@ -750,4 +789,27 @@ pub fn format_snapshot_import_report(report: &SnapshotImportReport) -> String {
         "\nResult: FAIL\n"
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::left_out;
+
+    #[test]
+    fn data_streams_and_dot_indices_that_are_left_out_are_named() {
+        let names = [
+            ".ds-app-logs-000001",
+            ".ds-app-logs-000002",
+            ".kibana_1",
+            "orders",
+        ];
+        assert_eq!(
+            left_out(names.into_iter()),
+            [
+                "data stream [app-logs] is not imported: data streams are not migrated",
+                "indices whose name starts with a dot are not imported: .kibana_1; name one with \
+                 --indices to import it",
+            ]
+        );
+    }
 }

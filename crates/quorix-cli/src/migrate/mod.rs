@@ -89,16 +89,18 @@ pub fn migrate_help_text() -> &'static str {
      \n\
      USAGE:\n\
        quorix migrate preflight       --from <URL> [--user <u:p>] [--ca-cert <PEM>] [--insecure] [--json]\n\
-       quorix migrate clone-meta      --from <URL> --to <URL> [--user <u:p>] [--from-user <u:p>] [--to-user <u:p>] [--ca-cert <PEM>] [--insecure] [--dry-run] [--include-security] [--include-ism] [--include-dashboards] [--indices <csv>] [--json]\n\
-       quorix migrate reindex         --source <URL> --target <URL> [--user <u:p>] [--source-user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--slices <N>] [--batch-size <N>] [--include-dashboards] [--dry-run] [--overwrite] [--indices <csv>] [--json]\n\
+       quorix migrate clone-meta      --from <URL> --to <URL> [--user <u:p>] [--from-user <u:p>] [--to-user <u:p>] [--ca-cert <PEM>] [--insecure] [--dry-run] [--include-security] [--include-ism] [--include-dashboards] [--skip-data-streams] [--indices <csv>] [--json]\n\
+       quorix migrate reindex         --source <URL> --target <URL> [--user <u:p>] [--source-user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--slices <N>] [--batch-size <N>] [--include-dashboards] [--skip-data-streams] [--dry-run] [--overwrite] [--indices <csv>] [--json]\n\
        quorix migrate snapshot-import --repo <FS_PATH|FS_URL|S3_URL> --snapshot <NAME> --target <URL> [--indices <csv>] [--user <u:p>] [--ca-cert <PEM>] [--insecure] [--batch-size <N>] [--work-dir <DIR>] [--state <FILE>] [--dry-run] [--json]\n\
        quorix migrate shadow-diff     --source <URL> --target <URL> [--queries <NDJSON>] [--sample-rate <0.01..1.0>] [--concurrency <N>] [--limit <N>] [--seed <N>] [--user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--json]\n\
-       quorix migrate verify          --source <URL> --target <URL> [--blue <URL> --green <URL>] [--user <u:p>] [--source-user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--include-dashboards] [--indices <csv>] [--seed <N>] [--sample-size <N>] [--queries <FILE>] [--json]\n\
+       quorix migrate verify          --source <URL> --target <URL> [--blue <URL> --green <URL>] [--user <u:p>] [--source-user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--include-dashboards] [--skip-data-streams] [--indices <csv>] [--seed <N>] [--sample-size <N>] [--queries <FILE>] [--json]\n\
      \n\
      ZERO-DOWNTIME CUTOVER RUNBOOK (4 steps):\n\
        1. Dual-write: mirror live writes to Quorix while OpenSearch stays the source of truth.\n\
        2. Backfill: quorix migrate reindex --source <os-url> --target <quorix-url>\n\
-          Copies the documents that were there before, with their routing. A document that the target has is left as it is\n\
+          Copies the documents that were there before, with their routing. Data streams and closed indices are not copied\n\
+          and named, with exit code 2; --skip-data-streams says that the streams are left on purpose (verify takes it too). The security audit log\n\
+          (`security-auditlog-*`) is an index like any other: `--indices` keeps it out. A document that the target has is left as it is\n\
           (a dual write may have made it newer); --overwrite replaces it, which a second run without dual writes needs to\n\
           bring changes over. A document that the application deletes during the copy can come back: migrate verify shows\n\
           it. The final pipeline and the blocks of an index are set after its documents, so what others write during the copy\n\
@@ -221,6 +223,7 @@ fn parse_clone_meta_args(mut iter: impl Iterator<Item = String>) -> QuorixResult
     let mut include_security = false;
     let mut include_ism = false;
     let mut include_dashboards = false;
+    let mut skip_data_streams = false;
     let mut indices = None;
     let mut json = false;
 
@@ -237,6 +240,7 @@ fn parse_clone_meta_args(mut iter: impl Iterator<Item = String>) -> QuorixResult
             "--include-security" => include_security = true,
             "--include-ism" => include_ism = true,
             "--include-dashboards" => include_dashboards = true,
+            "--skip-data-streams" => skip_data_streams = true,
             "--indices" => indices = Some(parse_csv(&next_flag_val(&mut iter, "--indices")?)),
             "--json" => json = true,
             other => {
@@ -265,6 +269,7 @@ fn parse_clone_meta_args(mut iter: impl Iterator<Item = String>) -> QuorixResult
         include_ism,
         json,
         include_dashboards,
+        skip_data_streams,
         indices,
     })
 }
@@ -288,6 +293,7 @@ fn parse_reindex_args(mut iter: impl Iterator<Item = String>) -> QuorixResult<Re
     let mut slices = reindex::DEFAULT_REINDEX_SLICES;
     let mut batch_size = reindex::DEFAULT_REINDEX_BATCH_SIZE;
     let mut include_dashboards = false;
+    let mut skip_data_streams = false;
     let mut dry_run = false;
     let mut overwrite = false;
     let mut indices = None;
@@ -333,6 +339,7 @@ fn parse_reindex_args(mut iter: impl Iterator<Item = String>) -> QuorixResult<Re
                 }
             }
             "--include-dashboards" => include_dashboards = true,
+            "--skip-data-streams" => skip_data_streams = true,
             "--dry-run" => dry_run = true,
             "--overwrite" => overwrite = true,
             "--indices" => indices = Some(parse_csv(&next_flag_val(&mut iter, "--indices")?)),
@@ -361,6 +368,7 @@ fn parse_reindex_args(mut iter: impl Iterator<Item = String>) -> QuorixResult<Re
         slices,
         batch_size,
         include_dashboards,
+        skip_data_streams,
         dry_run,
         overwrite,
         indices,
@@ -573,6 +581,7 @@ fn parse_verify_args(mut iter: impl Iterator<Item = String>) -> QuorixResult<Ver
     let mut queries_path = None;
     let mut json = false;
     let mut include_dashboards = false;
+    let mut skip_data_streams = false;
     let mut indices = None;
     let mut seed = 42u64;
     let mut sample_size = 10usize;
@@ -618,6 +627,7 @@ fn parse_verify_args(mut iter: impl Iterator<Item = String>) -> QuorixResult<Ver
                 queries_path = Some(PathBuf::from(next_flag_val(&mut iter, "--queries")?))
             }
             "--include-dashboards" => include_dashboards = true,
+            "--skip-data-streams" => skip_data_streams = true,
             "--indices" => indices = Some(parse_csv(&next_flag_val(&mut iter, "--indices")?)),
             "--seed" => {
                 let raw = next_flag_val(&mut iter, "--seed")?;
@@ -662,6 +672,7 @@ fn parse_verify_args(mut iter: impl Iterator<Item = String>) -> QuorixResult<Ver
         queries_path,
         json,
         include_dashboards,
+        skip_data_streams,
         indices,
         seed,
         sample_size,

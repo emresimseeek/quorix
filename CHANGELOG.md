@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `migrate clone-meta` and `reindex` left out parts of the source without a word. Hidden indices, legacy index templates
+  and ingest pipelines are now copied. Data streams are not copied: the report names each with the number of its
+  documents and the command exits with 2, unless `--skip-data-streams` is given. `migrate verify` names the data streams
+  and closed indices of the source that the target does not have, with the same flag and exit code, and
+  `migrate snapshot-import` names the data streams and dot indices that it leaves out. A list of the source that may not
+  be read, for example for lack of a permission, was taken for an empty one; it now fails the run and is named
+  ([#291](https://github.com/emresimseeek/quorix/issues/291)).
+- Component templates were not copied, so every index template that was made of one failed. A closed index on the source
+  made the request for the aliases fail, and no alias was copied. Closed indices are now named as not copied and their
+  aliases left out ([#292](https://github.com/emresimseeek/quorix/issues/292)).
+- `migrate verify` reported an exact copy as different when more than ten documents shared the value that the ranking is
+  sorted by ([#293](https://github.com/emresimseeek/quorix/issues/293)).
 - `quorix migrate clone-meta --include-ism` copied only the first 20 ISM policies of the source, without an error, and
   `migrate preflight` looked at no more ([#290](https://github.com/emresimseeek/quorix/issues/290)). All are read now.
 - In a cluster, a node that built a snapshot of the cluster state while it received one from the

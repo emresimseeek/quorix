@@ -1,6 +1,7 @@
 //! Idempotent metadata cloning from Blue (OpenSearch) to Green (Quorix)
 //! (`quorix migrate clone-meta`).
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,8 @@ pub struct CloneMetaArgs {
     pub json: bool,
     /// Include OpenSearch Dashboards / Kibana saved-object indices (`--include-dashboards`).
     pub include_dashboards: bool,
+    /// Data streams of the source are left behind on purpose (`--skip-data-streams`).
+    pub skip_data_streams: bool,
     /// Optional explicit index allowlist (`--indices`); `None` selects all eligible indices.
     pub indices: Option<Vec<String>>,
 }
@@ -146,62 +149,75 @@ pub(super) async fn clone_metadata(
 ) -> Result<CloneMetaReport, MigrateHttpError> {
     let mut ops = Vec::new();
 
-    // 1. Composable `_index_template` definitions.
-    let (tpl_status, tpl_json) = from.get_json("/_index_template").await?;
-    if tpl_status.is_success()
-        && let Some(arr) = tpl_json.get("index_templates").and_then(Value::as_array)
-    {
-        for entry in arr {
-            let Some(name) = entry.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(body) = entry.get("index_template") else {
-                continue;
-            };
-            if args.dry_run {
-                ops.push(CloneOperation {
-                    kind: "index_template".to_owned(),
-                    name: name.to_owned(),
-                    action: "planned".to_owned(),
-                    detail: format!("PUT /_index_template/{name}"),
-                });
-                continue;
-            }
-            let (st, resp) = to
-                .put_json(&format!("/_index_template/{name}"), body)
-                .await?;
-            ops.push(CloneOperation {
-                kind: "index_template".to_owned(),
-                name: name.to_owned(),
-                action: if st.is_success() { "applied" } else { "failed" }.to_owned(),
-                detail: format!("HTTP {st}{}", err_suffix(st.is_success(), &resp)),
-            });
-        }
+    // What an index can need is there before it: pipelines, then templates by what they build on.
+    let dry_run = args.dry_run;
+    for (kind, path) in [
+        ("ingest_pipeline", "/_ingest/pipeline"),
+        ("component_template", "/_component_template"),
+        ("legacy_template", "/_template"),
+        ("index_template", "/_index_template"),
+    ] {
+        let Some(reply) = read_or_note(from, &mut ops, kind, path).await? else {
+            continue;
+        };
+        let entries = match kind {
+            "component_template" => listed(reply, "component_templates", "component_template"),
+            "index_template" => listed(reply, "index_templates", "index_template"),
+            _ => named(reply),
+        };
+        put_each(to, &mut ops, kind, path, entries, dry_run).await?;
     }
 
+    // A closed index gives neither its settings nor its documents.
+    let rows = match cat_indices(from).await? {
+        Ok(rows) => rows,
+        Err(why) => {
+            ops.push(unreadable("index_list", why));
+            Vec::new()
+        }
+    };
+    let closed: BTreeSet<String> = rows
+        .into_iter()
+        .filter(|(_, closed)| *closed)
+        .map(|(name, _)| name)
+        .filter(|name| should_clone_index(name, args))
+        .collect();
+    for name in &closed {
+        ops.push(CloneOperation {
+            kind: "index".to_owned(),
+            name: name.clone(),
+            action: NOT_COPIED.to_owned(),
+            detail: "it is closed on the source; open it and run again, its aliases are left out \
+                     too"
+            .to_owned(),
+        });
+    }
+    ops.extend(data_streams(from, args).await?);
+
     // 2. Index settings + mappings (stripping read-only system settings).
+    // Hidden indices are not in the answers unless they are asked for.
     let settings_path = if documents_follow {
-        "/*/_settings?flat_settings=true"
+        "/*/_settings?expand_wildcards=all&flat_settings=true"
     } else {
-        "/*/_settings"
+        "/*/_settings?expand_wildcards=all"
     };
-    let (set_status, set_json) = from.get_json(settings_path).await?;
-    let (map_status, map_json) = from.get_json("/*/_mapping").await?;
-    let settings_map = if set_status.is_success() {
-        set_json.as_object()
-    } else {
-        None
-    };
-    let mappings_map = if map_status.is_success() {
-        map_json.as_object()
-    } else {
-        None
-    };
+    let settings = read_or_note(from, &mut ops, "index", settings_path).await?;
+    let mapping_path = "/*/_mapping?expand_wildcards=all";
+    let mappings = read_or_note(from, &mut ops, "mapping", mapping_path).await?;
+    // An index made without its mappings would take the documents in another form.
+    let unmapped = ops
+        .iter()
+        .any(|op| op.kind == "mapping" && op.action == "failed");
+    let settings_map = settings
+        .as_ref()
+        .filter(|_| !unmapped)
+        .and_then(Value::as_object);
+    let mappings_map = mappings.as_ref().and_then(Value::as_object);
 
     if let Some(smap) = settings_map {
         let mut indices: Vec<&String> = smap
             .keys()
-            .filter(|k| should_clone_index(k, args))
+            .filter(|k| should_clone_index(k, args) && !closed.contains(*k))
             .collect();
         indices.sort();
         for idx in indices {
@@ -263,13 +279,15 @@ pub(super) async fn clone_metadata(
     }
 
     // 3. Aliases (`POST /_aliases`).
-    let (alias_status, alias_json) = from.get_json("/*/_alias").await?;
-    if alias_status.is_success()
-        && let Some(obj) = alias_json.as_object()
-    {
+    let alias_path = "/*/_alias?expand_wildcards=all";
+    let aliases = read_or_note(from, &mut ops, "alias", alias_path).await?;
+    if let Some(obj) = aliases.as_ref().and_then(Value::as_object) {
         let mut actions = Vec::new();
-        let mut indices: Vec<&String> =
-            obj.keys().filter(|k| should_clone_index(k, args)).collect();
+        // One alias of an index that the target lacks makes the whole request fail.
+        let mut indices: Vec<&String> = obj
+            .keys()
+            .filter(|k| should_clone_index(k, args) && !closed.contains(*k))
+            .collect();
         indices.sort();
         for idx in indices {
             let Some(aliases) = obj
@@ -348,13 +366,18 @@ pub(super) async fn clone_metadata(
                     detail: format!("HTTP {st}{}", err_suffix(st.is_success(), &resp)),
                 });
             }
-        } else if ism_status.is_forbidden() || ism_status.is_not_found() {
+        } else if is_absent(ism_status) {
             ops.push(CloneOperation {
                 kind: "ism_policy".to_owned(),
                 name: "*".to_owned(),
                 action: "skipped".to_owned(),
                 detail: format!("ISM API unavailable on source (HTTP {ism_status})"),
             });
+        } else if !ism_status.is_success() {
+            ops.push(unreadable(
+                "ism_policy",
+                format!("GET /_plugins/_ism/policies returned HTTP {ism_status}"),
+            ));
         }
     }
 
@@ -382,7 +405,10 @@ pub(super) async fn clone_metadata(
         .await?;
     }
 
-    let failed = ops.iter().filter(|o| o.action == "failed").count();
+    let failed = ops
+        .iter()
+        .filter(|o| o.action == "failed" || o.action == NOT_COPIED)
+        .count();
     Ok(CloneMetaReport {
         from: from.base_url().to_owned(),
         to: to.base_url().to_owned(),
@@ -391,6 +417,180 @@ pub(super) async fn clone_metadata(
         failed,
         operations: ops,
     })
+}
+
+/// What a report says of a part of the source that the target does not get.
+const NOT_COPIED: &str = "not_copied";
+
+/// A cluster that does not have what is asked for: it has none of it, or its version does not know
+/// the endpoint. Every other answer without success says nothing about what is there.
+fn is_absent(status: StatusCode) -> bool {
+    matches!(status.0, 400 | 404 | 405)
+}
+
+/// A list of a cluster: its answer, `None` when it has none, or why it could not be read.
+pub(super) async fn read_list(
+    client: &MigrateHttpClient,
+    path: &str,
+) -> Result<Result<Option<Value>, String>, MigrateHttpError> {
+    let (status, reply) = client.get_json(path).await?;
+    Ok(if status.is_success() {
+        Ok(Some(reply))
+    } else if is_absent(status) {
+        Ok(None)
+    } else {
+        Err(format!("GET {path} returned HTTP {status}"))
+    })
+}
+
+/// What a report says of a list of the source that could not be read.
+fn unreadable(kind: &str, why: String) -> CloneOperation {
+    CloneOperation {
+        kind: kind.to_owned(),
+        name: "*".to_owned(),
+        action: "failed".to_owned(),
+        detail: why,
+    }
+}
+
+async fn read_or_note(
+    client: &MigrateHttpClient,
+    ops: &mut Vec<CloneOperation>,
+    kind: &str,
+    path: &str,
+) -> Result<Option<Value>, MigrateHttpError> {
+    Ok(read_list(client, path).await?.unwrap_or_else(|why| {
+        ops.push(unreadable(kind, why));
+        None
+    }))
+}
+
+/// The indices of a cluster, hidden ones too, and whether each is closed.
+pub(super) async fn cat_indices(
+    client: &MigrateHttpClient,
+) -> Result<Result<Vec<(String, bool)>, String>, MigrateHttpError> {
+    let path = "/_cat/indices?format=json&expand_wildcards=all";
+    Ok(read_list(client, path).await?.map(|reply| {
+        reply
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let name = row["index"].as_str()?.to_owned();
+                Some((name, row["status"] == "close"))
+            })
+            .collect()
+    }))
+}
+
+/// The entries of an answer that is an object of them by name.
+fn named(reply: Value) -> Vec<(String, Value)> {
+    match reply {
+        Value::Object(entries) => entries.into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The entries of an answer `{list: [{"name", body}]}`.
+fn listed(reply: Value, list: &str, body: &str) -> Vec<(String, Value)> {
+    reply[list]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((entry["name"].as_str()?.to_owned(), entry.get(body)?.clone())))
+        .collect()
+}
+
+async fn put_each(
+    to: &MigrateHttpClient,
+    ops: &mut Vec<CloneOperation>,
+    kind: &str,
+    prefix: &str,
+    entries: Vec<(String, Value)>,
+    dry_run: bool,
+) -> Result<(), MigrateHttpError> {
+    for (name, body) in entries {
+        let path = format!("{prefix}/{name}");
+        let (action, detail) = if dry_run {
+            ("planned", format!("PUT {path}"))
+        } else {
+            let (status, reply) = to.put_json(&path, &body).await?;
+            let action = if status.is_success() {
+                "applied"
+            } else {
+                "failed"
+            };
+            let why = err_suffix(status.is_success(), &reply);
+            (action, format!("HTTP {status}{why}"))
+        };
+        ops.push(CloneOperation {
+            kind: kind.to_owned(),
+            name,
+            action: action.to_owned(),
+            detail,
+        });
+    }
+    Ok(())
+}
+
+/// The names of the data streams of a cluster, or why they could not be read.
+pub(super) async fn data_stream_names(
+    client: &MigrateHttpClient,
+) -> Result<Result<Vec<String>, String>, MigrateHttpError> {
+    Ok(read_list(client, "/_data_stream").await?.map(|reply| {
+        reply
+            .as_ref()
+            .and_then(|reply| reply["data_streams"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|stream| stream["name"].as_str().map(str::to_owned))
+            .collect()
+    }))
+}
+
+/// How many documents a name of a cluster holds, as a report says it.
+pub(super) async fn documents_of(
+    client: &MigrateHttpClient,
+    name: &str,
+) -> Result<String, MigrateHttpError> {
+    let (status, reply) = client.get_json(&format!("/{name}/_count")).await?;
+    let count = reply["count"].as_u64().filter(|_| status.is_success());
+    Ok(count.map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string()))
+}
+
+/// The data streams of the source, which are not migrated, each with what it holds.
+async fn data_streams(
+    from: &MigrateHttpClient,
+    args: &CloneMetaArgs,
+) -> Result<Vec<CloneOperation>, MigrateHttpError> {
+    let mut ops = Vec::new();
+    let names = data_stream_names(from).await?.unwrap_or_else(|why| {
+        ops.push(unreadable("data_stream", why));
+        Vec::new()
+    });
+    for name in names {
+        let wanted = args.indices.as_ref();
+        if wanted.is_some_and(|list| !list.contains(&name)) {
+            continue;
+        }
+        let documents = documents_of(from, &name).await?;
+        ops.push(CloneOperation {
+            kind: "data_stream".to_owned(),
+            name,
+            action: if args.skip_data_streams {
+                "skipped"
+            } else {
+                NOT_COPIED
+            }
+            .to_owned(),
+            detail: format!(
+                "{documents} documents are not copied: data streams are not migrated \
+                 (--skip-data-streams says that this is meant)"
+            ),
+        });
+    }
+    Ok(ops)
 }
 
 /// Every ISM policy of the cluster: the list gives 20 of them unless it is asked for page by page.
@@ -428,7 +628,7 @@ async fn clone_security_map(
 ) -> Result<(), MigrateHttpError> {
     let list_path = format!("/_plugins/_security/api/{endpoint}");
     let (status, json) = from.get_json(&list_path).await?;
-    if status.is_forbidden() || status.is_not_found() {
+    if is_absent(status) {
         ops.push(CloneOperation {
             kind: kind.to_owned(),
             name: "*".to_owned(),
