@@ -15,7 +15,7 @@
 //! tests of the engine cover those, `merge_with_unpersistable_dirty_delete_persists_durable_carried_deletes`
 //! among them; neither replaces the other.
 
-mod disk;
+pub mod disk;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -337,6 +337,9 @@ impl Sim {
 
     /// A bulk request in which one write in `one_delete_in` is a delete.
     async fn bulk_of(&mut self, large: bool, one_delete_in: u64) -> Check {
+        if !large && self.rng.one_in(3) {
+            return self.single_write(one_delete_in).await;
+        }
         let (body, writes) = self.request(large, one_delete_in, (0, 1));
         self.disk.doing("write");
         let (status, reply) = self.call("POST", &format!("/{INDEX}/_bulk"), &body).await;
@@ -420,6 +423,35 @@ impl Sim {
         (body, writes)
     }
 
+    /// One write by the API for single documents, which takes its own way to the log.
+    async fn single_write(&mut self, one_delete_in: u64) -> Check {
+        let n = self.rng.below(IDS);
+        let content = if self.rng.one_in(one_delete_in) {
+            None
+        } else {
+            self.next_value += 1;
+            Some(self.next_value)
+        };
+        self.disk.count("single_write");
+        self.disk.doing("write");
+        let (status, reply) = self.write_one(n, content).await;
+        let kind = if content.is_some() { "index" } else { "delete" };
+        // As the items of a `_bulk` answer, which the model reads.
+        let taken = matches!(status, 200 | 201) || reply["result"] == "not_found";
+        let item = json!({kind: {"status": status, "result": reply["result"]}});
+        let as_bulk = json!({"errors": !taken, "items": [item]});
+        let status = if taken { 200 } else { status };
+        self.record(status, &as_bulk, vec![(n as usize, content)])
+    }
+
+    async fn write_one(&self, n: u64, content: Content) -> (u16, Value) {
+        let path = format!("/{INDEX}/_doc/d{n}");
+        match content {
+            Some(v) => self.call("PUT", &path, &format!("{{\"v\":{v}}}")).await,
+            None => self.call("DELETE", &path, "").await,
+        }
+    }
+
     /// Takes the answer to a bulk request into the model.
     fn record(&mut self, status: u16, reply: &Value, writes: Vec<(usize, Content)>) -> Check {
         let power = self.power();
@@ -484,7 +516,10 @@ impl Sim {
             }
         }
         if !self.faulted {
-            let files = self.disk.image().files_with_extension("qwal");
+            // Only the log files of the shard that are in use: the metadata log and the files
+            // kept for reuse are not part of the bound.
+            let mut files = self.disk.image().files_with_extension("qwal");
+            files.retain(|(name, _)| name.contains("/wal/") && !name.contains("recycle"));
             if files.len() > WAL_FILES_AFTER_FLUSH {
                 return Err(format!(
                     "{} WAL files after a flush: {files:?}",
@@ -628,14 +663,25 @@ impl Sim {
 
     async fn goes_on_without_restart(&mut self) -> Check {
         self.disk.heal();
+        // A client of one kind only: the writes of the other must not be what opens the shard.
+        let single = self.rng.one_in(2);
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
             self.disk.doing("write");
             self.next_value += 1;
             let v = self.next_value;
-            let body = format!("{{\"index\":{{\"_id\":\"d0\"}}}}\n{{\"v\":{v}}}\n");
-            let (status, reply) = self.call("POST", &format!("/{INDEX}/_bulk"), &body).await;
-            if status == 200 && reply["errors"] == false {
+            let (status, reply) = if single {
+                self.write_one(0, Some(v)).await
+            } else {
+                let body = format!("{{\"index\":{{\"_id\":\"d0\"}}}}\n{{\"v\":{v}}}\n");
+                self.call("POST", &format!("/{INDEX}/_bulk"), &body).await
+            };
+            let taken = if single {
+                matches!(status, 200 | 201)
+            } else {
+                status == 200 && reply["errors"] == false
+            };
+            if taken {
                 let doc = &mut self.docs[0];
                 if self.asynchronous {
                     doc.pending.push((Some(v), !self.disk_fault));

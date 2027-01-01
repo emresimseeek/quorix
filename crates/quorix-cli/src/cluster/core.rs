@@ -969,6 +969,19 @@ impl ClusterCore {
         }
     }
 
+    /// How many callers of [`Self::wait_members_applied`] wait for `node` right now. While there
+    /// is none, no answer of a call that is open to that node counts any more.
+    #[must_use]
+    pub fn applied_waiters(&self, node: &NodeId) -> usize {
+        self.member_watchers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(node)
+            .map_or(0, |(_, watcher)| {
+                watcher.waiters.load(std::sync::atomic::Ordering::Acquire)
+            })
+    }
+
     /// Waits until this node's engine has applied at least `target_version`, or until `deadline`.
     pub async fn wait_local_applied(
         &self,

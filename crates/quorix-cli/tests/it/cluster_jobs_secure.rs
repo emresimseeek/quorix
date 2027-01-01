@@ -409,9 +409,20 @@ async fn password_change_waits_for_held_follower_and_rejects_old_password_everyw
     let leader_id = s.cluster.id(leader);
     let lagged_id = s.cluster.id(lagged);
 
-    s.cluster
-        .net
-        .set(&leader_id, &lagged_id, "cluster.applied_wait", Kind::Hold);
+    // The leader learns what the follower applied from two answers: to the wait itself and to
+    // its pings. Both have to be held, or a ping tells of the change before the wait does.
+    for method in ["cluster.ping", "cluster.applied_wait"] {
+        s.cluster
+            .net
+            .set(&leader_id, &lagged_id, method, Kind::Hold);
+    }
+    // A call that reached the follower before the rule is not held, and its answer may tell of
+    // the change below. Once nobody waits for the follower, no such answer counts.
+    crate::cluster_support::wait_for("no open wait for the follower", || async {
+        let core = s.cluster.node(leader).cluster_core().expect("core");
+        core.applied_waiters(&lagged_id) == 0
+    })
+    .await;
     let other_addr = s.cluster.node(other).local_addr();
     let body = json!({"password": "New!Pass#2"}).to_string();
     let auth_hdr = admin_auth.clone();

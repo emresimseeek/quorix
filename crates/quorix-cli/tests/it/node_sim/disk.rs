@@ -326,6 +326,24 @@ impl Disk {
         self.lock().trace.clone()
     }
 
+    /// Whether `file` lies in the node's directory.
+    pub fn owns(&self, file: &File) -> bool {
+        let Ok(ino) = file.metadata().map(|meta| meta.ino()) else {
+            return false;
+        };
+        let mut all = Vec::new();
+        walk(&self.root(), &mut all);
+        all.iter().any(|(_, meta)| meta.ino() == ino)
+    }
+
+    /// Cuts the power now and returns what is left of the directory.
+    pub fn cut_now(&self) -> Image {
+        let mut s = self.lock();
+        let image = self.after_power_loss(&mut s);
+        s.after_cut = None;
+        image
+    }
+
     /// The directory as it is now: what a killed process leaves behind.
     pub fn image(&self) -> Image {
         let s = self.lock();
