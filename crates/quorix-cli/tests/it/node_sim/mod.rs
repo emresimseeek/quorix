@@ -1071,6 +1071,190 @@ async fn writes_and_gets_go_on_while_a_force_merge_flushes() {
     quorix_common::durability::observe(None);
 }
 
+/// The commit of a flush, of a merge and of a write with `refresh=true` is written without the
+/// shard lock: with its sync held, writes and gets are answered. What they change in a document
+/// of the segment that is being committed holds, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_and_gets_go_on_while_a_commit_is_synced() {
+    let dir = TempDir::new(3);
+    let disk = Arc::new(Disk::new(dir.0.clone(), 3, WAL_FILE_BYTES));
+    quorix_common::durability::observe(Some(Arc::clone(&disk) as _));
+    let mut sim = Sim::new(3, dir, Arc::clone(&disk));
+    sim.start_once().await.unwrap();
+    sim.create_index().await.unwrap();
+    let flush = format!("/{INDEX}/_flush");
+    let merge = format!("/{INDEX}/_forcemerge?max_num_segments=1&flush=false");
+    let single = format!("/{INDEX}/_doc/asked?refresh=true");
+    // Documents that the held commit is the first to name: one stays, one is deleted and one
+    // updated while it is synced.
+    let mut expected = BTreeMap::new();
+    let held_steps = [
+        ("flush", flush.clone()),
+        ("refresh", single),
+        ("merge", merge),
+    ];
+    for (step, path) in held_steps {
+        let addr = sim.node.as_ref().unwrap().1;
+        let [stays, gone, changed, new] =
+            ["stays", "gone", "changed", "new"].map(|name| format!("/{INDEX}/_doc/{step}-{name}"));
+        for doc in [&stays, &gone, &changed] {
+            let (status, _) = sim.call("PUT", doc, r#"{"v":1}"#).await;
+            assert_eq!(status, 201, "{doc}");
+        }
+        if step == "merge" {
+            assert_eq!(
+                http_request(addr, "POST", &flush, "").await.unwrap().status,
+                200
+            );
+        }
+        disk.commit.hold();
+        let (method, body) = match step {
+            "refresh" => ("PUT", r#"{"v":1}"#),
+            _ => ("POST", ""),
+        };
+        let held = tokio::spawn(async move { http_request(addr, method, &path, body).await });
+        while !disk.commit.holds() && !held.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(disk.commit.holds(), "the {step} wrote no commit");
+        // Shorter than the limit of the gate: a request that waits for the held sync gets none.
+        let guard = Duration::from_secs(5);
+        let during = |method: &'static str, path: String, body: &'static str| async move {
+            tokio::time::timeout(guard, http_request(addr, method, &path, body))
+                .await
+                .unwrap_or_else(|_| panic!("no answer to {method} {path} during the {step}"))
+                .unwrap()
+        };
+        let read = during("GET", changed.clone(), "").await;
+        assert_eq!(read.status, 200, "{step}: {}", read.body);
+        assert!(
+            read.body.contains(r#""_version":1"#),
+            "{step}: {}",
+            read.body
+        );
+        assert_eq!(
+            during("DELETE", gone.clone(), "").await.status,
+            200,
+            "{step}"
+        );
+        assert_eq!(
+            during("PUT", changed.clone(), r#"{"v":2}"#).await.status,
+            200,
+            "{step}"
+        );
+        assert_eq!(
+            during("PUT", new.clone(), r#"{"v":2}"#).await.status,
+            201,
+            "{step}"
+        );
+        assert_eq!(during("GET", gone.clone(), "").await.status, 404, "{step}");
+        let read = during("GET", changed.clone(), "").await;
+        assert!(
+            read.body.contains(r#""_version":2"#),
+            "{step}: {}",
+            read.body
+        );
+        assert!(!held.is_finished(), "the {step} did not wait for its sync");
+        disk.commit.release();
+        let done = held.await.unwrap().unwrap();
+        assert!(done.status < 300, "{step}: {}", done.body);
+        expected.extend([
+            (stays, Some(1)),
+            (gone, None),
+            (changed, Some(2)),
+            (new, Some(2)),
+        ]);
+    }
+    for restarted in [false, true] {
+        if restarted {
+            sim.stop().await;
+            sim.start_once().await.unwrap();
+        }
+        let (status, _) = sim.call("POST", &format!("/{INDEX}/_refresh"), "").await;
+        assert_eq!(status, 200);
+        for (doc, value) in &expected {
+            let (status, found) = sim.call("GET", doc, "").await;
+            assert_eq!(status == 200, value.is_some(), "{doc} {restarted}: {found}");
+            if let Some(value) = value {
+                assert_eq!(found["_source"]["v"], *value, "{doc} {restarted}: {found}");
+            }
+        }
+        // Nine of the expected and the document written with `refresh=true`.
+        let (_, count) = sim.call("GET", &format!("/{INDEX}/_count"), "").await;
+        assert_eq!(count["count"], 10, "{restarted}: {count}");
+    }
+    sim.stop().await;
+    quorix_common::durability::observe(None);
+}
+
+/// A commit that fails after writes have gone on beside it loses none of them: the deletes it
+/// had taken are applied again by the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_beside_a_commit_that_fails_are_kept() {
+    let dir = TempDir::new(4);
+    let disk = Arc::new(Disk::new(dir.0.clone(), 4, WAL_FILE_BYTES));
+    quorix_common::durability::observe(Some(Arc::clone(&disk) as _));
+    let mut sim = Sim::new(4, dir, Arc::clone(&disk));
+    sim.start_once().await.unwrap();
+    sim.create_index().await.unwrap();
+    let addr = sim.node.as_ref().unwrap().1;
+    let flush = format!("/{INDEX}/_flush");
+    let doc = |name: &str| format!("/{INDEX}/_doc/{name}");
+    for name in ["old-gone", "old-changed"] {
+        sim.call("PUT", &doc(name), r#"{"v":1}"#).await;
+    }
+    let (status, _) = sim.call("POST", &flush, "").await;
+    assert_eq!(status, 200);
+    // Deleted before the cut of the flush that fails, and documents it is to commit first.
+    sim.call("DELETE", &doc("old-gone"), "").await;
+    for name in ["new-gone", "new-changed"] {
+        sim.call("PUT", &doc(name), r#"{"v":1}"#).await;
+    }
+    disk.commit.hold();
+    let path = flush.clone();
+    let held = tokio::spawn(async move { http_request(addr, "POST", &path, "").await });
+    while !disk.commit.holds() && !held.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert!(disk.commit.holds(), "the flush wrote no commit");
+    for name in ["old-changed", "new-changed"] {
+        let (status, found) = sim.call("PUT", &doc(name), r#"{"v":2}"#).await;
+        assert_eq!(status, 200, "{found}");
+    }
+    assert_eq!(sim.call("DELETE", &doc("new-gone"), "").await.0, 200);
+    disk.commit.release_failing();
+    let failed = held.await.unwrap().unwrap();
+    assert!(
+        failed.status != 200 || failed.body.contains(r#""failed":1"#),
+        "{}: {}",
+        failed.status,
+        failed.body
+    );
+    // Without a restart and after one, before and after the flush that succeeds.
+    for step in 0..3 {
+        if step == 1 {
+            let (status, found) = sim.call("POST", &flush, "").await;
+            assert_eq!(status, 200, "{found}");
+        } else if step == 2 {
+            sim.stop().await;
+            sim.start_once().await.unwrap();
+        }
+        sim.call("POST", &format!("/{INDEX}/_refresh"), "").await;
+        for name in ["old-gone", "new-gone"] {
+            let (status, found) = sim.call("GET", &doc(name), "").await;
+            assert_eq!(status, 404, "step {step}: {found}");
+        }
+        for name in ["old-changed", "new-changed"] {
+            let (_, found) = sim.call("GET", &doc(name), "").await;
+            assert_eq!(found["_source"]["v"], 2, "step {step}: {found}");
+        }
+        let (_, count) = sim.call("GET", &format!("/{INDEX}/_count"), "").await;
+        assert_eq!(count["count"], 2, "step {step}: {count}");
+    }
+    sim.stop().await;
+    quorix_common::durability::observe(None);
+}
+
 /// A flush that fails leaves its documents buffered, and the flush of the force merge writes
 /// them: with its sync held, the writes the merge is to meet go on all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

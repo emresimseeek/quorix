@@ -2374,6 +2374,7 @@ pub(crate) struct PendingDoc {
     pub(crate) routing: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct SegmentEntry {
     pub(crate) ulid: SegmentUlid,
     pub(crate) reader: Arc<QsegSegmentReader>,
@@ -2670,6 +2671,35 @@ impl ShardState {
     }
 }
 
+/// The shard state during a refresh.
+enum RefreshState<'s, 'a> {
+    /// The caller needs the state to stay as it is until the refresh has ended.
+    Held(&'a mut ShardState),
+    /// The state is given up while the commit is written and synced, so that writes and gets go
+    /// on. The segment set and the live docs cannot change meanwhile: only a refresh and the
+    /// publication of a merge change them, and both hold `refresh_lock`.
+    Releasable(&'s IndexShard, Option<MutexGuard<'s, ShardState>>),
+}
+
+impl RefreshState<'_, '_> {
+    fn get(&mut self) -> &mut ShardState {
+        match self {
+            Self::Held(state) => state,
+            Self::Releasable(shard, guard) => {
+                guard.get_or_insert_with(|| SingleNodeEngine::lock(shard))
+            }
+        }
+    }
+
+    /// Runs `write`, which only writes files, beside the other users of the state.
+    fn beside<R>(&mut self, write: impl FnOnce() -> R) -> R {
+        if let Self::Releasable(_, guard) = self {
+            *guard = None;
+        }
+        write()
+    }
+}
+
 /// Proof that the caller currently holds `shard.refresh_lock` (must be acquired before
 /// `shard.state`, never after). Required by every refresh path that executes `DwptPool::cut`.
 pub(crate) struct RefreshGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
@@ -2708,7 +2738,11 @@ pub(crate) struct IndexShard {
     /// Concurrency-safe `FieldIdRegistry` shared across parallel indexers.
     pub(crate) registry: RwLock<FieldIdRegistry>,
     /// Serializes refreshes on this shard so `pool.refresh_with_cut()` can run without holding
-    /// `state`. Always acquire before `state`, never after.
+    /// `state`. A merge holds it while it publishes, so that commits are written one after the
+    /// other although `state` is free meanwhile. The order of the locks of a shard: the merge
+    /// exclusion (`compaction_in_progress`), then `refresh_lock`, then `state`, then the stripes
+    /// of the version map and the shard table of the storage backend. Nobody who holds one waits
+    /// for an earlier one.
     pub(crate) refresh_lock: Mutex<()>,
     /// How often somebody had to wait for `refresh_lock`.
     #[cfg(test)]
@@ -9702,7 +9736,7 @@ impl SingleNodeEngine {
     /// Costs nothing when no live docs changed.
     fn persist_dirty_live_docs(
         shard: &IndexShard,
-        state: &ShardState,
+        segments: &[SegmentEntry],
         persistence: &dyn NodePersistence,
         durable_seq_floor: i64,
     ) -> QuorixResult<Vec<(SegmentUlid, u64)>> {
@@ -9710,7 +9744,7 @@ impl SingleNodeEngine {
             return Ok(Vec::new());
         }
         let mut files: Vec<Arc<LiveDocs>> = Vec::new();
-        for entry in &state.segments {
+        for entry in segments {
             if entry.live_docs_persistable(durable_seq_floor) {
                 if let Some(live) = entry.reader.live_docs() {
                     files.push(Arc::clone(live));
@@ -9900,7 +9934,7 @@ impl SingleNodeEngine {
             }
         };
         let (needs_compaction, deferred_mmap, post_commit_err) = {
-            let mut state = Self::lock(shard);
+            let mut state = RefreshState::Releasable(shard, None);
             match Self::finish_refresh_at_cut(
                 shard,
                 refresh_guard,
@@ -9923,7 +9957,7 @@ impl SingleNodeEngine {
                     shard.refresh_total.fetch_add(1, Ordering::Relaxed);
                     shard.stats.on_refresh(refresh_started.elapsed());
                     (
-                        Self::background_merge_wanted(&state),
+                        Self::background_merge_wanted(state.get()),
                         deferred,
                         post_commit_err,
                     )
@@ -10040,7 +10074,7 @@ impl SingleNodeEngine {
         let (work_left, _, post_commit_err) = Self::finish_refresh_at_cut(
             shard,
             refresh_guard,
-            state,
+            &mut RefreshState::Held(state),
             persistence,
             commit_live_docs,
             infos,
@@ -10059,7 +10093,7 @@ impl SingleNodeEngine {
     fn finish_refresh_at_cut(
         shard: &IndexShard,
         _refresh_guard: &RefreshGuard<'_>,
-        state: &mut ShardState,
+        access: &mut RefreshState<'_, '_>,
         persistence: Option<&dyn NodePersistence>,
         commit_live_docs: bool,
         infos: Vec<quorix_index::FlushedSegmentInfo>,
@@ -10068,6 +10102,7 @@ impl SingleNodeEngine {
         prebuilt: &mut HashMap<SegmentUlid, Arc<QsegSegmentReader>>,
         defer_mmap_swap: bool,
     ) -> QuorixResult<(bool, Vec<SegmentUlid>, Option<QuorixError>)> {
+        let state = access.get();
         // Everything up to this sequence number is in a flushed segment. Documents that a
         // concurrent `_bulk` worker still holds in a checked-out buffer, or that an auto flush
         // has not finished, are above it. It has to be read before the flushed segments are
@@ -10091,8 +10126,10 @@ impl SingleNodeEngine {
             .filter(|ulid| flushed.contains(ulid))
             .collect();
         let file_backed = state.sink.file_store().is_some();
-        let prev_durable_seq_floor = state.durable_seq_floor;
         let prev_commit_pending = state.commit_pending;
+        // The segment set this refresh commits. It replaces the one of the state only once the
+        // commit is written, so that a failed commit leaves the state as it was.
+        let mut segments = state.segments.clone();
         let mut newly_flushed: Vec<(SegmentUlid, u32, Arc<[u8]>, u128)> = Vec::new();
         let mut added_flushes: Vec<(SegmentUlid, (u64, u128), bool)> = Vec::new();
         let mut newly_persisted = false;
@@ -10105,10 +10142,7 @@ impl SingleNodeEngine {
                     .into_iter()
                     .map(|(ulid, _, bytes, xxh3)| (ulid, (bytes, xxh3)))
                     .collect();
-                let added_set: HashSet<SegmentUlid> = added.iter().map(|(u, _, _)| *u).collect();
-                state.segments.retain(|s| !added_set.contains(&s.ulid));
                 for (ulid, meta, had_meta) in added {
-                    state.registered_flushes.remove(&ulid);
                     let cap = captured_map.remove(&ulid);
                     if had_meta || cap.is_some() {
                         state.sink.restore_flushed(ulid, meta, cap);
@@ -10164,7 +10198,7 @@ impl SingleNodeEngine {
                     }
                 },
             };
-            state.segments.push(SegmentEntry {
+            segments.push(SegmentEntry {
                 ulid: *ulid,
                 reader,
                 doc_count,
@@ -10175,7 +10209,6 @@ impl SingleNodeEngine {
                 persisted_del_gen: 0,
                 persisted_live_docs: None,
             });
-            state.registered_flushes.insert(*ulid);
             added_flushes.push((*ulid, (qseg_bytes_len, file_xxh3_128), had_meta));
             if let Some((bytes, xxh3)) = captured {
                 newly_flushed.push((*ulid, doc_count, bytes, xxh3));
@@ -10188,19 +10221,11 @@ impl SingleNodeEngine {
         // published yet, so the old ones stay visible until the next refresh.
         let tombstones = vmap.drain_tombstones_through(cut_generation);
         let mut applied_tombstones: Vec<quorix_index::TombstoneRef> = Vec::new();
-        struct PrevSegmentState {
-            ulid: SegmentUlid,
-            reader: Arc<QsegSegmentReader>,
-            del_floor: i64,
-            del_max_seq: i64,
-            persisted_live_docs: Option<Arc<LiveDocs>>,
-        }
-        let mut prev_readers: Vec<PrevSegmentState> = Vec::new();
         if !tombstones.is_empty() {
             let mut per_segment: BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)> = BTreeMap::new();
             let mut deferred: Vec<quorix_index::TombstoneRef> = Vec::new();
             for t in tombstones {
-                if state.segments.iter().any(|s| s.ulid == t.segment_ulid) {
+                if segments.iter().any(|s| s.ulid == t.segment_ulid) {
                     let slot = per_segment
                         .entry(t.segment_ulid)
                         .or_insert_with(|| (Vec::new(), i64::MAX, i64::MIN));
@@ -10216,7 +10241,7 @@ impl SingleNodeEngine {
             vmap.requeue_tombstones(deferred);
             let mut apply_err: Option<QuorixError> = None;
             for (ulid, (doc_ids, min_seq_no, max_seq_no)) in per_segment {
-                let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == ulid) else {
+                let Some(entry) = segments.iter_mut().find(|s| s.ulid == ulid) else {
                     continue;
                 };
                 let mut live = match entry.reader.live_docs() {
@@ -10251,13 +10276,6 @@ impl SingleNodeEngine {
                         break;
                     }
                 };
-                prev_readers.push(PrevSegmentState {
-                    ulid,
-                    reader: Arc::clone(&entry.reader),
-                    del_floor: entry.del_floor,
-                    del_max_seq: entry.del_max_seq,
-                    persisted_live_docs: entry.persisted_live_docs.clone(),
-                });
                 if entry.persisted_del_gen > 0 && entry.persisted_live_docs.is_none() {
                     entry.persisted_live_docs = entry.reader.live_docs().cloned();
                 }
@@ -10266,14 +10284,6 @@ impl SingleNodeEngine {
                 entry.del_max_seq = entry.del_max_seq.max(max_seq_no);
             }
             if let Some(err) = apply_err {
-                for prev in prev_readers {
-                    if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == prev.ulid) {
-                        entry.reader = prev.reader;
-                        entry.del_floor = prev.del_floor;
-                        entry.del_max_seq = prev.del_max_seq;
-                        entry.persisted_live_docs = prev.persisted_live_docs;
-                    }
-                }
                 restore_added_flushes(state, added_flushes, newly_flushed);
                 vmap.requeue_tombstones(applied_tombstones);
                 return Err(err);
@@ -10295,15 +10305,14 @@ impl SingleNodeEngine {
         // live docs it persists contain. Deletes above it may belong to a document that is
         // still buffered (and, for `_bulk`, not in the WAL yet): their live docs stay in
         // memory.
-        state.durable_seq_floor = state.durable_seq_floor.max(unflushed_seq_no);
-        let durable_seq_floor = state.durable_seq_floor;
+        let durable_seq_floor = state.durable_seq_floor.max(unflushed_seq_no);
         let persists_live_docs = persistence.is_some_and(|p| p.persists_live_docs());
         // Deletes alone never write a commit on their own schedule (no flushed segment moves),
         // so one is due after `LIVE_DOCS_COMMIT_INTERVAL` to bound the WAL a restart replays.
         let live_docs_due = commit_live_docs || Self::live_docs_commit_due(state);
         let live_docs_commit = live_docs_due
             && persists_live_docs
-            && state.segments.iter().any(|s| {
+            && segments.iter().any(|s| {
                 s.live_docs_persistable(durable_seq_floor) || s.has_uncommitted_durable_live_docs()
             });
         let commit_now = !newly_flushed.is_empty()
@@ -10313,104 +10322,39 @@ impl SingleNodeEngine {
         let persisting = persists_live_docs && commit_now;
         let covered_seq_no = Self::covered_seq_no(
             settled_seq_no,
-            state
-                .segments
+            segments
                 .iter()
                 .filter(|s| !(persisting && s.live_docs_persistable(durable_seq_floor)))
                 .map(|s| s.del_floor),
         );
-        // Roll back uncommitted segment additions and drained tombstones only if persistence fails
-        // before the manifest is exposed/durable. Errors after rename/durable keep the commit so
-        // no later merge can discard files referenced by the manifest.
-        let rollback_persist =
-            |state: &mut ShardState,
-             prev_readers: Vec<PrevSegmentState>,
-             added: Vec<(SegmentUlid, (u64, u128), bool)>,
-             captured_list: Vec<(SegmentUlid, u32, Arc<[u8]>, u128)>,
-             applied: Vec<quorix_index::TombstoneRef>| {
-                for prev in prev_readers {
-                    if let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == prev.ulid) {
-                        entry.reader = prev.reader;
-                        entry.del_floor = prev.del_floor;
-                        entry.del_max_seq = prev.del_max_seq;
-                        entry.persisted_live_docs = prev.persisted_live_docs;
-                    }
-                }
-                restore_added_flushes(state, added, captured_list);
-                state.durable_seq_floor = prev_durable_seq_floor;
-                state.commit_pending = prev_commit_pending || commit_now;
-                vmap.requeue_tombstones(applied);
+        let term = shard.repl.term();
+        let written = access.beside(|| -> QuorixResult<_> {
+            let Some(p) = persistence else {
+                return Ok((Vec::new(), None));
             };
-        let persisted_live_docs = match persistence {
-            Some(p) if persisting => {
-                match Self::persist_dirty_live_docs(shard, state, p, durable_seq_floor) {
-                    Ok(persisted) => persisted,
-                    Err(err) => {
-                        rollback_persist(
-                            state,
-                            prev_readers,
-                            added_flushes,
-                            newly_flushed,
-                            applied_tombstones,
-                        );
-                        return Err(err);
-                    }
-                }
+            let persisted = if persisting {
+                Self::persist_dirty_live_docs(shard, &segments, p, durable_seq_floor)?
+            } else {
+                Vec::new()
+            };
+            if newly_flushed.is_empty() && !commit_now {
+                return Ok((persisted, None));
             }
-            _ => Vec::new(),
-        };
-        let mut post_commit_err: Option<QuorixError> = None;
-        if let Some(p) = persistence
-            && newly_flushed.is_empty()
-            && commit_now
-        {
-            // Segment files were written durably when they were flushed; only the manifest
-            // commit that references them (and the live docs written above) is left.
-            let active_segments: Vec<(SegmentUlid, u32, u64, u128)> = state
-                .segments
+            let active_segments: Vec<(SegmentUlid, u32, u64, u128)> = segments
                 .iter()
                 .map(|s| (s.ulid, s.doc_count, s.qseg_bytes_len, s.file_xxh3_128))
                 .collect();
-            let outcome = match p.on_segments_replaced_with_outcome(
-                &shard.name,
-                shard.key,
-                &active_segments,
-                covered_seq_no,
-                shard.repl.term(),
-            ) {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    rollback_persist(
-                        state,
-                        prev_readers,
-                        added_flushes,
-                        newly_flushed,
-                        applied_tombstones,
-                    );
-                    return Err(err);
-                }
-            };
-            Self::apply_refresh_commit_outcome(
-                shard,
-                state,
-                p,
-                outcome,
-                covered_seq_no,
-                &persisted_live_docs,
-                &mut post_commit_err,
-            );
-        }
-
-        let mut committed_newly_flushed = false;
-        if let Some(p) = persistence
-            && !newly_flushed.is_empty()
-        {
-            let active_segments: Vec<(SegmentUlid, u32, u64, u128)> = state
-                .segments
-                .iter()
-                .map(|s| (s.ulid, s.doc_count, s.qseg_bytes_len, s.file_xxh3_128))
-                .collect();
-            let flush_res = {
+            let outcome = if newly_flushed.is_empty() {
+                // Segment files were written durably when they were flushed; only the manifest
+                // commit that references them (and the live docs written above) is left.
+                p.on_segments_replaced_with_outcome(
+                    &shard.name,
+                    shard.key,
+                    &active_segments,
+                    covered_seq_no,
+                    term,
+                )?
+            } else {
                 let seg_slices: Vec<(SegmentUlid, u32, &[u8], u128)> = newly_flushed
                     .iter()
                     .map(|(ulid, doc_count, bytes, xxh3)| {
@@ -10423,22 +10367,34 @@ impl SingleNodeEngine {
                     &seg_slices,
                     &active_segments,
                     covered_seq_no,
-                    shard.repl.term(),
-                )
+                    term,
+                )?
             };
-            let outcome = match flush_res {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    rollback_persist(
-                        state,
-                        prev_readers,
-                        added_flushes,
-                        newly_flushed,
-                        applied_tombstones,
-                    );
-                    return Err(err);
-                }
-            };
+            Ok((persisted, Some(outcome)))
+        });
+        let state = access.get();
+        // A failure before the manifest is exposed leaves the segment set, the live docs and the
+        // coverage as they were. Errors after the rename keep the commit, so that no later merge
+        // can discard files that the manifest references.
+        let (persisted_live_docs, outcome) = match written {
+            Ok(written) => written,
+            Err(err) => {
+                restore_added_flushes(state, added_flushes, newly_flushed);
+                state.commit_pending = prev_commit_pending || commit_now;
+                vmap.requeue_tombstones(applied_tombstones);
+                return Err(err);
+            }
+        };
+        state.segments = segments;
+        state
+            .registered_flushes
+            .extend(added_flushes.iter().map(|(ulid, ..)| *ulid));
+        state.durable_seq_floor = state.durable_seq_floor.max(durable_seq_floor);
+        let mut post_commit_err: Option<QuorixError> = None;
+        let mut committed_newly_flushed = false;
+        if let Some(p) = persistence
+            && let Some(outcome) = outcome
+        {
             Self::apply_refresh_commit_outcome(
                 shard,
                 state,
@@ -10448,7 +10404,7 @@ impl SingleNodeEngine {
                 &persisted_live_docs,
                 &mut post_commit_err,
             );
-            committed_newly_flushed = true;
+            committed_newly_flushed = !newly_flushed.is_empty();
         }
 
         // Publish before swapping heap bundles to mmap so an mmap error cannot leave committed
@@ -10925,8 +10881,10 @@ impl SingleNodeEngine {
                 if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
                     return Ok(MergeStep::Stopped);
                 }
-                // A replay holds the refresh lock while it has deletes of segments queued.
-                let _order = shard.lock_refresh();
+                // The commit is written without the state lock: the refresh lock keeps a refresh
+                // from changing the segment set or writing a commit meanwhile. A replay holds it
+                // while it has deletes of segments queued.
+                let _commit_order = shard.lock_refresh();
                 let mut state = Self::lock(shard);
                 if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
                     return Ok(MergeStep::Stopped);
@@ -10961,14 +10919,18 @@ impl SingleNodeEngine {
                     // The segment set above is already swapped: a failure below leaves the next
                     // refresh to write the commit.
                     state.commit_pending = true;
+                    let segments = state.segments.clone();
+                    let durable_seq_floor = state.durable_seq_floor;
+                    drop(state);
                     let persisted =
-                        Self::persist_dirty_live_docs(shard, &state, p, state.durable_seq_floor)?;
+                        Self::persist_dirty_live_docs(shard, &segments, p, durable_seq_floor)?;
                     let outcome = p.on_segments_merged_with_outcome(
                         &shard.name,
                         shard.key,
                         &active_segments,
                         shard.repl.term(),
                     )?;
+                    let mut state = Self::lock(shard);
                     let post_commit_err = Self::apply_merge_commit_outcome(
                         shard,
                         &mut state,
@@ -11068,8 +11030,10 @@ impl SingleNodeEngine {
                     }
                 };
 
-                // A replay holds the refresh lock while it has deletes of segments queued.
-                let _order = shard.lock_refresh();
+                // The commit is written without the state lock: the refresh lock keeps a refresh
+                // from changing the segment set or writing a commit meanwhile. A replay holds it
+                // while it has deletes of segments queued.
+                let _commit_order = shard.lock_refresh();
                 let mut state = Self::lock(shard);
                 if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
                     drop(state);
@@ -11290,8 +11254,12 @@ impl SingleNodeEngine {
                         ));
                     }
                     state.commit_pending = true;
-                    let mut persisted =
-                        Self::persist_dirty_live_docs(shard, &state, p, state.durable_seq_floor)?;
+                    let mut persisted = Self::persist_dirty_live_docs(
+                        shard,
+                        &state.segments,
+                        p,
+                        state.durable_seq_floor,
+                    )?;
                     // The merged segment is not in `state.segments` yet, so persist its carried
                     // deletes before the manifest references it; otherwise a crash right after the
                     // merge commit resurrects those deleted documents.
@@ -11395,17 +11363,21 @@ impl SingleNodeEngine {
                     // The segment set above is already swapped: a failure below leaves the next
                     // refresh to write the commit.
                     state.commit_pending = true;
-                    let persisted =
-                        Self::persist_dirty_live_docs(shard, &state, p, state.durable_seq_floor)?;
+                    let segments = state.segments.clone();
+                    let durable_seq_floor = state.durable_seq_floor;
                     if on_disk {
                         // The merged file is already durable and mapped; only the manifest
                         // that references it is left.
+                        drop(state);
+                        let persisted =
+                            Self::persist_dirty_live_docs(shard, &segments, p, durable_seq_floor)?;
                         let outcome = p.on_segments_merged_with_outcome(
                             &shard.name,
                             shard.key,
                             &active_segments,
                             shard.repl.term(),
                         )?;
+                        state = Self::lock(shard);
                         post_commit_err = Self::apply_merge_commit_outcome(
                             shard,
                             &mut state,
@@ -11415,6 +11387,7 @@ impl SingleNodeEngine {
                             &retired_ulids,
                         )?;
                     } else {
+                        Self::persist_dirty_live_docs(shard, &segments, p, durable_seq_floor)?;
                         Self::drain_deferred_retire(shard, &mut state, p, &retired_ulids)?;
                     }
                 }
@@ -14118,14 +14091,14 @@ impl SingleNodeEngine {
     ) -> QuorixResult<(bool, bool)> {
         if refresh.refreshes() {
             let refresh_guard = shard.lock_refresh();
-            let mut state = Self::lock(shard);
-            Self::refresh_locked(
+            // The write is in the pool, so the cut of this refresh holds it; it needs no state
+            // frozen over the commit.
+            let needs_compaction = Self::run_refresh_with_guard(
                 shard,
                 &refresh_guard,
-                &mut state,
                 self.persistence.as_deref(),
+                false,
             )?;
-            let needs_compaction = Self::background_merge_wanted(&state);
             // `wait_for` makes the write visible but does not force a refresh.
             return Ok((refresh == RefreshPolicy::Immediate, needs_compaction));
         }
@@ -25500,7 +25473,7 @@ mod tests {
             SingleNodeEngine::finish_refresh_at_cut(
                 &shard,
                 &refresh_guard,
-                &mut state,
+                &mut RefreshState::Held(&mut state),
                 engine.persistence.as_deref(),
                 false,
                 infos,
@@ -26704,6 +26677,8 @@ mod tests {
         fail_open_mmap: bool,
         maintenance_err_on_flushed: bool,
         on_write: Option<Arc<dyn Fn(SegmentUlid) + Send + Sync>>,
+        /// Runs once, while the next manifest-only commit is being written.
+        on_replace: Option<Box<dyn FnOnce() + Send>>,
     }
 
     struct FaultyFileStore {
@@ -26900,6 +26875,10 @@ mod tests {
             max_seq_no: u64,
             _primary_term: u64,
         ) -> QuorixResult<CommitOutcome> {
+            let hook = self.state().on_replace.take();
+            if let Some(hook) = hook {
+                hook();
+            }
             let mut st = self.state();
             if st.fail_on_replaced {
                 let committed = st.committed_segments.clone();
@@ -27166,6 +27145,84 @@ mod tests {
         );
         let last_replaced = *p.state().replaced.last().expect("commit coverage");
         assert!(last_replaced >= 211, "coverage advanced: {last_replaced}");
+    }
+
+    // A shard that still replays its log can already be flushed. The replay's deletes must not
+    // be undone by the commit that is being written beside it.
+    #[test]
+    fn a_replay_beside_a_commit_keeps_its_deletes() {
+        let p = FaultyPersistence::new(false);
+        let engine = faulty_engine(&p);
+        let uuid = engine
+            .create_index(
+                "s",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create")
+            .uuid;
+        let flushed = WriteOptions::default();
+        for version in [br#"{"v":1}"#, br#"{"v":2}"#] {
+            engine
+                .index_doc("s", Some("a"), version, &flushed)
+                .expect("index a");
+            engine.flush_index("s").expect("flush");
+        }
+        // Restored without the live docs, as from a commit that could not write them yet: both
+        // versions of the document are live, and the replay has to delete the older one.
+        let committed_segments = p.state().committed_segments.clone();
+        let bytes = p.state().segments.clone();
+        let segments: Vec<(SegmentUlid, std::path::PathBuf, u64, u128)> = committed_segments
+            .iter()
+            .map(|u| {
+                let len = bytes.get(u).map_or(0, |b| b.len() as u64);
+                (*u, std::path::PathBuf::from(u.to_string()), len, 0)
+            })
+            .collect();
+        assert_eq!(segments.len(), 2);
+        engine
+            .restore_unit_from_storage(
+                "s",
+                ShardKey::whole(uuid),
+                segments,
+                BTreeMap::new(),
+                |path| {
+                    let ulid = path.to_string_lossy().parse::<SegmentUlid>().expect("ulid");
+                    let bytes = bytes.get(&ulid).cloned().expect("segment bytes");
+                    Ok(Arc::new(QsegReader::open_bytes(bytes)?))
+                },
+            )
+            .expect("restore unit");
+        let shard = engine.shard("s").expect("shard");
+
+        let (committing, committed) = std::sync::mpsc::channel::<()>();
+        let (go_on, released) = std::sync::mpsc::channel::<()>();
+        p.state().on_replace = Some(Box::new(move || {
+            committing.send(()).expect("the test waits");
+            released.recv().expect("released");
+        }));
+        std::thread::scope(|scope| {
+            let flush = scope.spawn(|| engine.flush_index("s"));
+            committed.recv().expect("the flush commits");
+            let replay = scope.spawn(|| {
+                let op = ReplicatedOp {
+                    seq_no: 5,
+                    primary_term: 1,
+                    version: 3,
+                    id: "a".to_owned(),
+                    kind: OpKind::Delete,
+                };
+                engine.finish_unit_recovery("s", 0, 1, 1, None, vec![op], false)
+            });
+            // Until the replay has ended or waits for the flush.
+            while !replay.is_finished() && shard.refresh_waiters.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            go_on.send(()).expect("the commit waits");
+            flush.join().expect("flush thread").expect("flush");
+            replay.join().expect("replay thread").expect("replay");
+        });
+        engine.refresh_index("s").expect("refresh");
+        assert_eq!(count_hits(&engine, "s", r#"{"match_all":{}}"#), 0);
     }
 
     // A shard that still replays its log can already be merged. The merge must not retire a
@@ -28677,7 +28734,7 @@ mod tests {
             SingleNodeEngine::finish_refresh_at_cut(
                 &shard,
                 &refresh_guard,
-                &mut state,
+                &mut RefreshState::Held(&mut state),
                 engine.persistence.as_deref(),
                 false,
                 infos,

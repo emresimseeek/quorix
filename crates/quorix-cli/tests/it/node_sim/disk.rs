@@ -134,6 +134,8 @@ struct GateState {
     armed: bool,
     held: bool,
     ran_out: bool,
+    /// The held sync is let go with an error.
+    failed: bool,
 }
 
 impl Gate {
@@ -163,6 +165,18 @@ impl Gate {
         self.changed.notify_all();
     }
 
+    /// Lets the held sync fail.
+    pub fn release_failing(&self) {
+        let mut state = self.state();
+        *state = GateState {
+            ran_out: state.ran_out,
+            failed: true,
+            ..GateState::default()
+        };
+        drop(state);
+        self.changed.notify_all();
+    }
+
     /// Whether a held sync was let go by its own limit, since the last [`Self::hold`]: what
     /// was to run meanwhile waited for it.
     pub fn ran_out(&self) -> bool {
@@ -171,10 +185,10 @@ impl Gate {
 
     /// Waits here when the gate is armed. The limit is a guard against a hang only, and shorter
     /// than that of a request, so that the gate is named and not the request behind it.
-    fn pass(&self) {
+    fn pass(&self) -> io::Result<()> {
         let mut state = self.state();
         if !state.armed {
-            return;
+            return Ok(());
         }
         state.armed = false;
         state.held = true;
@@ -185,6 +199,10 @@ impl Gate {
         if ended.timed_out() {
             state.ran_out = true;
         }
+        if std::mem::take(&mut state.failed) {
+            return Err(io::Error::other("injected failure of a held sync"));
+        }
+        Ok(())
     }
 }
 
@@ -193,6 +211,8 @@ pub struct Disk {
     pub merge_segment: Gate,
     /// Holds any other new segment: of a refresh, a flush or a force merge.
     pub segment: Gate,
+    /// Holds a commit file.
+    pub commit: Gate,
     base: PathBuf,
     wal_segment_bytes: u64,
     state: Mutex<State>,
@@ -288,6 +308,7 @@ impl Disk {
         Self {
             merge_segment: Gate::default(),
             segment: Gate::default(),
+            commit: Gate::default(),
             base,
             wal_segment_bytes,
             state: Mutex::new(State {
@@ -703,8 +724,9 @@ impl Observer for Disk {
         };
         if let Some((path, _)) = synced {
             match class(&path) {
-                "segment" if on_merge_thread() => self.merge_segment.pass(),
-                "segment" => self.segment.pass(),
+                "segment" if on_merge_thread() => self.merge_segment.pass()?,
+                "segment" => self.segment.pass()?,
+                "commit" => self.commit.pass()?,
                 _ => {}
             }
         }
