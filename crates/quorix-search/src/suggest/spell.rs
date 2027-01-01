@@ -147,6 +147,15 @@ impl<'a> FieldTerms<'a> {
             let mut iter = dict.prefix_iter(prefix.as_bytes());
             while let Some((term, meta)) = iter.next_ref()? {
                 let Some((edits, chars)) = rows.distance(&term[prefix.len()..]) else {
+                    if let Some(length) = rows.dead_prefix(&term[prefix.len()..]) {
+                        // No term that starts like this can match: read on behind them. A byte
+                        // of UTF-8 is never 0xFF, so the last one can always be raised.
+                        let mut next = term[..prefix.len() + length].to_vec();
+                        if let Some(last) = next.last_mut() {
+                            *last += 1;
+                        }
+                        iter.seek(&next)?;
+                    }
                     continue;
                 };
                 let Ok(term) = std::str::from_utf8(term) else {
@@ -268,6 +277,15 @@ impl<'q> EditRows<'q> {
         }
         let edits = *self.rows.last()?;
         (edits <= self.max_edits).then_some((edits, self.chars.len()))
+    }
+
+    /// The length of the start of `term`, just given to [`Self::distance`], that no term within
+    /// the allowed distance begins with.
+    fn dead_prefix(&self, term: &[u8]) -> Option<usize> {
+        (self.dead && self.term == term)
+            .then(|| self.ends.last().copied())
+            .flatten()
+            .filter(|length| *length > 0)
     }
 
     /// Adds the row of one more character and returns its smallest distance.
@@ -710,8 +728,17 @@ fn ngram(source: &str, target: &str) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::EditRows;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use quorix_common::{FieldId, SecurityContext, SegmentUlid};
+    use quorix_index::{
+        FieldInfoEntry, FieldInfosProto, PostingInput, PostingsSectionWriter, QsegReader,
+        QsegSegmentReader, QsegWriter, SectionKind, SegmentReader, TermDictSectionWriter, TermMeta,
+    };
     use quorix_query::bounded_edit_distance;
+
+    use super::{EditRows, ShardTerms};
 
     #[test]
     fn kept_rows_give_the_distance_of_each_term_alone() {
@@ -735,6 +762,122 @@ mod tests {
                         "{query:?} {term} {max_edits}"
                     );
                 }
+            }
+        }
+    }
+
+    /// A keyword field `k` with one term for each document.
+    fn segment(byte: u8, terms: &[String]) -> Arc<dyn SegmentReader> {
+        let docs = terms.len() as u32;
+        let mut qseg = QsegWriter::new(SegmentUlid::from_bytes([byte; 16]), docs).expect("qseg");
+        qseg.add_field_infos(&FieldInfosProto {
+            schema_version: 1,
+            fields: vec![FieldInfoEntry {
+                field_id: 1,
+                name: "k".to_owned(),
+                field_type: "keyword".to_owned(),
+                multi_valued: false,
+                indexed: true,
+                doc_values: false,
+                stored: false,
+                norms: false,
+                has_positions: false,
+                has_offsets: false,
+                analyzer: None,
+                similarity: None,
+            }],
+        })
+        .expect("field infos");
+        let mut postings = PostingsSectionWriter::new();
+        let mut entries: BTreeMap<&[u8], TermMeta> = BTreeMap::new();
+        for (doc, term) in terms.iter().enumerate() {
+            let written = postings
+                .write_term(&[PostingInput::new(doc as u32, 1, 0)], false)
+                .expect("postings");
+            entries.insert(term.as_bytes(), TermMeta::from(&written));
+        }
+        let mut dict = TermDictSectionWriter::new();
+        dict.write_field(
+            1,
+            u64::from(docs),
+            entries.iter().map(|(term, meta)| (*term, *meta)),
+        )
+        .expect("term dict");
+        let (bytes, _) = dict.finish().expect("finish");
+        qseg.add_section(SectionKind::TermDictFst, bytes)
+            .expect("dict section");
+        qseg.add_section(SectionKind::Postings, postings.finish())
+            .expect("postings section");
+        let (bundle, _) = qseg.into_bytes().expect("bytes");
+        let reader = Arc::new(QsegReader::open_bytes(bundle).expect("open"));
+        Arc::new(QsegSegmentReader::from_qseg(reader, None, None).expect("segment"))
+    }
+
+    /// Skipping the prefixes that cannot match finds the candidates that comparing every term
+    /// finds.
+    #[test]
+    fn similar_terms_equal_the_comparison_with_every_term() {
+        const LETTERS: [char; 6] = ['a', 'b', 'c', 'é', '漢', '😀'];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut word = |longest: usize| -> String {
+            let len = below(longest + 1);
+            let letters = if below(4) == 0 { 6 } else { 3 };
+            (0..len).map(|_| LETTERS[below(letters)]).collect()
+        };
+        let sec = SecurityContext::unrestricted();
+        for round in 0..4_u8 {
+            let mut all = BTreeSet::new();
+            let segments: Vec<_> = (0..2_u8)
+                .map(|part| {
+                    let terms: BTreeSet<String> = (0..[40, 2_000][usize::from(round) % 2])
+                        .map(|_| word(7))
+                        .collect();
+                    all.extend(terms.iter().cloned());
+                    let terms: Vec<String> = terms.into_iter().collect();
+                    segment(round * 2 + part + 1, &terms)
+                })
+                .collect();
+            let shard = ShardTerms::new(&segments, &sec);
+            let field = shard.field("k").expect("field").expect("terms");
+            for n in 0..200 {
+                let query: Vec<char> = word(8).chars().collect();
+                let (prefix, max_edits) = ([0, 0, 1, 2, 9][n % 5], 1 + n % 2);
+                let prefix = prefix.min(query.len());
+                let mut expected = Vec::new();
+                for term in &all {
+                    let chars: Vec<char> = term.chars().collect();
+                    if chars.len() < prefix || chars[..prefix] != query[..prefix] {
+                        continue;
+                    }
+                    let Some(edits) =
+                        bounded_edit_distance(&query[prefix..], &chars[prefix..], max_edits, true)
+                    else {
+                        continue;
+                    };
+                    let doc_freq: i64 = segments
+                        .iter()
+                        .map(|s| {
+                            let dict = s.term_dict(FieldId::new(1), &sec).expect("dict");
+                            dict.seek_exact(term.as_bytes())
+                                .expect("seek")
+                                .map_or(0, |meta| i64::from(meta.doc_freq))
+                        })
+                        .sum();
+                    expected.push((term.clone(), chars.len(), edits, doc_freq));
+                }
+                let got: Vec<_> = field
+                    .similar(&query, prefix, max_edits)
+                    .expect("similar")
+                    .into_iter()
+                    .map(|c| (c.term, c.chars, c.edits, c.doc_freq))
+                    .collect();
+                assert_eq!(got, expected, "{query:?} prefix {prefix} edits {max_edits}");
             }
         }
     }
