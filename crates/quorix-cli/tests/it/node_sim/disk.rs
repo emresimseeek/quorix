@@ -217,6 +217,50 @@ fn walk(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) {
     }
 }
 
+/// The files under a directory, with the content and the inode of each.
+#[derive(PartialEq, Eq)]
+struct Tree {
+    files: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    inodes: HashMap<PathBuf, u64>,
+}
+
+/// One pass over `dir`; `NotFound` when the node removed or renamed something meanwhile.
+fn read_tree(dir: &Path, tree: &mut Tree) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            tree.files.insert(path.clone(), None);
+            read_tree(&path, tree)?;
+        } else {
+            tree.inodes.insert(path.clone(), meta.ino());
+            tree.files.insert(path.clone(), Some(fs::read(&path)?));
+        }
+    }
+    Ok(())
+}
+
+/// The tree under `root` as it was at one moment, which is what a killed process leaves. The
+/// node goes on while it is read, and it writes, renames and removes files without asking the
+/// disk: the tree counts once two passes in a row found the same names, files and contents.
+fn tree_at_rest(root: &Path) -> Tree {
+    let mut last = None;
+    for _ in 0..2000 {
+        let mut tree = Tree {
+            files: BTreeMap::new(),
+            inodes: HashMap::new(),
+        };
+        match read_tree(root, &mut tree) {
+            Ok(()) if last.as_ref() == Some(&tree) => return tree,
+            Ok(()) => last = Some(tree),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => last = None,
+            Err(err) => panic!("the directory of the node cannot be read: {err}"),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the directory of the node does not come to rest");
+}
+
 fn class(path: &Path) -> &'static str {
     let name = path
         .file_name()
@@ -347,17 +391,10 @@ impl Disk {
     /// The directory as it is now: what a killed process leaves behind.
     pub fn image(&self) -> Image {
         let s = self.lock();
-        let mut all = Vec::new();
-        walk(&s.root, &mut all);
-        let mut tree = BTreeMap::new();
-        let mut inodes = HashMap::new();
-        for (path, meta) in all {
-            let content = (!meta.is_dir()).then(|| fs::read(&path).unwrap_or_default());
-            if content.is_some() {
-                inodes.insert(path.clone(), meta.ino());
-            }
-            tree.insert(path, content);
-        }
+        let Tree {
+            files: tree,
+            inodes,
+        } = tree_at_rest(&s.root);
         let linked: HashSet<u64> = inodes.values().copied().collect();
         let unlinked = s
             .dirs
@@ -501,21 +538,20 @@ impl Disk {
 
     fn after_power_loss(&self, s: &mut State) -> Image {
         let mut rng = Rng(s.rng);
-        let mut all = Vec::new();
-        walk(&s.root, &mut all);
+        let at_rest = tree_at_rest(&s.root);
         let mut current: BTreeMap<PathBuf, BTreeMap<String, (u64, PathBuf)>> = BTreeMap::new();
         current.insert(s.root.clone(), BTreeMap::new());
         let mut tree = BTreeMap::new();
-        for (path, meta) in all {
-            if meta.is_dir() {
+        for (path, content) in &at_rest.files {
+            if content.is_none() {
                 current.entry(path.clone()).or_default();
-                tree.insert(path, None);
+                tree.insert(path.clone(), None);
             } else if let Some(parent) = path.parent() {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 current
                     .entry(parent.to_path_buf())
                     .or_default()
-                    .insert(name.into_owned(), (meta.ino(), path.clone()));
+                    .insert(name.into_owned(), (at_rest.inodes[path], path.clone()));
             }
         }
         for (dir, entries) in &current {
@@ -545,7 +581,11 @@ impl Disk {
             }
             for (name, ino) in names {
                 let now = match entries.get(&name) {
-                    Some((now_ino, path)) if *now_ino == ino => fs::read(path).unwrap_or_default(),
+                    Some((now_ino, path)) if *now_ino == ino => {
+                        at_rest.files[path].clone().unwrap_or_default()
+                    }
+                    // Removed since its name became durable; without a handle it never had a
+                    // durable content, and nothing of it is left.
                     _ => s.held.get(&ino).map(read_all).unwrap_or_default(),
                 };
                 let synced = s.files.get(&ino).map(Vec::as_slice).unwrap_or_default();
@@ -582,7 +622,9 @@ fn on_merge_thread() -> bool {
 fn read_all(file: &File) -> Vec<u8> {
     let mut file = file;
     let mut bytes = Vec::new();
-    let _ = file.rewind().and_then(|()| file.read_to_end(&mut bytes));
+    file.rewind()
+        .and_then(|()| file.read_to_end(&mut bytes))
+        .expect("a held file is read");
     bytes
 }
 

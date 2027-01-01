@@ -663,6 +663,11 @@ impl Sim {
 
     async fn goes_on_without_restart(&mut self) -> Check {
         self.disk.heal();
+        // A power cut that was armed earlier can have struck a thread of the node just now: the
+        // node is then restarted by the caller, and nothing is taken until then.
+        if !self.power() {
+            return Ok(());
+        }
         // A client of one kind only: the writes of the other must not be what opens the shard.
         let single = self.rng.one_in(2);
         let deadline = tokio::time::Instant::now() + WAIT;
