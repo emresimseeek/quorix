@@ -316,6 +316,29 @@ async fn real_disk_corrupt_latest_qmeta_falls_back_to_previous_gen() {
     let io = make_native_io();
     let buf_pool = AlignedBufPool::with_capacity(4);
     let shard_uuid = [0xF3; 16];
+    // The log since the older commit is still there: only then may that commit be opened.
+    let wal_pool = Arc::new(
+        WalSegmentPool::new(
+            Arc::clone(&io),
+            Arc::clone(&buf_pool),
+            wal_dir.clone(),
+            WalSegmentPoolConfig::default(),
+        )
+        .expect("wal pool"),
+    );
+    let wal = GroupCommitWal::open(wal_pool, GroupCommitConfig::new(shard_uuid))
+        .await
+        .expect("open wal");
+    let record = WalRecord::index(
+        SeqNo::new(1).expect("seq"),
+        PrimaryTerm::new(1),
+        1,
+        None,
+        "doc-1".to_owned(),
+        vec![b'x'; 16],
+    );
+    wal.append(1, record).await.expect("append");
+    wal.shutdown().await.expect("shutdown wal");
 
     let mgr = ShardCommitManager::new(
         Arc::clone(&io),
@@ -330,7 +353,7 @@ async fn real_disk_corrupt_latest_qmeta_falls_back_to_previous_gen() {
         PrimaryTerm::new(1),
         SeqNo::new(0).expect("cp"),
         SeqNo::new(0).expect("max"),
-        0,
+        1,
         Vec::new(),
     );
     let meta2 = CommitMeta::new(
@@ -339,7 +362,7 @@ async fn real_disk_corrupt_latest_qmeta_falls_back_to_previous_gen() {
         PrimaryTerm::new(1),
         SeqNo::new(1).expect("cp"),
         SeqNo::new(1).expect("max"),
-        0,
+        1,
         Vec::new(),
     );
     mgr.commit_next(&meta1, &[], None, &NoPinnedSegments)
@@ -371,6 +394,7 @@ async fn real_disk_corrupt_latest_qmeta_falls_back_to_previous_gen() {
     assert_eq!(recovered.commit_meta, Some(meta1));
     assert_eq!(recovered.skipped_corrupt_commits.len(), 1);
     assert_eq!(recovered.skipped_corrupt_commits[0].0, 2);
+    assert_eq!(recovered.wal_replay.records().count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

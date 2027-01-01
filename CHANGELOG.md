@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Confirmed operations were also dropped without an error when a run of zeros longer than 1 MB stood in a log file
+  before whole records. Such a shard is closed now. To see it, the start reads each log file to its end.
+- A single node lost confirmed documents without an error in two cases. When the newest commit of a shard could not be
+  read, the older one was opened although the log since it was gone; now it is opened only when the log still reaches
+  back to it ([#269](https://github.com/emresimseeek/quorix/issues/269)). When the directory of a shard was missing or
+  empty, an empty shard took its place; now the shard is closed with the reason, and is picked up when the directory
+  comes back ([#270](https://github.com/emresimseeek/quorix/issues/270)). An entirely empty data volume still looks
+  like a new installation. Also still not noticed: damage at the very end of the log, see the known differences.
 - A sort over a mapped number, date or boolean field that no document has a value for showed `null`. It now shows the
   values of OpenSearch 3.10.1 for a missing value, which `search_after` reads back. `significant_terms` over such a field
   left out `doc_count` and `bg_count`, and over several indices it did not count the documents of those without a value
@@ -1153,6 +1161,12 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
   `_plugins/_ml` are refused; remote models work.
 - Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
   `quorix migrate` copies the data of a running cluster ([#214](https://github.com/emresimseeek/quorix/issues/214)).
+- The end of the write-ahead log is judged by what is on disk. When its last records are damaged, cut off or their
+  file is removed and nothing later is there, or the oldest log file that a commit needs is removed, this looks like a
+  state that a crash can leave: the shard opens without
+  them and stays green. OpenSearch notices it through the checkpoint of its translog. The log line `torn_tail_dropped`
+  says how many bytes went and the last sequence number that was kept; a file that is cut short or removed can leave
+  no line at all.
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
 - Fields of the type `semantic`: `fixed_char_length` snaps to the next UTF-8 character boundary when `char_limit` lands inside a surrogate pair (for example emoji), whereas OpenSearch 3.10.1 splits unpaired UTF-16 surrogates. With `skip_existing_embedding: true`, the embedding is reused when the node handling the request holds a copy of the document.

@@ -495,13 +495,15 @@ impl QuorixNode {
                 .index_by_uuid(&key.uuid)
                 .and_then(|meta| meta.unit_allocation(key.shard))
                 .is_none_or(|alloc| without_other_copies(alloc, &node_id));
-            let (segments, records) = match restore_local_index(
-                &engine,
-                &persistence,
-                &index_name,
-                key,
-                complete_holes,
-            ) {
+            // A node that runs alone has no other copy to take a lost shard from.
+            let there = if clustered {
+                Ok(())
+            } else {
+                persistence.check_shard_there(&index_name, key)
+            };
+            let (segments, records) = match there.and_then(|()| {
+                restore_local_index(&engine, &persistence, &index_name, key, complete_holes)
+            }) {
                 Ok(recovered) => recovered,
                 // A node that runs alone goes on without the shard: ending here would take
                 // every other index with it, and the requests that could repair or delete it.

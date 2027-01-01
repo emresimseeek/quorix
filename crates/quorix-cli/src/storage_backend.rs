@@ -500,6 +500,71 @@ impl DiskNodePersistence {
         stripe_shard_dir(&self.path_data, index_name, key)
     }
 
+    /// The file that says a shard had a commit on this node. It lies with the metadata, not
+    /// with the shard, so that it stays when the directory of the shard is gone.
+    fn shard_mark(&self, key: ShardKey) -> PathBuf {
+        let root = self.path_data.first().cloned().unwrap_or_default();
+        root.join("nodes/0/shard_marks").join(format!(
+            "{}_{}",
+            key.uuid.to_hyphenated_string(),
+            key.shard
+        ))
+    }
+
+    /// Writes the mark once the shard is durable with a commit. Before that, a crash while the
+    /// index was created leaves no mark, and the shard is made anew.
+    fn mark_shard(&self, index_name: &str, key: ShardKey) -> QuorixResult<()> {
+        let dir = self.shard_dir_for(index_name, key);
+        let mark = self.shard_mark(key);
+        if mark.exists() || !crate::recovery_files::has_commit_file(&dir)? {
+            return Ok(());
+        }
+        let Some(marks) = mark.parent() else {
+            return Ok(());
+        };
+        for parent in dir.ancestors().skip(1).take(2) {
+            sync_dir(parent)?;
+        }
+        std::fs::create_dir_all(marks)?;
+        std::fs::File::create(&mark)?.sync_all()?;
+        sync_dir(marks)?;
+        if let Some(node) = marks.parent() {
+            sync_dir(node)?;
+        }
+        Ok(())
+    }
+
+    fn unmark_shard(&self, key: ShardKey) -> QuorixResult<()> {
+        let mark = self.shard_mark(key);
+        match std::fs::remove_file(&mark) {
+            Ok(()) => {
+                if let Some(marks) = mark.parent() {
+                    sync_dir(marks)?;
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Refuses a shard that had a commit and has none now: its directory is gone or empty.
+    /// An I/O error, as a volume that is not mounted can come back.
+    pub fn check_shard_there(&self, index_name: &str, key: ShardKey) -> QuorixResult<()> {
+        let dir = self.shard_dir_for(index_name, key);
+        if !self.shard_mark(key).exists() || crate::recovery_files::has_commit_file(&dir)? {
+            return Ok(());
+        }
+        Err(QuorixError::Io {
+            reason: format!(
+                "the files of shard [{index_name}][{}] are missing from [{}] (is its volume mounted?)",
+                key.shard,
+                dir.display()
+            ),
+            caused_by: None,
+        })
+    }
+
     /// Returns the `<uuid>` parent directory shared by all shard units of `(index_name, uuid)`.
     #[must_use]
     pub fn index_dir_for(&self, index_name: &str, uuid: quorix_common::IndexUuid) -> PathBuf {
@@ -875,11 +940,17 @@ impl DiskNodePersistence {
                     }
                 } else if !state.wal_replay.recycled_stale_tail_at_eof {
                     eprintln!(
-                        "level=warn component=wal event=torn_tail_dropped index={index_name} shard={} file=wal_{:016x}.qwal offset={} last_lsn={:?} dropped_bytes={} reason=\"{}\"",
+                        "level=warn component=wal event=torn_tail_dropped index={index_name} shard={} file=wal_{:016x}.qwal offset={} last_lsn={:?} last_seq_no={} dropped_bytes={} reason=\"{}\"",
                         key.shard,
                         trunc.wal_gen,
                         trunc.offset,
                         trunc.last_valid_lsn,
+                        state
+                            .wal_replay
+                            .records()
+                            .map(|r| r.seq_no.as_i64())
+                            .max()
+                            .unwrap_or(committed_max_seq),
                         trunc.dropped_bytes,
                         trunc.reason
                     );
@@ -1021,8 +1092,11 @@ impl DiskNodePersistence {
             Ok::<_, QuorixError>((data, handle))
         })?;
 
-        let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
-        shards.insert(key, handle);
+        self.shards
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, handle);
+        self.mark_shard(index_name, key)?;
         Ok(recovered_data)
     }
 
@@ -1507,6 +1581,7 @@ impl NodePersistence for DiskNodePersistence {
     fn on_index_created(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
         if self.ensure_shard(index, key)? {
             self.ensure_initial_commit(key)?;
+            self.mark_shard(index, key)?;
         }
         Ok(())
     }
@@ -1522,6 +1597,8 @@ impl NodePersistence for DiskNodePersistence {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|batch| batch.key != key);
+        // Before the files go: a mark without its shard would keep the shard closed.
+        self.unmark_shard(key)?;
         let removed = {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             shards.remove(&key)
@@ -1791,8 +1868,11 @@ impl NodePersistence for DiskNodePersistence {
             Err(err) => return Some(Err(err)),
         }
         // A missing directory may be a disk that is not there: never an empty shard for it.
-        if let Err(err) = std::fs::read_dir(self.shard_dir_for(&meta.name, key)) {
-            return Some(Err(err.into()));
+        if let Err(err) = self
+            .check_shard_there(&meta.name, key)
+            .and_then(|()| Ok(std::fs::read_dir(self.shard_dir_for(&meta.name, key))?))
+        {
+            return Some(Err(err));
         }
         self.async_wal
             .lock()
@@ -2218,6 +2298,7 @@ impl NodePersistence for DiskNodePersistence {
             });
         };
         self.close_handle_for_removal(index, key)?;
+        self.unmark_shard(key)?;
         let live = self.shard_dir_for(index, key);
         crate::recovery_files::remove_shard_dirs(&live)?;
         self.deleted
@@ -2244,6 +2325,7 @@ impl NodePersistence for DiskNodePersistence {
             return Ok(());
         };
         self.close_handle_for_removal(index, key)?;
+        self.unmark_shard(key)?;
         let live = self.shard_dir_for(index, key);
         crate::recovery_files::remove_shard_dirs(&live)
     }

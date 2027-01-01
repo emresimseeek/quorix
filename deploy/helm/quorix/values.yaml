@@ -89,6 +89,8 @@ resources:
   limits:
     memory: 4Gi
 
+# A node cannot tell an empty data volume from a new installation: when a claim comes up empty (a new or
+# a wrong volume), it starts without indices and reports no error.
 persistence:
   enabled: true
   storageClass: ""

@@ -1087,7 +1087,8 @@ impl SingleNodeEngine {
             let units = self.unit_count_for(meta);
             for unit in 0..units {
                 let key = ShardKey::new(meta.uuid, unit);
-                if present.contains(&key) {
+                // Never a new, empty unit in the place of one that could not be opened.
+                if present.contains(&key) || self.is_closed_shard(key) {
                     continue;
                 }
                 let Some(alloc) = meta.unit_allocation(unit) else {
