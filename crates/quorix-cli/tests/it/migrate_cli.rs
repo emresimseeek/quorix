@@ -186,14 +186,14 @@ fn blue_preflight_handler(expected_auth: Option<String>, include_red: bool) -> M
                     }]
                 }),
             ),
-            ("GET", "/_cat/indices?format=json") => (
+            ("GET", "/_cat/indices?format=json&expand_wildcards=all") => (
                 200,
                 json!([
                     {"index": "catalog"},
                     {"index": ".kibana"}
                 ]),
             ),
-            ("GET", "/*/_mapping") => (
+            ("GET", "/*/_mapping?expand_wildcards=all") => (
                 200,
                 json!({
                     "catalog": {
@@ -207,7 +207,7 @@ fn blue_preflight_handler(expected_auth: Option<String>, include_red: bool) -> M
                     }
                 }),
             ),
-            ("GET", "/*/_settings") => {
+            ("GET", "/*/_settings?expand_wildcards=all") => {
                 let mut filters = json!({
                     "tr_lower": { "type": "lowercase", "language": "turkish" },
                     "fold": { "type": "asciifolding" }
@@ -240,7 +240,7 @@ fn blue_preflight_handler(expected_auth: Option<String>, include_red: bool) -> M
                     }),
                 )
             }
-            ("GET", "/*/_alias") => (
+            ("GET", "/*/_alias?expand_wildcards=all") => (
                 200,
                 json!({
                     "catalog": { "aliases": { "catalog_read": {} } }
@@ -377,7 +377,7 @@ async fn clone_meta_dry_run_and_apply_to_live_quorix_node() {
                 }]
             }),
         ),
-        ("GET", "/*/_settings") => (
+        ("GET", "/*/_settings?expand_wildcards=all") => (
             200,
             json!({
                 "orders": {
@@ -394,7 +394,7 @@ async fn clone_meta_dry_run_and_apply_to_live_quorix_node() {
                 }
             }),
         ),
-        ("GET", "/*/_mapping") => (
+        ("GET", "/*/_mapping?expand_wildcards=all") => (
             200,
             json!({
                 "orders": {
@@ -407,7 +407,7 @@ async fn clone_meta_dry_run_and_apply_to_live_quorix_node() {
                 }
             }),
         ),
-        ("GET", "/*/_alias") => (
+        ("GET", "/*/_alias?expand_wildcards=all") => (
             200,
             json!({
                 "orders": { "aliases": { "orders_live": {} } }
@@ -555,7 +555,9 @@ fn verify_mock_handler(
 ) -> MockHandler {
     let calls = Arc::new(Mutex::new(0usize));
     Arc::new(move |method, path, _auth, body| match (method, path) {
-        ("GET", "/_cat/indices?format=json") => (200, json!([{"index": "articles"}])),
+        ("GET", "/_cat/indices?format=json&expand_wildcards=all") => {
+            (200, json!([{"index": "articles"}]))
+        }
         ("GET", "/articles/_count") => (200, json!({"count": doc_count})),
         ("POST", "/articles/_search") => {
             let hits: Vec<Value> = top_ids
@@ -813,9 +815,11 @@ fn source_with_a_writer(target: String) -> MockHandler {
             })
         };
         match (method, path) {
-            ("GET", "/*/_settings?flat_settings=true" | "/app/_settings?flat_settings=true") => {
-                (200, settings)
-            }
+            (
+                "GET",
+                "/*/_settings?expand_wildcards=all&flat_settings=true"
+                | "/app/_settings?flat_settings=true",
+            ) => (200, settings),
             ("GET", "/app/_count") => (200, json!({"count": 2, "_shards": {"failed": 0}})),
             ("POST", "/app/_search?scroll=5m") => (200, page(&["1"])),
             ("POST", "/_search/scroll") => {
@@ -955,4 +959,85 @@ async fn every_page_of_the_ism_policies_is_read() {
         .count();
     assert_eq!(planned, 25, "{clone}");
     assert_eq!(preflight["ism_policy_count"], 25, "{preflight}");
+}
+
+/// A source that refuses `forbidden` and has nothing else.
+fn source_that_refuses(forbidden: &'static str) -> MockHandler {
+    Arc::new(move |_method, path, _auth, _body| {
+        if path.split('?').next() == Some(forbidden) {
+            (403, json!({"error": {"reason": "no permissions"}}))
+        } else {
+            (404, json!({}))
+        }
+    })
+}
+
+async fn report_of(args: Vec<String>) -> (Option<i32>, Value) {
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(BIN).args(args).output().expect("migrate")
+    })
+    .await
+    .expect("join");
+    let report = serde_json::from_slice(&out.stdout).expect("report");
+    (out.status.code(), report)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_may_not_be_read_is_not_taken_for_empty() {
+    let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    for forbidden in [
+        "/_ingest/pipeline",
+        "/_component_template",
+        "/_template",
+        "/_index_template",
+        "/_cat/indices",
+        "/_data_stream",
+        "/*/_settings",
+        "/*/_mapping",
+        "/*/_alias",
+        "/_plugins/_ism/policies",
+        "/_plugins/_security/api/roles",
+    ] {
+        let source = spawn_mock_server(source_that_refuses(forbidden)).await;
+        let url = source.url.as_str();
+        let (code, report) = report_of(owned(&[
+            "migrate",
+            "clone-meta",
+            "--from",
+            url,
+            "--to",
+            url,
+            "--include-ism",
+            "--include-security",
+            "--dry-run",
+            "--json",
+        ]))
+        .await;
+        assert_eq!(code, Some(2), "{forbidden}: {report}");
+        let named = report["operations"]
+            .as_array()
+            .expect("operations")
+            .iter()
+            .any(|op| {
+                let detail = op["detail"].as_str().unwrap_or_default();
+                op["action"] == "failed" && detail.contains(forbidden) && detail.contains("403")
+            });
+        assert!(named, "{forbidden}: {report}");
+    }
+    for forbidden in ["/_cat/indices", "/_data_stream"] {
+        let refusing = spawn_mock_server(source_that_refuses(forbidden)).await;
+        let empty = spawn_mock_server(source_that_refuses("/nothing")).await;
+        for (from, to) in [(&refusing, &empty), (&empty, &refusing)] {
+            let (code, report) = report_of(owned(&[
+                "migrate", "verify", "--source", &from.url, "--target", &to.url, "--json",
+            ]))
+            .await;
+            assert_eq!(code, Some(2), "{forbidden}: {report}");
+            let left = report["not_migrated"].to_string();
+            assert!(
+                left.contains("could not be read") && left.contains(forbidden),
+                "{forbidden}: {report}"
+            );
+        }
+    }
 }

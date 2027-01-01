@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::clone_meta::is_dashboard_index;
+use super::clone_meta::{cat_indices, data_stream_names, documents_of};
 use super::scroll::Scroll;
 
 const VERIFY_PAGE_SIZE: usize = 1000;
@@ -35,6 +36,8 @@ pub struct VerifyArgs {
     pub json: bool,
     /// Include `.opensearch-dashboards*` / `.kibana*` saved-object indices.
     pub include_dashboards: bool,
+    /// Data streams of the source are left behind on purpose (`--skip-data-streams`).
+    pub skip_data_streams: bool,
     /// Optional explicit index allowlist (`--indices <csv>`).
     pub indices: Option<Vec<String>>,
     /// Deterministic PRNG seed for source-hash sampling (`--seed`).
@@ -48,6 +51,8 @@ pub struct VerifyArgs {
 pub struct VerifyOptions {
     /// Include `.opensearch-dashboards*` / `.kibana*` saved-object indices.
     pub include_dashboards: bool,
+    /// Data streams of the source are left behind on purpose (`--skip-data-streams`).
+    pub skip_data_streams: bool,
     /// Optional explicit index allowlist (`--indices <csv>`).
     pub indices: Option<Vec<String>>,
     /// Deterministic PRNG seed for source-hash sampling.
@@ -60,6 +65,7 @@ impl Default for VerifyOptions {
     fn default() -> Self {
         Self {
             include_dashboards: false,
+            skip_data_streams: false,
             indices: None,
             seed: 42,
             sample_size: 10,
@@ -209,6 +215,9 @@ pub struct VerifyReport {
     pub ranking_checks: Vec<RankingParity>,
     pub query_checks: Vec<QueryParityResult>,
     pub latency: LatencySummary,
+    /// What the source holds and no migration copied: data streams and closed indices.
+    #[serde(default)]
+    pub not_migrated: Vec<String>,
 }
 
 impl VerifyReport {
@@ -258,6 +267,7 @@ pub async fn run_verify(args: &VerifyArgs) -> Result<VerifyReport, MigrateHttpEr
     };
     let options = VerifyOptions {
         include_dashboards: args.include_dashboards,
+        skip_data_streams: args.skip_data_streams,
         indices: args.indices.clone(),
         seed: args.seed,
         sample_size: args.sample_size,
@@ -282,10 +292,27 @@ pub async fn run_verify_with_clients_and_options(
     options: &VerifyOptions,
 ) -> Result<VerifyReport, MigrateHttpError> {
     // 1. Collect indices from both clusters and check inventory parity.
+    let mut closed = BTreeSet::new();
+    let mut not_migrated = Vec::new();
     let mut source_indices = BTreeSet::new();
-    collect_indices(blue, options.include_dashboards, &mut source_indices).await?;
+    let dashboards = options.include_dashboards;
+    collect_indices(
+        blue,
+        dashboards,
+        &mut source_indices,
+        &mut closed,
+        &mut not_migrated,
+    )
+    .await?;
     let mut target_indices = BTreeSet::new();
-    collect_indices(green, options.include_dashboards, &mut target_indices).await?;
+    collect_indices(
+        green,
+        dashboards,
+        &mut target_indices,
+        &mut closed,
+        &mut not_migrated,
+    )
+    .await?;
     if let Some(ref allow) = options.indices {
         let allow_set: BTreeSet<&str> = allow.iter().map(String::as_str).collect();
         source_indices.retain(|idx| allow_set.contains(idx.as_str()));
@@ -305,6 +332,36 @@ pub async fn run_verify_with_clients_and_options(
         matched: source_indices == target_indices,
     };
     let indices: Vec<String> = source_indices.union(&target_indices).cloned().collect();
+    for name in index_list
+        .missing_in_target
+        .iter()
+        .filter(|n| closed.contains(*n))
+    {
+        not_migrated.push(format!(
+            "index [{name}] is closed on the source and the target does not have it"
+        ));
+    }
+    if !options.skip_data_streams {
+        let mut streams = Vec::new();
+        for client in [blue, green] {
+            streams.push(data_stream_names(client).await?.unwrap_or_else(|why| {
+                not_migrated.push(could_not_be_read(client, &why));
+                Vec::new()
+            }));
+        }
+        let on_target = streams.pop().unwrap_or_default();
+        for name in streams.pop().unwrap_or_default() {
+            let asked = options.indices.as_ref();
+            if on_target.contains(&name) || asked.is_some_and(|list| !list.contains(&name)) {
+                continue;
+            }
+            let documents = documents_of(blue, &name).await?;
+            not_migrated.push(format!(
+                "data stream [{name}] of the source, with {documents} documents, is not on the \
+                 target (--skip-data-streams says that this is meant)"
+            ));
+        }
+    }
 
     // 2. Exact `_count` parity per index.
     let mut count_checks = Vec::new();
@@ -344,11 +401,21 @@ pub async fn run_verify_with_clients_and_options(
     let mut ranking_checks = Vec::new();
 
     for idx in &indices {
+        // A closed index cannot be read. The list and the count say what is wrong with it.
+        if closed.contains(idx) {
+            continue;
+        }
         let (bs, bj) = blue.get_json(&format!("/{idx}/_mapping")).await?;
         let (gs, gj) = green.get_json(&format!("/{idx}/_mapping")).await?;
         // Both sides lacking a mapping endpoint indicates a minimal/stub endpoint surface;
         // skip deep checks rather than reporting spurious failures.
         if !bs.is_success() && !gs.is_success() {
+            for (client, status) in [(blue, bs), (green, gs)] {
+                if !matches!(status.0, 400 | 404 | 405) {
+                    let why = format!("GET /{idx}/_mapping returned HTTP {status}");
+                    not_migrated.push(could_not_be_read(client, &why));
+                }
+            }
             continue;
         }
         let source_fields = if bs.is_success() {
@@ -461,17 +528,12 @@ pub async fn run_verify_with_clients_and_options(
             };
             let matched = bs.is_success()
                 && gs.is_success()
-                && if source_top_ids == target_top_ids {
-                    true
-                } else {
+                && (source_top_ids == target_top_ids || {
+                    // Which of the documents with one sort value are first is each cluster's
+                    // own. That all documents are there is compared above.
                     let s_sorts = extract_top_sort_keys(&bj);
-                    let t_sorts = extract_top_sort_keys(&gj);
-                    let mut s_sorted = source_top_ids.clone();
-                    let mut t_sorted = target_top_ids.clone();
-                    s_sorted.sort();
-                    t_sorted.sort();
-                    !s_sorts.is_empty() && s_sorts == t_sorts && s_sorted == t_sorted
-                };
+                    !s_sorts.is_empty() && s_sorts == extract_top_sort_keys(&gj)
+                });
             let mut diffs = Vec::new();
             if !matched {
                 diffs.push(format!(
@@ -560,7 +622,8 @@ pub async fn run_verify_with_clients_and_options(
         && doc_id_checks.iter().all(|d| d.matched)
         && source_hash_checks.iter().all(|s| s.matched)
         && ranking_checks.iter().all(|r| r.matched)
-        && query_checks.iter().all(|q| q.matched);
+        && query_checks.iter().all(|q| q.matched)
+        && not_migrated.is_empty();
 
     Ok(VerifyReport {
         blue_url: blue.base_url().to_owned(),
@@ -573,6 +636,7 @@ pub async fn run_verify_with_clients_and_options(
         source_hash_checks,
         ranking_checks,
         query_checks,
+        not_migrated,
         latency: LatencySummary {
             blue_p95_ms: percentile_95(&mut blue_latencies),
             green_p95_ms: percentile_95(&mut green_latencies),
@@ -584,27 +648,26 @@ async fn collect_indices(
     client: &MigrateHttpClient,
     include_dashboards: bool,
     out: &mut BTreeSet<String>,
+    closed: &mut BTreeSet<String>,
+    unread: &mut Vec<String>,
 ) -> Result<(), MigrateHttpError> {
-    let (status, json) = client.get_json("/_cat/indices?format=json").await?;
-    if !status.is_success() {
-        return Ok(());
-    }
-    if let Some(rows) = json.as_array() {
-        for row in rows {
-            let Some(idx) = row.get("index").and_then(Value::as_str) else {
-                continue;
-            };
-            let include = if idx.starts_with('.') {
-                include_dashboards && is_dashboard_index(idx)
-            } else {
-                true
-            };
-            if include {
-                out.insert(idx.to_owned());
+    let rows = cat_indices(client).await?.unwrap_or_else(|why| {
+        unread.push(could_not_be_read(client, &why));
+        Vec::new()
+    });
+    for (name, is_closed) in rows {
+        if !name.starts_with('.') || include_dashboards && is_dashboard_index(&name) {
+            if is_closed {
+                closed.insert(name.clone());
             }
+            out.insert(name);
         }
     }
     Ok(())
+}
+
+fn could_not_be_read(client: &MigrateHttpClient, why: &str) -> String {
+    format!("could not be read on {}: {why}", client.base_url())
 }
 
 /// Documents by `_id` and routing, with a hash of their source.
@@ -1071,6 +1134,10 @@ pub fn format_verify_report(report: &VerifyReport) -> String {
         for idx in &list.extra_in_target {
             out.push_str(&format!("  unexpected index [{idx}] on target\n"));
         }
+    }
+
+    for left in &report.not_migrated {
+        out.push_str(&format!("not migrated: {left}\n"));
     }
 
     out.push_str("\nIndex _count parity:\n");

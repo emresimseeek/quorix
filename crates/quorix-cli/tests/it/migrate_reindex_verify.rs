@@ -911,3 +911,167 @@ async fn verify_compares_every_document_by_id_and_routing() {
         .await
         .expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_brings_what_is_hidden_or_built_on_and_names_what_it_leaves() {
+    let (source_node, _source_tmp, source_url, source) = start_node("parts-source").await;
+    let (target_node, _target_tmp, target_url, target) = start_node("parts-target").await;
+    for (path, body) in [
+        (
+            "/_ingest/pipeline/stamp",
+            json!({"processors": [{"set": {"field": "a", "value": 1}}]}),
+        ),
+        (
+            "/_component_template/part",
+            json!({"template": {"mappings": {"properties": {"a": {"type": "integer"}}}}}),
+        ),
+        (
+            "/_index_template/built",
+            json!({"index_patterns": ["built-*"], "composed_of": ["part"]}),
+        ),
+        (
+            "/_template/old",
+            json!({"index_patterns": ["old-*"], "settings": {"number_of_replicas": 0}}),
+        ),
+        (
+            "/_index_template/events",
+            json!({"index_patterns": ["events*"], "data_stream": {}}),
+        ),
+        (
+            "/hidden",
+            json!({"settings": {"index.hidden": true, "number_of_replicas": 0},
+                   "aliases": {"of-hidden": {}}}),
+        ),
+        (
+            "/shut",
+            json!({"settings": {"number_of_replicas": 0}, "aliases": {"of-shut": {}}}),
+        ),
+        (
+            "/equal",
+            json!({"settings": {"number_of_replicas": 0}, "aliases": {"of-equal": {}},
+                   "mappings": {"properties": {"m": {"type": "integer"}}}}),
+        ),
+    ] {
+        must_put(&source, path, &body).await;
+    }
+    must_put(&source, "/hidden/_doc/1", &json!({"x": 1})).await;
+    let mut bulk = String::new();
+    for i in 0..30 {
+        bulk.push_str(&format!(
+            "{{\"index\":{{\"_index\":\"equal\",\"_id\":\"{i}\"}}}}\n{{\"m\":1}}\n"
+        ));
+    }
+    must_bulk(&source, &bulk).await;
+    must_post(
+        &source,
+        "/events/_doc",
+        &json!({"@timestamp": "2027-01-01T00:00:00Z"}),
+    )
+    .await;
+    for index in ["hidden", "equal", "events"] {
+        must_post(&source, &format!("/{index}/_refresh"), &json!({})).await;
+    }
+    must_post(&source, "/shut/_close", &json!({})).await;
+
+    // The stream and the closed index are left behind, and the run says so.
+    let (code, report) = reindex(&source_url, &target_url, &[]).await;
+    assert_eq!(code, Some(2), "{report}");
+    let operations = report["meta"]["operations"].as_array().expect("operations");
+    let left: Vec<(&str, &str)> = operations
+        .iter()
+        .filter(|op| op["action"] == "not_copied")
+        .map(|op| {
+            (
+                op["kind"].as_str().expect("kind"),
+                op["name"].as_str().expect("name"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        left,
+        [("index", "shut"), ("data_stream", "events")],
+        "{report}"
+    );
+    assert!(
+        operations.iter().all(|op| op["action"] != "failed"),
+        "{report}"
+    );
+    assert_eq!(report["failed"], 0, "{report}");
+    for path in [
+        "/_ingest/pipeline/stamp",
+        "/_component_template/part",
+        "/_index_template/built",
+        "/_template/old",
+        "/hidden/_doc/1",
+        "/of-hidden/_count",
+        "/of-equal/_count",
+    ] {
+        let (status, reply) = target.get_json(path).await.expect("GET");
+        assert!(status.is_success(), "{path}: {status}: {reply}");
+    }
+
+    // The cutover gate names the same two.
+    for (flags, named) in [
+        (vec![], vec!["index [shut]", "data stream [events]"]),
+        (vec!["--skip-data-streams"], vec!["index [shut]"]),
+    ] {
+        let mut args = vec![
+            s("migrate"),
+            s("verify"),
+            s("--source"),
+            source_url.clone(),
+            s("--target"),
+            target_url.clone(),
+            s("--json"),
+        ];
+        args.extend(flags.iter().map(|flag| s(flag)));
+        let out = run_cli(args).await;
+        let report: Value = serde_json::from_slice(&out.stdout).expect("verify report");
+        assert_eq!(out.status.code(), Some(2), "{report}");
+        let left = report["not_migrated"].as_array().expect("not_migrated");
+        assert_eq!(left.len(), named.len(), "{report}");
+        for (line, name) in left.iter().zip(named) {
+            assert!(line.as_str().expect("line").contains(name), "{report}");
+        }
+    }
+
+    // Left on purpose, and the closed index not asked for: nothing is wrong, and verify agrees.
+    let (code, report) = reindex(
+        &source_url,
+        &target_url,
+        &["--skip-data-streams", "--indices", "equal,hidden"],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{report}");
+    let out = run_cli(vec![
+        s("migrate"),
+        s("verify"),
+        s("--source"),
+        source_url.clone(),
+        s("--target"),
+        target_url.clone(),
+        s("--indices"),
+        s("equal,hidden"),
+        s("--json"),
+    ])
+    .await;
+    let report: Value = serde_json::from_slice(&out.stdout).expect("verify report");
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert_eq!(
+        report["source_hash_checks"]
+            .as_array()
+            .expect("checks")
+            .len(),
+        2,
+        "{report}"
+    );
+
+    source_node
+        .shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+    target_node
+        .shutdown_gracefully(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
+}
