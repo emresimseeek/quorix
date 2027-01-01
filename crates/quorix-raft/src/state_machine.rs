@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::io::{self, Cursor};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -193,6 +193,7 @@ struct StateMachineInner {
 pub struct QuorixRaftStateMachine<S: StorageIo> {
     storage: Arc<S>,
     dir: PathBuf,
+    file: Arc<SnapshotFile>,
     inner: Arc<Mutex<StateMachineInner>>,
     published_state: Arc<ArcSwap<ClusterState>>,
     published_secrets: Arc<ArcSwap<BTreeMap<String, EncryptedSecretEnvelope>>>,
@@ -209,6 +210,7 @@ impl<S: StorageIo> Clone for QuorixRaftStateMachine<S> {
         Self {
             storage: Arc::clone(&self.storage),
             dir: self.dir.clone(),
+            file: Arc::clone(&self.file),
             inner: Arc::clone(&self.inner),
             published_state: Arc::clone(&self.published_state),
             published_secrets: Arc::clone(&self.published_secrets),
@@ -299,6 +301,9 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
         Ok(Self {
             storage,
             dir,
+            file: Arc::new(SnapshotFile {
+                covers: Mutex::new(inner.last_applied_log),
+            }),
             inner: Arc::new(Mutex::new(inner)),
             published_state,
             published_secrets,
@@ -411,10 +416,46 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
     }
 }
 
+/// `snapshot.bin`. A build runs beside the state machine worker, so it and the install of a
+/// leader's snapshot can want to write the file at the same time, through the same temporary file.
+struct SnapshotFile {
+    /// The last entry the snapshot on disk covers. Held while the file is replaced.
+    covers: Mutex<Option<QLogId>>,
+}
+
+impl SnapshotFile {
+    /// Writes `bytes`, unless the file on disk covers more than `last_applied`: the log may
+    /// already be purged up to there, and an older snapshot would leave a hole. Returns whether
+    /// it wrote.
+    async fn replace<S: StorageIo>(
+        &self,
+        storage: &S,
+        dir: &Path,
+        last_applied: Option<QLogId>,
+        bytes: &[u8],
+    ) -> io::Result<bool> {
+        let mut covers = self.covers.lock().await;
+        if last_applied < *covers {
+            return Ok(false);
+        }
+        write_atomic_file(
+            storage,
+            dir,
+            SNAPSHOT_FILENAME,
+            SNAPSHOT_TMP_FILENAME,
+            bytes,
+        )
+        .await?;
+        *covers = last_applied;
+        Ok(true)
+    }
+}
+
 /// Snapshot builder created by [`QuorixRaftStateMachine::get_snapshot_builder`].
 pub struct QuorixRaftSnapshotBuilder<S: StorageIo> {
     storage: Arc<S>,
     dir: PathBuf,
+    file: Arc<SnapshotFile>,
     payload: SnapshotPayload,
     last_snapshot_stats: Arc<Mutex<Option<SnapshotStreamStats>>>,
 }
@@ -433,15 +474,18 @@ impl<S: StorageIo> RaftSnapshotBuilder<QuorixRaftTypeConfig> for QuorixRaftSnaps
             SnapshotStreamConfig::default(),
         )?;
         let (encoded, stats) = sender.encode_all_framed()?;
-        write_atomic_file(
-            self.storage.as_ref(),
-            &self.dir,
-            SNAPSHOT_FILENAME,
-            SNAPSHOT_TMP_FILENAME,
-            &encoded,
-        )
-        .await?;
-        *self.last_snapshot_stats.lock().await = Some(stats);
+        let wrote = self
+            .file
+            .replace(
+                self.storage.as_ref(),
+                &self.dir,
+                self.payload.last_applied_log,
+                &encoded,
+            )
+            .await?;
+        if wrote {
+            *self.last_snapshot_stats.lock().await = Some(stats);
+        }
         Ok(QSnapshot {
             meta: self.payload.meta(),
             snapshot: Cursor::new(encoded),
@@ -662,6 +706,7 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
         QuorixRaftSnapshotBuilder {
             storage: Arc::clone(&self.storage),
             dir: self.dir.clone(),
+            file: Arc::clone(&self.file),
             payload,
             last_snapshot_stats: Arc::clone(&self.last_snapshot_stats),
         }
@@ -683,14 +728,14 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
             ));
         }
 
-        write_atomic_file(
-            self.storage.as_ref(),
-            &self.dir,
-            SNAPSHOT_FILENAME,
-            SNAPSHOT_TMP_FILENAME,
-            &bytes,
-        )
-        .await?;
+        self.file
+            .replace(
+                self.storage.as_ref(),
+                &self.dir,
+                payload.last_applied_log,
+                &bytes,
+            )
+            .await?;
 
         let mut guard = self.inner.lock().await;
         let prev_epoch = guard.state.security_epoch;
