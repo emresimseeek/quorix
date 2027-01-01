@@ -32,6 +32,7 @@ mod detector_v2_cluster;
 mod double_crash_recovery;
 mod job_gate;
 mod migrate_cli;
+mod migrate_opensearch;
 mod migrate_reindex_verify;
 mod migrate_snapshot_shadow;
 mod ml_key_restart;

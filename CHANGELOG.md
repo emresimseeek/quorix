@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values of OpenSearch 3.10.1 for a missing value, which `search_after` reads back. `significant_terms` over such a field
   left out `doc_count` and `bg_count`, and over several indices it did not count the documents of those without a value
   ([#241](https://github.com/emresimseeek/quorix/issues/241)).
+- `quorix migrate snapshot-import` imports from the snapshot repository that OpenSearch 2.19 or 3.10.1 writes in a
+  directory (`s3://` is accepted and was not tried against an S3 server). It creates each index with the mappings and
+  settings of the snapshot, copies the documents with their `_id` and routing, and adds the aliases; `--dry-run` lists what it would do. It answered `snapshot was not found`
+  before: the layout it read was made up. A document that the target already has is kept. With `--state <file>` a stopped
+  import goes on behind its last finished segment. `--work-dir` needs room for the largest segment. The repository is only
+  read. Indices without `_source` or with a hardware codec of `index.codec` are named and nothing is written; data
+  streams, templates and the cluster state are not imported. `_version` and `_seq_no` are not carried over: a writer
+  with external versions starts from 1. Ingest pipelines and blocks of an index are set after its documents, which
+  arrive as they were stored; a pipeline that the target does not have is named as a warning
+  ([#214](https://github.com/emresimseeek/quorix/issues/214)).
 - On a node without a cluster, a shard whose WAL had failed, for example on a disk that was full for a moment, was opened
   again only after a `_bulk` request. A client that writes single documents got `503` until the node was restarted. Every
   failed write now has the shard opened again ([#263](https://github.com/emresimseeek/quorix/issues/263)).
@@ -1173,8 +1183,6 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 
 - Models that run on the node itself, the training of models, and the execution of tools and agents over
   `_plugins/_ml` are refused; remote models work.
-- Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
-  `quorix migrate` copies the data of a running cluster ([#214](https://github.com/emresimseeek/quorix/issues/214)).
 - In a cluster, a damaged entry of the cluster's log with nothing whole behind it is cut like a torn write, unless it
   is recorded as committed. Entries that 1.3.0 wrote do not say which write they belong to: damage among them is cut
   as long as only such entries follow.
@@ -1184,6 +1192,9 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
   them and stays green. OpenSearch notices it through the checkpoint of its translog. The log line `torn_tail_dropped`
   says how many bytes went and the last sequence number that was kept; a file that is cut short or removed can leave
   no line at all.
+- Index files are Quorix segments: data directories of OpenSearch are not read, snapshots of OpenSearch cannot be
+  restored, and JVM plugins do not load. `quorix migrate snapshot-import` imports the documents of a snapshot;
+  `quorix migrate reindex` copies the data of a running cluster ([#214](https://github.com/emresimseeek/quorix/issues/214)).
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
 - Fields of the type `semantic`: `fixed_char_length` snaps to the next UTF-8 character boundary when `char_limit` lands inside a surrogate pair (for example emoji), whereas OpenSearch 3.10.1 splits unpaired UTF-16 surrogates. With `skip_existing_embedding: true`, the embedding is reused when the node handling the request holds a copy of the document.

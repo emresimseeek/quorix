@@ -3,14 +3,16 @@
 //! ## Zero-downtime cutover runbook
 //!
 //! 1. **Dual-write** — mirror live writes into Quorix while OpenSearch remains the source of truth.
-//! 2. **Snapshot backfill** — `quorix migrate snapshot-import --repo <fs|s3://...> --snapshot <name> --target <quorix-url>`
-//!    imports historical snapshot metadata + stored `_source` into native `.qseg` shards.
+//! 2. **Backfill** — `quorix migrate reindex --source <os-url> --target <quorix-url>` copies the
+//!    documents that were there before. Without a running OpenSearch, `snapshot-import` reads them
+//!    from a snapshot repository of OpenSearch 2.19 or 3.10.1.
 //! 3. **Shadow-diff** — `quorix migrate shadow-diff --source <os-url> --target <quorix-url> --queries <ndjson-path> --sample-rate 0.1`
 //!    replays 1%–100% of production traffic concurrently; gate on hit parity, Top-10 match, and Kendall tau ≈ 1.0.
 //! 4. **Cutover** — `quorix migrate verify --source <os-url> --target <quorix-url> --json`, then switch clients and retire dual-write.
 
 pub mod clone_meta;
 pub mod http_client;
+pub mod opensearch;
 pub mod preflight;
 pub mod reindex;
 pub mod shadow_diff;
@@ -45,8 +47,8 @@ pub use shadow_diff::{
     load_shadow_queries_ndjson, run_shadow_diff, run_shadow_diff_with_clients,
 };
 pub use snapshot_import::{
-    DEFAULT_SNAPSHOT_IMPORT_BATCH_SIZE, SnapshotBlobCheck, SnapshotImportArgs,
-    SnapshotImportReport, SnapshotIndexResult, format_snapshot_import_report, run_snapshot_import,
+    DEFAULT_SNAPSHOT_IMPORT_BATCH_SIZE, SnapshotImportArgs, SnapshotImportReport,
+    SnapshotIndexResult, format_snapshot_import_report, run_snapshot_import,
     run_snapshot_import_with_store,
 };
 pub use verify::{
@@ -86,14 +88,18 @@ pub fn migrate_help_text() -> &'static str {
        quorix migrate preflight       --from <URL> [--user <u:p>] [--ca-cert <PEM>] [--insecure] [--json]\n\
        quorix migrate clone-meta      --from <URL> --to <URL> [--user <u:p>] [--from-user <u:p>] [--to-user <u:p>] [--ca-cert <PEM>] [--insecure] [--dry-run] [--include-security] [--include-ism] [--include-dashboards] [--indices <csv>] [--json]\n\
        quorix migrate reindex         --source <URL> --target <URL> [--user <u:p>] [--source-user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--slices <N>] [--batch-size <N>] [--include-dashboards] [--dry-run] [--indices <csv>] [--json]\n\
-       quorix migrate snapshot-import --repo <FS_PATH|FS_URL|S3_URL> --snapshot <NAME> --target <URL> [--indices <csv>] [--user <u:p>] [--ca-cert <PEM>] [--insecure] [--batch-size <N>] [--dry-run] [--json]\n\
+       quorix migrate snapshot-import --repo <FS_PATH|FS_URL|S3_URL> --snapshot <NAME> --target <URL> [--indices <csv>] [--user <u:p>] [--ca-cert <PEM>] [--insecure] [--batch-size <N>] [--work-dir <DIR>] [--state <FILE>] [--dry-run] [--json]\n\
        quorix migrate shadow-diff     --source <URL> --target <URL> [--queries <NDJSON>] [--sample-rate <0.01..1.0>] [--concurrency <N>] [--limit <N>] [--seed <N>] [--user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--json]\n\
        quorix migrate verify          --source <URL> --target <URL> [--blue <URL> --green <URL>] [--user <u:p>] [--source-user <u:p>] [--target-user <u:p>] [--ca-cert <PEM>] [--insecure] [--include-dashboards] [--indices <csv>] [--seed <N>] [--sample-size <N>] [--queries <FILE>] [--json]\n\
      \n\
      ZERO-DOWNTIME CUTOVER RUNBOOK (4 steps):\n\
        1. Dual-write: mirror live writes to Quorix while OpenSearch stays the source of truth.\n\
-       2. Snapshot backfill: quorix migrate snapshot-import --repo <fs-path|fs://|s3://bucket/prefix> --snapshot <name> --target <quorix-url>\n\
-          Imports snapshot mappings/settings/aliases and stored _source blobs (NDJSON/JSON/gzip/chunked) into native .qseg shards via _bulk + _refresh, with XXH3 integrity checks.\n\
+       2. Backfill: quorix migrate reindex --source <os-url> --target <quorix-url>\n\
+          Copies the documents that were there before. Without a running OpenSearch, snapshot-import reads them from a snapshot\n\
+          repository of OpenSearch 2.19 or 3.10.1 (--dry-run lists what would be imported). Documents that the target has are\n\
+          kept as they are; with --state a stopped import goes on behind its last finished segment. One state file is for one\n\
+          target and snapshot. `_version` and `_seq_no` are not carried over: a writer with external versions starts from 1.\n\
+          Pipelines and blocks of an index are set after its documents; an index that has a final pipeline is not written to.\n\
        3. Shadow-diff: quorix migrate shadow-diff --source <os-url> --target <quorix-url> --queries <ndjson> --sample-rate 0.1\n\
           Replays 1%-100% of production searches concurrently; gate cutover on exact hit-count parity, Top-10 match, Kendall tau ~= 1.0, and zero errors.\n\
        4. Cutover: quorix migrate verify --source <os-url> --target <quorix-url> --json, switch clients to Quorix, and retire dual-write.\n"
@@ -361,6 +367,8 @@ fn parse_snapshot_import_args(
     let mut ca_cert = None;
     let mut insecure = false;
     let mut indices = None;
+    let mut work_dir = None;
+    let mut state = None;
     let mut batch_size = snapshot_import::DEFAULT_SNAPSHOT_IMPORT_BATCH_SIZE;
     let mut dry_run = false;
     let mut json = false;
@@ -375,6 +383,8 @@ fn parse_snapshot_import_args(
             "--ca-cert" => ca_cert = Some(PathBuf::from(next_flag_val(&mut iter, "--ca-cert")?)),
             "--insecure" => insecure = true,
             "--indices" => indices = Some(parse_csv(&next_flag_val(&mut iter, "--indices")?)),
+            "--work-dir" => work_dir = Some(next_flag_val(&mut iter, "--work-dir")?.into()),
+            "--state" => state = Some(next_flag_val(&mut iter, "--state")?.into()),
             "--batch-size" => {
                 let raw = next_flag_val(&mut iter, "--batch-size")?;
                 batch_size = raw
@@ -412,6 +422,8 @@ fn parse_snapshot_import_args(
         reason: "`quorix migrate snapshot-import` requires --target <url>".to_owned(),
     })?;
     Ok(SnapshotImportArgs {
+        work_dir,
+        state,
         repo,
         snapshot,
         target,

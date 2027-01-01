@@ -480,6 +480,8 @@ fn filter_setting_map(map: &Map<String, Value>) -> Value {
 }
 
 fn is_readonly_setting(key: &str) -> bool {
+    // A snapshot's metadata has flat keys, `index.uuid`.
+    let key = key.strip_prefix("index.").unwrap_or(key);
     READ_ONLY_INDEX_SETTINGS.contains(&key)
         || READ_ONLY_INDEX_SETTINGS
             .iter()

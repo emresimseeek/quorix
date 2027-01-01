@@ -4489,6 +4489,8 @@ dependencies = [
 name = "quorix-cli"
 version = "1.3.0"
 dependencies = [
+ "flate2",
+ "lz4_flex",
  "mimalloc",
  "openraft",
  "prost",
@@ -4511,6 +4513,7 @@ dependencies = [
  "tokio-rustls",
  "xxhash-rust",
  "zeroize",
+ "zstd 0.14.5",
 ]
 
 [[package]]

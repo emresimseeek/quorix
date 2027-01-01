@@ -1,0 +1,5 @@
+{"_id": "1", "_source": {"body": "the quick brown fox the quick brown fox ", "n": 1, "stamped": "once", "tags": ["a", "b1"], "tally": ["x"], "title": "item 1 of piped"}}
+{"_id": "2", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox ", "n": 2, "stamped": "once", "tags": ["a", "b2"], "tally": ["x"], "title": "item 2 of piped"}}
+{"_id": "3", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 3, "stamped": "once", "tags": ["a", "b3"], "tally": ["x"], "title": "item 3 of piped"}}
+{"_id": "4", "_source": {"body": "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ", "n": 4, "stamped": "once", "tags": ["a", "b4"], "tally": ["x"], "title": "item 4 of piped"}}
+{"_id": "5", "_source": {"body": "the quick brown fox ", "n": 5, "stamped": "once", "tags": ["a", "b5"], "tally": ["x"], "title": "item 5 of piped"}}
