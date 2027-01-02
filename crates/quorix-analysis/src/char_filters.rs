@@ -17,9 +17,16 @@ use crate::utf16::{OffsetCorrector, utf8_to_utf16_len};
 /// (`<!...>`), processing instructions (`<?...?>`), and HTML tags (respecting `escaped_tags`),
 /// decodes standard named and numeric HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
 /// `&#...;`, `&#x...;`), and records exact cumulative UTF-16 offset corrections.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct HtmlStripCharFilter {
     escaped_tags: Vec<String>,
+    modern: bool,
+}
+
+impl Default for HtmlStripCharFilter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HtmlStripCharFilter {
@@ -28,6 +35,7 @@ impl HtmlStripCharFilter {
     pub const fn new() -> Self {
         Self {
             escaped_tags: Vec::new(),
+            modern: true,
         }
     }
 
@@ -39,6 +47,16 @@ impl HtmlStripCharFilter {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        Self::with_escaped_tags_version(escaped_tags, crate::CURRENT_ANALYSIS_VERSION)
+    }
+
+    /// Creates an `html_strip` filter for the given index analysis version.
+    #[must_use]
+    pub fn with_escaped_tags_version<I, S>(escaped_tags: I, version: u32) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         let normalized = escaped_tags
             .into_iter()
             .map(|t| t.as_ref().trim().to_ascii_lowercase())
@@ -46,6 +64,7 @@ impl HtmlStripCharFilter {
             .collect();
         Self {
             escaped_tags: normalized,
+            modern: version >= crate::CURRENT_ANALYSIS_VERSION,
         }
     }
 
@@ -116,7 +135,7 @@ impl CharFilter for HtmlStripCharFilter {
                     continue;
                 }
                 if let Some(after_decl) = tail.strip_prefix("<!")
-                    && let Some(rel) = find_tag_end(after_decl)
+                    && let Some(rel) = find_tag_end(after_decl, self.modern, false)
                 {
                     let end = cursor + 2 + rel + 1;
                     let orig_utf16 = utf8_to_utf16_len(&input[cursor..end]);
@@ -126,7 +145,8 @@ impl CharFilter for HtmlStripCharFilter {
                 }
 
                 // 4. Opening, closing, or self-closing HTML tag
-                if let Some((tag_name, is_closing, tag_end_rel)) = parse_html_tag(tail) {
+                if let Some((tag_name, is_closing, tag_end_rel)) = parse_html_tag(tail, self.modern)
+                {
                     if self.is_escaped(tag_name) {
                         let tag_slice = &input[cursor..cursor + tag_end_rel];
                         out.push_str(tag_slice);
@@ -167,7 +187,8 @@ impl CharFilter for HtmlStripCharFilter {
                     continue;
                 }
             } else if b == b'&'
-                && let Some((decoded, consumed_bytes)) = decode_html_entity(&input[cursor..])
+                && let Some((decoded, consumed_bytes)) =
+                    decode_html_entity(&input[cursor..], self.modern)
             {
                 let orig_utf16 = utf8_to_utf16_len(&input[cursor..cursor + consumed_bytes]);
                 let repl_utf16 = utf8_to_utf16_len(&decoded);
@@ -187,19 +208,38 @@ impl CharFilter for HtmlStripCharFilter {
     }
 }
 
-fn find_tag_end(s: &str) -> Option<usize> {
+fn find_tag_end(s: &str, modern: bool, require_eq_for_quote: bool) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut quote: Option<u8> = None;
+    let mut quote_spanned_first_gt = false;
+    let mut first_gt: Option<usize> = None;
+    let mut last_non_ws: u8 = 0;
     for (idx, &b) in bytes.iter().enumerate() {
+        if first_gt.is_none() && b == b'>' {
+            first_gt = Some(idx);
+            if modern && quote.is_some() {
+                quote_spanned_first_gt = true;
+            }
+        }
         if let Some(q) = quote {
             if b == q {
                 quote = None;
             }
-        } else if b == b'"' || b == b'\'' {
+        } else if (b == b'"' || b == b'\'')
+            && (!modern || !require_eq_for_quote || last_non_ws == b'=')
+        {
             quote = Some(b);
+        } else if modern && require_eq_for_quote && b == b'<' {
+            return first_gt;
         } else if b == b'>' {
             return Some(idx);
         }
+        if !b.is_ascii_whitespace() {
+            last_non_ws = b;
+        }
+    }
+    if modern && (quote.is_some() || quote_spanned_first_gt) {
+        return first_gt;
     }
     None
 }
@@ -207,7 +247,7 @@ fn find_tag_end(s: &str) -> Option<usize> {
 /// Parses an HTML tag starting at `tail[0] == '<'`.
 ///
 /// Returns `(tag_name, is_closing, byte_len_including_gt)`.
-fn parse_html_tag(tail: &str) -> Option<(&str, bool, usize)> {
+fn parse_html_tag(tail: &str, modern: bool) -> Option<(&str, bool, usize)> {
     let bytes = tail.as_bytes();
     if bytes.len() < 3 || bytes[0] != b'<' {
         return None;
@@ -238,7 +278,7 @@ fn parse_html_tag(tail: &str) -> Option<(&str, bool, usize)> {
     ) {
         return None;
     }
-    let rel_gt = find_tag_end(&tail[idx..])?;
+    let rel_gt = find_tag_end(&tail[idx..], modern, true)?;
     Some((tag_name, is_closing, idx + rel_gt + 1))
 }
 
@@ -305,7 +345,7 @@ fn is_block_tag(name: &str) -> bool {
 /// Decodes a single HTML entity starting at `s[0] == '&'`.
 ///
 /// Returns `(decoded_string, consumed_input_bytes)`.
-fn decode_html_entity(s: &str) -> Option<(String, usize)> {
+fn decode_html_entity(s: &str, modern: bool) -> Option<(String, usize)> {
     let semi_rel = s[1..].find(';')?;
     // Limit entity length so a stray '&' doesn't scan the entire document.
     if semi_rel == 0 || semi_rel > 32 {
@@ -321,6 +361,9 @@ fn decode_html_entity(s: &str) -> Option<(String, usize)> {
             } else {
                 rest.parse::<u32>().ok()?
             };
+        if modern && (0xD800..=0xDFFF).contains(&code_point) {
+            return Some((String::new(), consumed));
+        }
         let ch = char::from_u32(code_point)?;
         return Some((ch.to_string(), consumed));
     }
@@ -747,14 +790,14 @@ impl MappingCharFilter {
                     caused_by: None,
                 });
             };
-            let key = unescape_rule(raw_key.trim());
+            let key = try_unescape_rule(raw_key.trim(), line + 1)?;
             let key = key.as_str();
             if key.is_empty() {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!("invalid mapping rule [{text}]: key must not be empty"),
                 });
             }
-            let val = unescape_rule(raw_val.trim());
+            let val = try_unescape_rule(raw_val.trim(), line + 1)?;
             pairs.push((key.to_owned(), val));
         }
         Self::new(pairs)
@@ -894,6 +937,7 @@ pub struct PatternReplaceCharFilter {
     regex: Pattern,
     replacement: String,
     pattern: String,
+    modern: bool,
 }
 
 impl PatternReplaceCharFilter {
@@ -910,14 +954,28 @@ impl PatternReplaceCharFilter {
             regex,
             replacement: replacement.to_owned(),
             pattern: pattern.to_owned(),
+            modern: true,
         })
     }
 
     /// Compiles `pattern` with optional Java-style regex flags (supports `CASE_INSENSITIVE`,
     /// `MULTILINE`, `DOTALL`, `UNICODE_CASE`, `COMMENTS`).
     pub fn with_flags(pattern: &str, replacement: &str, flags: Option<&str>) -> QuorixResult<Self> {
+        Self::with_flags_version(pattern, replacement, flags, crate::CURRENT_ANALYSIS_VERSION)
+    }
+
+    /// Compiles `pattern` with flags for the given index analysis version.
+    pub fn with_flags_version(
+        pattern: &str,
+        replacement: &str,
+        flags: Option<&str>,
+        version: u32,
+    ) -> QuorixResult<Self> {
+        let modern = version >= crate::CURRENT_ANALYSIS_VERSION;
         let rewritten = crate::extra_tokenizers::rewrite_java_ascii_shorthands(pattern);
         let mut builder = RegexBuilder::new(&rewritten);
+        let mut has_case_insensitive = false;
+        let mut has_unicode_case = false;
         if let Some(raw_flags) = flags {
             for flag in raw_flags
                 .split('|')
@@ -926,6 +984,7 @@ impl PatternReplaceCharFilter {
             {
                 match flag {
                     "CASE_INSENSITIVE" => {
+                        has_case_insensitive = true;
                         builder.case_insensitive(true);
                     }
                     "MULTILINE" => {
@@ -935,6 +994,7 @@ impl PatternReplaceCharFilter {
                         builder.dot_matches_new_line(true);
                     }
                     "UNICODE_CASE" => {
+                        has_unicode_case = true;
                         builder.unicode(true);
                     }
                     "COMMENTS" => {
@@ -947,6 +1007,10 @@ impl PatternReplaceCharFilter {
                     }
                 }
             }
+        }
+        // Java `Pattern.CASE_INSENSITIVE` folds ASCII only unless `UNICODE_CASE` is also set.
+        if modern && has_case_insensitive && !has_unicode_case {
+            builder.unicode(false);
         }
         let letters: String = flags
             .into_iter()
@@ -970,6 +1034,7 @@ impl PatternReplaceCharFilter {
             regex,
             replacement: replacement.to_owned(),
             pattern: pattern.to_owned(),
+            modern,
         })
     }
 
@@ -1011,7 +1076,13 @@ impl CharFilter for PatternReplaceCharFilter {
             Pattern::Plain(regex) => {
                 for caps in regex.captures_iter(input) {
                     if let Some(m) = caps.get(0) {
-                        replace(m.range(), &|to| caps.expand(&self.replacement, to));
+                        if self.modern {
+                            replace(m.range(), &|to| {
+                                expand_plain_replacement(&caps, &self.replacement, to);
+                            });
+                        } else {
+                            replace(m.range(), &|to| caps.expand(&self.replacement, to));
+                        }
                     }
                 }
             }
@@ -1033,12 +1104,36 @@ impl CharFilter for PatternReplaceCharFilter {
     }
 }
 
+/// Expands `$0`, `$1`, `${name}`, and `$$` for `regex::Captures` using Java `Matcher` rules.
+fn expand_plain_replacement(caps: &regex::Captures<'_>, replacement: &str, out: &mut String) {
+    expand_java_replacement(
+        replacement,
+        out,
+        |idx| caps.get(idx).map(|m| m.as_str()),
+        |name| caps.name(name).map(|m| m.as_str()),
+    );
+}
+
 /// Expands `$0`, `$1`, `${name}`, and `$$` for `fancy_regex::Captures` using Java `Matcher`
 /// rules, where numeric group references stop at the first non-digit (`$1_` -> group 1 + `_`).
 fn expand_fancy_replacement(
     caps: &fancy_regex::Captures<'_, str>,
     replacement: &str,
     out: &mut String,
+) {
+    expand_java_replacement(
+        replacement,
+        out,
+        |idx| caps.get(idx).map(|m| m.as_str()),
+        |name| caps.name(name).map(|m| m.as_str()),
+    );
+}
+
+fn expand_java_replacement<'a>(
+    replacement: &str,
+    out: &mut String,
+    get_idx: impl Fn(usize) -> Option<&'a str>,
+    get_name: impl Fn(&str) -> Option<&'a str>,
 ) {
     let bytes = replacement.as_bytes();
     let mut i = 0;
@@ -1067,10 +1162,10 @@ fn expand_fancy_replacement(
                     let matched = name
                         .parse::<usize>()
                         .ok()
-                        .and_then(|idx| caps.get(idx))
-                        .or_else(|| caps.name(name));
+                        .and_then(&get_idx)
+                        .or_else(|| get_name(name));
                     if let Some(m) = matched {
-                        out.push_str(m.as_str());
+                        out.push_str(m);
                     }
                     i += rel + 2;
                 } else {
@@ -1083,9 +1178,9 @@ fn expand_fancy_replacement(
                     i += 1;
                 }
                 if let Ok(idx) = replacement[start..i].parse::<usize>()
-                    && let Some(m) = caps.get(idx)
+                    && let Some(m) = get_idx(idx)
                 {
-                    out.push_str(m.as_str());
+                    out.push_str(m);
                 }
             }
             _ => {
@@ -1093,6 +1188,61 @@ fn expand_fancy_replacement(
             }
         }
     }
+}
+
+/// Resolves the backslash escapes allowed in mapping rules (`\\n`, `\\t`, `\\uXXXX`, ...),
+/// failing with OpenSearch's `runtime_exception` on invalid `\u` sequences.
+pub(crate) fn try_unescape_rule(text: &str, line_no: usize) -> QuorixResult<String> {
+    if !text.contains('\\') {
+        return Ok(text.to_owned());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => {
+                let hex: String = chars.clone().take(4).collect();
+                if hex.len() != 4 {
+                    return Err(QuorixError::Typed {
+                        status: 500,
+                        error_type: "runtime_exception".to_owned(),
+                        reason: format!("Line [{line_no}]: Invalid unicode escape : [\\u{hex}]"),
+                        caused_by: None,
+                    });
+                }
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(ch) => {
+                        out.push(ch);
+                        for _ in 0..4 {
+                            chars.next();
+                        }
+                    }
+                    None => {
+                        return Err(QuorixError::Typed {
+                            status: 500,
+                            error_type: "runtime_exception".to_owned(),
+                            reason: format!(
+                                "Line [{line_no}]: For input string: \"{hex}\" under radix 16"
+                            ),
+                            caused_by: None,
+                        });
+                    }
+                }
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    Ok(out)
 }
 
 /// Resolves the backslash escapes allowed in mapping rules (`\\n`, `\\t`, `\\uXXXX`, ...).

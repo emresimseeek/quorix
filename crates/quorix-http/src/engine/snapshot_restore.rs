@@ -14,6 +14,24 @@ pub(crate) struct RestoredStream<'a> {
 }
 
 impl SingleNodeEngine {
+    /// Restores the internal analysis version recorded by a resize or snapshot body (absent -> v1).
+    pub(super) fn restore_private_analysis_version(
+        body: &[u8],
+        extra: &mut BTreeMap<String, String>,
+    ) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+            && let Some(ver) = value
+                .get(quorix_analysis::ANALYSIS_VERSION_KEY)
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| s.parse::<u32>().is_ok())
+        {
+            extra.insert(
+                quorix_analysis::ANALYSIS_VERSION_KEY.to_owned(),
+                ver.to_owned(),
+            );
+        }
+    }
+
     /// Creates the index `name` from the create body of a snapshot, without any template. With
     /// `stream` the index becomes a backing index of that data stream (the stream is created
     /// with the first one). With `split` the index is created with per-shard allocation units.
@@ -47,6 +65,7 @@ impl SingleNodeEngine {
             .knn_settings()
             .extract_index_settings(body, &mut settings.extra)?;
         extract_translog_settings(body, &mut settings.extra)?;
+        Self::restore_private_analysis_version(body, &mut settings.extra);
         let registry = self.build_index_analyzer_registry(&settings.extra)?;
         self.validate_mapping_analyzers(name, &mapping, &registry)?;
 
@@ -175,6 +194,7 @@ impl SingleNodeEngine {
             .extract_index_settings(body, &mut settings.extra)?;
         extract_translog_settings(body, &mut settings.extra)?;
         crate::plugin_index_settings::extract_plugin_index_settings(body, &mut settings.extra);
+        Self::restore_private_analysis_version(body, &mut settings.extra);
         let registry = self.build_index_analyzer_registry(&settings.extra)?;
         self.validate_mapping_analyzers(name, &mapping, &registry)?;
         settings.extra.insert(

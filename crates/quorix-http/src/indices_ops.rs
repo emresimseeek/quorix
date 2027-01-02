@@ -925,6 +925,12 @@ fn build_resize_create_body(
     }
     let mut body = Map::new();
     body.insert("settings".into(), Value::Object(settings));
+    if let Some(ver) = src.extra.get(quorix_analysis::ANALYSIS_VERSION_KEY) {
+        body.insert(
+            quorix_analysis::ANALYSIS_VERSION_KEY.to_owned(),
+            Value::String(ver.clone()),
+        );
+    }
     let (has_ds, has_dsq) = crate::templates_handler::default_search_analyzer_flags(&src.extra);
     body.insert(
         "mappings".into(),

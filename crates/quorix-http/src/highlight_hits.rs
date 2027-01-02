@@ -938,8 +938,10 @@ pub(crate) fn compute_highlights_in_scope(
                         .collect()
                 } else {
                     let limit = cf.number_of_fragments;
-                    let defer_no_match = cf.highlight_type == HighlightType::Plain
-                        && cut_texts.len() > 1
+                    let defer_no_match = matches!(
+                        cf.highlight_type,
+                        HighlightType::Plain | HighlightType::Unified
+                    ) && cut_texts.len() > 1
                         && cfg.no_match_size > 0;
                     let mut all = Vec::new();
                     let mut value_cfg = cfg.clone();

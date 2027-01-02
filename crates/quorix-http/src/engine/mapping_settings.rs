@@ -347,12 +347,17 @@ pub(super) fn validate_alias_map_filters(
 }
 
 /// Propagates `doc_values: false` settings from `mapping` into the shard's DWPT pool.
-pub(super) fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
+pub(super) fn sync_doc_values_from_mapping(
+    shard: &IndexShard,
+    mapping: &IndexMapping,
+    analysis_version: u32,
+) {
     fn walk(
         prefix: &str,
         fields: &BTreeMap<String, FieldMapping>,
         registry: &FieldIdRegistry,
         pool: &DwptPool,
+        analysis_version: u32,
     ) {
         for (name, field) in fields {
             let path = if prefix.is_empty() {
@@ -374,7 +379,7 @@ pub(super) fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMa
                 pool.set_field_skip_term_dict(field_id, field.field_type == FieldType::Ip);
                 pool.set_field_text_options(
                     field_id,
-                    &text_field_options_with_subfields(&path, field, registry),
+                    &text_field_options_with_subfields(&path, field, registry, analysis_version),
                 );
             }
             if field.field_type == FieldType::Completion
@@ -384,20 +389,39 @@ pub(super) fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMa
                 pool.set_field_doc_values(comp_fid, false);
             }
             if !field.sub_fields.is_empty() {
-                walk(&path, &field.sub_fields, registry, pool);
+                walk(&path, &field.sub_fields, registry, pool, analysis_version);
             }
         }
     }
     let reg = shard.registry.read().unwrap_or_else(|p| p.into_inner());
-    walk("", &mapping.fields, &reg, &shard.pool);
+    walk("", &mapping.fields, &reg, &shard.pool, analysis_version);
 }
 
 pub(super) fn text_field_options_with_subfields(
     path: &str,
     field: &FieldMapping,
     registry: &FieldIdRegistry,
+    analysis_version: u32,
 ) -> quorix_index::TextFieldOptions {
     let mut options = quorix_index::text_field_options(field);
+    if field.field_type == FieldType::SearchAsYouType
+        && field.indexed
+        && analysis_version >= quorix_analysis::CURRENT_ANALYSIS_VERSION
+    {
+        let max = quorix_index::mapping::field_max_shingle_size(field).clamp(2, 4);
+        let shingle_fields = (2..=max)
+            .filter_map(|size| Some((size, registry.get(&format!("{path}._{size}gram"))?)))
+            .collect();
+        if let Some(prefix_fid) =
+            registry.get(&format!("{path}{}", quorix_index::INDEX_PREFIX_SUFFIX))
+        {
+            options.sayt_subfields = Some(quorix_index::SaytSubfieldConfig {
+                max_shingle_size: max,
+                shingle_fields,
+                prefix_field: prefix_fid,
+            });
+        }
+    }
     if field.field_type == FieldType::Text && field.indexed {
         let params = quorix_index::field_params(field);
         if params.index_phrases {

@@ -499,6 +499,7 @@ struct AnalyzerEntry {
 /// Extensible thread-safe registry of char filters, tokenizers, token filters, and analyzers.
 #[derive(Clone)]
 pub struct AnalyzerRegistry {
+    analysis_version: u32,
     char_filter_factories: BTreeMap<String, CharFilterFactory>,
     tokenizer_factories: BTreeMap<String, InternalTokenizerFactory>,
     token_filter_factories: BTreeMap<String, TokenFilterFactory>,
@@ -550,7 +551,15 @@ impl AnalyzerRegistry {
     /// (`standard`, `simple`, `whitespace`, `keyword`, `stop`, and `default` -> `standard`).
     #[must_use]
     pub fn with_builtins() -> Self {
+        Self::with_builtins_version(crate::CURRENT_ANALYSIS_VERSION)
+    }
+
+    /// Creates a built-in registry for the given index analysis version (`1` for legacy `< 1.3.1`
+    /// indices, `2` for indices created from `1.3.1` on and global `/_analyze`).
+    #[must_use]
+    pub fn with_builtins_version(analysis_version: u32) -> Self {
         let mut registry = Self {
+            analysis_version,
             char_filter_factories: BTreeMap::new(),
             tokenizer_factories: BTreeMap::new(),
             token_filter_factories: BTreeMap::new(),
@@ -576,12 +585,22 @@ impl AnalyzerRegistry {
         registry
     }
 
+    /// Returns the index analysis version configured on this registry.
+    #[must_use]
+    pub const fn analysis_version(&self) -> u32 {
+        self.analysis_version
+    }
+
     fn register_builtin_factories(&mut self) {
-        self.register_char_filter_factory("html_strip", Arc::new(build_html_strip_char_filter));
+        let version = self.analysis_version;
+        self.register_char_filter_factory(
+            "html_strip",
+            Arc::new(move |params| build_html_strip_char_filter(params, version)),
+        );
         self.register_char_filter_factory("mapping", Arc::new(build_mapping_char_filter));
         self.register_char_filter_factory(
             "pattern_replace",
-            Arc::new(build_pattern_replace_char_filter),
+            Arc::new(move |params| build_pattern_replace_char_filter(params, version)),
         );
         self.register_char_filter_factory("char_replace", Arc::new(build_char_replace_filter));
         self.register_char_filter_factory(
@@ -641,10 +660,12 @@ impl AnalyzerRegistry {
         );
         self.tokenizer_factories.insert(
             "uax_url_email".to_owned(),
-            Arc::new(|params| {
+            Arc::new(move |params| {
                 let max_len = parse_max_token_length_param(params, "uax_url_email tokenizer")?;
                 Ok(BuiltTokenizer {
-                    tokenizer: Box::new(UaxUrlEmailTokenizer::try_with_max_token_length(max_len)?),
+                    tokenizer: Box::new(UaxUrlEmailTokenizer::try_with_max_token_length_version(
+                        max_len, version,
+                    )?),
                     implicit_filter: None,
                 })
             }),
@@ -758,8 +779,14 @@ impl AnalyzerRegistry {
         self.register_token_filter_factory("ngram", Arc::new(build_ngram_token_filter));
         self.register_token_filter_factory("edge_ngram", Arc::new(build_edge_ngram_token_filter));
         self.register_token_filter_factory("shingle", Arc::new(build_shingle_token_filter));
-        self.register_token_filter_factory("truncate", Arc::new(build_truncate_token_filter));
-        self.register_token_filter_factory("length", Arc::new(build_length_token_filter));
+        self.register_token_filter_factory(
+            "truncate",
+            Arc::new(move |params| build_truncate_token_filter(params, version)),
+        );
+        self.register_token_filter_factory(
+            "length",
+            Arc::new(move |params| build_length_token_filter(params, version)),
+        );
         self.register_token_filter_factory("limit", Arc::new(build_limit_token_filter));
         self.register_token_filter_factory("unique", Arc::new(build_unique_token_filter));
         self.register_token_filter_factory(
@@ -1654,9 +1681,29 @@ impl AnalyzerRegistry {
     /// Returns the registered analyzer named `name`, if present.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<Analyzer>> {
-        self.analyzers
-            .get(name)
-            .map(|entry| Arc::clone(&entry.analyzer))
+        if let Some(entry) = self.analyzers.get(name) {
+            return Some(Arc::clone(&entry.analyzer));
+        }
+        let rest = name.strip_prefix(crate::SAYT_SHINGLE_PREFIX)?;
+        let (size_str, base_name) = rest.split_once(':')?;
+        let size = size_str.parse::<usize>().ok()?;
+        if !(2..=4).contains(&size) {
+            return None;
+        }
+        let base = self.analyzers.get(base_name)?;
+        let filter = ShingleFilter::new(crate::ShingleConfig {
+            min_shingle_size: size,
+            max_shingle_size: size,
+            output_unigrams: false,
+            output_unigrams_if_no_shingles: false,
+            token_separator: " ".to_owned(),
+            filler_token: String::new(),
+        })
+        .ok()?;
+        Some(Arc::new(Analyzer::with_trailing_filter(
+            Arc::clone(&base.analyzer),
+            Box::new(filter),
+        )))
     }
 
     /// Resolves `name` to an [`Analyzer`], returning [`QuorixError::IllegalArgument`] if unknown.
@@ -1669,7 +1716,18 @@ impl AnalyzerRegistry {
     /// Returns `true` when an analyzer named `name` is registered.
     #[must_use]
     pub fn contains_analyzer(&self, name: &str) -> bool {
-        self.analyzers.contains_key(name)
+        if self.analyzers.contains_key(name) {
+            return true;
+        }
+        let Some(rest) = name.strip_prefix(crate::SAYT_SHINGLE_PREFIX) else {
+            return false;
+        };
+        let Some((size_str, base_name)) = rest.split_once(':') else {
+            return false;
+        };
+        size_str
+            .parse::<usize>()
+            .is_ok_and(|size| (2..=4).contains(&size) && self.analyzers.contains_key(base_name))
     }
 
     /// Iterates over all registered analyzer names in sorted order.
@@ -2551,6 +2609,7 @@ fn parse_bool_param(
 
 fn build_html_strip_char_filter(
     params: &Map<String, Value>,
+    version: u32,
 ) -> QuorixResult<Box<dyn CharFilter + Send + Sync>> {
     let escaped_tags = match params.get("escaped_tags") {
         None => Vec::new(),
@@ -2575,13 +2634,15 @@ fn build_html_strip_char_filter(
             });
         }
     };
-    Ok(Box::new(HtmlStripCharFilter::with_escaped_tags(
+    Ok(Box::new(HtmlStripCharFilter::with_escaped_tags_version(
         escaped_tags,
+        version,
     )))
 }
 
 fn build_pattern_replace_char_filter(
     params: &Map<String, Value>,
+    version: u32,
 ) -> QuorixResult<Box<dyn CharFilter + Send + Sync>> {
     let pattern = match params.get("pattern") {
         Some(Value::String(s)) => s.as_str(),
@@ -2616,10 +2677,11 @@ fn build_pattern_replace_char_filter(
             });
         }
     };
-    Ok(Box::new(PatternReplaceCharFilter::with_flags(
+    Ok(Box::new(PatternReplaceCharFilter::with_flags_version(
         pattern,
         replacement,
         flags,
+        version,
     )?))
 }
 
@@ -3126,7 +3188,7 @@ fn parse_word_delimiter_config(
                     reason: format!("Line [{line_no}]: Invalid mapping rule: [{trimmed}]"),
                 });
             };
-            let lhs = crate::char_filters::unescape_rule(lhs.trim());
+            let lhs = crate::char_filters::try_unescape_rule(lhs.trim(), line_no)?;
             let ty = match rhs.trim() {
                 "ALPHA" => crate::filters::word_delimiter::ALPHA,
                 "ALPHANUM" => crate::filters::word_delimiter::ALPHANUM,
@@ -3285,6 +3347,7 @@ fn build_shingle_token_filter(
 
 fn build_truncate_token_filter(
     params: &Map<String, Value>,
+    version: u32,
 ) -> QuorixResult<Box<dyn TokenFilter + Send + Sync>> {
     let length = parse_usize_param(params, "length", 0, "truncate filter")?;
     if length < 1 {
@@ -3292,15 +3355,16 @@ fn build_truncate_token_filter(
             reason: "length parameter must be provided".to_owned(),
         });
     }
-    Ok(Box::new(TruncateFilter::new(length)))
+    Ok(Box::new(TruncateFilter::new_version(length, version)))
 }
 
 fn build_length_token_filter(
     params: &Map<String, Value>,
+    version: u32,
 ) -> QuorixResult<Box<dyn TokenFilter + Send + Sync>> {
     let min = parse_usize_param(params, "min", 0, "length filter")?;
     let max = parse_usize_param(params, "max", usize::MAX, "length filter")?;
-    Ok(Box::new(LengthFilter::new(min, max)?))
+    Ok(Box::new(LengthFilter::new_version(min, max, version)?))
 }
 
 fn build_limit_token_filter(
@@ -4523,5 +4587,191 @@ mod tests {
         registry
             .apply_index_settings_json(&legacy)
             .expect("stored normalizer with tokenizer must still load");
+    }
+
+    #[test]
+    fn analysis_version_gates_package2_repairs() {
+        let run = |version: u32, req: serde_json::Value| -> Vec<(String, String)> {
+            let reg = AnalyzerRegistry::with_builtins_version(version);
+            let parsed: AnalyzeRequest = serde_json::from_value(req).expect("req");
+            reg.analyze(&parsed)
+                .expect("analyze")
+                .tokens
+                .into_iter()
+                .flatten()
+                .map(|t| (t.token, t.token_type))
+                .collect()
+        };
+        let texts = |version: u32, req: serde_json::Value| -> Vec<String> {
+            run(version, req).into_iter().map(|(t, _)| t).collect()
+        };
+
+        // 1. html_strip unclosed quote
+        let q_html = serde_json::json!({
+            "char_filter": ["html_strip"],
+            "tokenizer": "standard",
+            "text": "<a href=\"https://x.com>link</a> after"
+        });
+        assert_eq!(texts(2, q_html.clone()), ["link", "after"]);
+        assert_eq!(
+            texts(1, q_html),
+            ["a", "href", "https", "x.com", "link", "after"]
+        );
+
+        // 2. html_strip numeric surrogate entity
+        let q_sur = serde_json::json!({
+            "char_filter": ["html_strip"],
+            "tokenizer": "standard",
+            "text": "a &#xD800; b"
+        });
+        assert_eq!(texts(2, q_sur.clone()), ["a", "b"]);
+        assert_eq!(texts(1, q_sur), ["a", "xD800", "b"]);
+
+        // 3. pattern_replace $1_ on plain regex
+        let q_pr = serde_json::json!({
+            "char_filter": [{"type": "pattern_replace", "pattern": "(\\d+)-(\\d+)", "replacement": "$1_$2"}],
+            "tokenizer": "keyword",
+            "text": "12-345"
+        });
+        assert_eq!(texts(2, q_pr.clone()), ["12_345"]);
+        assert_eq!(texts(1, q_pr), ["345"]);
+
+        // 4. pattern_replace CASE_INSENSITIVE without UNICODE_CASE
+        let q_ci = serde_json::json!({
+            "char_filter": [{"type": "pattern_replace", "pattern": "\u{00f6}", "replacement": "X", "flags": "CASE_INSENSITIVE"}],
+            "tokenizer": "keyword",
+            "text": "\u{00d6}deme \u{00f6}deme"
+        });
+        assert_eq!(texts(2, q_ci.clone()), ["\u{00d6}deme Xdeme"]);
+        assert_eq!(texts(1, q_ci), ["Xdeme Xdeme"]);
+
+        // 5. truncate UTF-16 code units
+        let q_trunc = serde_json::json!({
+            "tokenizer": "keyword",
+            "filter": [{"type": "truncate", "length": 2}],
+            "text": "\u{1f600}ab"
+        });
+        assert_eq!(texts(2, q_trunc.clone()), ["\u{1f600}"]);
+        assert_eq!(texts(1, q_trunc), ["\u{1f600}a"]);
+
+        // 6. length UTF-16 code units
+        let q_len = serde_json::json!({
+            "tokenizer": "standard",
+            "filter": [{"type": "length", "min": 2, "max": 10}],
+            "text": "h\u{0131}zl\u{0131} \u{1f9fe} ok"
+        });
+        assert_eq!(
+            texts(2, q_len.clone()),
+            ["h\u{0131}zl\u{0131}", "\u{1f9fe}", "ok"]
+        );
+        assert_eq!(texts(1, q_len), ["h\u{0131}zl\u{0131}", "ok"]);
+
+        // 7. uax_url_email non-ASCII URL split, regional indicator flag emoji, bare domain <URL>
+        let q_uax = serde_json::json!({
+            "tokenizer": "uax_url_email",
+            "text": "https://ornek.com.tr/destek/sipari\u{015f}?id=123 \u{1f1f9}\u{1f1f7} mail.com.tr"
+        });
+        let v2 = run(2, q_uax.clone());
+        assert_eq!(
+            v2,
+            vec![
+                (
+                    "https://ornek.com.tr/destek/sipari".to_owned(),
+                    "<URL>".to_owned()
+                ),
+                ("\u{015f}".to_owned(), "<ALPHANUM>".to_owned()),
+                ("id".to_owned(), "<ALPHANUM>".to_owned()),
+                ("123".to_owned(), "<NUM>".to_owned()),
+                ("\u{1f1f9}\u{1f1f7}".to_owned(), "<EMOJI>".to_owned()),
+                ("mail.com.tr".to_owned(), "<URL>".to_owned()),
+            ]
+        );
+        let v1 = run(1, q_uax);
+        assert_eq!(
+            v1,
+            vec![
+                (
+                    "https://ornek.com.tr/destek/sipari\u{015f}?id=123".to_owned(),
+                    "<URL>".to_owned()
+                ),
+                ("mail.com.tr".to_owned(), "<ALPHANUM>".to_owned()),
+            ]
+        );
+
+        // 8. html_strip broken quotes paired across tags/scripts match OpenSearch 3.10.1
+        for (input, expected) in [
+            (
+                "<div>Unclosed <a href=\"https://x.com>link</a> fatura <script>a=\"</script>\";var y='after';</script> \u{00f6}deme</div>",
+                vec![
+                    "Unclosed",
+                    "link",
+                    "fatura",
+                    "var",
+                    "y",
+                    "after",
+                    "\u{00f6}deme",
+                ],
+            ),
+            (
+                "<a href=\"https://ornek.com.tr?a=1&b=2>WORD</a>\n<div class=\"msg\" data-info=\"\u{0130}stanbul > \u{0130}zmir\"><p>AFTER</p></div>",
+                vec!["AFTER"],
+            ),
+            (
+                "<a href=\"https://ornek.com.tr?a=1&b=2>WORD</a>\n<script type=\"text/javascript\">var fatura = \"x\"; log('gizli_script_token');</script> AFTER",
+                vec!["var", "fatura", "x", "log", "gizli_script_token", "AFTER"],
+            ),
+            (
+                "<div class=\"msg\" data-info=\"\u{0130}stanbul > \u{0130}zmir\"><p>OK</p></div>",
+                vec!["OK"],
+            ),
+            ("<DIV CLASS='x' title='a>b'>OK</DIV>", vec!["OK"]),
+            (
+                "<script type=\"text/javascript\">var fatura = \"x\"; if (a < b && c > d) { log('gizli_script_token'); }</script> AFTER",
+                vec!["AFTER"],
+            ),
+            (
+                "<a href=\"http://x>mid</a> after \"quoted\" end",
+                vec!["mid", "after", "quoted", "end"],
+            ),
+            (
+                "<a href=\"http://x title=\"y>mid</a> after",
+                vec!["mid", "after"],
+            ),
+            (
+                "<a href=\"http://x\n>mid</a> \"q\" end",
+                vec!["mid", "q", "end"],
+            ),
+        ] {
+            let req = serde_json::json!({
+                "char_filter": ["html_strip"],
+                "tokenizer": "standard",
+                "text": input
+            });
+            assert_eq!(texts(2, req), expected, "html_strip mismatch for: {input}");
+        }
+
+        // 9. Synthetic SAYT shingle analyzer resolves from base analyzer without unigrams.
+        let reg = AnalyzerRegistry::with_builtins_version(2);
+        let shingle = reg
+            .get(&format!("{}2:turkish", crate::SAYT_SHINGLE_PREFIX))
+            .expect("sayt shingle analyzer");
+        let mut scratch = AnalysisScratch::new();
+        let got: Vec<String> = shingle
+            .pipeline("fatura \u{00f6}deme m\u{00fc}\u{015f}teri", &mut scratch)
+            .collect_owned()
+            .into_iter()
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(
+            got,
+            vec!["fatur \u{00f6}de", "\u{00f6}de m\u{00fc}\u{015f}ter"]
+        );
+        let single: Vec<String> = shingle
+            .pipeline("fatura", &mut scratch)
+            .collect_owned()
+            .into_iter()
+            .map(|t| t.text)
+            .collect();
+        assert!(single.is_empty(), "expected no unigram shingle: {single:?}");
     }
 }

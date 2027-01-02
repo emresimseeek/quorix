@@ -1455,3 +1455,359 @@ async fn package1_query_and_highlight_fixes() {
 
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn package2_analysis_version_privacy_and_sayt() {
+    let n = node().await;
+
+    // 1. User cannot set the private analysis version key in create, _settings, or templates.
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/priv_bad1",
+            json!({"settings": {"__quorix_analysis_version": "1"}}),
+        ),
+        (
+            "PUT",
+            "/priv_bad2",
+            json!({"settings": {"index.__quorix_analysis_version": "1"}}),
+        ),
+        (
+            "PUT",
+            "/_index_template/tpl_bad",
+            json!({
+                "index_patterns": ["tpl_*"],
+                "template": {"settings": {"index.__quorix_analysis_version": "1"}}
+            }),
+        ),
+    ] {
+        let (st, resp) = n.call(method, path, &body.to_string()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{path}: {resp}");
+    }
+
+    put(
+        &n,
+        "p2",
+        json!({
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "analysis": {
+                    "analyzer": {
+                        "tr_custom": {
+                            "type": "custom",
+                            "tokenizer": "standard",
+                            "filter": ["tr_lower", "tr_stop"]
+                        }
+                    },
+                    "filter": {
+                        "tr_lower": {
+                            "type": "lowercase",
+                            "language": "turkish"
+                        },
+                        "tr_stop": {
+                            "type": "stop",
+                            "stopwords": "_turkish_"
+                        }
+                    }
+                }
+            },
+            "mappings": {
+                "properties": {
+                    "sayt_title": {"type": "search_as_you_type", "analyzer": "tr_custom"},
+                    "sayt_default": {"type": "search_as_you_type"},
+                    "company": {
+                        "properties": {
+                            "name": {
+                                "type": "text",
+                                "analyzer": "tr_custom",
+                                "fields": {
+                                    "sayt": {"type": "search_as_you_type", "analyzer": "tr_custom"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+
+    // _settings update refuses the hidden setting.
+    let (st, upd) = n
+        .call(
+            "PUT",
+            "/p2/_settings",
+            &json!({"index.__quorix_analysis_version": "1"}).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "update hidden setting: {upd}");
+
+    // The hidden setting never appears in GET _settings or GET /_cluster/state.
+    for path in ["/p2/_settings", "/_cluster/state/metadata/p2"] {
+        let (st, resp) = n.call("GET", path, "").await;
+        assert_eq!(st, StatusCode::OK, "{path}: {resp}");
+        assert!(
+            !resp.to_string().contains("__quorix_analysis_version"),
+            "{path} leaked hidden setting: {resp}"
+        );
+    }
+
+    bulk(
+        &n,
+        "p2",
+        &[
+            (
+                "d1".into(),
+                json!({
+                    "sayt_title": "\u{0130}stanbul \u{015f}irketi",
+                    "sayt_default": "Istanbul one two",
+                    "company": {"name": "Anadolu Finans"}
+                })
+                .to_string(),
+            ),
+            (
+                "d2".into(),
+                json!({
+                    "sayt_title": "I\u{015f}\u{0131}klar",
+                    "sayt_default": "ispanya",
+                    "company": {"name": "I\u{015f}\u{0131}k Group"}
+                })
+                .to_string(),
+            ),
+        ],
+    )
+    .await;
+    let (st, _) = n
+        .call("POST", "/p2/_forcemerge?max_num_segments=1", "")
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. search_as_you_type honors Turkish analyzer ("Işıklar" does not match prefix "i").
+    let (st, pref) = search(
+        &n,
+        "p2",
+        json!({"query": {"prefix": {"sayt_title": {"value": "i"}}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sayt prefix: {pref}");
+    assert_eq!(pref["hits"]["total"]["value"], 1, "sayt prefix: {pref}");
+    assert_eq!(pref["hits"]["hits"][0]["_id"], "d1", "sayt prefix: {pref}");
+
+    // 3. ._2gram is indexed as text with a shingle analyzer (partial words do not match,
+    // full 2-word shingle does).
+    let (st, g2) = search(
+        &n,
+        "p2",
+        json!({"query": {"match_phrase_prefix": {"sayt_title._2gram": "istanbul"}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sayt _2gram mpp: {g2}");
+    assert_eq!(
+        g2["hits"]["total"]["value"], 0,
+        "sayt _2gram single word: {g2}"
+    );
+    let (st, g2_partial) = search(
+        &n,
+        "p2",
+        json!({"query": {"match_bool_prefix": {"sayt_title._2gram": "ist \u{015f}ir"}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sayt _2gram mbp partial: {g2_partial}");
+    assert_eq!(
+        g2_partial["hits"]["total"]["value"], 0,
+        "sayt _2gram mbp partial: {g2_partial}"
+    );
+    let (st, g2_exact) = search(
+        &n,
+        "p2",
+        json!({"query": {"match": {"sayt_title._2gram": "\u{0130}stanbul \u{015f}irketi"}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sayt _2gram exact: {g2_exact}");
+    assert_eq!(
+        g2_exact["hits"]["total"]["value"], 1,
+        "sayt _2gram exact: {g2_exact}"
+    );
+
+    // 4. Multi-field search_as_you_type emits ._index_prefix (rejects multi-term match_phrase,
+    // and inherits parent Turkish stopword analyzer so "İÇİN ğ" reduces to 1 term and returns 200).
+    let (st, mf_ok) = search(
+        &n,
+        "p2",
+        json!({"query": {"match_phrase": {"company.name.sayt._index_prefix": "\u{0130}\u{00c7}\u{0130}N \u{011f}"}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sayt subfield mp stopword: {mf_ok}");
+    let (st, mf_err) = search(
+        &n,
+        "p2",
+        json!({"query": {"match_phrase": {"company.name.sayt._index_prefix": "\u{015f} \u{00e7}al"}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "sayt subfield mp: {mf_err}");
+    assert!(
+        mf_err.to_string().contains("which is of type [prefix]"),
+        "sayt subfield mp error: {mf_err}"
+    );
+
+    // 5. ._index_prefix omits norms so d1 ("Istanbul one two") and d2 ("ispanya") tie in BM25,
+    // and match_phrase_prefix is always rejected on ._index_prefix even for one token.
+    let (st, ip) = search(
+        &n,
+        "p2",
+        json!({"query": {"match_phrase": {"sayt_default._index_prefix": "I "}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sayt _index_prefix norm: {ip}");
+    let hits = ip["hits"]["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 2, "sayt _index_prefix norm: {ip}");
+    let s0 = hits[0]["_score"].as_f64().expect("s0");
+    let s1 = hits[1]["_score"].as_f64().expect("s1");
+    assert!(
+        (s0 - s1).abs() < 1e-6,
+        "expected equal norms: s0={s0} s1={s1} ({ip})"
+    );
+    let (st, mpp_ip) = search(
+        &n,
+        "p2",
+        json!({"query": {"match_phrase_prefix": {"sayt_title._index_prefix": "\u{0130}\u{00c7}\u{0130}N \u{015f}"}}}),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "sayt _index_prefix mpp: {mpp_ip}"
+    );
+
+    // 6. case_insensitive prefix with scoring_boolean on ._index_prefix returns 200 (score 1.0).
+    let (st, pref_sb) = search(
+        &n,
+        "p2",
+        json!({"query": {"prefix": {"sayt_title._index_prefix": {"value": "i", "case_insensitive": true, "rewrite": "scoring_boolean"}}}}),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "prefix scoring_boolean on ip: {pref_sb}"
+    );
+    if let Some(max_s) = pref_sb["hits"]["max_score"].as_f64() {
+        assert!(
+            (max_s - 1.0).abs() < 1e-6,
+            "expected 1.0 max_score: {pref_sb}"
+        );
+    }
+
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn package3_query_and_highlight_fixes() {
+    let n = node().await;
+    put(
+        &n,
+        "p3",
+        json!({
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {
+                "properties": {
+                    "t": {"type": "text"},
+                    "tags": {"type": "keyword"},
+                    "mv": {"type": "text"}
+                }
+            }
+        }),
+    )
+    .await;
+    let docs: Vec<(String, String)> = vec![
+        ("d1".into(), json!({"t": "\u{015f}irket", "tags": ["g\u{00fc}venli", "a"], "mv": ["first value here", "second \u{00f6}demeler value"]}).to_string()),
+        ("d2".into(), json!({"t": "\u{015f}irket a b \u{015f}ablon", "tags": ["g\u{00fc}vende", "b"]}).to_string()),
+        ("d3".into(), json!({"t": "\u{015f}irket \u{015f}ablon", "tags": ["g\u{00fc}venli", "c", "d"]}).to_string()),
+        ("d4".into(), json!({"t": "\u{015f}ablon \u{015f}irket", "tags": ["g\u{00fc}venli"]}).to_string()),
+        ("d5".into(), json!({"t": "\u{015f}irket x y z \u{015f}ablon", "tags": ["g\u{00fc}vende", "e"]}).to_string()),
+        ("d6".into(), json!({"t": "\u{015f}irket a \u{015f}ablon", "tags": ["g\u{00fc}venli", "f", "g", "h"]}).to_string()),
+        ("d7".into(), json!({"t": "\u{015f}irket \u{015f}irket", "tags": ["g\u{00fc}vende", "i"]}).to_string()),
+        ("d8".into(), json!({"t": "other", "tags": ["g\u{00fc}vende", "j"]}).to_string()),
+    ];
+    bulk(&n, "p3", &docs).await;
+    let (st, _) = n
+        .call("POST", "/p3/_forcemerge?max_num_segments=1", "")
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. match_phrase_prefix with slop=1 matches OpenSearch 3.10.1 (d3, d6, d7 only).
+    let (st, mpp) = search(
+        &n,
+        "p3",
+        json!({"query": {"match_phrase_prefix": {"t": {"query": "\u{015f}irket \u{015f}", "slop": 1}}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mpp slop 1: {mpp}");
+    let mut ids: Vec<&str> = mpp["hits"]["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|h| h["_id"].as_str().expect("id"))
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["d3", "d6", "d7"], "mpp slop 1: {mpp}");
+
+    // 2. fuzzy on multi-valued keyword uses real avgdl (2.25, top score 0.34948596).
+    let (st, fz) = search(
+        &n,
+        "p3",
+        json!({"query": {"fuzzy": {"tags": {"value": "g\u{00fc}venlx", "fuzziness": 2}}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "fuzzy tags: {fz}");
+    let top_score = fz["hits"]["hits"][0]["_score"].as_f64().expect("score");
+    assert!(
+        (top_score - 0.349_485_96).abs() < 1e-5,
+        "expected OS 3.10.1 score 0.34948596, got {top_score} ({fz})"
+    );
+
+    // 3. unified multi-value highlight with number_of_fragments: 0 defers no_match_size.
+    let (st, hl) = search(
+        &n,
+        "p3",
+        json!({
+            "query": {"prefix": {"mv": {"value": "\u{00f6}de"}}},
+            "highlight": {
+                "type": "unified",
+                "fields": {"mv": {"fragment_size": 0, "number_of_fragments": 0, "no_match_size": 150}}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "unified mv no_match: {hl}");
+    let frags = hl["hits"]["hits"][0]["highlight"]["mv"]
+        .as_array()
+        .expect("frags");
+    assert_eq!(frags.len(), 1, "expected 1 matching fragment: {hl}");
+
+    // 4. mapping char filter rejects invalid \uZZZZ escape with 500 runtime_exception.
+    let (st, bad) = n
+        .call(
+            "POST",
+            "/_analyze",
+            &json!({
+                "char_filter": [{"type": "mapping", "mappings": ["a => \\uZZZZ"]}],
+                "tokenizer": "keyword",
+                "text": "a"
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "bad unicode: {bad}");
+    assert_eq!(bad["error"]["type"], "runtime_exception", "{bad}");
+    assert!(
+        bad["error"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("For input string: \"ZZZZ\" under radix 16"),
+        "{bad}"
+    );
+
+    n.shutdown().await;
+}

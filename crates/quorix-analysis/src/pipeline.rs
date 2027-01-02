@@ -2,6 +2,7 @@
 //! composable fixture components.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::token::{TokenKind, TokenRef, TokenStream};
 use crate::utf16::{OffsetCorrector, advance_utf16_cursor, utf8_to_utf16_len};
@@ -796,6 +797,7 @@ enum FastMode {
 
 /// Composed `CharFilter* -> Tokenizer -> TokenFilter*` analyzer definition.
 pub struct Analyzer {
+    base: Option<Arc<Analyzer>>,
     char_filters: Vec<Box<dyn CharFilter + Send + Sync>>,
     tokenizer: Box<dyn Tokenizer + Send + Sync>,
     token_filters: Vec<Box<dyn TokenFilter + Send + Sync>>,
@@ -828,9 +830,25 @@ impl Analyzer {
         T: Tokenizer + Send + Sync + 'static,
     {
         Self {
+            base: None,
             char_filters: Vec::new(),
             tokenizer: Box::new(tokenizer),
             token_filters: Vec::new(),
+            fast_mode: FastMode::None,
+        }
+    }
+
+    /// Creates an analyzer that runs `base` first and then applies `filter` to its token stream.
+    #[must_use]
+    pub fn with_trailing_filter(
+        base: Arc<Analyzer>,
+        filter: Box<dyn TokenFilter + Send + Sync>,
+    ) -> Self {
+        Self {
+            base: Some(base),
+            char_filters: Vec::new(),
+            tokenizer: Box::new(crate::tokenizers::KeywordTokenizer::new()),
+            token_filters: vec![filter],
             fast_mode: FastMode::None,
         }
     }
@@ -1056,6 +1074,7 @@ impl AnalyzerBuilder {
             FastMode::None
         };
         Analyzer {
+            base: None,
             char_filters: self.char_filters,
             tokenizer: self.tokenizer,
             token_filters: self.token_filters,
@@ -1157,7 +1176,10 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
                     .tokenizer
                     .reset_cursor(self.input, &mut self.scratch.tokenizer_cursor);
             }
-            if self.analyzer.has_stream_filter() || self.analyzer.tokenizer.is_buffered() {
+            if self.analyzer.base.is_some()
+                || self.analyzer.has_stream_filter()
+                || self.analyzer.tokenizer.is_buffered()
+            {
                 self.buffer_full_stream();
             }
             return;
@@ -1250,7 +1272,14 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
             ActiveText::BufB => &self.scratch.char_buf_b,
         };
         let mut start_filter_idx = 0usize;
-        if let FastMode::StandardLowercaseThenFilters { max_token_length } = self.analyzer.fast_mode
+        if let Some(base) = &self.analyzer.base {
+            let mut base_scratch = AnalysisScratch::new();
+            let mut base_pipe = base.pipeline(self.input, &mut base_scratch);
+            while let Some(tok) = base_pipe.next_token() {
+                self.scratch.stage_a.push_token_ref(tok);
+            }
+        } else if let FastMode::StandardLowercaseThenFilters { max_token_length } =
+            self.analyzer.fast_mode
         {
             let lc_filter = self.analyzer.token_filters[0].as_ref();
             let stage_a = &mut self.scratch.stage_a;

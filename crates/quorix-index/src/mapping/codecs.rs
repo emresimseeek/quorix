@@ -263,7 +263,7 @@ pub struct SearchAsYouTypeTokens {
 }
 
 /// Generates the `_<n>gram` and `_index_prefix` tokens of `text` for a field with the given
-/// `max_shingle_size`.
+/// `max_shingle_size` using the legacy (pre-1.3.1) whitespace/non-alphanumeric splitter.
 #[must_use]
 pub fn generate_search_as_you_type_tokens(
     text: &str,
@@ -274,6 +274,27 @@ pub fn generate_search_as_you_type_tokens(
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    generate_search_as_you_type_tokens_from_words(&refs, max_shingle_size)
+}
+
+/// Generates the `_<n>gram` and `_index_prefix` tokens from already-analyzed `words`.
+#[must_use]
+pub fn generate_search_as_you_type_tokens_from_words(
+    words: &[&str],
+    max_shingle_size: usize,
+) -> SearchAsYouTypeTokens {
+    generate_search_as_you_type_tokens_from_words_opt(words, max_shingle_size, true)
+}
+
+/// Generates the `_<n>gram` and `_index_prefix` tokens from already-analyzed `words`,
+/// optionally preserving duplicate prefixes across shingles (analysis v2+).
+#[must_use]
+pub fn generate_search_as_you_type_tokens_from_words_opt(
+    words: &[&str],
+    max_shingle_size: usize,
+    dedup_prefixes: bool,
+) -> SearchAsYouTypeTokens {
     let max = max_shingle_size.clamp(2, 4);
     let mut out = SearchAsYouTypeTokens::default();
     for size in 2..=max {
@@ -293,8 +314,10 @@ pub fn generate_search_as_you_type_tokens(
             prefixes.push(gram.clone());
         }
     }
-    prefixes.sort_unstable();
-    prefixes.dedup();
+    if dedup_prefixes {
+        prefixes.sort_unstable();
+        prefixes.dedup();
+    }
     out.index_prefixes = prefixes;
     out
 }

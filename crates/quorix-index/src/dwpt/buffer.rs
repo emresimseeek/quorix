@@ -1527,6 +1527,17 @@ impl FielddataFilter {
     }
 }
 
+/// Hidden sub-field IDs generated for `search_as_you_type` fields from analysis version 2 on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaytSubfieldConfig {
+    /// Configured `max_shingle_size` (clamped to `2..=4`).
+    pub max_shingle_size: usize,
+    /// `(shingle_size, field_id)` pairs for `_2gram`..`_<max>gram`.
+    pub shingle_fields: Vec<(usize, FieldId)>,
+    /// Hidden `<field>._index_prefix` field ID.
+    pub prefix_field: FieldId,
+}
+
 /// Per-field indexing options of an analyzed text field (`norms`, `index_options`, ...).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextFieldOptions {
@@ -1551,6 +1562,8 @@ pub struct TextFieldOptions {
     /// Hidden `<field>._index_prefix` field and `(min_chars, max_chars)` when `index_prefixes`
     /// is enabled.
     pub prefix_field: Option<(FieldId, u32, u32)>,
+    /// Hidden `_2gram`/`_3gram`/`_index_prefix` fields for `search_as_you_type` (analysis v2+).
+    pub sayt_subfields: Option<SaytSubfieldConfig>,
 }
 
 impl Default for TextFieldOptions {
@@ -1566,6 +1579,7 @@ impl Default for TextFieldOptions {
             fielddata: None,
             phrase_field: None,
             prefix_field: None,
+            sayt_subfields: None,
         }
     }
 }
@@ -2661,7 +2675,8 @@ impl DwptBuffer {
         )?;
         let phrase_field = self.fields[slot].text_opts.phrase_field;
         let prefix_field = self.fields[slot].text_opts.prefix_field;
-        if phrase_field.is_none() && prefix_field.is_none() {
+        let sayt_subfields = self.fields[slot].text_opts.sayt_subfields.clone();
+        if phrase_field.is_none() && prefix_field.is_none() && sayt_subfields.is_none() {
             return Ok(bytes_delta);
         }
 
@@ -2671,6 +2686,7 @@ impl DwptBuffer {
             fielddata: None,
             phrase_field: None,
             prefix_field: None,
+            sayt_subfields: None,
             ..parent_opts.clone()
         };
         // TextFieldMapper.buildPrefixMapper omits norms and drops freqs when positions are off.
@@ -2681,6 +2697,7 @@ impl DwptBuffer {
             fielddata: None,
             phrase_field: None,
             prefix_field: None,
+            sayt_subfields: None,
             ..parent_opts
         };
 
@@ -2722,6 +2739,103 @@ impl DwptBuffer {
             self.fixed_bytes = self.fixed_bytes.saturating_add(created);
             let grams = build_edge_ngrams(&tokens, min_chars, max_chars);
             bytes_delta += index_emitted_tokens(&mut self.fields[p_slot], &grams, doc_id)?;
+            self.sync_field_capacity(p_slot);
+        }
+
+        if let Some(sayt_cfg) = sayt_subfields {
+            let parent_analyzer = self.fields[slot]
+                .analyzer_name
+                .clone()
+                .unwrap_or_else(|| self.default_analyzer_name.clone());
+            let word_refs: Vec<&str> = tokens.iter().map(|(t, _, _, _)| t.as_str()).collect();
+            let sayt = crate::mapping::codecs::generate_search_as_you_type_tokens_from_words_opt(
+                &word_refs,
+                sayt_cfg.max_shingle_size,
+                false,
+            );
+            let shingle_opts = TextFieldOptions {
+                norms: true,
+                freqs: true,
+                positions: true,
+                offsets: false,
+                fielddata: None,
+                phrase_field: None,
+                prefix_field: None,
+                sayt_subfields: None,
+                ..TextFieldOptions::default()
+            };
+            let mut shingle_src = quorix_analysis::TokenBuffer::new();
+            for (tok_text, pos_inc, start, end) in &tokens {
+                shingle_src.push_token(
+                    tok_text,
+                    *start,
+                    *end,
+                    *pos_inc,
+                    1,
+                    quorix_analysis::TokenKind::Word,
+                );
+            }
+            let mut shingle_dst = quorix_analysis::TokenBuffer::new();
+            for (size, shingle_fid) in &sayt_cfg.shingle_fields {
+                if let Ok(shingle_filter) =
+                    quorix_analysis::ShingleFilter::new(quorix_analysis::ShingleConfig {
+                        min_shingle_size: *size,
+                        max_shingle_size: *size,
+                        output_unigrams: false,
+                        output_unigrams_if_no_shingles: false,
+                        token_separator: " ".to_owned(),
+                        filler_token: String::new(),
+                    })
+                {
+                    shingle_dst.clear();
+                    quorix_analysis::TokenFilter::apply_stream(
+                        &shingle_filter,
+                        &shingle_src,
+                        &mut shingle_dst,
+                    );
+                    self.set_field_text_options(*shingle_fid, shingle_opts.clone());
+                    let s_name = format!("{name}._{size}gram");
+                    let (s_slot, created) =
+                        self.get_or_create_field_slot(*shingle_fid, &s_name, DwptFieldKind::Text)?;
+                    bytes_delta += created;
+                    self.fixed_bytes = self.fixed_bytes.saturating_add(created);
+                    self.fields[s_slot].analyzer_name = Some(format!(
+                        "{}{size}:{parent_analyzer}",
+                        quorix_analysis::SAYT_SHINGLE_PREFIX
+                    ));
+                    let emitted: Vec<(String, u32, u32, u32)> = shingle_dst
+                        .iter_tokens()
+                        .map(|t| (t.text.to_owned(), t.pos_inc, t.start_utf16, t.end_utf16))
+                        .collect();
+                    bytes_delta +=
+                        index_emitted_tokens(&mut self.fields[s_slot], &emitted, doc_id)?;
+                    self.sync_field_capacity(s_slot);
+                }
+            }
+            let sayt_prefix_opts = TextFieldOptions {
+                norms: false,
+                freqs: true,
+                positions: false,
+                offsets: false,
+                fielddata: None,
+                phrase_field: None,
+                prefix_field: None,
+                sayt_subfields: None,
+                ..TextFieldOptions::default()
+            };
+            self.set_field_text_options(sayt_cfg.prefix_field, sayt_prefix_opts);
+            let p_name = format!("{name}._index_prefix");
+            let (p_slot, created) =
+                self.get_or_create_field_slot(sayt_cfg.prefix_field, &p_name, DwptFieldKind::Text)?;
+            bytes_delta += created;
+            self.fixed_bytes = self.fixed_bytes.saturating_add(created);
+            self.fields[p_slot].analyzer_name = Some(parent_analyzer);
+            let emitted: Vec<(String, u32, u32, u32)> = sayt
+                .index_prefixes
+                .into_iter()
+                .map(|g| (g, 1, 0, 0))
+                .collect();
+            bytes_delta += index_emitted_tokens(&mut self.fields[p_slot], &emitted, doc_id)?;
             self.sync_field_capacity(p_slot);
         }
 

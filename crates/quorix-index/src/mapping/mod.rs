@@ -26,9 +26,9 @@ pub use quorix_common::dates::{date, date_format_check};
 pub use codecs::{
     RangeBoundsSpec, SearchAsYouTypeTokens, SemVer, compare_semver, decode_base64_rfc4648,
     decode_scaled_float, encode_scaled_float, encode_version_sortable, extract_wildcard_trigrams,
-    generate_search_as_you_type_tokens, is_flat_object_ancestor, is_range_field_type,
-    parse_date_nanos, parse_semver, quantize_half_float, resolve_field_alias,
-    scaled_float_cursor_long, validate_base64_rfc4648,
+    generate_search_as_you_type_tokens, generate_search_as_you_type_tokens_from_words,
+    is_flat_object_ancestor, is_range_field_type, parse_date_nanos, parse_semver,
+    quantize_half_float, resolve_field_alias, scaled_float_cursor_long, validate_base64_rfc4648,
 };
 
 pub use completion::{
