@@ -10,6 +10,7 @@ Quorix answers are compared with OpenSearch 3.10.1 before each release. This pag
 - Pull-based Kafka ingestion (`index.ingestion_source.*`) is not implemented and returns HTTP `501`.
 - `index.derived_source.enabled: true` is accepted with a `Warning: 299` header while `_source` stays stored normally.
 - `index.codec` (including `best_compression`) is accepted and returned, but stored fields use the same compression for every codec.
+- Star trees cannot be created over REST yet: `mappings.composite` is rejected with HTTP `400` (`mapper_parsing_exception`), while `index.composite_index` and `index.append_only.enabled` alone are accepted and stored without effect (aggregations return the same answers without pre-aggregation speed).
 - OpenSearch Dashboards system index endpoints (`/_opensearch_dashboards/*`) do not exist.
 
 ## Vector, ML, and hybrid search

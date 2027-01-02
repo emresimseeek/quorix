@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Building a `star_tree` segment whose header CRC32C varint length flipped across a boundary (for example 4 vs 5 bytes
-  at `2^28`) entered infinite recursion and aborted the node with a stack overflow (`SIGABRT`); header encoding now
-  converges iteratively with a bounded loop
+- In the `star_tree` library (`quorix-index`), encoding a header whose CRC32C varint length flipped across a boundary
+  (for example 4 vs 5 bytes at `2^28`) could recurse without bound; header encoding now converges iteratively with a
+  bounded loop. Star trees cannot be created over REST yet, so released nodes could not reach this path
   ([#363](https://github.com/emresimseeek/quorix/issues/363)).
-- `star_tree` aggregations now fill empty intermediate `date_histogram` buckets when `min_doc_count` is `0`, and fall
-  back to the standard aggregation path for any option not explicitly supported by the star tree (including scripted
-  `terms`, `shard_min_doc_count`, `shard_size`, `value_type`, and `meta`)
+- In the `star_tree` aggregation library (`quorix-agg`), `date_histogram` now fills empty intermediate buckets when
+  `min_doc_count` is `0`, and any option not explicitly supported by the star tree (including scripted `terms`,
+  `shard_min_doc_count`, `shard_size`, `value_type`, and `meta`) falls back to the standard aggregation path. Star
+  trees cannot be created over REST yet, so user queries were not affected
   ([#364](https://github.com/emresimseeek/quorix/issues/364)).
 - Request cache eligibility now uses an allow list over query and aggregation specs plus clock-read tracking, so
   time-dependent or randomized searches (such as `query_string` / URI `?q=` ranges with `now`, time-reading scripts,
@@ -1437,6 +1438,7 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Pull-based Kafka ingestion (`index.ingestion_source.*`) is not implemented and is refused with HTTP `501`.
 - `index.derived_source.enabled: true` and `index.derived_source.translog.enabled: false` are accepted with a `Warning: 299` header;
   `_source` is stored normally so answers stay exact, without disk savings.
+- Star trees cannot be created over REST yet: `mappings.composite` is rejected with HTTP `400` (`mapper_parsing_exception`), while `index.composite_index` and `index.append_only.enabled` alone are accepted and stored without effect (aggregations return the same answers without pre-aggregation speed).
 - Security Analytics (`/_plugins/_security_analytics/*`) is excluded from default builds (`all-plugins`) and `_cat/plugins`, and
   answers HTTP `501`.
 - Allocation awareness (`cluster.routing.allocation.awareness.*`) is accepted without effect. `balance.threshold` below `1.0` works like
