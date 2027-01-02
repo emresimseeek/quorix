@@ -369,6 +369,10 @@ async fn a_failing_run_is_recorded_as_an_alert_in_error() {
 async fn the_period_is_filled_into_the_search_of_a_monitor() {
     let (addr, handle, engine) = spawn_server().await;
     let started = now_ms();
+    // Date math needs a date: without a mapping the numbers make `ts` a `long`, which refuses it.
+    let mapping = br#"{"mappings":{"properties":{"ts":{"type":"date"}}}}"#;
+    let (status, body) = send(addr, Method::PUT, "/period_docs", mapping).await;
+    assert!(status.is_success(), "{body:?}");
     put_docs(
         addr,
         "period_docs",

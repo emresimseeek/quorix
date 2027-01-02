@@ -131,22 +131,11 @@ pub fn decode_norms_bytes(bytes: &[u8]) -> QuorixResult<std::borrow::Cow<'_, [u8
             caused_by: None,
         });
     }
-    let decoded =
-        zstd::bulk::decompress(&bytes[NORMS_ZSTD_HEADER_LEN..], raw_len).map_err(|err| {
-            QuorixError::StorageCorruption {
-                reason: format!("QNRZ Zstd decompression failed: {err}"),
-                caused_by: None,
-            }
-        })?;
-    if decoded.len() != raw_len {
-        return Err(QuorixError::StorageCorruption {
-            reason: format!(
-                "QNRZ decompressed length mismatch: expected {raw_len}, got {}",
-                decoded.len()
-            ),
-            caused_by: None,
-        });
-    }
+    let decoded = crate::sidecar::decompress_zstd_exact(&bytes[NORMS_ZSTD_HEADER_LEN..], raw_len)
+        .map_err(|err| QuorixError::StorageCorruption {
+        reason: format!("QNRZ Zstd decompression failed: {err}"),
+        caused_by: None,
+    })?;
     Ok(std::borrow::Cow::Owned(decoded))
 }
 
@@ -947,23 +936,12 @@ impl<'a> QsfzSectionReader<'a> {
             let expected_len =
                 u32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]])
                     as usize;
-            let decoded =
-                zstd::bulk::decompress(&compressed[4..], expected_len).map_err(|err| {
-                    QuorixError::StorageCorruption {
-                        reason: format!("QSF2 Zstd block decompression failed: {err}"),
-                        caused_by: None,
-                    }
-                })?;
-            if decoded.len() != expected_len {
-                return Err(QuorixError::StorageCorruption {
-                    reason: format!(
-                        "QSF2 Zstd block length mismatch: expected {expected_len}, got {}",
-                        decoded.len()
-                    ),
+            crate::sidecar::decompress_zstd_exact(&compressed[4..], expected_len).map_err(
+                |err| QuorixError::StorageCorruption {
+                    reason: format!("QSF2 Zstd block decompression failed: {err}"),
                     caused_by: None,
-                });
-            }
-            decoded
+                },
+            )?
         } else {
             lz4_flex::block::decompress_size_prepended(compressed).map_err(|err| {
                 QuorixError::StorageCorruption {
