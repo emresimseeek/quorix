@@ -474,6 +474,9 @@ impl<S: StorageIo> RaftSnapshotBuilder<QuorixRaftTypeConfig> for QuorixRaftSnaps
             SnapshotStreamConfig::default(),
         )?;
         let (encoded, stats) = sender.encode_all_framed()?;
+        // Verify the encoded snapshot decodes once before writing snapshot.bin or returning it
+        // to OpenRaft, which may purge raft_log.bin up to last_applied_log.
+        let _ = decode_snapshot_bytes(&encoded)?;
         let wrote = self
             .file
             .replace(
