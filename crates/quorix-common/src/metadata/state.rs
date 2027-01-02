@@ -987,7 +987,7 @@ pub struct FieldMapping {
     pub stored: bool,
     /// Whether multiple values have been observed for this field.
     pub multi_valued: bool,
-    /// Optional UTF-8 byte/length cutoff for `keyword` fields (`ignore_above`).
+    /// Optional UTF-16 code-unit cutoff for `keyword` fields (`ignore_above`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_above: Option<u32>,
     /// Optional analyzer name for `text` fields (immutable once committed).

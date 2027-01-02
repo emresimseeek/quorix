@@ -4834,14 +4834,17 @@ fn with_shard_answers(
 }
 
 /// The `get` object of an `update` item that asked for the source back.
-fn update_get_json(seq_no: i64, primary_term: u64, source: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(source.len() + 64);
+fn update_get_json(seq_no: i64, primary_term: u64, source: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(source.map_or(0, <[u8]>::len) + 64);
     out.extend_from_slice(b"{\"_seq_no\":");
     crate::json_out::write_i64(&mut out, seq_no);
     out.extend_from_slice(b",\"_primary_term\":");
     write_u64(&mut out, primary_term);
-    out.extend_from_slice(b",\"found\":true,\"_source\":");
-    out.extend_from_slice(source);
+    out.extend_from_slice(b",\"found\":true");
+    if let Some(src) = source {
+        out.extend_from_slice(b",\"_source\":");
+        out.extend_from_slice(src);
+    }
     out.push(b'}');
     out
 }
@@ -6006,14 +6009,24 @@ fn execute_bulk_items<'a>(
                                                 .map(|(o, snap)| {
                                                     if !matches!(filter, SourceFilter::None)
                                                         && let Some(snap) = snap
-                                                        && let Ok(Some(projected)) =
-                                                            project(&filter, &snap.source)
                                                     {
-                                                        update_get = Some(update_get_json(
-                                                            snap.seq_no,
-                                                            snap.primary_term,
-                                                            &projected,
-                                                        ));
+                                                        if o.result
+                                                            == crate::engine::WriteResult::Deleted
+                                                        {
+                                                            update_get = Some(update_get_json(
+                                                                snap.seq_no,
+                                                                snap.primary_term,
+                                                                None,
+                                                            ));
+                                                        } else if let Ok(Some(projected)) =
+                                                            project(&filter, &snap.source)
+                                                        {
+                                                            update_get = Some(update_get_json(
+                                                                snap.seq_no,
+                                                                snap.primary_term,
+                                                                Some(&projected),
+                                                            ));
+                                                        }
                                                     }
                                                     o
                                                 })

@@ -52,7 +52,7 @@ use crate::mapping::value_error;
 /// Maximum JSON container nesting depth accepted before returning `400 parsing_exception`.
 pub const MAX_JSON_DEPTH: usize = 128;
 
-/// Default OpenSearch `ignore_above` byte cutoff on dynamically created `.keyword` sub-fields.
+/// Default OpenSearch `ignore_above` UTF-16 code-unit cutoff on dynamically created `.keyword` sub-fields.
 pub const DEFAULT_KEYWORD_IGNORE_ABOVE: u32 = 256;
 
 const SMALL_OBJECT_LINEAR_LIMIT: usize = 16;
@@ -1693,7 +1693,9 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     false
                 } else {
                     match (&val, field.ignore_above) {
-                        (MappedValue::Keyword(s), Some(limit)) => s.len() <= limit as usize,
+                        (MappedValue::Keyword(s), Some(limit)) => {
+                            s.encode_utf16().count() <= limit as usize
+                        }
                         _ => true,
                     }
                 };
@@ -1797,7 +1799,9 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     FieldType::Text => mf_def.indexed,
                     FieldType::Keyword => {
                         let within_limit = match (&mf_val, mf_def.ignore_above) {
-                            (MappedValue::Keyword(s), Some(limit)) => s.len() <= limit as usize,
+                            (MappedValue::Keyword(s), Some(limit)) => {
+                                s.encode_utf16().count() <= limit as usize
+                            }
                             _ => true,
                         };
                         within_limit && (mf_def.indexed || mf_def.doc_values)
@@ -1844,7 +1848,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     };
                     let within_limit = match (tf.field_type, &copied, tf.ignore_above) {
                         (FieldType::Keyword, MappedValue::Keyword(s), Some(lim)) => {
-                            s.len() <= lim as usize
+                            s.encode_utf16().count() <= lim as usize
                         }
                         _ => true,
                     };
@@ -4072,13 +4076,13 @@ fn field_shell_from_existing(existing: &FieldMapping) -> FieldMapping {
         analyzer: None,
         dynamic: None,
         enabled: None,
-        coerce: None,
-        ignore_malformed: None,
+        coerce: existing.coerce,
+        ignore_malformed: existing.ignore_malformed,
         scaling_factor: None,
         constant_value: None,
         alias_path: None,
         store: None,
-        meta: None,
+        meta: existing.meta.clone(),
         null_value: None,
         copy_to: Vec::new(),
         knn: existing.knn,

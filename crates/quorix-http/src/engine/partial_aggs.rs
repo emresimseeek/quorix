@@ -146,6 +146,29 @@ impl SingleNodeEngine {
                 mark_mapped_significant_fields(&mut tree, visible.as_mapping(), index);
             }
         }
+        if !shards.is_empty() {
+            check_top_hits_sort_mapped(&tree)?;
+        }
         Ok(tree)
     }
+}
+
+fn check_top_hits_sort_mapped(tree: &quorix_agg::AggTree) -> QuorixResult<()> {
+    for spec in tree.aggs.values() {
+        if let quorix_agg::AggKind::Metric(quorix_agg::MetricAggSpec::TopHits(hits)) = &spec.kind {
+            for sort in &hits.sort {
+                if !sort.field.starts_with('_') && !sort.mapped {
+                    return Err(QuorixError::QueryShard {
+                        reason: format!(
+                            "No mapping found for [{}] in order to sort on",
+                            sort.field
+                        ),
+                        cause: None,
+                    });
+                }
+            }
+        }
+        check_top_hits_sort_mapped(&spec.sub_aggs)?;
+    }
+    Ok(())
 }

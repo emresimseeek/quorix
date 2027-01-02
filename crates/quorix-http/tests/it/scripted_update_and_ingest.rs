@@ -861,3 +861,203 @@ async fn bulk_and_single_validation_reject_invalid_versions_seq_no_and_update_bo
     assert_eq!(body["items"][1]["index"]["_version"], json!(0));
     assert_eq!(body["items"][2]["create"]["status"], json!(201));
 }
+
+#[tokio::test]
+async fn array_write_preserves_numeric_coerce_and_ignore_malformed() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/im",
+        Some(json!({
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {
+                "properties": {
+                    "i_num": {"type": "integer", "coerce": true, "ignore_malformed": true}
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, body) = send_raw(
+        &node,
+        Method::POST,
+        "/im/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"index\":{\"_id\":\"d1\"}}\n{\"i_num\":[[1,2],[3]]}\n\
+         {\"index\":{\"_id\":\"d2\"}}\n{\"i_num\":[1,\"bad\"]}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["errors"], json!(false), "{body}");
+    assert_eq!(body["items"][1]["index"]["status"], json!(201));
+
+    let (st, mapping) = send(&node, Method::GET, "/im/_mapping", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        mapping["im"]["mappings"]["properties"]["i_num"]["coerce"],
+        json!(true)
+    );
+    assert_eq!(
+        mapping["im"]["mappings"]["properties"]["i_num"]["ignore_malformed"],
+        json!(true)
+    );
+}
+
+#[tokio::test]
+async fn put_alias_rejects_unknown_array_fields() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/al_idx",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, body) = send(
+        &node,
+        Method::PUT,
+        "/al_idx/_alias/a_bad",
+        Some(json!({"unknown_arr": [1, 2]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], json!("illegal_argument_exception"));
+}
+
+#[tokio::test]
+async fn bulk_update_script_delete_omits_get_source() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/usd",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, body) = send_raw(
+        &node,
+        Method::POST,
+        "/usd/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"index\":{\"_id\":\"d1\"}}\n{\"a\":1}\n\
+         {\"update\":{\"_id\":\"d1\",\"_source\":true}}\n{\"script\":{\"source\":\"ctx.op = 'delete'\"}}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["items"][1]["update"]["result"], json!("deleted"));
+    let get_obj = body["items"][1]["update"]["get"]
+        .as_object()
+        .expect("get object");
+    assert_eq!(get_obj.get("found"), Some(&json!(true)));
+    assert!(
+        !get_obj.contains_key("_source"),
+        "deleted update must not emit get._source: {get_obj:?}"
+    );
+}
+
+#[tokio::test]
+async fn ignore_above_counts_utf16_code_units() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/ia",
+        Some(json!({
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {"properties": {"kw": {"type": "keyword", "ignore_above": 8}}}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_raw(
+        &node,
+        Method::POST,
+        "/ia/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"İstanbul\"}\n\
+         {\"index\":{\"_id\":\"2\"}}\n{\"kw\":\"Istanbul\"}\n\
+         {\"index\":{\"_id\":\"3\"}}\n{\"kw\":\"İstanbul1\"}\n\
+         {\"index\":{\"_id\":\"4\"}}\n{\"kw\":\"😀😀😀😀\"}\n\
+         {\"index\":{\"_id\":\"5\"}}\n{\"kw\":\"😀😀😀😀a\"}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, body) = send(
+        &node,
+        Method::POST,
+        "/ia/_search",
+        Some(json!({"size": 0, "aggs": {"k": {"terms": {"field": "kw"}}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut keys: Vec<&str> = body["aggregations"]["k"]["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .filter_map(|b| b["key"].as_str())
+        .collect();
+    keys.sort();
+    assert_eq!(keys, vec!["Istanbul", "İstanbul", "😀😀😀😀"]);
+}
+
+#[tokio::test]
+async fn put_mapping_rejects_omitted_or_null_null_value_update() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/nv",
+        Some(json!({
+            "mappings": {"properties": {"kw": {"type": "keyword", "ignore_above": 20, "null_value": "NULL_KW"}}}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for payload in [
+        json!({"properties": {"kw": {"type": "keyword", "ignore_above": 64}}}),
+        json!({"properties": {"kw": {"type": "keyword", "ignore_above": 64, "null_value": null}}}),
+    ] {
+        let (st, body) = send(&node, Method::PUT, "/nv/_mapping", Some(payload)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Cannot update parameter [null_value] from [NULL_KW] to [null]"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn top_hits_sort_on_unmapped_field_fails_on_empty_index() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/th_empty",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, body) = send(
+        &node,
+        Method::POST,
+        "/th_empty/_search",
+        Some(json!({"size": 0, "aggs": {"a": {"top_hits": {"sort": [{"n": "asc"}]}}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["root_cause"][0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("No mapping found for [n] in order to sort on"),
+        "{body}"
+    );
+}

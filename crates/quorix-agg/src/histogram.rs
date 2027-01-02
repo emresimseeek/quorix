@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use hashbrown::HashMap;
 use indexmap::IndexMap;
-use jiff::civil::{Date, Time, Weekday};
+use jiff::civil::{Date, Weekday};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, Timestamp, ZonedDateTime};
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
@@ -797,12 +797,29 @@ pub fn floor_calendar_ms(ms: i64, interval: CalendarInterval, tz: &TimeZone) -> 
     let zdt = ts.to_zoned_datetime(tz.clone());
     let d = zdt.date();
     let t = zdt.time();
-    let floored_dt = match interval {
+    // Sub-day calendar floors keep the instant's own UTC offset so DST fallbacks do not collapse
+    // two distinct hours into the earlier offset via `.compatible()`.
+    match interval {
         CalendarInterval::Second => {
-            d.to_datetime(Time::constant(t.hour(), t.minute(), t.second(), 0))
+            return Ok(ms - i64::from(zdt.subsec_nanosecond() / 1_000_000));
         }
-        CalendarInterval::Minute => d.to_datetime(Time::constant(t.hour(), t.minute(), 0, 0)),
-        CalendarInterval::Hour => d.to_datetime(Time::constant(t.hour(), 0, 0, 0)),
+        CalendarInterval::Minute => {
+            return Ok(ms
+                - i64::from(t.second()) * 1_000
+                - i64::from(zdt.subsec_nanosecond() / 1_000_000));
+        }
+        CalendarInterval::Hour => {
+            return Ok(ms
+                - i64::from(t.minute()) * 60_000
+                - i64::from(t.second()) * 1_000
+                - i64::from(zdt.subsec_nanosecond() / 1_000_000));
+        }
+        _ => {}
+    }
+    let floored_dt = match interval {
+        CalendarInterval::Second | CalendarInterval::Minute | CalendarInterval::Hour => {
+            unreachable!("handled above")
+        }
         CalendarInterval::Day => d.at(0, 0, 0, 0),
         CalendarInterval::Week => {
             let days_from_monday = match d.weekday() {

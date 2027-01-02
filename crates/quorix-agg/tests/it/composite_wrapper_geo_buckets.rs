@@ -783,3 +783,103 @@ fn geo_grid_respects_circuit_breaker() {
         quorix_common::QuorixError::CircuitBreaking { .. }
     ));
 }
+
+#[test]
+fn composite_after_accepts_null_and_bool_literals() {
+    let tree = parse_aggs(
+        r#"{
+            "c": {
+                "composite": {
+                    "sources": [
+                        { "k": { "terms": { "field": "cat", "missing_bucket": true } } },
+                        { "b": { "terms": { "field": "flag", "missing_bucket": true } } }
+                    ],
+                    "after": { "k": null, "b": true }
+                }
+            }
+        }"#,
+    )
+    .expect("composite after null/bool must parse");
+    assert!(tree.aggs.contains_key("c"));
+    let tree_false = parse_aggs(
+        r#"{
+            "c": {
+                "composite": {
+                    "sources": [
+                        { "b": { "terms": { "field": "flag", "missing_bucket": true } } }
+                    ],
+                    "after": { "b": false }
+                }
+            }
+        }"#,
+    )
+    .expect("composite after false must parse");
+    assert!(tree_false.aggs.contains_key("c"));
+}
+
+#[test]
+fn date_histogram_istanbul_dst_fallback_keeps_both_offsets() {
+    let tz = quorix_agg::resolve_time_zone(Some("Europe/Istanbul")).expect("tz");
+    // 2015-11-08 00:30Z = 03:30+03:00, 01:30Z = 03:30+02:00, 02:30Z = 04:30+02:00.
+    let a = quorix_agg::floor_calendar_ms(1446942600000, quorix_agg::CalendarInterval::Hour, &tz)
+        .expect("floor a");
+    let b = quorix_agg::floor_calendar_ms(1446946200000, quorix_agg::CalendarInterval::Hour, &tz)
+        .expect("floor b");
+    let c = quorix_agg::floor_calendar_ms(1446949800000, quorix_agg::CalendarInterval::Hour, &tz)
+        .expect("floor c");
+    assert_eq!(a, 1446940800000);
+    assert_eq!(b, 1446944400000);
+    assert_eq!(c, 1446948000000);
+}
+
+#[test]
+fn composite_date_after_key_respects_time_zone() {
+    let docs = vec![
+        RichDoc {
+            region: Some("alpha"),
+            status: None,
+            price: None,
+            ts: Some(1704070800000), // 2024-01-01T01:00:00Z = 2024-01-01 04:00+03
+            location: None,
+        },
+        RichDoc {
+            region: Some("alpha"),
+            status: None,
+            price: None,
+            ts: Some(1704173400000), // 2024-01-02T05:30:00Z = 2024-01-02 08:30+03
+            location: None,
+        },
+        RichDoc {
+            region: Some("beta"),
+            status: None,
+            price: None,
+            ts: Some(1445733000000), // 2015-10-25T00:30:00Z
+            location: None,
+        },
+    ];
+    let seg = build_rich_segment(9, &docs, None, &[]);
+    let sec = SecurityContext::unrestricted();
+    let p1 = parse_aggs(
+        r#"{
+            "a": {
+                "composite": {
+                    "size": 2,
+                    "after": { "c": "alpha", "t": "2024-01-02 00:00" },
+                    "sources": [
+                        { "c": { "terms": { "field": "region", "missing_bucket": true, "order": "desc" } } },
+                        { "t": { "date_histogram": { "field": "ts", "calendar_interval": "day", "time_zone": "Europe/Istanbul", "format": "yyyy-MM-dd HH:mm", "missing_bucket": true, "order": "desc" } } }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .expect("parse");
+    let res = execute_aggs(&p1, &[seg], &sec, None).expect("exec");
+    let v = serde_json::to_value(&res["a"]).expect("json");
+    let buckets = v["buckets"].as_array().expect("buckets");
+    assert_eq!(buckets.len(), 1, "must not repeat 2024-01-02 bucket: {v}");
+    assert_eq!(
+        buckets[0]["key"]["t"],
+        serde_json::json!("2024-01-01 00:00")
+    );
+}

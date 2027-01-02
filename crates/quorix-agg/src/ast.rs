@@ -3668,6 +3668,20 @@ pub enum PipelineResult {
         #[serde(skip_serializing_if = "Option::is_none")]
         normalized_value_as_string: Option<String>,
     },
+    /// `derivative` result when `unit` is configured (`normalized_value` is always emitted,
+    /// including as `null` on gaps).
+    DerivativeNormalized {
+        /// Raw first difference between adjacent buckets.
+        value: Option<f64>,
+        /// Optional formatted representation of `value`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value_as_string: Option<String>,
+        /// Unit-normalized derivative (`null` when the bucket is a gap).
+        normalized_value: Option<f64>,
+        /// Optional formatted representation of `normalized_value`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        normalized_value_as_string: Option<String>,
+    },
     /// `stats_bucket` result.
     Stats {
         /// Number of buckets contributing to the statistic.

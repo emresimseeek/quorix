@@ -475,20 +475,24 @@ fn mapping_explicit_schema_validation_and_rendering_round_trip() {
 }
 
 #[test]
-fn mapping_ignore_above_256_utf8_byte_boundary() {
+fn mapping_ignore_above_256_utf16_code_unit_boundary() {
     let engine = MappingEngine::new();
     let mapping = IndexMapping::default();
 
     let ascii_256 = "a".repeat(256);
     let ascii_257 = "a".repeat(257);
-    let utf8_256 = "é".repeat(128); // 128 * 2 = 256 bytes
-    let utf8_258 = "é".repeat(129); // 129 * 2 = 258 bytes
+    let utf16_256_bmp = "é".repeat(256); // 256 UTF-16 code units, 512 UTF-8 bytes
+    let utf16_257_bmp = "é".repeat(257); // 257 UTF-16 code units, 514 UTF-8 bytes
+    let utf16_256_surrogate = "😀".repeat(128); // 128 surrogate pairs = 256 UTF-16 code units
+    let utf16_258_surrogate = "😀".repeat(129); // 129 surrogate pairs = 258 UTF-16 code units
 
     for (val, expect_keyword) in [
         (ascii_256.as_str(), true),
         (ascii_257.as_str(), false),
-        (utf8_256.as_str(), true),
-        (utf8_258.as_str(), false),
+        (utf16_256_bmp.as_str(), true),
+        (utf16_257_bmp.as_str(), false),
+        (utf16_256_surrogate.as_str(), true),
+        (utf16_258_surrogate.as_str(), false),
     ] {
         let json = format!(r#"{{"title":"{val}"}}"#);
         let prep = engine
@@ -507,8 +511,8 @@ fn mapping_ignore_above_256_utf8_byte_boundary() {
         assert_eq!(
             prep.fields.iter().any(|f| f.field_name == "title.keyword"),
             expect_keyword,
-            "byte_len={}",
-            val.len()
+            "utf16_len={}",
+            val.encode_utf16().count()
         );
     }
 }

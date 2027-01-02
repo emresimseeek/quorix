@@ -572,19 +572,19 @@ where
             .iter()
             .map(|s| {
                 match (after_map.get(&s.name), &s.spec) {
-                    // A formatted date key comes back as text; the cursor compares epoch millis.
+                    // A formatted date key comes back as text; the cursor compares epoch millis
+                    // interpreted in the source's `time_zone`.
                     (
                         Some(CompositeKeyValue::String(text)),
                         CompositeSourceSpec::DateHistogram(dh),
-                    ) if dh.format.is_some() => dh
-                        .format
-                        .as_deref()
-                        .filter(|f| !f.eq_ignore_ascii_case("iso8601"))
-                        .and_then(|f| quorix_index::parse_date_with_format(text, f))
-                        .or_else(|| {
-                            let tz = resolve_time_zone(dh.time_zone.as_deref()).ok()?;
-                            crate::histogram::parse_date_math_ms_with_format(text, &tz, 0, None)
-                                .ok()
+                    ) if dh.format.is_some() => resolve_time_zone(dh.time_zone.as_deref())
+                        .ok()
+                        .and_then(|tz| {
+                            let fmt = dh
+                                .format
+                                .as_deref()
+                                .filter(|f| !f.eq_ignore_ascii_case("iso8601"));
+                            crate::histogram::parse_date_math_ms_with_format(text, &tz, 0, fmt).ok()
                         })
                         .map_or_else(
                             || CanonicalKeyVal::String(text.clone()),

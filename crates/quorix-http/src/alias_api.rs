@@ -437,7 +437,6 @@ pub(crate) async fn op_put_alias(
                     fields.insert(field, value);
                 }
                 (_, Value::Object(_)) => return Err(bad(format!("unknown field [{field}]"))),
-                (_, Value::Array(_)) => {}
                 (
                     "routing" | "index_routing" | "indexRouting" | "index-routing"
                     | "search_routing" | "searchRouting" | "search-routing" | "is_write_index"
