@@ -10,10 +10,11 @@ use std::collections::BinaryHeap;
 use hashbrown::{HashMap, HashSet};
 use quorix_common::{QuorixError, QuorixResult};
 use quorix_index::{
-    COMPLETION_CONTEXT_SEP, COMPLETION_LEAF_TAG, COMPLETION_SUMMARY_MAX_LEVEL, FieldTermDictReader,
-    NO_MORE_DOCS, ScopedPostings, common_prefix_bytes, completion_leaf_order_and_weight,
-    decode_completion_leaf, decode_completion_summary, encode_summary_seek_key,
-    escape_completion_bytes, next_byte_prefix, push_escaped_terminated, read_escaped_terminated,
+    COMPLETION_CONTEXT_SEP, COMPLETION_LEAF_CTX_BYTE, COMPLETION_LEAF_PLAIN_BYTE,
+    COMPLETION_LEAF_TAG, COMPLETION_SUMMARY_MAX_LEVEL, FieldTermDictReader, NO_MORE_DOCS,
+    ScopedPostings, common_prefix_bytes, completion_leaf_order_and_weight, decode_completion_leaf,
+    decode_completion_summary, encode_summary_seek_key, escape_completion_bytes, next_byte_prefix,
+    push_escaped_terminated, read_escaped_terminated,
 };
 use quorix_query::EditBand;
 
@@ -138,7 +139,7 @@ fn fuzzy_key_prefix_state(matcher: &Matcher, prefix: &[u8]) -> FuzzyPrefixState 
                 if prefix.len() >= query.len() {
                     if prefix.starts_with(query) {
                         FuzzyPrefixState::Matched {
-                            inner_boost: common_prefix(units, query),
+                            inner_boost: common_prefix(units, query, *unicode_aware),
                         }
                     } else {
                         FuzzyPrefixState::Dead
@@ -178,24 +179,40 @@ fn fuzzy_key_prefix_state(matcher: &Matcher, prefix: &[u8]) -> FuzzyPrefixState 
                 let mut band = EditBand::new(rest_chars, *max_edits, *transpositions);
                 if band.distance().is_some() {
                     return FuzzyPrefixState::Matched {
-                        inner_boost: common_prefix(units, &prefix[..head_bytes]),
+                        inner_boost: common_prefix(units, &prefix[..head_bytes], *unicode_aware),
                     };
                 }
                 for (end_off, unit) in key_units(tail, *unicode_aware) {
                     let alive = band.push(unit_char(unit));
                     if band.distance().is_some() {
                         return FuzzyPrefixState::Matched {
-                            inner_boost: common_prefix(units, &prefix[..head_bytes + end_off]),
+                            inner_boost: common_prefix(
+                                units,
+                                &prefix[..head_bytes + end_off],
+                                *unicode_aware,
+                            ),
                         };
                     }
                     if !alive {
                         return FuzzyPrefixState::Dead;
                     }
                 }
-                let max_inner_boost = if prefix.len() >= units.len()
+                let max_inner_boost = if *unicode_aware {
+                    let valid_prefix = &prefix[..head_bytes + tail.len()];
+                    let prefix_units = key_units(valid_prefix, true);
+                    let diverged = units
+                        .iter()
+                        .zip(prefix_units.iter().map(|(_, u)| u))
+                        .any(|(u, p)| u != p);
+                    if diverged || prefix_units.len() >= units.len() {
+                        common_prefix(units, valid_prefix, true)
+                    } else {
+                        units.len() as f32
+                    }
+                } else if prefix.len() >= units.len()
                     || units.iter().zip(prefix).any(|(u, b)| *u != u32::from(*b))
                 {
-                    common_prefix(units, prefix)
+                    common_prefix(units, prefix, false)
                 } else {
                     units.len() as f32
                 };
@@ -233,13 +250,22 @@ fn summary_top_level(dict: &FieldTermDictReader<'_>) -> QuorixResult<u8> {
 }
 
 fn split_suffix_order(suffix: &[u8], has_contexts: bool) -> Option<SuffixOrder> {
+    let expected = if has_contexts {
+        COMPLETION_LEAF_CTX_BYTE
+    } else {
+        COMPLETION_LEAF_PLAIN_BYTE
+    };
+    if suffix.first() != Some(&expected) {
+        return None;
+    }
+    let body = &suffix[1..];
     if has_contexts {
-        let ctx_idx = *suffix.first()?;
-        let (ctx_val, rest) = read_escaped_terminated(&suffix[1..])?;
+        let ctx_idx = *body.first()?;
+        let (ctx_val, rest) = read_escaped_terminated(&body[1..])?;
         let (key, _) = read_escaped_terminated(rest)?;
         Some((Some((ctx_idx, ctx_val)), key))
     } else {
-        let (key, _) = read_escaped_terminated(suffix)?;
+        let (key, _) = read_escaped_terminated(body)?;
         Some((None, key))
     }
 }
@@ -269,22 +295,19 @@ fn build_root_ranges(matcher: &Matcher, context_query: Option<&ContextQuery>) ->
 
     match context_query {
         None => {
-            let end = if esc_head.is_empty() {
-                None
-            } else {
-                next_byte_prefix(&esc_head)
-            };
-            vec![RootRange {
-                prefix: esc_head,
-                end,
-            }]
+            let mut prefix = Vec::with_capacity(1 + esc_head.len());
+            prefix.push(COMPLETION_LEAF_PLAIN_BYTE);
+            prefix.extend_from_slice(&esc_head);
+            let end = next_byte_prefix(&prefix);
+            vec![RootRange { prefix, end }]
         }
         Some(cq) => {
             let mut ranges = Vec::with_capacity(cq.contexts.len());
             for qc in &cq.contexts {
                 let ctx_idx = qc.typed[0];
                 let ctx_val = &qc.typed[1..];
-                let mut prefix = Vec::with_capacity(1 + ctx_val.len() + 2 + esc_head.len());
+                let mut prefix = Vec::with_capacity(2 + ctx_val.len() + 2 + esc_head.len());
+                prefix.push(COMPLETION_LEAF_CTX_BYTE);
                 prefix.push(ctx_idx);
                 if qc.exact {
                     push_escaped_terminated(ctx_val, &mut prefix);
@@ -843,7 +866,13 @@ pub(super) fn lookup_segment_companion(
                     matched_leaves.push((leaf.weight, leaf.raw_input, accepted_prefix, meta));
                 }
 
-                if matched_leaves.len() == 1 {
+                // Only stream directly when the surviving leaf's true score matches the popped
+                // group's upper bound; if `earlier_forms` filtered a higher-weight leaf, push back
+                // onto the heap so higher-scoring items elsewhere are emitted first.
+                if matched_leaves.len() == 1
+                    && path_score(matched_leaves[0].0 as f32, boost).to_bits()
+                        == item.upper_score.to_bits()
+                {
                     let (weight, surface, accepted_prefix, meta) =
                         matched_leaves.pop().expect("len == 1");
                     let score = path_score(weight as f32, boost);

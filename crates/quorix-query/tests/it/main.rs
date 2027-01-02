@@ -5,6 +5,7 @@ mod bm25_parity;
 mod bmw_maxscore;
 mod compound_function_score;
 mod derived_and_source;
+mod fast_filter_parity;
 mod geo_point_queries;
 mod highlighters;
 mod hot_path_100k;

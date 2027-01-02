@@ -123,7 +123,7 @@ impl Matcher {
                 if units.len() <= *non_fuzzy || units.len() < *min_length {
                     return key
                         .starts_with(query)
-                        .then(|| (query.len(), common_prefix(units, query)));
+                        .then(|| (query.len(), common_prefix(units, query, *unicode_aware)));
                 }
                 let (head_bytes, rest) = split_units(query, units, *non_fuzzy, *unicode_aware);
                 if !key.starts_with(&query[..head_bytes]) {
@@ -143,7 +143,7 @@ impl Matcher {
                         .is_some()
                     {
                         let end = head_bytes + if len == 0 { 0 } else { tail_units[len - 1].0 };
-                        return Some((end, common_prefix(units, &key[..end])));
+                        return Some((end, common_prefix(units, &key[..end], *unicode_aware)));
                     }
                 }
                 None
@@ -172,8 +172,16 @@ pub(super) fn unit_char(unit: u32) -> char {
     char::from_u32(unit).unwrap_or('\u{fffd}')
 }
 
-/// Number of leading units of `reference` equal to the first bytes of `path`.
-pub(super) fn common_prefix(reference: &[u32], path: &[u8]) -> f32 {
+/// Number of leading units of `reference` equal to the first units of `path`
+/// (Unicode scalar values when `unicode_aware` is `true`, raw bytes otherwise).
+pub(super) fn common_prefix(reference: &[u32], path: &[u8], unicode_aware: bool) -> f32 {
+    if unicode_aware && let Ok(text) = std::str::from_utf8(path) {
+        return reference
+            .iter()
+            .zip(text.chars().map(u32::from))
+            .take_while(|(r, p)| **r == *p)
+            .count() as f32;
+    }
     reference
         .iter()
         .zip(path)

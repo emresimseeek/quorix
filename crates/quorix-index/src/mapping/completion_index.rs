@@ -2,9 +2,11 @@
 //! companion field stored inside Section 1 (`TERM_DICT_FST`) and Section 2 (`POSTINGS`).
 //!
 //! Layout inside one companion field:
-//! - Leaf terms start with [`COMPLETION_LEAF_TAG`] (`0x00`):
-//!   - Without contexts: `[0x00][esc(analyzed_key)][00 00][inv_weight: 8 ASCII hex][flags: u8][raw_input...]`
-//!   - With contexts: `[0x00][ctx_idx: u8][esc(ctx_val)][00 00][esc(analyzed_key)][00 00][inv_weight: 8 ASCII hex][flags: u8][raw_input...]`
+//! - Leaf terms start with [`COMPLETION_LEAF_TAG`] (`0x00`) followed by a layout byte:
+//!   - Without contexts ([`COMPLETION_LEAF_PLAIN_BYTE`], `'p'`):
+//!     `[0x00][b'p'][esc(analyzed_key)][00 00][inv_weight: 8 ASCII hex][flags: u8][raw_input...]`
+//!   - With contexts ([`COMPLETION_LEAF_CTX_BYTE`], `'c'`):
+//!     `[0x00][b'c'][ctx_idx: u8][esc(ctx_val)][00 00][esc(analyzed_key)][00 00][inv_weight: 8 ASCII hex][flags: u8][raw_input...]`
 //!
 //!   `inv_weight` is `format!("{:08x}", u32::MAX - weight)`, so terms are valid UTF-8 (required by
 //!   `DwptFieldValue::Keyword`) and entries of one `(context, analyzed_key)` sit contiguously
@@ -24,6 +26,12 @@
 
 /// Tag byte prefixing all leaf terms of a completion companion field.
 pub const COMPLETION_LEAF_TAG: u8 = 0x00;
+
+/// Layout byte immediately after [`COMPLETION_LEAF_TAG`] for leaves without contexts (`'p'`).
+pub const COMPLETION_LEAF_PLAIN_BYTE: u8 = b'p';
+
+/// Layout byte immediately after [`COMPLETION_LEAF_TAG`] for leaves with contexts (`'c'`).
+pub const COMPLETION_LEAF_CTX_BYTE: u8 = b'c';
 
 /// Maximum summary tree level (`1..=7`, supporting `64^7` leaves).
 pub const COMPLETION_SUMMARY_MAX_LEVEL: u8 = 7;
@@ -164,12 +172,15 @@ pub fn encode_completion_leaf(
     let extra = ctx.map_or(0, |(_, v)| v.len() + 3)
         + earlier_forms.iter().map(|f| f.len() + 2).sum::<usize>();
     let mut out = Vec::with_capacity(
-        1 + analyzed_key.len() + 2 + COMPLETION_WEIGHT_HEX_LEN + 1 + raw_input.len() + extra,
+        2 + analyzed_key.len() + 2 + COMPLETION_WEIGHT_HEX_LEN + 1 + raw_input.len() + extra,
     );
     out.push(COMPLETION_LEAF_TAG);
     if let Some((ctx_idx, ctx_val)) = ctx {
+        out.push(COMPLETION_LEAF_CTX_BYTE);
         out.push(ctx_idx);
         push_escaped_terminated(ctx_val, &mut out);
+    } else {
+        out.push(COMPLETION_LEAF_PLAIN_BYTE);
     }
     push_escaped_terminated(analyzed_key, &mut out);
     push_weight_hex(u32::MAX - weight, &mut out);
@@ -220,12 +231,21 @@ pub fn decode_completion_leaf_suffix(
     suffix: &[u8],
     has_contexts: bool,
 ) -> Option<DecodedCompletionLeaf> {
+    let expected = if has_contexts {
+        COMPLETION_LEAF_CTX_BYTE
+    } else {
+        COMPLETION_LEAF_PLAIN_BYTE
+    };
+    if suffix.first() != Some(&expected) {
+        return None;
+    }
+    let body = &suffix[1..];
     let (ctx, after_ctx) = if has_contexts {
-        let ctx_idx = *suffix.first()?;
-        let (ctx_val, rest) = read_escaped_terminated(&suffix[1..])?;
+        let ctx_idx = *body.first()?;
+        let (ctx_val, rest) = read_escaped_terminated(&body[1..])?;
         (Some((ctx_idx, ctx_val)), rest)
     } else {
-        (None, suffix)
+        (None, body)
     };
     let (key, after_key) = read_escaped_terminated(after_ctx)?;
     let order_end = suffix.len() - after_key.len();
@@ -263,11 +283,20 @@ pub fn decode_completion_leaf_suffix(
 /// Returns `(order_prefix, weight)` from a leaf suffix without decoding the strings.
 #[must_use]
 pub fn completion_leaf_order_and_weight(suffix: &[u8], has_contexts: bool) -> Option<(&[u8], u32)> {
+    let expected = if has_contexts {
+        COMPLETION_LEAF_CTX_BYTE
+    } else {
+        COMPLETION_LEAF_PLAIN_BYTE
+    };
+    if suffix.first() != Some(&expected) {
+        return None;
+    }
+    let body = &suffix[1..];
     let after_ctx = if has_contexts {
-        let rest = suffix.get(1..)?;
+        let rest = body.get(1..)?;
         split_escaped_terminated(rest)?.1
     } else {
-        suffix
+        body
     };
     let after_key = split_escaped_terminated(after_ctx)?.1;
     let order_end = suffix.len() - after_key.len();
@@ -276,38 +305,19 @@ pub fn completion_leaf_order_and_weight(suffix: &[u8], has_contexts: bool) -> Op
     Some((&suffix[..order_end], weight))
 }
 
-/// Extracts `weight` from a leaf suffix without knowing whether the field has contexts.
-///
-/// Scans for the fixed `[00 00][inv_weight: 4B][flags]` boundary. Used by flush/merge paths that
-/// only see the companion field name and raw term bytes.
+/// Extracts `weight` from a tagged leaf term using its explicit layout byte (`'p'` or `'c'`).
 #[must_use]
-pub fn completion_leaf_weight_auto(term: &[u8]) -> Option<u32> {
+pub fn completion_leaf_weight(term: &[u8]) -> Option<u32> {
     if term.first() != Some(&COMPLETION_LEAF_TAG) {
         return None;
     }
     let suffix = &term[1..];
-    // Try both layouts: a context field has two terminated segments before `inv_weight`,
-    // a plain field has one. Checking `flags` and validating the `raw_input` avoids ambiguity.
-    if let Some((_, w)) = completion_leaf_order_and_weight(suffix, false)
-        && decode_completion_leaf_suffix(suffix, false).is_some()
-    {
-        return Some(w);
-    }
-    if let Some((_, w)) = completion_leaf_order_and_weight(suffix, true)
-        && decode_completion_leaf_suffix(suffix, true).is_some()
-    {
-        return Some(w);
-    }
-    None
-}
-
-/// Extracts `weight` from a leaf term when `has_contexts` is known.
-#[must_use]
-pub fn completion_leaf_weight(term: &[u8], has_contexts: bool) -> Option<u32> {
-    if term.first() != Some(&COMPLETION_LEAF_TAG) {
-        return None;
-    }
-    completion_leaf_order_and_weight(&term[1..], has_contexts).map(|(_, w)| w)
+    let has_contexts = match *suffix.first()? {
+        COMPLETION_LEAF_PLAIN_BYTE => false,
+        COMPLETION_LEAF_CTX_BYTE => true,
+        _ => return None,
+    };
+    completion_leaf_order_and_weight(suffix, has_contexts).map(|(_, w)| w)
 }
 
 /// Encodes one summary node term for `level` (`1..=COMPLETION_SUMMARY_MAX_LEVEL`).
@@ -552,8 +562,7 @@ mod tests {
         assert_eq!(d.weight, 42);
         assert_eq!(d.raw_input, "Apple\0Pie");
         assert!(d.earlier_forms.is_empty());
-        assert_eq!(completion_leaf_weight(&plain, false), Some(42));
-        assert_eq!(completion_leaf_weight_auto(&plain), Some(42));
+        assert_eq!(completion_leaf_weight(&plain), Some(42));
 
         let ctx = encode_completion_leaf(
             Some((2, b"cat\x00a")),
@@ -572,15 +581,19 @@ mod tests {
             d.earlier_forms,
             vec![b"car".to_vec(), b"ve\x00hicle".to_vec()]
         );
-        assert_eq!(completion_leaf_weight(&ctx, true), Some(u32::MAX));
-        assert_eq!(completion_leaf_weight_auto(&ctx), Some(u32::MAX));
+        assert_eq!(completion_leaf_weight(&ctx), Some(u32::MAX));
+
+        // Ambiguous hex-prefixed context key must never be misparsed as a plain leaf.
+        let amb = encode_completion_leaf(Some((1, b"us")), b"ffffffff0", 50_000, "ffffffff0", &[]);
+        assert_eq!(completion_leaf_weight(&amb), Some(50_000));
+        assert!(decode_completion_leaf(&amb, false).is_none());
 
         let zero = encode_completion_leaf(None, b"z", 0, "z", &[]);
         assert_eq!(
             decode_completion_leaf(&zero, false).expect("zero").weight,
             0
         );
-        assert_eq!(completion_leaf_weight_auto(&zero), Some(0));
+        assert_eq!(completion_leaf_weight(&zero), Some(0));
     }
 
     #[test]

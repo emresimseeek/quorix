@@ -801,10 +801,9 @@ pub fn point_in_polygon(p: Coord2D, polygon: &Polygon) -> bool {
         return false;
     }
     for hole in &polygon.holes {
+        let open = strip_closing(hole);
         if point_in_ring(p, hole)
-            && !strip_closing(hole)
-                .windows(2)
-                .any(|w| point_on_segment(p, w[0], w[1]))
+            && !(0..open.len()).any(|i| point_on_segment(p, open[i], open[(i + 1) % open.len()]))
         {
             return false;
         }
@@ -1634,5 +1633,97 @@ mod depth_tests {
         );
         let err = parse_geojson(&geojson).expect_err("deep GeoJSON must be rejected");
         assert!(err.to_string().contains("depth"), "unexpected: {err}");
+    }
+
+    fn point_on_ring_boundary(p: Coord2D, ring: &[Coord2D]) -> bool {
+        let open = strip_closing(ring);
+        (0..open.len()).any(|i| point_on_segment(p, open[i], open[(i + 1) % open.len()]))
+    }
+
+    fn reference_point_in_polygon(p: Coord2D, polygon: &Polygon) -> bool {
+        if !point_in_ring(p, &polygon.exterior) {
+            return false;
+        }
+        for hole in &polygon.holes {
+            if point_in_ring(p, hole) && !point_on_ring_boundary(p, hole) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn polygon_hole_boundary_matches_reference() {
+        let mut rng = 0x5eed_f120_0001_u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for case in 0..80_u32 {
+            // Build a large square exterior with 1..=3 rectangular holes (closed rings).
+            let exterior = vec![
+                Coord2D::new(0.0, 0.0),
+                Coord2D::new(100.0, 0.0),
+                Coord2D::new(100.0, 100.0),
+                Coord2D::new(0.0, 100.0),
+                Coord2D::new(0.0, 0.0),
+            ];
+            let num_holes = (next() % 3) as usize + 1;
+            let mut holes = Vec::with_capacity(num_holes);
+            for h in 0..num_holes {
+                let x0 = 10.0 + (h as f64) * 25.0 + (next() % 5) as f64;
+                let y0 = 10.0 + (next() % 20) as f64;
+                let w = 8.0 + (next() % 8) as f64;
+                let ht = 8.0 + (next() % 12) as f64;
+                holes.push(vec![
+                    Coord2D::new(x0, y0),
+                    Coord2D::new(x0 + w, y0),
+                    Coord2D::new(x0 + w, y0 + ht),
+                    Coord2D::new(x0, y0 + ht),
+                    Coord2D::new(x0, y0),
+                ]);
+            }
+            let poly = Polygon { exterior, holes };
+
+            // Test midpoints and quarter-points of every hole edge (including closing edge),
+            // hole interiors, hole vertices, and random points.
+            let mut pts = Vec::new();
+            for hole in &poly.holes {
+                let open = strip_closing(hole);
+                for i in 0..open.len() {
+                    let a = open[i];
+                    let b = open[(i + 1) % open.len()];
+                    pts.push((a, format!("hole_vertex_{i}")));
+                    pts.push((
+                        Coord2D::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5),
+                        format!("hole_edge_mid_{i}"),
+                    ));
+                    pts.push((
+                        Coord2D::new(a.x * 0.75 + b.x * 0.25, a.y * 0.75 + b.y * 0.25),
+                        format!("hole_edge_q1_{i}"),
+                    ));
+                }
+                let cx = open.iter().map(|c| c.x).sum::<f64>() / open.len() as f64;
+                let cy = open.iter().map(|c| c.y).sum::<f64>() / open.len() as f64;
+                pts.push((Coord2D::new(cx, cy), "hole_center".to_owned()));
+            }
+            for k in 0..10 {
+                let x = (next() % 120) as f64 - 10.0;
+                let y = (next() % 120) as f64 - 10.0;
+                pts.push((Coord2D::new(x, y), format!("rand_{k}")));
+            }
+            for (p, label) in pts {
+                let got = point_in_polygon(p, &poly);
+                let exp = reference_point_in_polygon(p, &poly);
+                assert_eq!(
+                    got, exp,
+                    "case {case} {label} ({}, {}): got {got}, expected {exp}",
+                    p.x, p.y
+                );
+            }
+        }
     }
 }

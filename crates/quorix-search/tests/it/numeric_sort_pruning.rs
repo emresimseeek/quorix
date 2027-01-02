@@ -795,3 +795,88 @@ fn generic_lead_key_bound_matches_unbounded_generic_path() {
         }
     }
 }
+
+/// P2-F9 / Gap G5: multi-page `search_after` pagination across unmapped sort fields with
+/// `unmapped_type`, `missing: _first/_last`, and tie-breakers must terminate and match a single
+/// exhaustive query.
+#[test]
+fn p2_f9_search_after_pagination_parity_with_unmapped_and_missing() {
+    let coord = make_coordinator(2);
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let deleted0: Vec<u32> = (0..120).filter(|d| d % 13 == 0).collect();
+    let seg0 = build_numeric_segment(81, 120, &deleted0, &[]);
+    let seg1 = build_numeric_segment(82, 80, &[], &[3, 7, 11]);
+    let segments = [seg0, seg1];
+    let sec = SecurityContext::unrestricted();
+    let query = Query::MatchAll(MatchAllQuery { boost: 1.0 });
+
+    let unmapped_types = [
+        "long",
+        "integer",
+        "double",
+        "float",
+        "half_float",
+        "scaled_float",
+        "unsigned_long",
+        "date",
+        "date_nanos",
+        "boolean",
+    ];
+    for utype in unmapped_types {
+        for order in [SortOrder::Asc, SortOrder::Desc] {
+            for missing in [SortMissing::Last, SortMissing::First] {
+                let mut spec = SortSpec::field("never_mapped_field")
+                    .with_order(order)
+                    .with_missing(missing.clone());
+                spec.unmapped_type = Some(utype.to_owned());
+
+                let mut full_req = SearchRequest::new("idx", query.clone());
+                full_req.size = 500;
+                full_req.track_total_hits = TrackTotalHits::Accurate;
+                full_req.sort = vec![spec.clone(), SortSpec::doc_asc()];
+                let full = coord
+                    .search(
+                        &segments,
+                        &full_req,
+                        &analyzers,
+                        &sec,
+                        CancellationToken::new(),
+                    )
+                    .expect("full search");
+                let expected_ids: Vec<String> = full.hits.iter().map(|h| h.id.clone()).collect();
+                assert!(!expected_ids.is_empty());
+
+                let mut collected = Vec::new();
+                let mut cursor: Option<Vec<SortValue>> = None;
+                let max_pages = expected_ids.len() / 25 + 3;
+                for page in 0..max_pages {
+                    let mut page_req = full_req.clone();
+                    page_req.size = 25;
+                    page_req.search_after = cursor.clone();
+                    let resp = coord
+                        .search(
+                            &segments,
+                            &page_req,
+                            &analyzers,
+                            &sec,
+                            CancellationToken::new(),
+                        )
+                        .expect("page search");
+                    if resp.hits.is_empty() {
+                        break;
+                    }
+                    cursor = resp.hits.last().map(|h| h.sort.clone());
+                    collected.extend(resp.hits.into_iter().map(|h| h.id));
+                    assert!(
+                        page + 1 < max_pages,
+                        "unmapped_type={utype} order={order:?} missing={missing:?}: pagination did not terminate"
+                    );
+                }
+                assert_eq!(
+                    collected, expected_ids,
+                    "unmapped_type={utype} order={order:?} missing={missing:?}: pagination mismatch"
+                );
+            }
+        }
+    }
+}

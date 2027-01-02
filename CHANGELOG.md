@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Searching a sparse integer or date field with a range filter on that field, an additional exact filter, and sorting on
+  the same field could drop the additional filter and return documents that did not match it when the filter's match
+  count happened to equal the number of documents that have the sort field
+  ([#375](https://github.com/emresimseeek/quorix/issues/375)).
+- Paginating with `search_after` on a field using a numeric, date, or boolean `unmapped_type` could repeat the first
+  page indefinitely under `missing: "_last"` or drop all remaining pages under `missing: "_first"`
+  ([#376](https://github.com/emresimseeek/quorix/issues/376)).
+- `geo_polygon` and `geo_shape` queries with polygon holes excluded points lying on the closing edge of a hole while
+  including points on all other hole edges
+  ([#377](https://github.com/emresimseeek/quorix/issues/377)).
 - Reading corrupted Zstd-compressed segment sections (`QDV2`, `QNRZ`, `QSF2`, `QPOZ`, `QTD2`) with a forged header
   length above 64 MiB could pre-allocate up to 4 GiB and abort the node with OOM; decoding above 64 MiB now streams
   without trusting the declared length upfront, while blocks up to 64 MiB keep the fast bulk path
