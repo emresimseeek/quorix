@@ -70,6 +70,8 @@ const MAX_BULK_SHARD_CONCURRENCY: usize = 8;
 enum Choice {
     Node(NodeId),
     Wait,
+    /// Every untried holder was already tried and failed during a read dispatch.
+    NoMore,
     Failed(Response<FullBytesBody>),
 }
 
@@ -674,11 +676,20 @@ impl ForwardingHandler {
         mut choose: impl FnMut(&ClusterState, &[NodeId]) -> Choice,
     ) -> Outcome {
         let mut tried: Vec<NodeId> = Vec::new();
+        let mut last_read_err: Option<quorix_transport::NodeCallError> = None;
         loop {
             let state = self.core.state();
             let node = match choose(&state, &tried) {
                 Choice::Node(node) => node,
                 Choice::Failed(response) => return Outcome::Failed(response),
+                Choice::NoMore => {
+                    return Outcome::Failed(match last_read_err {
+                        Some(err) => error_response(&call_error(&err)),
+                        None => Self::unavailable(
+                            "no node can run the request now; the cluster has no node for it",
+                        ),
+                    });
+                }
                 Choice::Wait => {
                     tried.clear();
                     if !self.wait_change(dispatch_deadline).await {
@@ -709,6 +720,7 @@ impl ForwardingHandler {
                     if Instant::now() >= dispatch_deadline {
                         return Outcome::Failed(error_response(&call_error(&err)));
                     }
+                    last_read_err = Some(err);
                 }
                 Err(err) if !err.may_have_executed => {
                     if !self.wait_change(dispatch_deadline).await {
@@ -1642,8 +1654,12 @@ impl ForwardingHandler {
                         |n| is_present(state, n),
                         &skip,
                     );
-                    // No node holds every named index: this node's engine decides what to do.
-                    return Choice::Node(node.unwrap_or_else(|| me.clone()));
+                    return match node {
+                        Some(node) => Choice::Node(node),
+                        None if !tried.is_empty() => Choice::NoMore,
+                        // No node holds every named index: this node's engine decides what to do.
+                        None => Choice::Node(me.clone()),
+                    };
                 }
                 let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
                 let selected_map: BTreeMap<String, BTreeSet<u32>> = match &selected_shards {
@@ -1771,7 +1787,11 @@ impl ForwardingHandler {
                         Choice::Failed(split::json_response(status, &value))
                     }
                     ReadChoice::Spread if preference == SearchPreference::Default => {
-                        Choice::Node(me.clone())
+                        if !tried.is_empty() {
+                            Choice::NoMore
+                        } else {
+                            Choice::Node(me.clone())
+                        }
                     }
                     ReadChoice::Spread => {
                         let (_, value) = steps::error_body(
