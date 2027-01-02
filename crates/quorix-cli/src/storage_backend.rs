@@ -38,6 +38,7 @@ pub const DEFAULT_MAX_RECYCLED_WAL_SEGMENTS: usize = 2;
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 
 struct ShardDiskHandle {
+    epoch: u64,
     shard_dir: PathBuf,
     shard_uuid: [u8; 16],
     wal: Arc<GroupCommitWal<NativeStorageIo>>,
@@ -313,6 +314,8 @@ pub struct DiskNodePersistence {
     recoveries: RunningRecoveries,
     /// Returns `Some(number_of_shards)` for indices whose layout is split in cluster state.
     split_lookup: Mutex<Option<SplitLookup>>,
+    /// Monotonic handle epoch assigned to every opened [`ShardDiskHandle`].
+    next_shard_epoch: std::sync::atomic::AtomicU64,
     /// When `true` (clustered nodes), commits with `global_checkpoint == None` retain WAL
     /// records from seq 0 so promotion can compare real operations after a restart.
     keep_untracked_wal: std::sync::atomic::AtomicBool,
@@ -443,6 +446,7 @@ impl DiskNodePersistence {
             deleted: Mutex::new(HashSet::new()),
             recoveries: RunningRecoveries::default(),
             split_lookup: Mutex::new(None),
+            next_shard_epoch: std::sync::atomic::AtomicU64::new(1),
             keep_untracked_wal: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             test_faults: Arc::new(TestFaults::default()),
@@ -649,6 +653,75 @@ impl DiskNodePersistence {
         Ok(())
     }
 
+    /// Shuts down and removes `key`'s previous handle before reopening or swapping recovered
+    /// files, without marking `key` deleted. Refuses while another clone still holds the WAL.
+    fn close_handle_for_reopen(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
+        let wal = {
+            let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(handle) = shards.get(&key)
+                && Arc::strong_count(&handle.wal) > 1
+            {
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: format!(
+                        "cannot reopen shard [{index}][{}] while its WAL handle is still in use; retry shortly",
+                        key.shard
+                    ),
+                });
+            }
+            shards.remove(&key).map(|h| h.wal)
+        };
+        if let Some(wal) = wal {
+            let wal = Arc::try_unwrap(wal).map_err(|_| QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "cannot reopen shard [{index}][{}] while its WAL handle remained in use; retry shortly",
+                    key.shard
+                ),
+            })?;
+            self.block_on(wal.shutdown())?;
+        }
+        Ok(())
+    }
+
+    fn alloc_shard_epoch(&self) -> u64 {
+        self.next_shard_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn stale_handle_error(
+        index: &str,
+        key: ShardKey,
+        expected: u64,
+        actual: Option<u64>,
+    ) -> QuorixError {
+        QuorixError::ServiceUnavailable {
+            reason: format!(
+                "shard [{index}][{}] persistence handle changed (expected epoch {expected}, found {actual:?}); retry",
+                key.shard
+            ),
+        }
+    }
+
+    fn ensure_shard_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+    ) -> QuorixResult<bool> {
+        if let Some(expected) = expected_epoch {
+            let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+            return match shards.get(&key) {
+                Some(h) if h.epoch == expected => Ok(true),
+                other => Err(Self::stale_handle_error(
+                    index,
+                    key,
+                    expected,
+                    other.map(|h| h.epoch),
+                )),
+            };
+        }
+        self.ensure_shard(index, key)
+    }
+
     /// Returns `true` when this node has files of the shard (after a swap of directories that a
     /// crash interrupted is completed). A shard of the cluster without them has its copies on
     /// other nodes. `false` while a recovery of the copy runs: its files are not to be opened.
@@ -768,6 +841,7 @@ impl DiskNodePersistence {
         let io = Arc::clone(&self.io);
         let buf_pool = Arc::clone(&self.buf_pool);
         let wal_seg_size = self.wal_segment_size;
+        let epoch = self.alloc_shard_epoch();
 
         let (recovered_data, handle) = self.block_on(async move {
             let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
@@ -1073,6 +1147,7 @@ impl DiskNodePersistence {
                 wal_records,
             };
             let handle = ShardDiskHandle {
+                epoch,
                 shard_dir,
                 shard_uuid,
                 wal,
@@ -1162,6 +1237,7 @@ impl DiskNodePersistence {
         let io = Arc::clone(&self.io);
         let buf_pool = Arc::clone(&self.buf_pool);
         let wal_seg_size = self.wal_segment_size;
+        let epoch = self.alloc_shard_epoch();
 
         let handle = self.block_on(async move {
             let wal_pool = Arc::new(WalSegmentPool::new(
@@ -1184,6 +1260,7 @@ impl DiskNodePersistence {
                 .with_max_frame_bytes(max_frame_bytes);
             let wal = Arc::new(GroupCommitWal::open(wal_pool, wal_cfg).await?);
             Ok::<_, QuorixError>(ShardDiskHandle {
+                epoch,
                 shard_dir,
                 shard_uuid,
                 wal,
@@ -1237,7 +1314,7 @@ impl DiskNodePersistence {
         max_seq_no: Option<u64>,
         primary_term: u64,
     ) -> QuorixResult<()> {
-        self.commit_manifest_with_outcome(key, active_segments, max_seq_no, primary_term)?
+        self.commit_manifest_with_outcome(key, active_segments, max_seq_no, primary_term, None)?
             .into_result()
     }
 
@@ -1247,8 +1324,10 @@ impl DiskNodePersistence {
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: Option<u64>,
         primary_term: u64,
+        expected_epoch: Option<u64>,
     ) -> QuorixResult<CommitOutcome> {
         let (
+            handle_epoch,
             shard_dir,
             shard_uuid,
             wal_handle,
@@ -1263,6 +1342,9 @@ impl DiskNodePersistence {
         ) = {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get_mut(&key) else {
+                if let Some(expected) = expected_epoch {
+                    return Err(Self::stale_handle_error("unknown", key, expected, None));
+                }
                 if max_seq_no.is_none() || self.is_deleted(key) {
                     // The shard was deleted while its commit ran: nothing is left to commit.
                     return Ok(CommitOutcome::Committed);
@@ -1275,6 +1357,17 @@ impl DiskNodePersistence {
                     caused_by: None,
                 });
             };
+            if let Some(expected) = expected_epoch
+                && h.epoch != expected
+            {
+                return Err(Self::stale_handle_error(
+                    "unknown",
+                    key,
+                    expected,
+                    Some(h.epoch),
+                ));
+            }
+            let handle_epoch = h.epoch;
             let commit_gen = h.next_commit_gen;
             h.next_commit_gen = h.next_commit_gen.saturating_add(1);
             let (commit_max_seq_no, min_wal_gen) = match max_seq_no {
@@ -1303,6 +1396,7 @@ impl DiskNodePersistence {
                 effective_del_refs.insert(*ulid, staged.clone());
             }
             (
+                handle_epoch,
                 h.shard_dir.clone(),
                 h.shard_uuid,
                 Arc::clone(&h.wal),
@@ -1406,43 +1500,55 @@ impl DiskNodePersistence {
                 return Err(err);
             }
         };
-        {
+        let (same_handle, has_any_handle) = {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(h) = shards.get_mut(&key) {
-                for (ulid, del_ref) in h.staged_del_refs.drain() {
-                    h.del_refs.insert(ulid, del_ref);
-                }
-                if fsynced_dir && max_seq_no.is_some() {
-                    if commit_max_seq_no >= h.covered_max_seq_no {
-                        h.covered_max_seq_no = commit_max_seq_no;
-                        h.covered_min_wal_gen = h.covered_min_wal_gen.max(min_wal_gen);
+                if h.epoch == handle_epoch {
+                    for (ulid, del_ref) in h.staged_del_refs.drain() {
+                        h.del_refs.insert(ulid, del_ref);
                     }
-                    // Retired generations need no more bookkeeping.
-                    h.wal_gen_max_seq.retain(|gen_no, _| *gen_no >= min_wal_gen);
-                    h.wal_chain_end.retain(|gen_no, _| *gen_no >= min_wal_gen);
+                    if fsynced_dir && max_seq_no.is_some() {
+                        if commit_max_seq_no >= h.covered_max_seq_no {
+                            h.covered_max_seq_no = commit_max_seq_no;
+                            h.covered_min_wal_gen = h.covered_min_wal_gen.max(min_wal_gen);
+                        }
+                        // Retired generations need no more bookkeeping.
+                        h.wal_gen_max_seq.retain(|gen_no, _| *gen_no >= min_wal_gen);
+                        h.wal_chain_end.retain(|gen_no, _| *gen_no >= min_wal_gen);
+                    }
+                    (true, true)
+                } else {
+                    (false, true)
+                }
+            } else {
+                (false, false)
+            }
+        };
+        if same_handle {
+            uncommitted.committed(
+                active_segments,
+                active_segments
+                    .iter()
+                    .filter_map(|(ulid, ..)| del_refs.get(ulid))
+                    .map(|d| d.file_name.as_str()),
+            );
+            // Only retire WAL once `fsync_dir` made the manifest durable.
+            if fsynced_dir {
+                if commit_max_seq_no >= 0 {
+                    self.discard_async_wal_through(
+                        key,
+                        u64::try_from(commit_max_seq_no).unwrap_or(0),
+                    );
+                }
+                if min_wal_gen > 1
+                    && let Err(err) = self.block_on(wal_handle.retire_before(min_wal_gen))
+                    && post_commit_err.is_none()
+                {
+                    post_commit_err = Some(err);
                 }
             }
         }
-        uncommitted.committed(
-            active_segments,
-            active_segments
-                .iter()
-                .filter_map(|(ulid, ..)| del_refs.get(ulid))
-                .map(|d| d.file_name.as_str()),
-        );
-        // Only retire WAL once `fsync_dir` made the manifest durable.
-        if fsynced_dir {
-            if commit_max_seq_no >= 0 {
-                self.discard_async_wal_through(key, u64::try_from(commit_max_seq_no).unwrap_or(0));
-            }
-            if min_wal_gen > 1
-                && let Err(err) = self.block_on(wal_handle.retire_before(min_wal_gen))
-                && post_commit_err.is_none()
-            {
-                post_commit_err = Some(err);
-            }
-        }
-        if self.is_deleted(key) {
+        if self.is_deleted(key) && !has_any_handle {
             // The shard was deleted while this commit ran and `on_index_deleted` could not stop
             // the writer or remove the directory under it.
             if let Ok(wal) = Arc::try_unwrap(wal_keep) {
@@ -1457,6 +1563,7 @@ impl DiskNodePersistence {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_segments_and_commit(
         &self,
         index: &str,
@@ -1465,18 +1572,21 @@ impl DiskNodePersistence {
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: Option<u64>,
         primary_term: u64,
+        expected_epoch: Option<u64>,
     ) -> QuorixResult<CommitOutcome> {
         if segs.is_empty() {
             return Ok(CommitOutcome::Committed);
         }
-        match self.ensure_shard(index, key) {
+        match self.ensure_shard_for_epoch(index, key, expected_epoch) {
             Ok(true) => {}
             Ok(false) => {
                 self.discard_staged_del_refs(key);
                 return Ok(CommitOutcome::Committed);
             }
             Err(err) => {
-                self.discard_staged_del_refs(key);
+                if expected_epoch.is_none() {
+                    self.discard_staged_del_refs(key);
+                }
                 return Err(err);
             }
         }
@@ -1484,12 +1594,24 @@ impl DiskNodePersistence {
             let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get(&key) else {
                 drop(shards);
-                self.discard_staged_del_refs(key);
+                if expected_epoch.is_none() {
+                    self.discard_staged_del_refs(key);
+                }
                 return Err(QuorixError::Internal {
                     reason: format!("missing shard handle for index [{index}]"),
                     caused_by: None,
                 });
             };
+            if let Some(expected) = expected_epoch
+                && h.epoch != expected
+            {
+                return Err(Self::stale_handle_error(
+                    index,
+                    key,
+                    expected,
+                    Some(h.epoch),
+                ));
+            }
             h.shard_dir.clone()
         };
 
@@ -1549,7 +1671,13 @@ impl DiskNodePersistence {
             self.discard_staged_del_refs(key);
             return Err(err.into());
         }
-        self.commit_manifest_with_outcome(key, active_segments, max_seq_no, primary_term)
+        self.commit_manifest_with_outcome(
+            key,
+            active_segments,
+            max_seq_no,
+            primary_term,
+            expected_epoch,
+        )
     }
 
     /// Writes an empty `commit_0000000000000001.qmeta` for a freshly created shard so a
@@ -1613,7 +1741,7 @@ impl NodePersistence for DiskNodePersistence {
         if !self.ensure_shard(index, key)? {
             return Ok(());
         }
-        let wal_handle = {
+        let (handle_epoch, wal_handle) = {
             let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get(&key) else {
                 return Err(QuorixError::Internal {
@@ -1621,20 +1749,24 @@ impl NodePersistence for DiskNodePersistence {
                     caused_by: None,
                 });
             };
-            h.wal.clone()
+            (h.epoch, h.wal.clone())
         };
 
         let record = wal_record(op, op.source.to_vec().into())?;
         let max_seq_no = i64::try_from(op.seq_no).unwrap_or(i64::MAX);
         {
             let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(h) = shards.get_mut(&key) {
+            if let Some(h) = shards.get_mut(&key)
+                && h.epoch == handle_epoch
+            {
                 h.reserve_wal_append(max_seq_no);
             }
         }
         let receipt = self.block_on(wal_handle.append(op.primary_term.max(1), record))?;
         let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(h) = shards.get_mut(&key) {
+        if let Some(h) = shards.get_mut(&key)
+            && h.epoch == handle_epoch
+        {
             h.note_wal_append(receipt.start_wal_gen, receipt.end_wal_gen, max_seq_no);
         }
         Ok(())
@@ -1890,6 +2022,9 @@ impl NodePersistence for DiskNodePersistence {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|batch| batch.key != key);
+        if let Err(err) = self.close_handle_for_reopen(index, key) {
+            return Some(Err(err));
+        }
         Some(self.recover_existing_index(index, key))
     }
 
@@ -1953,10 +2088,39 @@ impl NodePersistence for DiskNodePersistence {
         .into_result()
     }
 
+    fn shard_handle_epoch(&self, key: ShardKey) -> Option<u64> {
+        self.shards
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .map(|h| h.epoch)
+    }
+
     fn on_segments_flushed_with_outcome(
         &self,
         index: &str,
         key: ShardKey,
+        segs: &[(SegmentUlid, u32, &[u8], u128)],
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.on_segments_flushed_for_epoch(
+            index,
+            key,
+            None,
+            segs,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )
+    }
+
+    fn on_segments_flushed_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
         segs: &[(SegmentUlid, u32, &[u8], u128)],
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
@@ -1969,6 +2133,7 @@ impl NodePersistence for DiskNodePersistence {
             active_segments,
             (max_seq_no != NO_SEQ_NO_COVERAGE).then_some(max_seq_no),
             primary_term,
+            expected_epoch,
         )
     }
 
@@ -2007,6 +2172,31 @@ impl NodePersistence for DiskNodePersistence {
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         primary_term: u64,
     ) -> QuorixResult<CommitOutcome> {
+        self.on_merged_segment_flushed_for_epoch(
+            index,
+            key,
+            None,
+            ulid,
+            doc_count,
+            qseg_bytes,
+            file_xxh3_128,
+            active_segments,
+            primary_term,
+        )
+    }
+
+    fn on_merged_segment_flushed_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+        ulid: SegmentUlid,
+        doc_count: u32,
+        qseg_bytes: &[u8],
+        file_xxh3_128: u128,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
         self.write_segments_and_commit(
             index,
             key,
@@ -2014,6 +2204,7 @@ impl NodePersistence for DiskNodePersistence {
             active_segments,
             None,
             primary_term,
+            expected_epoch,
         )
     }
 
@@ -2043,14 +2234,35 @@ impl NodePersistence for DiskNodePersistence {
         max_seq_no: u64,
         primary_term: u64,
     ) -> QuorixResult<CommitOutcome> {
-        match self.ensure_shard(index, key) {
+        self.on_segments_replaced_for_epoch(
+            index,
+            key,
+            None,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )
+    }
+
+    fn on_segments_replaced_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        match self.ensure_shard_for_epoch(index, key, expected_epoch) {
             Ok(true) => {}
             Ok(false) => {
                 self.discard_staged_del_refs(key);
                 return Ok(CommitOutcome::Committed);
             }
             Err(err) => {
-                self.discard_staged_del_refs(key);
+                if expected_epoch.is_none() {
+                    self.discard_staged_del_refs(key);
+                }
                 return Err(err);
             }
         }
@@ -2059,6 +2271,7 @@ impl NodePersistence for DiskNodePersistence {
             active_segments,
             (max_seq_no != NO_SEQ_NO_COVERAGE).then_some(max_seq_no),
             primary_term,
+            expected_epoch,
         )
     }
 
@@ -2075,12 +2288,23 @@ impl NodePersistence for DiskNodePersistence {
 
     fn on_segments_merged_with_outcome(
         &self,
-        _index: &str,
+        index: &str,
         key: ShardKey,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         primary_term: u64,
     ) -> QuorixResult<CommitOutcome> {
-        self.commit_manifest_with_outcome(key, active_segments, None, primary_term)
+        self.on_segments_merged_for_epoch(index, key, None, active_segments, primary_term)
+    }
+
+    fn on_segments_merged_for_epoch(
+        &self,
+        _index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.commit_manifest_with_outcome(key, active_segments, None, primary_term, expected_epoch)
     }
 
     fn segment_file_store(
@@ -2146,15 +2370,38 @@ impl NodePersistence for DiskNodePersistence {
         key: ShardKey,
         live_docs: &[Arc<LiveDocs>],
     ) -> QuorixResult<()> {
-        if live_docs.is_empty() || !self.ensure_shard(index, key)? {
+        self.persist_live_docs_for_epoch(index, key, None, live_docs)
+    }
+
+    fn persist_live_docs_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+        live_docs: &[Arc<LiveDocs>],
+    ) -> QuorixResult<()> {
+        if live_docs.is_empty() || !self.ensure_shard_for_epoch(index, key, expected_epoch)? {
             return Ok(());
         }
-        let (shard_dir, uncommitted) = {
+        let (handle_epoch, shard_dir, uncommitted) = {
             let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get(&key) else {
+                if let Some(expected) = expected_epoch {
+                    return Err(Self::stale_handle_error(index, key, expected, None));
+                }
                 return Ok(());
             };
-            (h.shard_dir.clone(), h.uncommitted.clone())
+            if let Some(expected) = expected_epoch
+                && h.epoch != expected
+            {
+                return Err(Self::stale_handle_error(
+                    index,
+                    key,
+                    expected,
+                    Some(h.epoch),
+                ));
+            }
+            (h.epoch, h.shard_dir.clone(), h.uncommitted.clone())
         };
         let mut written: Vec<(SegmentUlid, DelRef)> = Vec::with_capacity(live_docs.len());
         let mut result = Ok(());
@@ -2191,7 +2438,9 @@ impl NodePersistence for DiskNodePersistence {
             return Err(err);
         }
         let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(h) = shards.get_mut(&key) {
+        if let Some(h) = shards.get_mut(&key)
+            && h.epoch == handle_epoch
+        {
             for (ulid, del_ref) in written {
                 if let Some(old) = h.staged_del_refs.insert(ulid, del_ref)
                     && old.file_name != h.staged_del_refs[&ulid].file_name
@@ -2337,16 +2586,7 @@ impl NodePersistence for DiskNodePersistence {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|batch| batch.key != key);
-        let removed = self
-            .shards
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&key);
-        if let Some(handle) = removed
-            && let Ok(wal) = Arc::try_unwrap(handle.wal)
-        {
-            let _ = self.block_on(wal.shutdown());
-        }
+        self.close_handle_for_reopen(index, key)?;
         if has_sealed_copy(&live) {
             complete_swap(&live)?;
         }
@@ -5162,6 +5402,107 @@ mod tests {
             !shard_dir.exists(),
             "reopen must not create an empty shard directory"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_handle_epoch_is_refused_without_touching_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-stale-epoch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let io = Arc::new(NativeStorageIo::default_new().expect("native io"));
+        let buf_pool = AlignedBufPool::new();
+        let persistence = DiskNodePersistence::new(
+            io,
+            buf_pool,
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            64 * 1024,
+        );
+        let key = ShardKey::whole(IndexUuid::from_bytes([0x55; 16]));
+        persistence.on_index_created("logs", key).expect("create");
+        let old_epoch = persistence.shard_handle_epoch(key).expect("old epoch");
+        let shard_dir = persistence.shard_dir_for("logs", key);
+        let commit_before = latest_commit_meta(&shard_dir).commit_gen;
+
+        // Reopen replaces the ShardDiskHandle with a strictly higher epoch.
+        let rec = persistence
+            .reopen_shard_data("logs", key)
+            .expect("reopen supported")
+            .expect("reopen ok");
+        assert_eq!(rec.committed_max_seq_no, -1);
+        let new_epoch = persistence.shard_handle_epoch(key).expect("new epoch");
+        assert!(new_epoch > old_epoch);
+
+        let seg_ulid = SegmentUlid::from_bytes([0x11; 16]);
+        let live = Arc::new(LiveDocs::new_all_live(seg_ulid, 1).expect("live"));
+        let errs = [
+            persistence
+                .on_segments_flushed_for_epoch(
+                    "logs",
+                    key,
+                    Some(old_epoch),
+                    &[(seg_ulid, 1, b"fake", 0)],
+                    &[],
+                    0,
+                    1,
+                )
+                .unwrap_err(),
+            persistence
+                .on_segments_replaced_for_epoch("logs", key, Some(old_epoch), &[], 0, 1)
+                .unwrap_err(),
+            persistence
+                .on_segments_merged_for_epoch("logs", key, Some(old_epoch), &[], 1)
+                .unwrap_err(),
+            persistence
+                .on_merged_segment_flushed_for_epoch(
+                    "logs",
+                    key,
+                    Some(old_epoch),
+                    seg_ulid,
+                    1,
+                    b"fake",
+                    0,
+                    &[],
+                    1,
+                )
+                .unwrap_err(),
+            persistence
+                .persist_live_docs_for_epoch("logs", key, Some(old_epoch), &[live])
+                .unwrap_err(),
+        ];
+        for err in errs {
+            assert!(
+                matches!(err, QuorixError::ServiceUnavailable { .. }),
+                "expected ServiceUnavailable for stale epoch, got {err:?}"
+            );
+        }
+        assert_eq!(
+            latest_commit_meta(&shard_dir).commit_gen,
+            commit_before,
+            "stale epoch calls must not write a new commit manifest"
+        );
+        assert!(
+            !shard_dir.join(format!("seg_{seg_ulid}.qseg")).exists(),
+            "stale epoch calls must not write segment files"
+        );
+        assert_eq!(
+            persistence.shard_handle_epoch(key),
+            Some(new_epoch),
+            "replacement handle epoch must stay intact"
+        );
+        // Same check with the current epoch succeeds.
+        persistence
+            .on_segments_replaced_for_epoch("logs", key, Some(new_epoch), &[], 0, 1)
+            .expect("current epoch commit succeeds");
+        assert!(latest_commit_meta(&shard_dir).commit_gen > commit_before);
+
+        persistence.shutdown_all_wals().expect("shutdown");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

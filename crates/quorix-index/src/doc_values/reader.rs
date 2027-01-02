@@ -864,24 +864,33 @@ pub(crate) struct TableDictStats {
 }
 
 /// Cached per-1024-doc numeric bounds together with whether present values are non-decreasing
-/// across window boundaries and whether any window holds missing documents.
+/// across window boundaries, whether any window holds missing documents, and (when sorted with
+/// all-missing windows) the indices of windows that contain at least one present document.
 #[derive(Debug)]
 pub(crate) struct NumericWindowIndex {
     pub(crate) bounds: Box<[NumericWindowBounds]>,
     pub(crate) is_sorted: bool,
     pub(crate) has_any_missing: bool,
+    pub(crate) present_windows: Option<Box<[u32]>>,
+}
+
+enum SortedBucketRun {
+    Bucket(i64, u64),
+    Crossing(u32),
 }
 
 impl NumericWindowIndex {
     fn from_bounds(bounds: Box<[NumericWindowBounds]>) -> Self {
         let mut is_sorted = true;
         let mut has_any_missing = false;
+        let mut has_all_missing = false;
         let mut prev_max: Option<u64> = None;
         for &b in bounds.iter() {
             if b.has_missing() {
                 has_any_missing = true;
             }
             if !b.has_present() {
+                has_all_missing = true;
                 continue;
             }
             if let Some(pm) = prev_max
@@ -891,11 +900,136 @@ impl NumericWindowIndex {
             }
             prev_max = Some(b.max_sortable);
         }
+        // Keep all-missing windows out of binary searches so predicates on max_sortable stay
+        // monotonic even when empty windows sit at the start, middle, or end.
+        let present_windows = if is_sorted && has_all_missing {
+            Some(
+                bounds
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| b.has_present().then_some(i as u32))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            )
+        } else {
+            None
+        };
         Self {
             bounds,
             is_sorted,
             has_any_missing,
+            present_windows,
         }
+    }
+
+    fn walk_sorted_fixed_bucket_runs_i64(
+        &self,
+        doc_count: u32,
+        interval_ms: i64,
+        offset_ms: i64,
+        hard_bounds: Option<(i64, i64)>,
+        mut emit: impl FnMut(SortedBucketRun),
+        mut count_present_1024: impl FnMut(u32) -> Result<u32, DocValuesError>,
+    ) -> Result<bool, DocValuesError> {
+        if !self.is_sorted || interval_ms <= 0 {
+            return Ok(false);
+        }
+        let bounds = &*self.bounds;
+        let present = self.present_windows.as_deref();
+        let n = present.map_or(bounds.len(), <[u32]>::len);
+        let win_at = |idx: usize| present.map_or(idx, |pw| pw[idx] as usize);
+        let (hmin, hmax) = hard_bounds.unwrap_or((i64::MIN, i64::MAX));
+        let hmin_s = i64_to_sortable_u64(hmin);
+        let hmax_s = i64_to_sortable_u64(hmax);
+        let mut p = 0_usize;
+        if hard_bounds.is_some() {
+            if let Some(pw) = present {
+                p = pw.partition_point(|&w| bounds[w as usize].max_sortable < hmin_s);
+            } else {
+                p = bounds.partition_point(|b| b.max_sortable < hmin_s);
+            }
+        }
+        while p < n {
+            let w = win_at(p);
+            let bnd = bounds[w];
+            if bnd.min_sortable > hmax_s {
+                break;
+            }
+            let base_doc = (w as u32) * SELECTION_MASK_DOCS;
+            if bnd.min_sortable < hmin_s || bnd.max_sortable > hmax_s {
+                emit(SortedBucketRun::Crossing(base_doc));
+                p += 1;
+                continue;
+            }
+            let lo_ts = (bnd.min_sortable ^ (1_u64 << 63)) as i64;
+            let hi_ts = (bnd.max_sortable ^ (1_u64 << 63)) as i64;
+            let (Some(lo_shifted), Some(hi_shifted)) =
+                (lo_ts.checked_sub(offset_ms), hi_ts.checked_sub(offset_ms))
+            else {
+                emit(SortedBucketRun::Crossing(base_doc));
+                p += 1;
+                continue;
+            };
+            let b_lo = lo_shifted.div_euclid(interval_ms);
+            let b_hi = hi_shifted.div_euclid(interval_ms);
+            if b_lo != b_hi {
+                emit(SortedBucketRun::Crossing(base_doc));
+                p += 1;
+                continue;
+            }
+            // Highest timestamp belonging to bucket `b_lo`, clamped to `hmax`.
+            let bucket_hi_ts = b_lo
+                .checked_add(1)
+                .and_then(|next| next.checked_mul(interval_ms))
+                .and_then(|end| end.checked_add(offset_ms))
+                .and_then(|end| end.checked_sub(1))
+                .map_or(hmax, |hi| hi.min(hmax));
+            let bucket_hi_s = i64_to_sortable_u64(bucket_hi_ts);
+
+            // Exponential search then binary search over present windows only.
+            let mut step = 1_usize;
+            let mut hi = p + 1;
+            while hi < n && bounds[win_at(hi)].max_sortable <= bucket_hi_s {
+                hi += step;
+                step <<= 1;
+            }
+            let search_end = hi.min(n);
+            let mut lo = p + 1;
+            let mut r = search_end;
+            while lo < r {
+                let mid = lo + (r - lo) / 2;
+                if bounds[win_at(mid)].max_sortable <= bucket_hi_s {
+                    lo = mid + 1;
+                } else {
+                    r = mid;
+                }
+            }
+            let p_end = lo;
+            let count = if !self.has_any_missing {
+                let start_doc = u64::from(base_doc);
+                let end_doc = u64::from((p_end as u32).saturating_mul(SELECTION_MASK_DOCS))
+                    .min(u64::from(doc_count));
+                end_doc.saturating_sub(start_doc)
+            } else {
+                let mut acc = 0_u64;
+                for idx in p..p_end {
+                    let win = win_at(idx);
+                    let wb = bounds[win];
+                    let doc = (win as u32) * SELECTION_MASK_DOCS;
+                    if !wb.has_missing() {
+                        acc += u64::from((doc_count - doc).min(SELECTION_MASK_DOCS));
+                    } else {
+                        acc += u64::from(count_present_1024(doc)?);
+                    }
+                }
+                acc
+            };
+            if count > 0 {
+                emit(SortedBucketRun::Bucket(b_lo, count));
+            }
+            p = p_end;
+        }
+        Ok(true)
     }
 }
 
@@ -920,36 +1054,35 @@ pub struct NumericColumnReader<'a> {
 
 impl<'a> NumericColumnReader<'a> {
     #[inline]
-    fn ensure_window_index(&self) -> Option<(&[NumericWindowBounds], bool, bool)> {
-        if let Some(lock) = self.lazy_window_index {
-            let opt = lock.get_or_init(|| {
-                if self.multi_valued
-                    || !matches!(
-                        self.column_kind,
-                        ColumnKind::NumericI64
-                            | ColumnKind::NumericU64
-                            | ColumnKind::NumericF64
-                            | ColumnKind::DateMillis
-                    )
-                    || self.doc_count == 0
-                    || self.block_offsets.len() < 2
-                {
-                    return None;
-                }
-                self.compute_all_window_bounds()
-                    .ok()
-                    .map(|b| Box::new(NumericWindowIndex::from_bounds(b)))
-            });
-            return opt
-                .as_deref()
-                .map(|idx| (&*idx.bounds, idx.is_sorted, idx.has_any_missing));
-        }
-        (!self.window_bounds.is_empty()).then_some((&*self.window_bounds, false, true))
+    fn ensure_window_index(&self) -> Option<&NumericWindowIndex> {
+        let lock = self.lazy_window_index?;
+        lock.get_or_init(|| {
+            if self.multi_valued
+                || !matches!(
+                    self.column_kind,
+                    ColumnKind::NumericI64
+                        | ColumnKind::NumericU64
+                        | ColumnKind::NumericF64
+                        | ColumnKind::DateMillis
+                )
+                || self.doc_count == 0
+                || self.block_offsets.len() < 2
+            {
+                return None;
+            }
+            self.compute_all_window_bounds()
+                .ok()
+                .map(|b| Box::new(NumericWindowIndex::from_bounds(b)))
+        })
+        .as_deref()
     }
 
     #[inline]
     fn ensure_window_bounds(&self) -> Option<(&[NumericWindowBounds], bool)> {
-        self.ensure_window_index().map(|(b, s, _)| (b, s))
+        if let Some(idx) = self.ensure_window_index() {
+            return Some((&idx.bounds, idx.is_sorted));
+        }
+        (!self.window_bounds.is_empty()).then_some((&*self.window_bounds, false))
     }
 
     fn ensure_dict_stats(&self) -> Option<&TableDictStats> {
@@ -1317,106 +1450,21 @@ impl<'a> NumericColumnReader<'a> {
     ) -> Result<bool, DocValuesError> {
         self.ensure_single_valued()?;
         self.ensure_i64_or_date()?;
-        let Some((bounds, is_sorted, has_any_missing)) = self.ensure_window_index() else {
+        let Some(index) = self.ensure_window_index() else {
             return Ok(false);
         };
-        if !is_sorted || interval_ms <= 0 {
-            return Ok(false);
-        }
-        let n = bounds.len();
-        let (hmin, hmax) = hard_bounds.unwrap_or((i64::MIN, i64::MAX));
-        let hmin_s = i64_to_sortable_u64(hmin);
-        let hmax_s = i64_to_sortable_u64(hmax);
-        let mut w = 0_usize;
-        if hard_bounds.is_some() {
-            w = bounds.partition_point(|b| !b.has_present() || b.max_sortable < hmin_s);
-        }
-        while w < n {
-            let bnd = bounds[w];
-            if !bnd.has_present() {
-                w += 1;
-                continue;
-            }
-            if bnd.min_sortable > hmax_s {
-                break;
-            }
-            let base_doc = (w as u32) * SELECTION_MASK_DOCS;
-            if bnd.min_sortable < hmin_s || bnd.max_sortable > hmax_s {
-                on_crossing_window(base_doc);
-                w += 1;
-                continue;
-            }
-            let lo_ts = (bnd.min_sortable ^ (1_u64 << 63)) as i64;
-            let hi_ts = (bnd.max_sortable ^ (1_u64 << 63)) as i64;
-            let (Some(lo_shifted), Some(hi_shifted)) =
-                (lo_ts.checked_sub(offset_ms), hi_ts.checked_sub(offset_ms))
-            else {
-                on_crossing_window(base_doc);
-                w += 1;
-                continue;
-            };
-            let b_lo = lo_shifted.div_euclid(interval_ms);
-            let b_hi = hi_shifted.div_euclid(interval_ms);
-            if b_lo != b_hi {
-                on_crossing_window(base_doc);
-                w += 1;
-                continue;
-            }
-            // Highest timestamp belonging to bucket `b_lo`, clamped to `hmax`.
-            let bucket_hi_ts = b_lo
-                .checked_add(1)
-                .and_then(|next| next.checked_mul(interval_ms))
-                .and_then(|end| end.checked_add(offset_ms))
-                .and_then(|end| end.checked_sub(1))
-                .map_or(hmax, |hi| hi.min(hmax));
-            let bucket_hi_s = i64_to_sortable_u64(bucket_hi_ts);
-
-            // Exponential search then binary search for the end of this bucket's full windows.
-            let mut step = 1_usize;
-            let mut hi = w + 1;
-            while hi < n && (!bounds[hi].has_present() || bounds[hi].max_sortable <= bucket_hi_s) {
-                hi += step;
-                step <<= 1;
-            }
-            let search_end = hi.min(n);
-            let mut lo = w + 1;
-            let mut r = search_end;
-            while lo < r {
-                let mid = lo + (r - lo) / 2;
-                if !bounds[mid].has_present() || bounds[mid].max_sortable <= bucket_hi_s {
-                    lo = mid + 1;
-                } else {
-                    r = mid;
-                }
-            }
-            let w_end = lo;
-            let count = if !has_any_missing {
-                let start_doc = u64::from(base_doc);
-                let end_doc = u64::from((w_end as u32).saturating_mul(SELECTION_MASK_DOCS))
-                    .min(u64::from(self.doc_count));
-                end_doc.saturating_sub(start_doc)
-            } else {
-                let all_ones = [u64::MAX; SELECTION_MASK_WORDS];
-                let mut acc = 0_u64;
-                for (offset, wb) in bounds[w..w_end].iter().enumerate() {
-                    if !wb.has_present() {
-                        continue;
-                    }
-                    let doc = ((w + offset) as u32) * SELECTION_MASK_DOCS;
-                    if !wb.has_missing() {
-                        acc += u64::from((self.doc_count - doc).min(SELECTION_MASK_DOCS));
-                    } else {
-                        acc += u64::from(self.count_present_1024(doc, &all_ones)?);
-                    }
-                }
-                acc
-            };
-            if count > 0 {
-                on_bucket(b_lo, count);
-            }
-            w = w_end;
-        }
-        Ok(true)
+        let all_ones = [u64::MAX; SELECTION_MASK_WORDS];
+        index.walk_sorted_fixed_bucket_runs_i64(
+            self.doc_count,
+            interval_ms,
+            offset_ms,
+            hard_bounds,
+            |event| match event {
+                SortedBucketRun::Bucket(bucket, count) => on_bucket(bucket, count),
+                SortedBucketRun::Crossing(base_doc) => on_crossing_window(base_doc),
+            },
+            |doc| self.count_present_1024(doc, &all_ones),
+        )
     }
 
     /// Returns precomputed sortable min/max bounds for the 1024-doc-aligned window starting at
@@ -5355,4 +5403,250 @@ fn range_has_any_bit(mask: &[u64; SELECTION_MASK_WORDS], start: usize, end: usiz
         cur = word_end;
     }
     false
+}
+
+#[cfg(test)]
+mod sorted_bucket_runs_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// Plain linear scan over windows as the reference oracle for bucket counts and crossings.
+    fn reference_scan(
+        bounds: &[NumericWindowBounds],
+        counts: &[u32],
+        doc_count: u32,
+        interval_ms: i64,
+        offset_ms: i64,
+        hard_bounds: Option<(i64, i64)>,
+    ) -> (BTreeMap<i64, u64>, Vec<u32>) {
+        let (hmin, hmax) = hard_bounds.unwrap_or((i64::MIN, i64::MAX));
+        let hmin_s = i64_to_sortable_u64(hmin);
+        let hmax_s = i64_to_sortable_u64(hmax);
+        let mut buckets: BTreeMap<i64, u64> = BTreeMap::new();
+        let mut crossings = Vec::new();
+        for (w, &bnd) in bounds.iter().enumerate() {
+            if !bnd.has_present() {
+                continue;
+            }
+            if bnd.max_sortable < hmin_s || bnd.min_sortable > hmax_s {
+                continue;
+            }
+            let base_doc = (w as u32) * SELECTION_MASK_DOCS;
+            if bnd.min_sortable < hmin_s || bnd.max_sortable > hmax_s {
+                crossings.push(base_doc);
+                continue;
+            }
+            let lo_ts = (bnd.min_sortable ^ (1_u64 << 63)) as i64;
+            let hi_ts = (bnd.max_sortable ^ (1_u64 << 63)) as i64;
+            let (Some(lo_s), Some(hi_s)) =
+                (lo_ts.checked_sub(offset_ms), hi_ts.checked_sub(offset_ms))
+            else {
+                crossings.push(base_doc);
+                continue;
+            };
+            let b_lo = lo_s.div_euclid(interval_ms);
+            let b_hi = hi_s.div_euclid(interval_ms);
+            if b_lo != b_hi {
+                crossings.push(base_doc);
+                continue;
+            }
+            let cnt = if !bnd.has_missing() {
+                u64::from((doc_count - base_doc).min(SELECTION_MASK_DOCS))
+            } else {
+                u64::from(counts[w])
+            };
+            if cnt > 0 {
+                *buckets.entry(b_lo).or_default() += cnt;
+            }
+        }
+        (buckets, crossings)
+    }
+
+    fn run_fast(
+        index: &NumericWindowIndex,
+        counts: &[u32],
+        doc_count: u32,
+        interval_ms: i64,
+        offset_ms: i64,
+        hard_bounds: Option<(i64, i64)>,
+    ) -> (bool, BTreeMap<i64, u64>, Vec<u32>) {
+        let mut buckets: BTreeMap<i64, u64> = BTreeMap::new();
+        let mut crossings = Vec::new();
+        let used = index
+            .walk_sorted_fixed_bucket_runs_i64(
+                doc_count,
+                interval_ms,
+                offset_ms,
+                hard_bounds,
+                |event| match event {
+                    SortedBucketRun::Bucket(b, c) => *buckets.entry(b).or_default() += c,
+                    SortedBucketRun::Crossing(doc) => crossings.push(doc),
+                },
+                |doc| Ok(counts[(doc / SELECTION_MASK_DOCS) as usize]),
+            )
+            .expect("walk should succeed");
+        (used, buckets, crossings)
+    }
+
+    #[test]
+    fn sorted_bucket_runs_handles_missing_tail_and_hard_bounds() {
+        // Bug 1: trailing all-missing windows with hard_bounds previously returned nothing.
+        let bounds = vec![
+            NumericWindowBounds::new(i64_to_sortable_u64(100), i64_to_sortable_u64(200), false),
+            NumericWindowBounds::new(i64_to_sortable_u64(300), i64_to_sortable_u64(400), false),
+            NumericWindowBounds::ALL_MISSING,
+            NumericWindowBounds::ALL_MISSING,
+        ];
+        let counts = vec![1024, 1024, 0, 0];
+        let doc_count = 4 * SELECTION_MASK_DOCS;
+        let idx = NumericWindowIndex::from_bounds(bounds.clone().into_boxed_slice());
+        assert!(idx.is_sorted);
+        let (used, got_b, got_c) = run_fast(&idx, &counts, doc_count, 1000, 0, Some((150, 500)));
+        assert!(used);
+        let (exp_b, exp_c) = reference_scan(&bounds, &counts, doc_count, 1000, 0, Some((150, 500)));
+        assert_eq!(got_b, exp_b);
+        assert_eq!(got_c, exp_c);
+        assert_eq!(got_c, vec![0]);
+        assert_eq!(got_b.get(&0).copied(), Some(1024));
+
+        // Bug 2: trailing all-missing windows without hard_bounds previously merged bucket 1 into 0.
+        let bounds2 = vec![
+            NumericWindowBounds::new(i64_to_sortable_u64(10), i64_to_sortable_u64(20), false),
+            NumericWindowBounds::new(i64_to_sortable_u64(30), i64_to_sortable_u64(40), false),
+            NumericWindowBounds::new(i64_to_sortable_u64(50), i64_to_sortable_u64(60), false),
+            NumericWindowBounds::new(i64_to_sortable_u64(110), i64_to_sortable_u64(120), false),
+            NumericWindowBounds::ALL_MISSING,
+            NumericWindowBounds::ALL_MISSING,
+            NumericWindowBounds::ALL_MISSING,
+        ];
+        let counts2 = vec![1024, 1024, 1024, 1024, 0, 0, 0];
+        let doc_count2 = 7 * SELECTION_MASK_DOCS;
+        let idx2 = NumericWindowIndex::from_bounds(bounds2.clone().into_boxed_slice());
+        assert!(idx2.is_sorted);
+        let (used2, got_b2, got_c2) = run_fast(&idx2, &counts2, doc_count2, 100, 0, None);
+        assert!(used2);
+        let (exp_b2, exp_c2) = reference_scan(&bounds2, &counts2, doc_count2, 100, 0, None);
+        assert_eq!(got_b2, exp_b2);
+        assert_eq!(got_c2, exp_c2);
+        assert_eq!(got_b2.get(&0).copied(), Some(3 * 1024));
+        assert_eq!(got_b2.get(&1).copied(), Some(1024));
+    }
+
+    #[test]
+    fn sorted_bucket_runs_matches_reference_across_random_layouts() {
+        let mut rng = 0x5eed_c0de_f601_u64;
+        for case in 0..400_u32 {
+            let num_windows = (next_u64(&mut rng) % 40) as usize;
+            let layout = case % 6;
+            let tail_docs = (next_u64(&mut rng) % u64::from(SELECTION_MASK_DOCS)) as u32 + 1;
+            let doc_count = if num_windows == 0 {
+                0
+            } else {
+                (num_windows as u32 - 1) * SELECTION_MASK_DOCS + tail_docs
+            };
+
+            let mut cur_ts = -1000_i64 + (next_u64(&mut rng) % 2000) as i64;
+            let mut bounds = Vec::with_capacity(num_windows);
+            let mut counts = Vec::with_capacity(num_windows);
+
+            let prefix_missing = match layout {
+                1 | 3 => (next_u64(&mut rng) % (num_windows as u64 + 1)) as usize,
+                _ => 0,
+            };
+            let suffix_missing = match layout {
+                2 | 3 => (next_u64(&mut rng) % (num_windows as u64 + 1)) as usize,
+                _ => 0,
+            };
+
+            for w in 0..num_windows {
+                let win_len =
+                    (doc_count - (w as u32) * SELECTION_MASK_DOCS).min(SELECTION_MASK_DOCS);
+                let is_all_missing = match layout {
+                    0 => false, // dense/partial only
+                    1 => w < prefix_missing,
+                    2 => w >= num_windows.saturating_sub(suffix_missing),
+                    3 => w < prefix_missing || w >= num_windows.saturating_sub(suffix_missing),
+                    4 => true, // all windows missing
+                    _ => next_u64(&mut rng).is_multiple_of(3),
+                };
+                if is_all_missing {
+                    bounds.push(NumericWindowBounds::ALL_MISSING);
+                    counts.push(0);
+                    continue;
+                }
+                let gap = (next_u64(&mut rng) % 80) as i64;
+                let span = (next_u64(&mut rng) % 60) as i64;
+                let lo = cur_ts.saturating_add(gap);
+                let hi = lo.saturating_add(span);
+                cur_ts = hi;
+                let partial_missing = next_u64(&mut rng).is_multiple_of(3);
+                let present = if partial_missing {
+                    ((next_u64(&mut rng) % u64::from(win_len)) as u32).max(1)
+                } else {
+                    win_len
+                };
+                let has_missing = present < win_len;
+                bounds.push(NumericWindowBounds::new(
+                    i64_to_sortable_u64(lo),
+                    i64_to_sortable_u64(hi),
+                    has_missing,
+                ));
+                counts.push(present);
+            }
+
+            let idx = NumericWindowIndex::from_bounds(bounds.clone().into_boxed_slice());
+            assert!(idx.is_sorted, "case {case} must be sorted");
+
+            let intervals = [1_i64, 17, 50, 100, 500];
+            let offsets = [-13_i64, 0, 29];
+            let interval_ms = intervals[(next_u64(&mut rng) as usize) % intervals.len()];
+            let offset_ms = offsets[(next_u64(&mut rng) as usize) % offsets.len()];
+            let hard_bounds_choices = [
+                None,
+                Some((-500_i64, 500_i64)),
+                Some((0_i64, cur_ts.saturating_sub(20))),
+                Some((cur_ts.saturating_add(100), cur_ts.saturating_add(500))),
+                Some((-10_000_i64, -9_000_i64)),
+                Some((-100_i64, cur_ts.saturating_add(10))),
+            ];
+            let hard_bounds =
+                hard_bounds_choices[(next_u64(&mut rng) as usize) % hard_bounds_choices.len()];
+
+            let (used, got_b, got_c) = run_fast(
+                &idx,
+                &counts,
+                doc_count,
+                interval_ms,
+                offset_ms,
+                hard_bounds,
+            );
+            assert!(used, "case {case}");
+            let (exp_b, exp_c) = reference_scan(
+                &bounds,
+                &counts,
+                doc_count,
+                interval_ms,
+                offset_ms,
+                hard_bounds,
+            );
+            assert_eq!(
+                got_b, exp_b,
+                "buckets mismatch in case {case} layout {layout}"
+            );
+            assert_eq!(
+                got_c, exp_c,
+                "crossings mismatch in case {case} layout {layout}"
+            );
+        }
+    }
 }

@@ -42,6 +42,7 @@ mod raft_stop;
 mod restart_refresh;
 mod security_and_tls_cli;
 mod server_process;
+mod shard_replace_model;
 mod shard_units;
 mod single_node_watermarks;
 mod single_write_reopen;

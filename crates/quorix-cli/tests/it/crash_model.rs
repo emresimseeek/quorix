@@ -991,6 +991,124 @@ impl NodePersistence for FaultingDiskPersistence {
         Ok(())
     }
 
+    fn shard_handle_epoch(&self, key: ShardKey) -> Option<u64> {
+        self.inner.shard_handle_epoch(key)
+    }
+
+    fn on_segments_flushed_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+        segs: &[(quorix_common::SegmentUlid, u32, &[u8], u128)],
+        active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<quorix_http::CommitOutcome> {
+        self.maybe_before_commit_fault()?;
+        self.flush_staged()?;
+        let outcome = self.inner.on_segments_flushed_for_epoch(
+            index,
+            key,
+            expected_epoch,
+            segs,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )?;
+        Ok(self.maybe_fsync_fault(outcome))
+    }
+
+    fn on_segments_replaced_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+        active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<quorix_http::CommitOutcome> {
+        self.maybe_before_commit_fault()?;
+        self.flush_staged()?;
+        let outcome = self.inner.on_segments_replaced_for_epoch(
+            index,
+            key,
+            expected_epoch,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )?;
+        Ok(self.maybe_fsync_fault(outcome))
+    }
+
+    fn on_segments_merged_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+        active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<quorix_http::CommitOutcome> {
+        self.maybe_before_commit_fault()?;
+        self.flush_staged()?;
+        let outcome = self.inner.on_segments_merged_for_epoch(
+            index,
+            key,
+            expected_epoch,
+            active_segments,
+            primary_term,
+        )?;
+        Ok(self.maybe_fsync_fault(outcome))
+    }
+
+    fn on_merged_segment_flushed_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+        ulid: quorix_common::SegmentUlid,
+        doc_count: u32,
+        qseg_bytes: &[u8],
+        file_xxh3_128: u128,
+        active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<quorix_http::CommitOutcome> {
+        self.maybe_before_commit_fault()?;
+        self.flush_staged()?;
+        let outcome = self.inner.on_merged_segment_flushed_for_epoch(
+            index,
+            key,
+            expected_epoch,
+            ulid,
+            doc_count,
+            qseg_bytes,
+            file_xxh3_128,
+            active_segments,
+            primary_term,
+        )?;
+        Ok(self.maybe_fsync_fault(outcome))
+    }
+
+    fn persist_live_docs_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: Option<u64>,
+        live_docs: &[Arc<quorix_index::LiveDocs>],
+    ) -> QuorixResult<()> {
+        if let Some(expected) = expected_epoch
+            && self.inner.shard_handle_epoch(key) != Some(expected)
+        {
+            return Err(quorix_common::QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{index}][{}] persistence handle changed before staging live docs",
+                    key.shard
+                ),
+            });
+        }
+        self.persist_live_docs(index, key, live_docs)
+    }
+
     fn on_segments_retired(
         &self,
         index: &str,

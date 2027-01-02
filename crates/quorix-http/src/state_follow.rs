@@ -1216,16 +1216,14 @@ impl SingleNodeEngine {
     }
     /// Detaches one local shard unit from memory without deleting its files on disk.
     fn detach_local_unit(&self, shard: &Arc<IndexShard>) {
-        shard.detach();
-        drop(Self::lock(shard));
+        crate::engine::retire_shard(shard);
     }
 
     /// Closes one local shard unit and deletes its data.
     fn drop_local_unit(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
-        shard.detach();
-        // Wait for any in-flight refresh or merge swap holding the shard lock before deleting
-        // its directory.
-        drop(Self::lock(shard));
+        // Wait for any in-flight refresh/merge commit, state holder, or WAL append before
+        // deleting its directory.
+        crate::engine::retire_shard(shard);
         if let Some(p) = &self.persistence {
             p.on_index_deleted(&shard.name, shard.key)?;
         }
@@ -1235,8 +1233,7 @@ impl SingleNodeEngine {
     /// Closes one stale local shard unit and removes its disk directories (including `.recovering`
     /// and `.replaced`).
     fn drop_stale_local_unit(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
-        shard.detach();
-        drop(Self::lock(shard));
+        crate::engine::retire_shard(shard);
         if let Some(p) = &self.persistence {
             p.discard_stale_disk_copy(&shard.name, shard.key)?;
         }

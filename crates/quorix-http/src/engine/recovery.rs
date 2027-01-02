@@ -356,10 +356,10 @@ impl SingleNodeEngine {
     }
 }
 
-/// Detaches a copy that leaves the engine, stops its merges, and waits for the lock holder.
+/// Detaches a copy that leaves the engine, stops its merges, and waits for in-flight commits,
+/// state holders, and WAL appends to finish.
 pub(super) fn quiesce(shard: &Arc<IndexShard>) {
-    shard.detach();
-    drop(SingleNodeEngine::lock(shard));
+    super::retire_shard(shard);
 }
 
 impl RecoveryEntry {
