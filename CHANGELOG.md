@@ -19,9 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `geo_polygon` and `geo_shape` queries with polygon holes excluded points lying on the closing edge of a hole while
   including points on all other hole edges
   ([#377](https://github.com/emresimseeek/quorix/issues/377)).
-- Building a `star_tree` segment whose header CRC32C varint length flipped across a boundary (for example 4 vs 5 bytes
-  at `2^28`) entered infinite recursion and aborted the node with a stack overflow (`SIGABRT`); header encoding now
-  converges iteratively with a bounded loop
 - In the `star_tree` library (`quorix-index`), encoding a header whose CRC32C varint length flipped across a boundary
   (for example 4 vs 5 bytes at `2^28`) could recurse without bound; header encoding now converges iteratively with a
   bounded loop. Star trees cannot be created over REST yet, so released nodes could not reach this path
