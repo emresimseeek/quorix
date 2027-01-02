@@ -1165,10 +1165,8 @@ impl QsegSegmentInner {
                 term_dict_fields.insert(entry.field_id);
                 term_dict_entries.insert(entry.field_id, entry);
             }
-            if bm25_stats_by_id.is_empty() {
-                for stat in td.field_bm25_stats() {
-                    bm25_stats_by_id.insert(stat.field_id, stat);
-                }
+            for stat in td.field_bm25_stats() {
+                bm25_stats_by_id.entry(stat.field_id).or_insert(stat);
             }
         }
 

@@ -591,6 +591,9 @@ impl SingleNodeEngine {
             coordinator: LocalSearchCoordinator::new(Arc::clone(&pools)),
             pools: Arc::clone(&pools),
             analyzers: AnalyzerRegistry::shared_builtins(),
+            legacy_analyzers: Arc::new(AnalyzerRegistry::with_builtins_version(
+                quorix_analysis::LEGACY_ANALYSIS_VERSION,
+            )),
             index_analyzers: RwLock::new(BTreeMap::new()),
             knn_cache: Arc::new(quorix_index::KnnGraphCache::from_profile(
                 quorix_common::MemoryProfile::Balanced,

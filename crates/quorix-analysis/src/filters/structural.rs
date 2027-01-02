@@ -487,29 +487,64 @@ impl<'a> ShingleRun<'a> {
 // 4. `truncate` token filter
 // ---------------------------------------------------------------------------
 
-/// `truncate` token filter clipping each token to at most `length` Unicode scalar values.
+/// `truncate` token filter truncating tokens to `length` UTF-16 code units (or code points for v1).
 #[derive(Debug, Clone, Copy)]
 pub struct TruncateFilter {
     length: usize,
+    utf16: bool,
 }
 
 impl Default for TruncateFilter {
     fn default() -> Self {
-        Self { length: 10 }
+        Self {
+            length: 10,
+            utf16: true,
+        }
     }
 }
 
 impl TruncateFilter {
-    /// Creates a [`TruncateFilter`] with the given character `length` (default `10`).
+    /// Creates a [`TruncateFilter`] with the given UTF-16 code-unit `length` (default `10`).
     #[must_use]
     pub const fn new(length: usize) -> Self {
-        Self { length }
+        Self {
+            length,
+            utf16: true,
+        }
+    }
+
+    /// Creates a [`TruncateFilter`] for the given index analysis version.
+    #[must_use]
+    pub const fn new_version(length: usize, version: u32) -> Self {
+        Self {
+            length,
+            utf16: version >= crate::CURRENT_ANALYSIS_VERSION,
+        }
     }
 }
 
 impl TokenFilter for TruncateFilter {
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        if let Some((byte_idx, _)) = token.text.char_indices().nth(self.length) {
+        let cut = if self.utf16 {
+            let mut used = 0usize;
+            let mut found = None;
+            for (byte_idx, ch) in token.text.char_indices() {
+                let w = ch.len_utf16();
+                if used + w > self.length {
+                    found = Some(byte_idx);
+                    break;
+                }
+                used += w;
+            }
+            found
+        } else {
+            token
+                .text
+                .char_indices()
+                .nth(self.length)
+                .map(|(byte_idx, _)| byte_idx)
+        };
+        if let Some(byte_idx) = cut {
             out.emit_with_text(token, &token.text[..byte_idx]);
         } else {
             out.emit(token);
@@ -521,28 +556,42 @@ impl TokenFilter for TruncateFilter {
 // 5. `length` token filter
 // ---------------------------------------------------------------------------
 
-/// `length` token filter dropping tokens shorter than `min` or longer than `max` chars.
+/// `length` token filter dropping tokens shorter than `min` or longer than `max` units.
 #[derive(Debug, Clone, Copy)]
 pub struct LengthFilter {
     min: usize,
     max: usize,
+    utf16: bool,
 }
 
 impl LengthFilter {
-    /// Creates a validated [`LengthFilter`].
+    /// Creates a validated [`LengthFilter`] measuring UTF-16 code units.
     pub fn new(min: usize, max: usize) -> QuorixResult<Self> {
+        Self::new_version(min, max, crate::CURRENT_ANALYSIS_VERSION)
+    }
+
+    /// Creates a validated [`LengthFilter`] for the given index analysis version.
+    pub fn new_version(min: usize, max: usize, version: u32) -> QuorixResult<Self> {
         if min > max {
             return Err(QuorixError::IllegalArgument {
                 reason: "maximum length must not be greater than minimum length".to_owned(),
             });
         }
-        Ok(Self { min, max })
+        Ok(Self {
+            min,
+            max,
+            utf16: version >= crate::CURRENT_ANALYSIS_VERSION,
+        })
     }
 }
 
 impl TokenFilter for LengthFilter {
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        let len = token.text.chars().count();
+        let len = if self.utf16 {
+            token.text.encode_utf16().count()
+        } else {
+            token.text.chars().count()
+        };
         if len >= self.min && len <= self.max {
             out.emit(token);
         }

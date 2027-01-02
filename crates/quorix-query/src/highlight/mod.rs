@@ -636,9 +636,11 @@ fn no_match_fallback(
         HighlightType::Fvh | HighlightType::Semantic => 0,
     };
     let slice = if cfg.highlight_type == HighlightType::Unified {
-        text[..end]
-            .trim_end_matches(['\u{2029}', '\0'])
-            .trim_matches(|c| c <= ' ')
+        let mut s = &text[..end];
+        if let Some(pos) = s.find('\u{2029}') {
+            s = &s[..pos];
+        }
+        s.trim_end_matches('\0').trim_matches(|c| c <= ' ')
     } else {
         &text[..end]
     };

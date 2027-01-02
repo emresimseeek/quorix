@@ -115,10 +115,17 @@ impl SingleNodeEngine {
         &self,
         extra: &BTreeMap<String, String>,
     ) -> QuorixResult<Arc<AnalyzerRegistry>> {
-        let Some(raw) = extra.get("__quorix_analysis") else {
-            return Ok(Arc::clone(&self.analyzers));
+        let base = if quorix_analysis::parse_analysis_version(extra)
+            >= quorix_analysis::CURRENT_ANALYSIS_VERSION
+        {
+            Arc::clone(&self.analyzers)
+        } else {
+            Arc::clone(&self.legacy_analyzers)
         };
-        let mut registry = (*self.analyzers).clone();
+        let Some(raw) = extra.get("__quorix_analysis") else {
+            return Ok(base);
+        };
+        let mut registry = (*base).clone();
         let value: serde_json::Value =
             serde_json::from_str(raw).map_err(|err| QuorixError::MapperParsing {
                 reason: format!("failed to parse index analysis settings: {err}"),
@@ -384,6 +391,14 @@ impl SingleNodeEngine {
             &merged_body,
             &mut settings.extra,
         );
+        if strict {
+            settings.extra.insert(
+                quorix_analysis::ANALYSIS_VERSION_KEY.to_owned(),
+                quorix_analysis::CURRENT_ANALYSIS_VERSION.to_string(),
+            );
+        } else {
+            Self::restore_private_analysis_version(&merged_body, &mut settings.extra);
+        }
         let registry = self.build_index_analyzer_registry(&settings.extra)?;
         self.validate_mapping_analyzers(name, &mapping, &registry)?;
         if !strict {
@@ -638,7 +653,12 @@ impl SingleNodeEngine {
                     if field.field_type == FieldType::Ip {
                         pool_inner.set_field_skip_term_dict(field_id, true);
                     }
-                    let options = text_field_options_with_subfields(&path, field, &registry);
+                    let options = text_field_options_with_subfields(
+                        &path,
+                        field,
+                        &registry,
+                        quorix_analysis::parse_analysis_version(&metadata.settings.extra),
+                    );
                     if options != quorix_index::TextFieldOptions::default() {
                         pool_inner.set_field_text_options(field_id, &options);
                     }
@@ -1475,6 +1495,18 @@ impl SingleNodeEngine {
                 .and_then(Option::as_deref)
                 .or_else(|| meta.settings.extra.get("index.codec").map(String::as_str));
             for (key, value) in &update.extra {
+                if key == quorix_analysis::ANALYSIS_VERSION_KEY
+                    || key == &format!("index.{}", quorix_analysis::ANALYSIS_VERSION_KEY)
+                {
+                    return Err(QuorixError::Typed {
+                        status: 400,
+                        error_type: "validation_exception".to_owned(),
+                        reason: format!(
+                            "Validation Failed: 1: private index setting [{key}] can not be set explicitly;"
+                        ),
+                        caused_by: None,
+                    });
+                }
                 if let Some(raw) = value.as_deref()
                     && !crate::index_settings::is_dynamic(key)
                     && !key.starts_with("__quorix_")
@@ -1580,7 +1612,11 @@ impl SingleNodeEngine {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .sync_from_mapping(&metadata.mapping);
-        sync_doc_values_from_mapping(shard, &metadata.mapping);
+        sync_doc_values_from_mapping(
+            shard,
+            &metadata.mapping,
+            quorix_analysis::parse_analysis_version(&metadata.settings.extra),
+        );
         state.sink.sync_mapping(&metadata.mapping);
         state.sink.set_index_sort(
             crate::index_settings::index_sort_plan(&metadata.settings.extra, None)

@@ -280,6 +280,7 @@ pub struct SingleNodeEngine {
     pub(crate) coordinator: LocalSearchCoordinator,
     pub(crate) pools: Arc<ThreadPoolRegistry>,
     pub(crate) analyzers: Arc<AnalyzerRegistry>,
+    pub(crate) legacy_analyzers: Arc<AnalyzerRegistry>,
     pub(crate) index_analyzers: RwLock<BTreeMap<String, Arc<AnalyzerRegistry>>>,
     pub(crate) knn_cache: Arc<quorix_index::KnnGraphCache>,
     pub(crate) hnsw_thread_budget: Arc<quorix_index::HnswThreadBudget>,

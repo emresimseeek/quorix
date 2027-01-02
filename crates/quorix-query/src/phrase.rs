@@ -564,7 +564,9 @@ impl SloppyMatcher<'_> {
             self.first_position(pp);
             self.s.pps[pp as usize].rpt_group = -1;
         }
-        // Slots of one term that sit on the same document position form a repeat group.
+        // Slots that share a term or overlapping term set form a repeat group even when
+        // their first occurrences do not sit on the same position (matching Lucene's
+        // `SloppyPhraseMatcher`, which groups by term identity before advancing).
         for i in 0..k {
             if self.s.pps[i].rpt_group >= 0 {
                 continue;
@@ -574,7 +576,6 @@ impl SloppyMatcher<'_> {
                 if self.s.pps[j].rpt_group < 0
                     && self.s.pps[j].offset != self.s.pps[i].offset
                     && term_ids[j] == term_ids[i]
-                    && self.tp_pos(j as u32) == self.tp_pos(i as u32)
                 {
                     if self.s.group_members.len() == start {
                         self.s.group_members.push(i as u32);
@@ -599,8 +600,8 @@ impl SloppyMatcher<'_> {
         for g in 0..self.s.group_ranges.len() {
             let (lo, hi) = self.s.group_ranges[g];
             for j in 1..hi - lo {
-                for _ in 0..j {
-                    let m = self.s.group_members[lo + j];
+                let m = self.s.group_members[lo + j];
+                while (lo..lo + j).any(|p| self.tp_pos(self.s.group_members[p]) == self.tp_pos(m)) {
                     if !self.next_position(m) {
                         return false;
                     }
@@ -1311,13 +1312,20 @@ fn prepare_phrase_state<'a>(
         return Ok(state);
     }
 
-    // On the hidden `._index_prefix` field, OpenSearch allows single-term queries (TermQuery)
-    // and rejects multi-term phrase queries with `query_shard_exception`.
-    if field.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) && group_phrase_slots(&tokens).len() > 1 {
+    // On the hidden `._index_prefix` field, OpenSearch allows single-term `match_phrase`
+    // (TermQuery) and rejects multi-term `match_phrase` and any `match_phrase_prefix`.
+    if field.ends_with(quorix_index::INDEX_PREFIX_SUFFIX)
+        && (expand_last_prefix || group_phrase_slots(&tokens).len() > 1)
+    {
+        let kind = if expand_last_prefix {
+            "phrase prefix"
+        } else {
+            "phrase"
+        };
         return Err(QuorixError::query_creation_failed(
             QuorixError::IllegalArgument {
                 reason: format!(
-                    "Can only use phrase queries on text fields - not on [{field}] which is of type [prefix]"
+                    "Can only use {kind} queries on text fields - not on [{field}] which is of type [prefix]"
                 ),
             },
         ));
@@ -1442,27 +1450,55 @@ fn prepare_phrase_state<'a>(
     let mut slot_term_ids = Vec::with_capacity(slots.len());
     let mut term_key_to_id: FastHashMap<String, u32> = FastHashMap::new();
     let mut next_term_id = 0_u32;
+    let mut term_alias: Vec<Option<usize>> = vec![None; slots.len()];
+    let mut first_slot_for_key: FastHashMap<String, usize> = FastHashMap::new();
     for (i, slot) in slots.iter().enumerate() {
         slot_offsets.push(slot.rel_pos);
-        let key = if expand_last_prefix && i == last_slot_idx {
-            format!("__prefix__:{i}")
+        let is_prefix_slot = expand_last_prefix && i == last_slot_idx;
+        if is_prefix_slot {
+            // Two slots share a repeat group when their expanded term sets overlap, without
+            // setting `term_alias` (the prefix slot still reads its own union postings list).
+            let prefix_terms: hashbrown::HashSet<&str> =
+                slot_resolved[i].iter().map(|(t, _)| t.as_str()).collect();
+            let mut matched_tid: Option<u32> = None;
+            for (prev, prev_resolved) in slot_resolved[..i].iter().enumerate() {
+                if prev_resolved
+                    .iter()
+                    .any(|(t, _)| prefix_terms.contains(t.as_str()))
+                {
+                    let tid = slot_term_ids[prev];
+                    match matched_tid {
+                        None => matched_tid = Some(tid),
+                        Some(target) if tid != target => {
+                            for id in &mut slot_term_ids {
+                                if *id == tid {
+                                    *id = target;
+                                }
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            let tid = matched_tid.unwrap_or_else(|| {
+                let id = next_term_id;
+                next_term_id += 1;
+                id
+            });
+            slot_term_ids.push(tid);
         } else {
-            slot.terms.join("\0")
-        };
-        let tid = *term_key_to_id.entry(key).or_insert_with(|| {
-            let id = next_term_id;
-            next_term_id += 1;
-            id
-        });
-        slot_term_ids.push(tid);
-    }
-    let mut first_slot_for_term: FastHashMap<u32, usize> = FastHashMap::new();
-    let mut term_alias: Vec<Option<usize>> = vec![None; slots.len()];
-    for (i, &tid) in slot_term_ids.iter().enumerate() {
-        if let Some(&prev) = first_slot_for_term.get(&tid) {
-            term_alias[i] = Some(prev);
-        } else {
-            first_slot_for_term.insert(tid, i);
+            let key = slot.terms.join("\0");
+            if let Some(&prev) = first_slot_for_key.get(&key) {
+                term_alias[i] = Some(prev);
+            } else {
+                first_slot_for_key.insert(key.clone(), i);
+            }
+            let tid = *term_key_to_id.entry(key).or_insert_with(|| {
+                let id = next_term_id;
+                next_term_id += 1;
+                id
+            });
+            slot_term_ids.push(tid);
         }
     }
 
@@ -4096,6 +4132,28 @@ mod tests {
                 naive(&p0, &p1, delta),
                 "delta={delta} p0={p0:?} p1={p1:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sloppy_phrase_overlap_prefix_repeat_group_matches_opensearch() {
+        // Exact cases from OpenSearch 3.10.1 `match_phrase_prefix` "şirket ş" on d1..d7:
+        // slot 0 = ["şirket"], slot 1 = ["şirket", "şablon"] (same repeat group id 0).
+        let cases = [
+            ("d1_single", &[0][..], &[0][..], &[][..]),
+            ("d2_gap2", &[0][..], &[0, 3][..], &[2, 3][..]),
+            ("d3_adj", &[0][..], &[0, 1][..], &[0, 1, 2, 3][..]),
+            ("d4_rev", &[1][..], &[0, 1][..], &[2, 3][..]),
+            ("d5_gap3", &[0][..], &[0, 4][..], &[3][..]),
+            ("d6_gap1", &[0][..], &[0, 2][..], &[1, 2, 3][..]),
+            ("d7_dup", &[0, 1][..], &[0, 1][..], &[0, 1, 2, 3][..]),
+        ];
+        for (name, p0, p1, matching_slops) in cases {
+            for slop in 0..=3 {
+                let freq = sloppy_phrase_freq(&[0, 1], &[0, 0], &[p0.to_vec(), p1.to_vec()], slop);
+                let expected = matching_slops.contains(&slop);
+                assert_eq!(freq > 0.0, expected, "{name} slop={slop} freq={freq}");
+            }
         }
     }
 }

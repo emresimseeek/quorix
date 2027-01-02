@@ -642,6 +642,18 @@ pub(crate) fn validate_template_settings(settings: Option<&serde_json::Value>) -
         .find(|(k, v)| k == "index.codec" && !v.is_null())
         .map(|(_, v)| json_text(v));
     for (key, value) in flat {
+        if key == quorix_analysis::ANALYSIS_VERSION_KEY
+            || key == format!("index.{}", quorix_analysis::ANALYSIS_VERSION_KEY)
+        {
+            return Err(QuorixError::Typed {
+                status: 400,
+                error_type: "validation_exception".to_owned(),
+                reason: format!(
+                    "Validation Failed: 1: private index setting [{key}] can not be set explicitly;"
+                ),
+                caused_by: None,
+            });
+        }
         reject_unsupported_setting(&key)?;
         if !is_known(&key) {
             return Err(unknown_setting(&key));
@@ -679,7 +691,11 @@ pub(crate) fn store_create_settings_lenient(
                 "__quorix_refresh_interval_null".to_owned(),
                 "true".to_owned(),
             );
-        } else if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
+        } else if !value.is_null()
+            && key != quorix_analysis::ANALYSIS_VERSION_KEY
+            && key != format!("index.{}", quorix_analysis::ANALYSIS_VERSION_KEY)
+            && (is_stored(&key) || keeps_at_create(&key))
+        {
             extra.insert(key.clone(), canonical_value(&key, &json_text(&value)));
         }
     }
@@ -696,6 +712,18 @@ pub(crate) fn store_create_settings(
         .find(|(k, v)| k == "index.codec" && !v.is_null())
         .map(|(_, v)| json_text(v));
     for (key, value) in flat {
+        if key == quorix_analysis::ANALYSIS_VERSION_KEY
+            || key == format!("index.{}", quorix_analysis::ANALYSIS_VERSION_KEY)
+        {
+            return Err(QuorixError::Typed {
+                status: 400,
+                error_type: "validation_exception".to_owned(),
+                reason: format!(
+                    "Validation Failed: 1: private index setting [{key}] can not be set explicitly;"
+                ),
+                caused_by: None,
+            });
+        }
         reject_unsupported_setting(&key)?;
         let text = json_text(&value);
         if !value.is_null() {

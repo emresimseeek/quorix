@@ -962,6 +962,7 @@ pub fn text_field_options(field: &FieldMapping) -> TextFieldOptions {
         }),
         phrase_field: None,
         prefix_field: None,
+        sayt_subfields: None,
     }
 }
 

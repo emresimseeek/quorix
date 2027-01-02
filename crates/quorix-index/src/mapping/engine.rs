@@ -263,6 +263,14 @@ impl FieldIdRegistry {
                         crate::mapping::INDEX_COMPLETION_SUFFIX
                     ));
                 }
+                if field.field_type == FieldType::SearchAsYouType && field.indexed {
+                    let max = crate::mapping::schema::field_max_shingle_size(field).clamp(2, 4);
+                    for size in 2..=max {
+                        let _ = self.get_or_assign(&format!("{path}._{size}gram"));
+                    }
+                    let _ = self
+                        .get_or_assign(&format!("{path}{}", crate::mapping::INDEX_PREFIX_SUFFIX));
+                }
                 if field.field_type == FieldType::Text && field.indexed {
                     let params = crate::mapping::field_params(field);
                     if params.index_phrases {
@@ -1751,9 +1759,12 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             res?;
         }
 
-        // Emit automatic `_2gram`, `_3gram`, and `_index_prefix` sub-tokens for search_as_you_type.
+        // Legacy (< 1.3.1) indices emit pre-tokenized keyword sub-fields here; newer indices
+        // emit analyzer-aware text sub-fields in `DwptBuffer::index_text_field`.
         if field.field_type == FieldType::SearchAsYouType
             && field.indexed
+            && quorix_analysis::parse_analysis_version(&self.settings.extra)
+                < quorix_analysis::CURRENT_ANALYSIS_VERSION
             && let MappedValue::Text(s) = &val
         {
             let sayt = generate_search_as_you_type_tokens(
@@ -1800,13 +1811,20 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     continue;
                 }
                 let mut mf_ignored = false;
-                let mf_val = if matches!(mf_def.field_type, FieldType::Text | FieldType::Keyword) {
+                let modern_sayt = mf_def.field_type == FieldType::SearchAsYouType
+                    && quorix_analysis::parse_analysis_version(&self.settings.extra)
+                        >= quorix_analysis::CURRENT_ANALYSIS_VERSION;
+                let mf_val = if matches!(mf_def.field_type, FieldType::Text | FieldType::Keyword)
+                    || modern_sayt
+                {
                     if let Some(s) = as_str.clone() {
-                        Some(if mf_def.field_type == FieldType::Text {
-                            MappedValue::Text(s)
-                        } else {
-                            MappedValue::Keyword(self.normalize_keyword(mf_def, s))
-                        })
+                        Some(
+                            if matches!(mf_def.field_type, FieldType::Text) || modern_sayt {
+                                MappedValue::Text(s)
+                            } else {
+                                MappedValue::Keyword(self.normalize_keyword(mf_def, s))
+                            },
+                        )
                     } else {
                         self.coerce_scalar(&mf_path, mf_def, node, &mut mf_ignored)?
                     }

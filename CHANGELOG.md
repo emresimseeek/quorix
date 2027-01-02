@@ -202,6 +202,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `filter`, `filters`, `adjacency_matrix`, and `significant_text` aggregations now use the target index's analyzer
   registry instead of built-in analyzers only
   ([#330](https://github.com/emresimseeek/quorix/issues/330)).
+- Indices created from `1.3.1` on use updated index- and query-time analysis for `html_strip` (unclosed quotes and
+  numeric surrogate entities), `pattern_replace` (`$1_` on plain regexes and `CASE_INSENSITIVE` without
+  `UNICODE_CASE`), `truncate` and `length` (UTF-16 code units), `uax_url_email` (non-ASCII URL splitting, flag
+  emoji, and bare domain `<URL>` typing), and `search_as_you_type` (field analyzer, multi-field sub-fields, `text`
+  `_2gram`/`_3gram` fields with shingle analyzers, and `norms: false` with duplicate prefix counts on `_index_prefix`).
+  Existing indices keep the previous analysis at both write and query time until reindexed; an index created by `1.3.1`
+  and opened by `1.3.0` is written with the previous analysis there
+  ([#379](https://github.com/emresimseeek/quorix/issues/379),
+  [#380](https://github.com/emresimseeek/quorix/issues/380),
+  [#381](https://github.com/emresimseeek/quorix/issues/381),
+  [#382](https://github.com/emresimseeek/quorix/issues/382),
+  [#383](https://github.com/emresimseeek/quorix/issues/383),
+  [#384](https://github.com/emresimseeek/quorix/issues/384),
+  [#385](https://github.com/emresimseeek/quorix/issues/385)).
+- `match_phrase_prefix` with `slop > 0` could match a single occurrence in a document for both an earlier word and the
+  expanded prefix slot, returning reversed or distant documents that OpenSearch 3.10.1 excludes. Overlapping slots now
+  share a repeat group and collide only on the same position
+  ([#386](https://github.com/emresimseeek/quorix/issues/386)).
+- `match_phrase_prefix` on a `._index_prefix` sub-field returned HTTP `200` when the query analyzed to a single term
+  (for example after stopword removal). It is now rejected with HTTP `400` (`type [prefix]`), matching OpenSearch
+  3.10.1
+  ([#387](https://github.com/emresimseeek/quorix/issues/387)).
+- `prefix` queries on `._index_prefix` sub-fields ignored BM25 scoring by default and failed with `too_many_clauses` or
+  inflated scores when `case_insensitive: true` was combined with `rewrite: "scoring_boolean"`. Case-sensitive `prefix`
+  queries now score as term queries and `case_insensitive` boolean rewrites use `constant_score` (`1.0`)
+  ([#388](https://github.com/emresimseeek/quorix/issues/388)).
+- `fuzzy` queries on multi-valued `keyword` fields used an average field length of `1.0` whenever the segment also
+  contained `text` fields, producing wrong BM25 scores. Missing field BM25 statistics are now loaded from the segment
+  term dictionary
+  ([#389](https://github.com/emresimseeek/quorix/issues/389)).
+- `unified` highlighting on multi-valued fields with `no_match_size > 0` returned fallback snippets for unmatched
+  values when `number_of_fragments: 0` and leaked the `\u2029` paragraph separator into fallback fragments. It now
+  defers fallback snippets until no value matches and stops fallback excerpts at `\u2029`
+  ([#390](https://github.com/emresimseeek/quorix/issues/390)).
+- Invalid `\u` escape sequences (such as `\uZZZZ`) in `mapping` character filter rules were silently turned into a
+  literal `u` instead of failing. They now return HTTP `500` `runtime_exception`, matching OpenSearch 3.10.1
+  ([#391](https://github.com/emresimseeek/quorix/issues/391)).
 - The completion suggester decoded, analyzed and scanned every stored input of the field on each request. It now writes
   a hidden companion field (`<field>._index_completion`) ordered by the analyzed form and weight, with a max-weight
   summary tree so broad prefixes and fuzzy lookups skip most terms without holding a per-segment index on the heap.

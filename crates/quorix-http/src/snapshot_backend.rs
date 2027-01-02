@@ -393,6 +393,12 @@ impl EngineSnapshotBackend {
                 .cloned()
                 .unwrap_or(Value::Object(Map::new())),
         );
+        if let Some(ver) = def.get(quorix_analysis::ANALYSIS_VERSION_KEY) {
+            stored.insert(
+                quorix_analysis::ANALYSIS_VERSION_KEY.to_owned(),
+                ver.clone(),
+            );
+        }
         let blocks: Map<String, Value> = blocks
             .into_iter()
             .map(|(key, value)| (key, Value::String(value)))

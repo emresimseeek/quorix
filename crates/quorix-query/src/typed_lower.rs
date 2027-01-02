@@ -616,6 +616,9 @@ pub(crate) fn lower_typed_leaf(
     }
     match &query {
         Query::Prefix(q) => {
+            if q.field.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) {
+                return Ok(term_leaf(&q.field, &q.value, q.boost));
+            }
             if let Some(filters) = normalizer_of(&q.field, segments, sec)
                 && let Cow::Owned(normal) =
                     quorix_index::apply_normalizer_filters(&filters, Cow::Borrowed(&q.value))
@@ -626,6 +629,16 @@ pub(crate) fn lower_typed_leaf(
             }
         }
         Query::Wildcard(q) => {
+            if q.field.ends_with(quorix_index::INDEX_PREFIX_SUFFIX)
+                && matches!(
+                    q.rewrite,
+                    RewriteMode::ScoringBoolean | RewriteMode::ConstantScoreBoolean
+                )
+            {
+                let mut out = q.clone();
+                out.rewrite = RewriteMode::ConstantScore;
+                return Ok(Query::Wildcard(out));
+            }
             // OpenSearch normalizes wildcard patterns on keyword fields even with `case_insensitive`.
             if let Some(filters) = normalizer_of(&q.field, segments, sec)
                 && let Cow::Owned(normal) = normalize_wildcard_pattern(&q.value, &filters)

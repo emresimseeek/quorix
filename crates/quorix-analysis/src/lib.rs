@@ -2,6 +2,26 @@
 
 #![deny(unsafe_code)]
 
+/// Prefix used for synthetic `search_as_you_type` `_<n>gram` shingle analyzer names.
+pub const SAYT_SHINGLE_PREFIX: &str = "\u{1}shingle:";
+
+/// Private index setting recording which analysis behavior version created an index.
+pub const ANALYSIS_VERSION_KEY: &str = "__quorix_analysis_version";
+/// Legacy analysis behavior for indices created before 1.3.1 (when the key is absent).
+pub const LEGACY_ANALYSIS_VERSION: u32 = 1;
+/// Analysis behavior introduced in 1.3.1.
+pub const CURRENT_ANALYSIS_VERSION: u32 = 2;
+
+/// Parses the index analysis version from `IndexSettings.extra` (absent or invalid -> legacy `1`).
+#[must_use]
+pub fn parse_analysis_version(extra: &std::collections::BTreeMap<String, String>) -> u32 {
+    extra
+        .get(ANALYSIS_VERSION_KEY)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v >= LEGACY_ANALYSIS_VERSION)
+        .unwrap_or(LEGACY_ANALYSIS_VERSION)
+}
+
 pub mod analyze_api;
 pub mod char_filters;
 pub mod extra_tokenizers;

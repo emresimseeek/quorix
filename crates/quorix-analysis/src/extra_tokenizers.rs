@@ -142,8 +142,39 @@ pub(crate) fn compile_regex_with_flags(
 
 /// Checks if a character is an ASCII/Unicode letter or digit suitable for URL/email/host scans.
 #[inline]
-fn is_url_body_char(ch: char) -> bool {
-    !is_lucene_whitespace(ch) && !matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`')
+fn is_url_body_char(ch: char, modern: bool) -> bool {
+    if modern {
+        ch.is_ascii()
+            && (ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '-' | '.'
+                        | '_'
+                        | '~'
+                        | ':'
+                        | '/'
+                        | '?'
+                        | '#'
+                        | '['
+                        | ']'
+                        | '@'
+                        | '!'
+                        | '$'
+                        | '&'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '*'
+                        | '+'
+                        | ','
+                        | ';'
+                        | '='
+                        | '%'
+                ))
+    } else {
+        !is_lucene_whitespace(ch)
+            && !matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`')
+    }
 }
 
 #[inline]
@@ -156,7 +187,7 @@ fn is_trailing_url_punct(ch: char) -> bool {
 
 /// Tries to match a URL (`http://`, `https://`, `ftp://`, `file://`) starting at `tail[0]`.
 /// Returns byte length of the URL if matched.
-fn match_url_prefix(tail: &str) -> Option<usize> {
+fn match_url_prefix(tail: &str, modern: bool) -> Option<usize> {
     let head = tail.as_bytes();
     let lower_prefix_len = if head.len() >= 8 && head[..8].eq_ignore_ascii_case(b"https://") {
         8
@@ -173,7 +204,7 @@ fn match_url_prefix(tail: &str) -> Option<usize> {
 
     let mut end = lower_prefix_len;
     for ch in tail[lower_prefix_len..].chars() {
-        if !is_url_body_char(ch) {
+        if !is_url_body_char(ch, modern) {
             break;
         }
         end += ch.len_utf8();
@@ -346,6 +377,7 @@ fn match_acronym_prefix(bytes: &[u8], start: usize) -> Option<usize> {
 pub struct UaxUrlEmailTokenizer {
     max_token_length: usize,
     standard: StandardTokenizer,
+    modern: bool,
 }
 
 impl Default for UaxUrlEmailTokenizer {
@@ -361,15 +393,25 @@ impl UaxUrlEmailTokenizer {
         Self {
             max_token_length: DEFAULT_MAX_TOKEN_LENGTH,
             standard: StandardTokenizer::new(),
+            modern: true,
         }
     }
 
     /// Creates a `UaxUrlEmailTokenizer` with a validated `max_token_length`.
     pub fn try_with_max_token_length(max_token_length: usize) -> QuorixResult<Self> {
+        Self::try_with_max_token_length_version(max_token_length, crate::CURRENT_ANALYSIS_VERSION)
+    }
+
+    /// Creates a `UaxUrlEmailTokenizer` for the given index analysis version.
+    pub fn try_with_max_token_length_version(
+        max_token_length: usize,
+        version: u32,
+    ) -> QuorixResult<Self> {
         let len = validate_max_token_length(max_token_length)?;
         Ok(Self {
             max_token_length: len,
             standard: StandardTokenizer::with_max_token_length(len),
+            modern: version >= crate::CURRENT_ANALYSIS_VERSION,
         })
     }
 
@@ -388,7 +430,10 @@ impl Tokenizer for UaxUrlEmailTokenizer {
             let mut pos = cursor.byte_pos;
             while pos < len {
                 let ch = input[pos..].chars().next()?;
-                if ch.is_alphanumeric() || is_cjk_or_emoji(ch) {
+                if ch.is_alphanumeric()
+                    || is_cjk_or_emoji(ch)
+                    || (self.modern && is_regional_indicator(ch))
+                {
                     break;
                 }
                 pos += ch.len_utf8();
@@ -401,7 +446,7 @@ impl Tokenizer for UaxUrlEmailTokenizer {
             cursor.state = 0;
 
             let tail = &input[pos..];
-            if let Some(url_len) = match_url_prefix(tail) {
+            if let Some(url_len) = match_url_prefix(tail, self.modern) {
                 let end = pos + url_len;
                 let text = &input[pos..end];
                 let start_utf16 = cursor.advance_utf16(input, pos);
@@ -438,6 +483,29 @@ impl Tokenizer for UaxUrlEmailTokenizer {
                         pos_inc: 1,
                         pos_len: 1,
                         kind: TokenKind::Email,
+                    });
+                }
+                continue;
+            }
+
+            if self.modern
+                && let Some(dom_len) = match_bare_url_domain(tail)
+            {
+                let end = pos + dom_len;
+                let text = &input[pos..end];
+                let start_utf16 = cursor.advance_utf16(input, pos);
+                let end_utf16 = cursor.advance_utf16(input, end);
+                cursor.byte_pos = end;
+                if usize::try_from(end_utf16.saturating_sub(start_utf16)).unwrap_or(usize::MAX)
+                    <= self.max_token_length
+                {
+                    return Some(TokenRef {
+                        text,
+                        start_utf16,
+                        end_utf16,
+                        pos_inc: 1,
+                        pos_len: 1,
+                        kind: TokenKind::Url,
                     });
                 }
                 continue;
@@ -729,6 +797,34 @@ fn is_southeast_asian(ch: char) -> bool {
 fn is_emoji_like(ch: char) -> bool {
     let cp = ch as u32;
     (0x1F300..=0x1FAFF).contains(&cp) || (0x2600..=0x27BF).contains(&cp)
+}
+
+#[inline]
+fn is_regional_indicator(ch: char) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&(ch as u32))
+}
+
+/// Recognizes bare domain names such as `mail.com.tr` as `<URL>` when the final label is an
+/// ASCII alphabetic TLD of at least two characters (so version strings like `v2.4` stay `<ALPHANUM>`).
+fn match_bare_url_domain(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    let dom_len = match_domain_prefix(bytes, 0)?;
+    let domain = &bytes[..dom_len];
+    let last_dot = domain.iter().rposition(|&b| b == b'.')?;
+    let tld = &domain[last_dot + 1..];
+    if tld.len() < 2 || !tld.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    // Reject immediately glued trailing email/path/word characters so `a.b@c.com` stays email.
+    if dom_len < bytes.len()
+        && (bytes[dom_len].is_ascii_alphanumeric() || matches!(bytes[dom_len], b'@' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(dom_len)
 }
 
 #[inline]
