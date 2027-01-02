@@ -14,8 +14,7 @@ use quorix_index::{
     FieldInfosProto, INDEX_COMPLETION_SUFFIX, IdEntry, IdPrimaryIndexWriter, LiveDocs,
     MergeSegmentInput, PostingInput, PostingsSectionWriter, QsegReader, QsegSegmentReader,
     QsegWriter, SectionKind, SegmentReader, TermDictSectionWriter, TermMeta, compact_segments,
-    completion_leaf_weight_auto, encode_completion_leaf, encode_completion_term,
-    join_completion_tokens,
+    completion_leaf_weight, encode_completion_leaf, encode_completion_term, join_completion_tokens,
 };
 use quorix_query::{AnalyzerRegistry, analyze_suggest_tokens};
 use quorix_search::suggest::completion_lookup::{lookup_index, lookup_index_exhaustive};
@@ -194,7 +193,7 @@ fn build_completion_qseg_marked(
             let inputs: Vec<PostingInput> =
                 dlist.iter().map(|&d| PostingInput::new(d, 1, 0)).collect();
             let meta = postings.write_term(&inputs, false).expect("comp postings");
-            if let Some(w) = completion_leaf_weight_auto(&term) {
+            if let Some(w) = completion_leaf_weight(&term) {
                 summary_builder.push(&term[1..], w, first_doc);
             }
             comp_entries.push((term, TermMeta::from(&meta)));
@@ -798,4 +797,482 @@ fn companion_matches_exhaustive_contexts_prefix_boost_and_overlap() {
             }
         }
     }
+}
+
+#[test]
+fn p2_f1_context_hex_keys_match_exhaustive() {
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let ctx_defs = vec![
+        CompletionContextDef {
+            name: "other".to_owned(),
+            kind: CompletionContextKind::Category,
+            path: None,
+            precision: 0,
+        },
+        CompletionContextDef {
+            name: "cat".to_owned(),
+            kind: CompletionContextKind::Category,
+            path: None,
+            precision: 0,
+        },
+    ];
+    let info = CompletionFieldInfo {
+        analyzer: "keyword".to_owned(),
+        search_analyzer: "keyword".to_owned(),
+        preserve_separators: true,
+        preserve_position_increments: true,
+        contexts: ctx_defs.clone(),
+    };
+
+    let mut docs = Vec::new();
+    // Block 0: 64 low-weight "f" keys ending below "ffffffff0"
+    for i in 0..64_u32 {
+        docs.push(DocSpec {
+            id: format!("b0_{i}"),
+            inputs: vec![(
+                format!("fa{:06}", i),
+                10,
+                vec![("cat".to_owned(), "us".to_owned())],
+            )],
+            deleted: false,
+        });
+    }
+    // Block 1: "ffffffff0" (real weight 50_000, misparsed by auto as u32::MAX - 0xffffffff = 0)
+    // plus 63 filler docs with weight 1 so Block 1's summary max_weight is 1.
+    docs.push(DocSpec {
+        id: "target_fff".to_owned(),
+        inputs: vec![(
+            "ffffffff0".to_owned(),
+            50_000,
+            vec![("cat".to_owned(), "us".to_owned())],
+        )],
+        deleted: false,
+    });
+    for i in 0..63_u32 {
+        docs.push(DocSpec {
+            id: format!("b1_{i}"),
+            inputs: vec![(
+                format!("ffg{:05}", i),
+                1,
+                vec![("cat".to_owned(), "us".to_owned())],
+            )],
+            deleted: false,
+        });
+    }
+    // Block 2: a plain leaf with weight 100 that pops ahead of corrupted Block 1 (max_weight=1).
+    docs.push(DocSpec {
+        id: "decoy".to_owned(),
+        inputs: vec![(
+            "fzz_decoy".to_owned(),
+            100,
+            vec![("cat".to_owned(), "us".to_owned())],
+        )],
+        deleted: false,
+    });
+
+    // Directly build using the keyword analyzer so digits '0'/'1' stay intact in analyzed keys.
+    let doc_count = docs.len() as u32;
+    let mut qseg = QsegWriter::new(ulid(901), doc_count).expect("QsegWriter::new");
+    let mut raw_terms: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut comp_terms: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+    let mut id_writer = IdPrimaryIndexWriter::new();
+    for (idx, doc) in docs.iter().enumerate() {
+        let doc_id = idx as u32;
+        id_writer
+            .add(
+                doc.id.clone(),
+                IdEntry::new(
+                    doc_id,
+                    1,
+                    quorix_common::SeqNo::new(u64::from(doc_id)).expect("seq"),
+                    quorix_common::PrimaryTerm::new(1),
+                )
+                .expect("id entry"),
+            )
+            .expect("id insert");
+        for (input, weight, contexts) in &doc.inputs {
+            raw_terms
+                .entry(encode_completion_term(input, *weight, contexts))
+                .or_default()
+                .push(doc_id);
+            for (cname, cval) in contexts {
+                let cidx = ctx_defs.iter().position(|d| &d.name == cname).expect("ctx");
+                let leaf = encode_completion_leaf(
+                    Some((cidx as u8, cval.as_bytes())),
+                    input.as_bytes(),
+                    *weight,
+                    input,
+                    &[],
+                );
+                comp_terms.entry(leaf).or_default().push(doc_id);
+            }
+        }
+    }
+    let mut postings = PostingsSectionWriter::new();
+    let mut term_dict = TermDictSectionWriter::new();
+    let fields = vec![
+        FieldInfoEntry {
+            field_id: 1,
+            name: "suggest".to_owned(),
+            field_type: "completion".to_owned(),
+            multi_valued: true,
+            indexed: true,
+            doc_values: false,
+            stored: false,
+            norms: false,
+            has_positions: false,
+            has_offsets: false,
+            analyzer: Some("keyword".to_owned()),
+            similarity: None,
+        },
+        FieldInfoEntry {
+            field_id: 2,
+            name: format!("suggest{INDEX_COMPLETION_SUFFIX}"),
+            field_type: "keyword".to_owned(),
+            multi_valued: true,
+            indexed: true,
+            doc_values: false,
+            stored: false,
+            norms: false,
+            has_positions: false,
+            has_offsets: false,
+            analyzer: None,
+            similarity: None,
+        },
+    ];
+    let mut raw_entries = Vec::new();
+    for (term, mut dlist) in raw_terms {
+        dlist.sort_unstable();
+        dlist.dedup();
+        let inputs: Vec<PostingInput> = dlist.iter().map(|&d| PostingInput::new(d, 1, 0)).collect();
+        let meta = postings.write_term(&inputs, true).expect("raw postings");
+        raw_entries.push((term.into_bytes(), TermMeta::from(&meta)));
+    }
+    term_dict
+        .write_field(
+            1,
+            u64::from(doc_count),
+            raw_entries.iter().map(|(b, m)| (b.as_slice(), *m)),
+        )
+        .expect("write raw");
+    let mut comp_entries = Vec::new();
+    let mut summary_builder = CompletionSummaryBuilder::new();
+    for (term, mut dlist) in comp_terms {
+        dlist.sort_unstable();
+        dlist.dedup();
+        let first_doc = dlist[0];
+        let inputs: Vec<PostingInput> = dlist.iter().map(|&d| PostingInput::new(d, 1, 0)).collect();
+        let meta = postings.write_term(&inputs, false).expect("comp postings");
+        if let Some(w) = completion_leaf_weight(&term) {
+            summary_builder.push(&term[1..], w, first_doc);
+        }
+        comp_entries.push((term, TermMeta::from(&meta)));
+    }
+    for (summary_term, anchor_doc) in summary_builder.finish() {
+        let single = [PostingInput::new(anchor_doc, 1, 0)];
+        let meta = postings
+            .write_term(&single, false)
+            .expect("summary postings");
+        comp_entries.push((summary_term, TermMeta::from(&meta)));
+    }
+    term_dict
+        .write_field(
+            2,
+            u64::from(doc_count),
+            comp_entries.iter().map(|(b, m)| (b.as_slice(), *m)),
+        )
+        .expect("write comp");
+    qseg.add_valid_completion_companion(2);
+    qseg.add_field_infos(&FieldInfosProto {
+        fields,
+        schema_version: 1,
+    })
+    .expect("field infos");
+    qseg.add_section(SectionKind::Postings, postings.finish())
+        .expect("postings");
+    let (td_bytes, _) = term_dict.finish().expect("td");
+    qseg.add_section(SectionKind::TermDictFst, td_bytes)
+        .expect("td sec");
+    id_writer.write_to_qseg(&mut qseg).expect("ids");
+    let (bytes, _) = qseg.into_bytes().expect("finish");
+    let qseg = Arc::new(QsegReader::open_bytes(bytes).expect("open"));
+    let mut live = LiveDocs::new_all_live(qseg.segment_ulid(), doc_count).expect("live");
+    for (idx, doc) in docs.iter().enumerate() {
+        if doc.deleted {
+            live.delete(idx as u32).expect("delete");
+        }
+    }
+    let segs = vec![to_reader(qseg, live, &[])];
+
+    for &prefix in &["", "d", "deadbeef0", "f", "ffffffff0", "a"] {
+        for &size in &[1_usize, 3, 10] {
+            for &skip_duplicates in &[false, true] {
+                let mut spec = CompletionSuggestSpec::new("suggest")
+                    .with_size(size)
+                    .with_skip_duplicates(skip_duplicates);
+                spec.shard_size = Some(size);
+                spec.contexts.insert(
+                    "cat".to_owned(),
+                    ContextFilterValue::Queries(vec![ContextQueryItem {
+                        context: ContextQueryValue::Text("us".to_owned()),
+                        boost: 1,
+                        prefix: false,
+                        precision: None,
+                        neighbours: Vec::new(),
+                    }]),
+                );
+                let params = CompletionLookupParams {
+                    prefix: Some(prefix),
+                    regex: None,
+                    text: None,
+                };
+                assert_parity(
+                    &format!("f1 p={prefix} size={size} dedup={skip_duplicates}"),
+                    &spec,
+                    &info,
+                    &params,
+                    &segs,
+                    &analyzers,
+                    &sec,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn p2_f2_stacked_synonyms_sharing_order_match_exhaustive() {
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let info = CompletionFieldInfo {
+        analyzer: "simple".to_owned(),
+        search_analyzer: "simple".to_owned(),
+        preserve_separators: true,
+        preserve_position_increments: true,
+        contexts: Vec::new(),
+    };
+
+    // Build a segment manually with stacked synonym leaf `earlier_forms = ["new york"]` on doc 0
+    // sharing order `"ny"` with doc 1 (weight 10, no earlier_forms), while doc 2 `"nz"` has weight 50.
+    let doc_count = 3_u32;
+    let mut qseg = QsegWriter::new(ulid(902), doc_count).expect("QsegWriter::new");
+    let mut id_writer = IdPrimaryIndexWriter::new();
+    let mut raw_terms: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut comp_terms: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+
+    let entries = [
+        (
+            "d0",
+            "NY",
+            100_u32,
+            b"ny".as_slice(),
+            vec![b"new york".as_slice()],
+        ),
+        ("d1", "ny", 10_u32, b"ny".as_slice(), vec![]),
+        ("d2", "nz", 50_u32, b"nz".as_slice(), vec![]),
+    ];
+    for (i, (id, input, weight, key, earlier)) in entries.iter().enumerate() {
+        let doc_id = i as u32;
+        id_writer
+            .add(
+                (*id).to_owned(),
+                IdEntry::new(
+                    doc_id,
+                    1,
+                    quorix_common::SeqNo::new(u64::from(doc_id)).expect("seq"),
+                    quorix_common::PrimaryTerm::new(1),
+                )
+                .expect("id entry"),
+            )
+            .expect("id insert");
+        let encoded = encode_completion_term(input, *weight, &[]);
+        raw_terms.entry(encoded).or_default().push(doc_id);
+        let leaf = encode_completion_leaf(None, key, *weight, input, earlier);
+        comp_terms.entry(leaf).or_default().push(doc_id);
+    }
+
+    let mut postings = PostingsSectionWriter::new();
+    let mut term_dict = TermDictSectionWriter::new();
+    let fields = vec![
+        FieldInfoEntry {
+            field_id: 1,
+            name: "suggest".to_owned(),
+            field_type: "completion".to_owned(),
+            multi_valued: true,
+            indexed: true,
+            doc_values: false,
+            stored: false,
+            norms: false,
+            has_positions: false,
+            has_offsets: false,
+            analyzer: Some("simple".to_owned()),
+            similarity: None,
+        },
+        FieldInfoEntry {
+            field_id: 2,
+            name: format!("suggest{INDEX_COMPLETION_SUFFIX}"),
+            field_type: "keyword".to_owned(),
+            multi_valued: true,
+            indexed: true,
+            doc_values: false,
+            stored: false,
+            norms: false,
+            has_positions: false,
+            has_offsets: false,
+            analyzer: None,
+            similarity: None,
+        },
+    ];
+    let mut raw_entries = Vec::new();
+    for (term, dlist) in raw_terms {
+        let inputs: Vec<PostingInput> = dlist.iter().map(|&d| PostingInput::new(d, 1, 0)).collect();
+        let meta = postings.write_term(&inputs, true).expect("raw postings");
+        raw_entries.push((term.into_bytes(), TermMeta::from(&meta)));
+    }
+    term_dict
+        .write_field(
+            1,
+            u64::from(doc_count),
+            raw_entries.iter().map(|(b, m)| (b.as_slice(), *m)),
+        )
+        .expect("raw field");
+    let mut comp_entries = Vec::new();
+    for (term, dlist) in comp_terms {
+        let inputs: Vec<PostingInput> = dlist.iter().map(|&d| PostingInput::new(d, 1, 0)).collect();
+        let meta = postings.write_term(&inputs, false).expect("comp postings");
+        comp_entries.push((term, TermMeta::from(&meta)));
+    }
+    term_dict
+        .write_field(
+            2,
+            u64::from(doc_count),
+            comp_entries.iter().map(|(b, m)| (b.as_slice(), *m)),
+        )
+        .expect("comp field");
+    qseg.add_valid_completion_companion(2);
+    qseg.add_field_infos(&FieldInfosProto {
+        fields,
+        schema_version: 1,
+    })
+    .expect("field infos");
+    qseg.add_section(SectionKind::Postings, postings.finish())
+        .expect("postings");
+    let (td_bytes, _) = term_dict.finish().expect("td");
+    qseg.add_section(SectionKind::TermDictFst, td_bytes)
+        .expect("td sec");
+    id_writer.write_to_qseg(&mut qseg).expect("ids");
+    let (bytes, _) = qseg.into_bytes().expect("finish");
+    let reader = Arc::new(QsegReader::open_bytes(bytes).expect("open"));
+    let live = LiveDocs::new_all_live(reader.segment_ulid(), doc_count).expect("live");
+    let segs = vec![to_reader(reader, live, &[])];
+
+    // Fast path must pop OrderGroup("ny") (upper 100), filter d0 via earlier_forms ("new york"
+    // matches prefix "n"), and NOT stream d1 (weight 10) before d2 ("nz", weight 50).
+    for &size in &[1_usize, 2, 3] {
+        for &skip_duplicates in &[false, true] {
+            let mut spec = CompletionSuggestSpec::new("suggest")
+                .with_size(size)
+                .with_skip_duplicates(skip_duplicates);
+            spec.shard_size = Some(size);
+            let params = CompletionLookupParams {
+                prefix: Some("n"),
+                regex: None,
+                text: None,
+            };
+            let fast =
+                lookup_index(&spec, &info, &params, &segs, &[0], &analyzers, &sec).expect("fast");
+            assert_eq!(
+                fast[0].text,
+                "nz",
+                "f2 size={size} dedup={skip_duplicates}: expected nz (50) before ny (10), got {:?}",
+                fast.iter().map(|h| (&h.text, h.score)).collect::<Vec<_>>()
+            );
+            assert_eq!(fast[0].score, 50.0);
+        }
+    }
+}
+
+#[test]
+fn p2_f3_non_ascii_fuzzy_scores_use_code_points() {
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let info = CompletionFieldInfo {
+        analyzer: "simple".to_owned(),
+        search_analyzer: "simple".to_owned(),
+        preserve_separators: true,
+        preserve_position_increments: true,
+        contexts: Vec::new(),
+    };
+    let docs = vec![
+        DocSpec {
+            id: "tr1".to_owned(),
+            inputs: vec![("şirketler".to_owned(), 10, vec![])],
+            deleted: false,
+        },
+        DocSpec {
+            id: "fr1".to_owned(),
+            inputs: vec![("café".to_owned(), 10, vec![])],
+            deleted: false,
+        },
+    ];
+    let (qseg, live) = build_completion_qseg(903, "suggest", &docs, &[], true, &analyzers);
+    let segs = vec![to_reader(qseg, live, &[])];
+
+    let fuzzy = CompletionFuzzy {
+        unicode_aware: true,
+        min_length: 3,
+        prefix_length: 1,
+        ..Default::default()
+    };
+    let spec = CompletionSuggestSpec::new("suggest")
+        .with_size(5)
+        .with_fuzzy(fuzzy);
+
+    // With unicode_aware=true and default AUTO fuzziness (max_edits=1), the shortest
+    // accepted prefix of "şirketler" for "şirket" is "şirke" (5 code points,
+    // path_score(10, 5) = 50.0), not 0 bytes (path_score(10, 0) = 10.0).
+    let params_tr = CompletionLookupParams {
+        prefix: Some("şirket"),
+        regex: None,
+        text: None,
+    };
+    let fast_tr =
+        lookup_index(&spec, &info, &params_tr, &segs, &[0], &analyzers, &sec).expect("fast");
+    let exh_tr = lookup_index_exhaustive(&spec, &info, &params_tr, &segs, &[0], &analyzers, &sec)
+        .expect("exh");
+    assert_eq!(fast_tr.len(), 1);
+    assert_eq!(exh_tr.len(), 1);
+    assert!(
+        (fast_tr[0].score - 50.0).abs() < 1e-4,
+        "fast unicode_aware score for şirket -> şirketler: got {}, expected 50.0",
+        fast_tr[0].score
+    );
+    assert!(
+        (exh_tr[0].score - 50.0).abs() < 1e-4,
+        "exhaustive unicode_aware score for şirket -> şirketler: got {}, expected 50.0",
+        exh_tr[0].score
+    );
+
+    let params_fr = CompletionLookupParams {
+        prefix: Some("café"),
+        regex: None,
+        text: None,
+    };
+    let fast_fr =
+        lookup_index(&spec, &info, &params_fr, &segs, &[0], &analyzers, &sec).expect("fast");
+    let exh_fr = lookup_index_exhaustive(&spec, &info, &params_fr, &segs, &[0], &analyzers, &sec)
+        .expect("exh");
+    // AUTO fuzziness is max_edits=1 -> shortest accepted prefix is "caf" (3 code points,
+    // path_score(10, 3) = 30.0).
+    assert!(
+        (fast_fr[0].score - 30.0).abs() < 1e-4,
+        "fast unicode_aware score for café -> café: got {}, expected 30.0",
+        fast_fr[0].score
+    );
+    assert!(
+        (exh_fr[0].score - 30.0).abs() < 1e-4,
+        "exhaustive unicode_aware score for café -> café: got {}, expected 30.0",
+        exh_fr[0].score
+    );
 }

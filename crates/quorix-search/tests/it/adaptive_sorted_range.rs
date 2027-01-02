@@ -814,3 +814,151 @@ fn randomized_leaf_boundary_and_shard_parity_matches_reference() {
         );
     }
 }
+
+/// P2-F8 / Gap G1: sparse sort fields where an extra term filter matches exactly
+/// `bkd_sort.point_count()` documents must never be dropped as matching the whole segment.
+#[test]
+fn p2_f8_sparse_sort_field_matches_exhaustive_oracle() {
+    let coord = make_coordinator(2);
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+
+    // Direct counterexample from P2-F8: docs 0..50 have ts + status=1, docs 50..100 omit ts + status=2.
+    let mut ts = Vec::with_capacity(100);
+    let mut status = Vec::with_capacity(100);
+    for i in 0..100_i64 {
+        if i < 50 {
+            ts.push(Some(1000 + i));
+            status.push(Some(1));
+        } else {
+            ts.push(None);
+            status.push(Some(2));
+        }
+    }
+    let seg = build_log_segment(7001, &ts, &status, &[], &[]);
+    let segs = [seg];
+    let q = Query::Bool(BoolQuery {
+        filter: vec![
+            Query::Range(RangeQuery {
+                field: "@timestamp".to_owned(),
+                lower: RangeBound::Included(RangeValue::DateMillis(1000)),
+                upper: RangeBound::Included(RangeValue::DateMillis(2000)),
+                boost: 1.0,
+                relation: quorix_query::RangeRelation::Intersects,
+            }),
+            Query::Term(TermQuery {
+                field: "status".to_owned(),
+                value: TermValue::Int(2),
+                doc_freq: None,
+                boost: 1.0,
+            }),
+        ],
+        ..BoolQuery::default()
+    });
+    let mut fast_req = SearchRequest::new("logs", q.clone());
+    fast_req.size = 20;
+    fast_req.track_total_hits = TrackTotalHits::Accurate;
+    fast_req.sort = vec![SortSpec::field("@timestamp").with_order(SortOrder::Asc)];
+    let mut oracle_req = fast_req.clone();
+    oracle_req.track_scores = true;
+    let fast = coord
+        .search(&segs, &fast_req, &analyzers, &sec, CancellationToken::new())
+        .expect("fast");
+    let oracle = coord
+        .search(
+            &segs,
+            &oracle_req,
+            &analyzers,
+            &sec,
+            CancellationToken::new(),
+        )
+        .expect("oracle");
+    assert_eq!(
+        fast.total_hits.value, 0,
+        "no doc has both ts in range and status=2"
+    );
+    assert_eq!(fast.total_hits, oracle.total_hits);
+    assert!(fast.hits.is_empty());
+
+    // Seeded sweep across sparse sort columns, random term counts (often equaling point_count),
+    // optional deletes, and DLS.
+    let mut rng = 0x5eed_f800_0001_u64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for case in 0..80_u32 {
+        let doc_count = 60 + (next() % 140) as usize;
+        let present_count = 10 + (next() % (doc_count as u64 - 15)) as usize;
+        let mut ts_vals = Vec::with_capacity(doc_count);
+        let mut st_vals = Vec::with_capacity(doc_count);
+        for d in 0..doc_count {
+            if d < present_count {
+                ts_vals.push(Some(1000 + (next() % 500) as i64));
+                st_vals.push(Some((next() % 3) as i64));
+            } else {
+                ts_vals.push(None);
+                // Bias half the cases so status=2 has count == present_count.
+                st_vals.push(Some(if case.is_multiple_of(2) {
+                    2
+                } else {
+                    (next() % 4) as i64
+                }));
+            }
+        }
+        let deleted: Vec<u32> = if case % 4 == 0 {
+            (0..doc_count as u32).filter(|d| d % 11 == 0).collect()
+        } else {
+            Vec::new()
+        };
+        let s = build_log_segment(7100 + u64::from(case), &ts_vals, &st_vals, &deleted, &[]);
+        let slice = [s];
+        let lo = 1000 + (next() % 200) as i64;
+        let hi = lo + 100 + (next() % 400) as i64;
+        let target_status = (next() % 4) as i64;
+        let query = Query::Bool(BoolQuery {
+            filter: vec![
+                Query::Range(RangeQuery {
+                    field: "@timestamp".to_owned(),
+                    lower: RangeBound::Included(RangeValue::DateMillis(lo)),
+                    upper: RangeBound::Included(RangeValue::DateMillis(hi)),
+                    boost: 1.0,
+                    relation: quorix_query::RangeRelation::Intersects,
+                }),
+                Query::Term(TermQuery {
+                    field: "status".to_owned(),
+                    value: TermValue::Int(target_status),
+                    doc_freq: None,
+                    boost: 1.0,
+                }),
+            ],
+            ..BoolQuery::default()
+        });
+        let order = if case.is_multiple_of(2) {
+            SortOrder::Asc
+        } else {
+            SortOrder::Desc
+        };
+        let mut req = SearchRequest::new("logs", query);
+        req.size = 15;
+        req.track_total_hits = TrackTotalHits::Accurate;
+        req.sort = vec![
+            SortSpec::field("@timestamp").with_order(order),
+            SortSpec::doc_asc(),
+        ];
+        let mut ref_req = req.clone();
+        ref_req.track_scores = true;
+        let got = coord
+            .search(&slice, &req, &analyzers, &sec, CancellationToken::new())
+            .expect("fast");
+        let exp = coord
+            .search(&slice, &ref_req, &analyzers, &sec, CancellationToken::new())
+            .expect("oracle");
+        assert_eq!(got.total_hits, exp.total_hits, "case {case} total_hits");
+        let gids: Vec<&str> = got.hits.iter().map(|h| h.id.as_str()).collect();
+        let eids: Vec<&str> = exp.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(gids, eids, "case {case} ids");
+    }
+}

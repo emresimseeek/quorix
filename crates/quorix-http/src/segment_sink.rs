@@ -703,7 +703,7 @@ fn add_inverted_sections(
                 if let Some(builder) = completion_summary.as_mut()
                     && let Some(first_doc) = first_doc_id
                     && let Some(term_bytes) = arena.term_bytes(term_id)
-                    && let Some(weight) = quorix_index::completion_leaf_weight_auto(term_bytes)
+                    && let Some(weight) = quorix_index::completion_leaf_weight(term_bytes)
                 {
                     builder.push(&term_bytes[1..], weight, first_doc);
                 }

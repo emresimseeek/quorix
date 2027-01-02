@@ -2543,7 +2543,7 @@ fn merge_inverted_sections(
 
             field_writer.add_term(&current_term, merged_meta)?;
             if let Some(builder) = completion_summary.as_mut()
-                && let Some(weight) = crate::mapping::completion_leaf_weight_auto(&current_term)
+                && let Some(weight) = crate::mapping::completion_leaf_weight(&current_term)
             {
                 builder.push(&current_term[1..], weight, merged_postings[0].doc_id);
             }
