@@ -4663,19 +4663,23 @@ fn take_script(
         .iter()
         .position(|s| s.context == context && s.spec == *spec)
     {
-        return Ok(scripts.swap_remove(at));
+        let mut cached = scripts.swap_remove(at);
+        cached.compiled.set_cancel(ctx.cancel);
+        return Ok(cached);
     }
     let live = u64::from(ctx.segment.effective_live_docs(ctx.sec).count_ones());
+    let mut compiled =
+        crate::script_exec::CompiledSearchScript::compile_for_segment(spec, context, live)?;
+    compiled.set_cancel(ctx.cancel);
     Ok(SegmentScript {
         spec: spec.clone(),
         context,
-        compiled: crate::script_exec::CompiledSearchScript::compile_for_segment(
-            spec, context, live,
-        )?,
+        compiled,
     })
 }
 
-fn keep_script(script: SegmentScript, ctx: &mut ExecCtx<'_, '_>) {
+fn keep_script(mut script: SegmentScript, ctx: &mut ExecCtx<'_, '_>) {
+    script.compiled.set_cancel(None);
     if ctx.scratch.scripts.len() < SEGMENT_SCRIPTS_MAX {
         ctx.scratch.scripts.push(script);
     }

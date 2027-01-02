@@ -67,6 +67,8 @@ pub struct Tier0Inputs<'a> {
     pub ctx: Option<DefValue>,
     /// `state` map for scripted metric aggregations.
     pub state: Option<DefValue>,
+    /// Optional cooperative cancellation flag polled at entry and every 4,096 loop iterations.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for Tier0Inputs<'_> {
@@ -78,6 +80,7 @@ impl std::fmt::Debug for Tier0Inputs<'_> {
             .field("score", &self.score)
             .field("ctx", &self.ctx)
             .field("state", &self.state)
+            .field("has_cancel", &self.cancel.is_some())
             .finish()
     }
 }
@@ -91,6 +94,7 @@ impl<'a> Default for Tier0Inputs<'a> {
             score: 0.0,
             ctx: None,
             state: None,
+            cancel: None,
         }
     }
 }
@@ -141,6 +145,13 @@ impl<'a> Tier0Inputs<'a> {
     #[must_use]
     pub const fn with_state(mut self, state: DefValue) -> Self {
         self.state = Some(state);
+        self
+    }
+
+    /// Attaches a cooperative cancellation flag.
+    #[must_use]
+    pub const fn with_cancel(mut self, cancel: &'a std::sync::atomic::AtomicBool) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 }
@@ -224,6 +235,10 @@ impl Tier0Vm {
         let vtable = ScriptHelperVtable::default_vtable();
         let mut ctx = ScriptVmCtx::new(arena, &vtable, self.fuel);
         ctx.max_call_depth = self.max_call_depth;
+        ctx.cancel = inputs.cancel.map_or(std::ptr::null(), std::ptr::from_ref);
+        if ctx.is_cancelled() {
+            return Err(ScriptError::Cancelled);
+        }
         let mut scratch = arena.scratch.take().unwrap_or_default();
         scratch.strings.clear();
         scratch.strings.resize(program.constants.len(), None);
@@ -2737,6 +2752,7 @@ fn is_uncatchable(err: &ScriptError) -> bool {
     matches!(
         err,
         ScriptError::FuelExhausted
+            | ScriptError::Cancelled
             | ScriptError::CallDepthExceeded
             | ScriptError::MemoryLimitExceeded { .. }
             | ScriptError::Compile(_)
@@ -7428,6 +7444,7 @@ fn is_limit(error: &ScriptError) -> bool {
         error,
         ScriptError::MemoryLimitExceeded { .. }
             | ScriptError::FuelExhausted
+            | ScriptError::Cancelled
             | ScriptError::CallDepthExceeded
             | ScriptError::NullPointer
     )

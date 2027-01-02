@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use quorix_common::sort_mode::{reduce_bool, reduce_f64, reduce_i64, reduce_u64};
-use quorix_common::{QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{CancellationToken, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, SelectionMask, geo_distance_meters};
 
@@ -555,6 +555,7 @@ pub fn extract_window_sort_keys_with_analyzers(
         analyzers,
         false,
         None,
+        None,
         out_per_field,
     )
 }
@@ -587,6 +588,7 @@ pub(crate) fn extract_window_sort_keys_with_cache(
         analyzers,
         false,
         nested_filter_cache,
+        None,
         out_per_field,
     )
 }
@@ -607,6 +609,7 @@ pub(crate) fn extract_window_sort_keys_deferring_ids(
     sec: &SecurityContext,
     analyzers: &quorix_query::AnalyzerRegistry,
     nested_filter_cache: Option<&mut NestedSortFilterCache>,
+    cancel: Option<&CancellationToken>,
     out_per_field: &mut Vec<[SortValue; MICRO_BATCH_DOCS]>,
 ) -> QuorixResult<()> {
     extract_window_sort_keys_inner(
@@ -622,6 +625,7 @@ pub(crate) fn extract_window_sort_keys_deferring_ids(
         analyzers,
         true,
         nested_filter_cache,
+        cancel,
         out_per_field,
     )
 }
@@ -640,6 +644,7 @@ fn extract_window_sort_keys_inner(
     analyzers: &quorix_query::AnalyzerRegistry,
     defer_ids: bool,
     mut nested_filter_cache: Option<&mut NestedSortFilterCache>,
+    cancel: Option<&CancellationToken>,
     out_per_field: &mut Vec<[SortValue; MICRO_BATCH_DOCS]>,
 ) -> QuorixResult<()> {
     // Ensure scratch matrix matches `sort_specs.len()` and is initialized to missing/custom.
@@ -766,6 +771,7 @@ fn extract_window_sort_keys_inner(
                     compiled.referenced_fields(),
                 );
                 compiled.maybe_promote_tier1(bridge.live_doc_count());
+                compiled.set_cancel(cancel);
                 let mut script_err: Option<QuorixError> = None;
                 active_mask.for_each_active(|rel| {
                     if script_err.is_some() {

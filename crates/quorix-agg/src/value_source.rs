@@ -119,9 +119,16 @@ where
         };
         let mut columns = Vec::with_capacity(defs.len());
         for (at, def) in defs.iter().enumerate() {
-            let column = build_column(segment.as_ref(), sec, def, &docs, max_doc, at, &|doc| {
-                ctx.score(seg_idx, doc)
-            })?;
+            let column = build_column(
+                segment.as_ref(),
+                sec,
+                def,
+                &docs,
+                max_doc,
+                at,
+                ctx.cancel(),
+                &|doc| ctx.score(seg_idx, doc),
+            )?;
             tracker.reserve(column.column.heap_bytes() as u64)?;
             columns.push(column);
         }
@@ -570,6 +577,7 @@ fn script_error(reason: impl Into<String>) -> QuorixError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_column(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
@@ -577,6 +585,7 @@ fn build_column(
     docs: &Docs,
     max_doc: u32,
     at: usize,
+    cancel: Option<&quorix_common::CancellationToken>,
     score_of: &dyn Fn(u32) -> f32,
 ) -> QuorixResult<OverlayColumn> {
     let field_id = def
@@ -597,6 +606,7 @@ fn build_column(
         .map(|c| SegmentDocValuesBridge::new(segment, sec, c.referenced_fields()));
     if let (Some(c), Some(b)) = (compiled.as_mut(), bridge.as_ref()) {
         c.maybe_promote_tier1(b.live_doc_count());
+        c.set_cancel(cancel);
     }
 
     let mut values: Vec<Raw> = Vec::new();

@@ -69,6 +69,13 @@ impl CancellationToken {
         self.cancelled.load(Ordering::Relaxed)
     }
 
+    /// Returns a reference to the underlying atomic cancellation flag.
+    #[inline]
+    #[must_use]
+    pub fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
     /// Returns `true` if a deadline is configured and has elapsed.
     #[inline]
     #[must_use]

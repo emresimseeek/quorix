@@ -533,7 +533,9 @@ impl ByQueryService {
                 lang,
                 params: std::collections::BTreeMap::new(),
             };
-            Some(quorix_query::CompiledSourceMutator::compile_update(&spec)?)
+            let mut m = quorix_query::CompiledSourceMutator::compile_update(&spec)?;
+            m.set_cancel(Some(&shared.cancel));
+            Some(m)
         } else {
             None
         };

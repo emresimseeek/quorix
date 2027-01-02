@@ -13,8 +13,9 @@ use crate::context::ScriptContext;
 use crate::error::{CompileError, CompileResult};
 use crate::ir::{PainlessType, TypedScript};
 use crate::runtime_error::{
-    ERR_CALL_DEPTH_EXCEEDED, ERR_DIVISION_BY_ZERO, ERR_FUEL_EXHAUSTED, ERR_INDEX_OUT_OF_BOUNDS,
-    ERR_MEMORY_LIMIT_EXCEEDED, ERR_NULL_POINTER, ERR_TYPE_ERROR, ScriptError,
+    ERR_CALL_DEPTH_EXCEEDED, ERR_CANCELLED, ERR_DIVISION_BY_ZERO, ERR_FUEL_EXHAUSTED,
+    ERR_INDEX_OUT_OF_BOUNDS, ERR_MEMORY_LIMIT_EXCEEDED, ERR_NULL_POINTER, ERR_TYPE_ERROR,
+    ScriptError,
 };
 use crate::typecheck::{IntoScript, compile_to_ir};
 use crate::value::DefValue;
@@ -230,6 +231,7 @@ fn script_error_from_status(status: i32) -> ScriptError {
             ScriptError::IllegalStateMessage("script arena memory limit exceeded".to_owned())
         }
         ERR_FUEL_EXHAUSTED => ScriptError::FuelExhausted,
+        ERR_CANCELLED => ScriptError::Cancelled,
         ERR_CALL_DEPTH_EXCEEDED => ScriptError::CallDepthExceeded,
         ERR_NULL_POINTER => ScriptError::NullPointer,
         ERR_DIVISION_BY_ZERO => ScriptError::DivisionByZero,
@@ -322,6 +324,10 @@ pub(super) fn execute_compiled<'a>(
     let vtable = ScriptHelperVtable::default_vtable();
     let mut ctx = ScriptVmCtx::new(arena, &vtable, fuel);
     ctx.max_call_depth = max_call_depth;
+    ctx.cancel = inputs.cancel.map_or(std::ptr::null(), std::ptr::from_ref);
+    if ctx.is_cancelled() {
+        return Err(ScriptError::Cancelled);
+    }
     let mut runtime = Tier1Runtime::new(constants, call_sites, inputs);
     ctx.host = std::ptr::addr_of_mut!(runtime).cast();
     let status = invoke(std::ptr::from_mut(&mut ctx));

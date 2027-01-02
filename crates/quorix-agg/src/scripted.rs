@@ -219,6 +219,7 @@ where
         let mut state = ScriptValue::Object(BTreeMap::new());
         if let Some(ref init_s) = init_spec {
             let mut init_compiled = CompiledSearchScript::compile(init_s, ScriptContext::Aggs)?;
+            init_compiled.set_cancel(ctx.cancel());
             state = init_compiled.eval_state_mutating(None, None, &state, 0.0)?;
         }
 
@@ -227,6 +228,7 @@ where
             SegmentDocValuesBridge::new(segment.as_ref(), sec, map_compiled.referenced_fields());
         let live_count = bridge.live_doc_count();
         map_compiled.maybe_promote_tier1(live_count);
+        map_compiled.set_cancel(ctx.cancel());
 
         let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
             "quorix-agg::scripted_metric",
@@ -270,6 +272,7 @@ where
 
         let mut combine_compiled =
             CompiledSearchScript::compile(&combine_spec, ScriptContext::Aggs)?;
+        combine_compiled.set_cancel(ctx.cancel());
         let combined = combine_compiled.eval_with_params(&[], Some(&state))?;
         combined_states.push(combined);
     }
@@ -422,6 +425,7 @@ where
         let mut bridge =
             SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
         compiled.maybe_promote_tier1(bridge.live_doc_count());
+        compiled.set_cancel(ctx.cancel());
 
         let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
             "quorix-agg::script_metric",
@@ -579,6 +583,7 @@ where
         let mut bridge =
             SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
         compiled.maybe_promote_tier1(bridge.live_doc_count());
+        compiled.set_cancel(ctx.cancel());
 
         let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
             "quorix-agg::script_cardinality",
@@ -716,6 +721,7 @@ where
         let mut bridge =
             SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
         compiled.maybe_promote_tier1(bridge.live_doc_count());
+        compiled.set_cancel(ctx.cancel());
 
         let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
             "quorix-agg::script_terms",
@@ -866,6 +872,7 @@ where
         let mut bridge =
             SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
         compiled.maybe_promote_tier1(bridge.live_doc_count());
+        compiled.set_cancel(ctx.cancel());
 
         let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
             "quorix-agg::script_histogram",

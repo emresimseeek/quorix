@@ -44,6 +44,8 @@ pub const ERR_STREAM_LIMIT_EXCEEDED: i32 = 17;
 
 /// Status code for a write to an unmodifiable collection such as `params`.
 pub const ERR_UNSUPPORTED_OPERATION: i32 = 18;
+/// Status code for cooperative task cancellation during script execution.
+pub const ERR_CANCELLED: i32 = 19;
 
 /// A deterministic Painless runtime or ABI-boundary failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub enum ScriptError {
     },
     /// JIT/loop fuel reached zero.
     FuelExhausted,
+    /// Execution stopped because the owning task was cancelled.
+    Cancelled,
     /// Recursive calls exceeded the configured maximum call depth.
     CallDepthExceeded,
     /// A null value, pointer, or arena handle was dereferenced.
@@ -123,6 +127,7 @@ impl ScriptError {
         match self {
             Self::MemoryLimitExceeded { .. } => ERR_MEMORY_LIMIT_EXCEEDED,
             Self::FuelExhausted => ERR_FUEL_EXHAUSTED,
+            Self::Cancelled => ERR_CANCELLED,
             Self::CallDepthExceeded => ERR_CALL_DEPTH_EXCEEDED,
             Self::NullPointer => ERR_NULL_POINTER,
             Self::DivisionByZero => ERR_DIVISION_BY_ZERO,
@@ -150,6 +155,7 @@ impl ScriptError {
         match self {
             Self::MemoryLimitExceeded { .. } => "memory limit exceeded",
             Self::FuelExhausted => "script execution fuel exhausted",
+            Self::Cancelled => "script execution cancelled",
             Self::CallDepthExceeded => "maximum call depth exceeded",
             Self::NullPointer => "null pointer",
             Self::DivisionByZero => "division by zero",
@@ -456,6 +462,7 @@ mod tests {
                 used: 0,
             },
             ScriptError::FuelExhausted,
+            ScriptError::Cancelled,
             ScriptError::CallDepthExceeded,
             ScriptError::NullPointer,
             ScriptError::DivisionByZero,

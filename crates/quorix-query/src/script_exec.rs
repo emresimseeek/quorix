@@ -19,7 +19,9 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use quorix_common::{BitsetView, EffectiveLiveDocs, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{
+    BitsetView, CancellationToken, EffectiveLiveDocs, QuorixError, QuorixResult, SecurityContext,
+};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_painless::{
     CompiledBytecode, CompiledTier1, DEFAULT_PROMOTION_DOC_THRESHOLD, DefValue, DocValuesFieldKind,
@@ -1322,6 +1324,7 @@ pub struct CompiledSearchScript {
     /// The arena with nothing but `params`, and the map in it.
     params_image: Option<(quorix_painless::ArenaImage, DefValue)>,
     used_tier1: bool,
+    cancel: Option<CancellationToken>,
 }
 
 /// Largest `params` that is kept as an image; a larger one is built for every document.
@@ -1426,6 +1429,7 @@ impl CompiledSearchScript {
             arena,
             params_image: None,
             used_tier1: false,
+            cancel: None,
         })
     }
 
@@ -1506,6 +1510,12 @@ impl CompiledSearchScript {
                 true
             }
         }
+    }
+
+    /// Binds a cooperative cancellation token checked at script entry and every 4,096 loop
+    /// iterations in both Tier-0 and Tier-1 JIT.
+    pub fn set_cancel(&mut self, cancel: Option<&CancellationToken>) {
+        self.cancel = cancel.cloned();
     }
 
     /// Returns `true` if any invocation executed on the Tier-1 Cranelift JIT backend.
@@ -1648,9 +1658,13 @@ impl CompiledSearchScript {
             self.promote_tier1();
         }
         let run_tier1 = self.tier1_allowed(provider);
+        let mut inputs = inputs.clone();
+        if let Some(tok) = &self.cancel {
+            inputs.cancel = Some(tok.cancel_flag());
+        }
         let native = match &self.tier1 {
             Some(compiled) if run_tier1 => {
-                Some(self.jit.execute(compiled, &mut self.arena, inputs))
+                Some(self.jit.execute(compiled, &mut self.arena, &inputs))
             }
             _ => None,
         };
@@ -1673,8 +1687,9 @@ impl CompiledSearchScript {
                 if self.arena.error_offset().is_none()
                     && inputs.state.is_none()
                     && inputs.ctx.is_none()
+                    && !matches!(err, quorix_painless::ScriptError::Cancelled)
                 {
-                    let _ = self.vm.execute(&self.tier0, &mut self.arena, inputs);
+                    let _ = self.vm.execute(&self.tier0, &mut self.arena, &inputs);
                 }
                 runtime_failure(
                     &err,
@@ -1686,7 +1701,7 @@ impl CompiledSearchScript {
         } else {
             let output = self
                 .vm
-                .execute(&self.tier0, &mut self.arena, inputs)
+                .execute(&self.tier0, &mut self.arena, &inputs)
                 .map_err(|err| {
                     runtime_failure(
                         &err,
@@ -1752,6 +1767,15 @@ impl CompiledSearchScript {
         base_score: f32,
         allow_negative: bool,
     ) -> QuorixResult<f64> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(QuorixError::TaskCancelled {
+                reason: "search task cancelled".to_owned(),
+            });
+        }
         if let Some(score) = self
             .direct
             .as_mut()
@@ -1801,6 +1825,15 @@ impl CompiledSearchScript {
         bridge: &SegmentDocValuesBridge<'_>,
         sec: &SecurityContext,
     ) -> QuorixResult<bool> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(QuorixError::TaskCancelled {
+                reason: "search task cancelled".to_owned(),
+            });
+        }
         if let Some(found) = self
             .direct
             .as_mut()
@@ -1840,6 +1873,15 @@ impl CompiledSearchScript {
         state: Option<&ScriptValue>,
         source_bytes: Option<&[u8]>,
     ) -> QuorixResult<ScriptValue> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(QuorixError::TaskCancelled {
+                reason: "search task cancelled".to_owned(),
+            });
+        }
         if state.is_none()
             && let Some(value) = self
                 .direct
@@ -1949,6 +1991,11 @@ pub(crate) fn runtime_failure(
     lang: &str,
     byte_offset: Option<u32>,
 ) -> QuorixError {
+    if matches!(err, quorix_painless::ScriptError::Cancelled) {
+        return QuorixError::TaskCancelled {
+            reason: "search task cancelled".to_owned(),
+        };
+    }
     let offset = byte_offset.and_then(|at| {
         let at = at as usize;
         source.get(..at).map(|head| head.chars().count())
