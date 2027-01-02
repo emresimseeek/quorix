@@ -84,6 +84,8 @@ mod replica_restart_tests;
 #[cfg(test)]
 mod replica_routing_tests;
 mod reroute;
+#[cfg(test)]
+mod shard_replace_tests;
 pub(crate) use reroute::{
     index_has_semantic_fields, resolve_ml_caller_security, resolve_semantic_target_index,
 };
@@ -674,6 +676,90 @@ pub trait NodePersistence: Send + Sync {
         false
     }
 
+    /// Returns the monotonic epoch of the persistence handle that backs `key`, if tracked.
+    fn shard_handle_epoch(&self, _key: ShardKey) -> Option<u64> {
+        None
+    }
+
+    /// Epoch-checked [`Self::on_segments_flushed_with_outcome`].
+    #[allow(clippy::too_many_arguments)]
+    fn on_segments_flushed_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        _expected_epoch: Option<u64>,
+        segs: &[(SegmentUlid, u32, &[u8], u128)],
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.on_segments_flushed_with_outcome(
+            index,
+            key,
+            segs,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )
+    }
+
+    /// Epoch-checked [`Self::on_segments_replaced_with_outcome`].
+    fn on_segments_replaced_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        _expected_epoch: Option<u64>,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        max_seq_no: u64,
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.on_segments_replaced_with_outcome(
+            index,
+            key,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )
+    }
+
+    /// Epoch-checked [`Self::on_segments_merged_with_outcome`].
+    fn on_segments_merged_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        _expected_epoch: Option<u64>,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.on_segments_merged_with_outcome(index, key, active_segments, primary_term)
+    }
+
+    /// Epoch-checked [`Self::on_merged_segment_flushed_with_outcome`].
+    #[allow(clippy::too_many_arguments)]
+    fn on_merged_segment_flushed_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        _expected_epoch: Option<u64>,
+        ulid: SegmentUlid,
+        doc_count: u32,
+        qseg_bytes: &[u8],
+        file_xxh3_128: u128,
+        active_segments: &[(SegmentUlid, u32, u64, u128)],
+        primary_term: u64,
+    ) -> QuorixResult<CommitOutcome> {
+        self.on_merged_segment_flushed_with_outcome(
+            index,
+            key,
+            ulid,
+            doc_count,
+            qseg_bytes,
+            file_xxh3_128,
+            active_segments,
+            primary_term,
+        )
+    }
+
     /// Durably writes the live docs of the segments whose deletes changed since they were last
     /// persisted (one `.del` file per segment, generation in the name), including the file and
     /// directory `fsync`. Called right before the commit that must reference them; every
@@ -686,6 +772,17 @@ pub trait NodePersistence: Send + Sync {
         _live_docs: &[Arc<LiveDocs>],
     ) -> QuorixResult<()> {
         Ok(())
+    }
+
+    /// Epoch-checked [`Self::persist_live_docs`].
+    fn persist_live_docs_for_epoch(
+        &self,
+        index: &str,
+        key: ShardKey,
+        _expected_epoch: Option<u64>,
+        live_docs: &[Arc<LiveDocs>],
+    ) -> QuorixResult<()> {
+        self.persist_live_docs(index, key, live_docs)
     }
 
     /// Pins the files of the newest commit of a shard against merge and deletion until the
@@ -2723,6 +2820,31 @@ impl IndexShard {
     }
 }
 
+pub(crate) fn detached_shard_error(name: &str) -> QuorixError {
+    QuorixError::Replication {
+        fault: quorix_common::ReplicationFault::NotPrimary,
+        reason: format!(
+            "this node is no longer holding [{name}] as opened (layout changed); retry"
+        ),
+    }
+}
+
+/// Retires a shard instance: detaches it, waits for any in-flight refresh or merge commit
+/// (`refresh_lock`), waits for any in-flight `state` holder, releases both, and drains all
+/// in-flight WAL appends (`wal_gate`).
+///
+/// `state` and `refresh_lock` are dropped before taking `wal_gate.write()` because
+/// `apply_replicated_now_of` holds `wal_gate.read()` while locking `state`.
+pub(crate) fn retire_shard(shard: &Arc<IndexShard>) {
+    shard.detach();
+    let refresh_guard = shard.lock_refresh();
+    let state_guard = SingleNodeEngine::lock(shard);
+    drop(state_guard);
+    drop(refresh_guard);
+    let wal_guard = shard.wal_gate.write().unwrap_or_else(|e| e.into_inner());
+    drop(wal_guard);
+}
+
 pub(crate) struct IndexShard {
     pub(crate) name: String,
     pub(crate) uuid: IndexUuid,
@@ -2749,6 +2871,9 @@ pub(crate) struct IndexShard {
     /// How often somebody had to wait for `refresh_lock`.
     #[cfg(test)]
     pub(crate) refresh_waiters: std::sync::atomic::AtomicUsize,
+    /// How often somebody had to wait for `state`.
+    #[cfg(test)]
+    pub(crate) state_waiters: std::sync::atomic::AtomicUsize,
     /// Runs once, when a replay has queued its deletes and not applied them.
     #[cfg(test)]
     pub(crate) replay_pause: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -2792,6 +2917,8 @@ pub(crate) struct IndexShard {
     /// Unique identifier for this shard instance so deferred WAL appends never land in a
     /// reopened replacement shard.
     pub(crate) instance_id: u64,
+    /// Persistence handle epoch captured when this shard instance was opened (`0` when untracked).
+    pub(crate) persistence_epoch: AtomicU64,
     /// Shared across in-flight WAL appends on this instance; taken exclusively during reopen
     /// after `detached` is set to drain all old-instance appends before reopening the WAL.
     pub(crate) wal_gate: std::sync::RwLock<()>,
@@ -2834,6 +2961,17 @@ impl IndexShard {
     /// `true` once [`Self::detach`] removed this shard instance from the live index table.
     pub(crate) fn is_detached(&self) -> bool {
         self.detached.load(Ordering::Acquire)
+    }
+
+    /// Returns the persistence handle epoch captured when this shard instance was opened.
+    pub(crate) fn persistence_epoch(&self) -> Option<u64> {
+        let epoch = self.persistence_epoch.load(Ordering::Acquire);
+        (epoch != 0).then_some(epoch)
+    }
+
+    /// Error returned when a writer or commit observes a detached shard instance.
+    pub(crate) fn detached_error(&self) -> QuorixError {
+        detached_shard_error(&self.name)
     }
 
     /// Marks this shard copy failed after a primary WAL append error and stops its merges.
@@ -7843,6 +7981,11 @@ impl SingleNodeEngine {
             Some(p) => p.segment_file_store(name, key)?,
             None => None,
         };
+        let persistence_epoch = self
+            .persistence
+            .as_ref()
+            .and_then(|p| p.shard_handle_epoch(key))
+            .unwrap_or(0);
         let sink = Arc::new(match file_store {
             Some(store) => SearchSegmentSink::with_file_store(store),
             None => SearchSegmentSink::with_capture(self.persistence.is_some()),
@@ -8049,6 +8192,8 @@ impl SingleNodeEngine {
             #[cfg(test)]
             refresh_waiters: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            state_waiters: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
             replay_pause: Mutex::new(None),
             state: Mutex::new(ShardState {
                 metadata,
@@ -8090,6 +8235,7 @@ impl SingleNodeEngine {
                 static NEXT_SHARD_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
                 NEXT_SHARD_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
             },
+            persistence_epoch: AtomicU64::new(persistence_epoch),
             wal_gate: std::sync::RwLock::new(()),
             repl: ShardReplication::new(),
             index_total: AtomicU64::new(0),
@@ -9820,6 +9966,13 @@ impl SingleNodeEngine {
     // ----- refresh / flush ------------------------------------------------------------------
 
     pub(crate) fn lock(shard: &IndexShard) -> MutexGuard<'_, ShardState> {
+        #[cfg(test)]
+        if matches!(
+            shard.state.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            shard.state_waiters.fetch_add(1, Ordering::AcqRel);
+        }
         shard.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -10169,7 +10322,12 @@ impl SingleNodeEngine {
         if files.is_empty() {
             return Ok(Vec::new());
         }
-        persistence.persist_live_docs(&shard.name, shard.key, &files)?;
+        persistence.persist_live_docs_for_epoch(
+            &shard.name,
+            shard.key,
+            shard.persistence_epoch(),
+            &files,
+        )?;
         Ok(files
             .iter()
             .map(|live| (live.segment_ulid(), live.del_gen()))
@@ -10737,6 +10895,17 @@ impl SingleNodeEngine {
                 .map(|s| s.del_floor),
         );
         let term = shard.repl.term();
+        let expected_epoch = shard.persistence_epoch();
+        if persistence.is_some() && (shard.is_detached() || shard.is_wal_failed()) {
+            let err = if shard.is_wal_failed() {
+                shard.wal_failed_error(" and is being replaced")
+            } else {
+                shard.detached_error()
+            };
+            restore_added_flushes(state, added_flushes, newly_flushed);
+            vmap.requeue_tombstones(applied_tombstones);
+            return Err(err);
+        }
         let written = access.beside(|| -> QuorixResult<_> {
             let Some(p) = persistence else {
                 return Ok((Vec::new(), None));
@@ -10756,9 +10925,10 @@ impl SingleNodeEngine {
             let outcome = if newly_flushed.is_empty() {
                 // Segment files were written durably when they were flushed; only the manifest
                 // commit that references them (and the live docs written above) is left.
-                p.on_segments_replaced_with_outcome(
+                p.on_segments_replaced_for_epoch(
                     &shard.name,
                     shard.key,
+                    expected_epoch,
                     &active_segments,
                     covered_seq_no,
                     term,
@@ -10770,9 +10940,10 @@ impl SingleNodeEngine {
                         (*ulid, *doc_count, bytes.as_ref(), *xxh3)
                     })
                     .collect();
-                p.on_segments_flushed_with_outcome(
+                p.on_segments_flushed_for_epoch(
                     &shard.name,
                     shard.key,
+                    expected_epoch,
                     &seg_slices,
                     &active_segments,
                     covered_seq_no,
@@ -10977,7 +11148,7 @@ impl SingleNodeEngine {
             }
         }
         to_retire.retain(|ulid| !state.segments.iter().any(|s| s.ulid == *ulid));
-        if to_retire.is_empty() {
+        if to_retire.is_empty() || shard.is_detached() || shard.is_wal_failed() {
             return Ok(());
         }
         p.on_segments_retired(&shard.name, shard.key, &to_retire)
@@ -11295,7 +11466,11 @@ impl SingleNodeEngine {
                 // while it has deletes of segments queued.
                 let _commit_order = shard.lock_refresh();
                 let mut state = Self::lock(shard);
-                if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
+                if options.is_cancelled()
+                    || shard.merges_stopped.load(Ordering::Acquire)
+                    || shard.is_detached()
+                    || shard.is_wal_failed()
+                {
                     return Ok(MergeStep::Stopped);
                 }
                 if !retired_ulids
@@ -11333,9 +11508,10 @@ impl SingleNodeEngine {
                     drop(state);
                     let persisted =
                         Self::persist_dirty_live_docs(shard, &segments, p, durable_seq_floor)?;
-                    let outcome = p.on_segments_merged_with_outcome(
+                    let outcome = p.on_segments_merged_for_epoch(
                         &shard.name,
                         shard.key,
+                        shard.persistence_epoch(),
                         &active_segments,
                         shard.repl.term(),
                     )?;
@@ -11444,7 +11620,11 @@ impl SingleNodeEngine {
                 // while it has deletes of segments queued.
                 let _commit_order = shard.lock_refresh();
                 let mut state = Self::lock(shard);
-                if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
+                if options.is_cancelled()
+                    || shard.merges_stopped.load(Ordering::Acquire)
+                    || shard.is_detached()
+                    || shard.is_wal_failed()
+                {
                     drop(state);
                     discard_output();
                     return Ok(MergeStep::Stopped);
@@ -11675,12 +11855,18 @@ impl SingleNodeEngine {
                     if p.persists_live_docs()
                         && let Some(ref live) = persisted_carried_live
                     {
-                        p.persist_live_docs(&shard.name, shard.key, &[Arc::clone(live)])?;
+                        p.persist_live_docs_for_epoch(
+                            &shard.name,
+                            shard.key,
+                            shard.persistence_epoch(),
+                            &[Arc::clone(live)],
+                        )?;
                         persisted.push((summary.segment_ulid, live.del_gen()));
                     }
-                    let outcome = p.on_merged_segment_flushed_with_outcome(
+                    let outcome = p.on_merged_segment_flushed_for_epoch(
                         &shard.name,
                         shard.key,
+                        shard.persistence_epoch(),
                         summary.segment_ulid,
                         summary.doc_count,
                         shared_bytes,
@@ -11780,9 +11966,10 @@ impl SingleNodeEngine {
                         drop(state);
                         let persisted =
                             Self::persist_dirty_live_docs(shard, &segments, p, durable_seq_floor)?;
-                        let outcome = p.on_segments_merged_with_outcome(
+                        let outcome = p.on_segments_merged_for_epoch(
                             &shard.name,
                             shard.key,
+                            shard.persistence_epoch(),
                             &active_segments,
                             shard.repl.term(),
                         )?;
@@ -13856,6 +14043,7 @@ impl SingleNodeEngine {
         let wal = std::mem::take(&mut batch.wal);
         let wal_instances = std::mem::take(&mut batch.wal_instances);
         let mut wal_errors = BTreeMap::new();
+        let mut failed_instances = BTreeMap::new();
         let instance_err = |index: &str, shard: u32| QuorixError::ServiceUnavailable {
             reason: format!(
                 "shard [{index}][{shard}] was reopened or detached before its WAL append ran"
@@ -13874,7 +14062,7 @@ impl SingleNodeEngine {
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(&index)
-                        .and_then(|units| units.iter().find(|s| s.key.shard == key.shard))
+                        .and_then(|units| units.iter().find(|s| s.key == key))
                         .cloned();
                     match shard {
                         Some(shard)
@@ -13894,6 +14082,7 @@ impl SingleNodeEngine {
                                     p.on_wal_records_batch(&index, key, primary_term, records)
                                 };
                                 if let Err(err) = appended {
+                                    failed_instances.insert(key, shard.instance_id);
                                     wal_errors.insert(key, err);
                                 }
                             }
@@ -13907,6 +14096,7 @@ impl SingleNodeEngine {
                 let mut durable = Vec::with_capacity(wal.len());
                 let mut async_batches = Vec::new();
                 let mut held_shards = Vec::with_capacity(wal.len());
+                let mut batch_instances = HashMap::with_capacity(wal.len());
                 // Read and validate live shard instances under one short lock; never hold
                 // `indices` during I/O.
                 {
@@ -13918,7 +14108,7 @@ impl SingleNodeEngine {
                         let expected_id = wal_instances.get(&key).copied();
                         let Some(shard) = indices
                             .get(&index)
-                            .and_then(|units| units.iter().find(|s| s.key.shard == key.shard))
+                            .and_then(|units| units.iter().find(|s| s.key == key))
                             .cloned()
                             .filter(|s| {
                                 expected_id.is_none_or(|id| s.instance_id == id) && !s.is_detached()
@@ -13934,6 +14124,7 @@ impl SingleNodeEngine {
                             primary_term,
                             records,
                         };
+                        batch_instances.insert(key, shard.instance_id);
                         held_shards.push(shard);
                         if async_durability {
                             async_batches.push(target);
@@ -13960,6 +14151,9 @@ impl SingleNodeEngine {
                     if let Err(err) =
                         p.on_wal_records_batch_async(&b.index, b.key, b.primary_term, b.records)
                     {
+                        if let Some(&id) = batch_instances.get(&b.key) {
+                            failed_instances.insert(b.key, id);
+                        }
                         wal_errors.insert(b.key, err);
                     }
                 }
@@ -13971,17 +14165,26 @@ impl SingleNodeEngine {
                     if let Err(err) =
                         p.on_wal_records_batch(&b.index, b.key, b.primary_term, b.records)
                     {
+                        if let Some(&id) = batch_instances.get(&b.key) {
+                            failed_instances.insert(b.key, id);
+                        }
                         wal_errors.insert(b.key, err);
                     }
                 } else if durable.len() > 1 {
-                    wal_errors.extend(p.on_wal_records_batches(durable));
+                    for (key, err) in p.on_wal_records_batches(durable) {
+                        if let Some(&id) = batch_instances.get(&key) {
+                            failed_instances.insert(key, id);
+                        }
+                        wal_errors.insert(key, err);
+                    }
                 }
                 drop(guards);
             }
         }
-        if !wal_errors.is_empty() {
-            for key in wal_errors.keys() {
+        if !failed_instances.is_empty() {
+            for (key, failed_instance_id) in &failed_instances {
                 if let Ok(shard) = self.shard_by_key(*key)
+                    && shard.instance_id == *failed_instance_id
                     && let Some((_, list)) = batch.ops.get(key)
                 {
                     let bad: hashbrown::HashSet<u64> = list.iter().map(|op| op.seq_no).collect();
@@ -13992,7 +14195,7 @@ impl SingleNodeEngine {
                 }
             }
         }
-        let acks = self.replicate_batch_excluding(batch, &wal_errors);
+        let acks = self.replicate_batch_excluding(batch, &wal_errors, &failed_instances);
         Ok(FlushOutcome { acks, wal_errors })
     }
 
@@ -14471,6 +14674,14 @@ impl SingleNodeEngine {
         mode: WriteMode,
     ) -> QuorixResult<WriteOutcome> {
         for _ in 0..MAPPING_RETRIES {
+            if matches!(mode, WriteMode::Primary { .. }) {
+                if shard.is_wal_failed() {
+                    return Err(shard.wal_failed_error(" and is being replaced"));
+                }
+                if shard.is_detached() {
+                    return Err(shard.detached_error());
+                }
+            }
             match self
                 .write_locked_step(
                     shard,
@@ -14516,6 +14727,12 @@ impl SingleNodeEngine {
     ) -> QuorixResult<(MutexGuard<'a, ShardState>, WriteOutcome)> {
         for _ in 0..MAPPING_RETRIES {
             let mut guard = Self::lock(shard);
+            if shard.is_wal_failed() {
+                return Err(shard.wal_failed_error(" and is being replaced"));
+            }
+            if shard.is_detached() {
+                return Err(shard.detached_error());
+            }
             if let Some(latest) = self.store.current_state().index_by_uuid(&shard.uuid)
                 && !Arc::ptr_eq(&guard.metadata, latest)
             {
@@ -15128,6 +15345,12 @@ impl SingleNodeEngine {
         concurrency: ConcurrencyCheck,
         persist_wal: bool,
     ) -> QuorixResult<(WriteOutcome, bool)> {
+        if shard.is_wal_failed() {
+            return Err(shard.wal_failed_error(" and is being replaced"));
+        }
+        if shard.is_detached() {
+            return Err(shard.detached_error());
+        }
         let started = std::time::Instant::now();
         let primary_term = PrimaryTerm::new(shard.repl.term());
         let vmap = shard.pool.live_version_map();
@@ -31766,6 +31989,13 @@ mod tests {
                 .unwrap_or_else(|p| p.into_inner())
                 .is_empty(),
             "old instance batch must never append into replacement shard WAL"
+        );
+        assert!(
+            !engine
+                .shard_by_key(key)
+                .expect("replacement")
+                .is_wal_failed(),
+            "stale-instance rejection must never mark the replacement shard wal_failed"
         );
     }
 }

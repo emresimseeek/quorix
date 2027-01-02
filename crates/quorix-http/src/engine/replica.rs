@@ -503,7 +503,7 @@ impl SingleNodeEngine {
         }
     }
 
-    fn reopen_one_wal_failed_shard(&self, key: ShardKey) -> QuorixResult<bool> {
+    pub(super) fn reopen_one_wal_failed_shard(&self, key: ShardKey) -> QuorixResult<bool> {
         let Ok(shard) = self.shard_by_key(key) else {
             return Ok(true);
         };
@@ -513,11 +513,9 @@ impl SingleNodeEngine {
         let Some(persistence) = self.persistence.as_ref() else {
             return Ok(false);
         };
-        // Detach and drain all in-flight WAL appends on the old instance before opening a fresh
-        // WAL handle so no waiting batch ever appends into the new instance's WAL.
-        shard.detach();
-        let _drained = shard.wal_gate.write().unwrap_or_else(|e| e.into_inner());
-        drop(_drained);
+        // Detach, wait for in-flight refresh/merge commits and state holders, and drain all
+        // in-flight WAL appends on the old instance before opening a fresh WAL handle.
+        super::retire_shard(&shard);
         let Some(recovered) = persistence.reopen_shard_data(&shard.name, key) else {
             return Ok(false);
         };
@@ -734,6 +732,7 @@ impl SingleNodeEngine {
     pub(super) fn flush_partial_batch(&self, batch: &mut WriteBatch) -> QuorixResult<()> {
         let part = WriteBatch {
             wal: std::mem::take(&mut batch.wal),
+            wal_instances: std::mem::take(&mut batch.wal_instances),
             ops: std::mem::take(&mut batch.ops),
             permits: std::mem::take(&mut batch.permits),
             refresh: batch.refresh,
@@ -919,10 +918,11 @@ impl SingleNodeEngine {
     /// Takes the sequence numbers that failed writes consumed: they go to the WAL as no-ops
     /// and, on a replicated index, are queued for the other copies.
     pub(super) fn record_burned_seq_nos(&self, shard: &IndexShard) {
+        let skip_wal = shard.is_detached() || shard.is_wal_failed();
         for seq in shard.pool.take_burned_seq_nos() {
             let op =
                 ReplicatedOp::no_op(u64::try_from(seq.as_i64()).unwrap_or(0), shard.repl.term());
-            if let Some(p) = &self.persistence {
+            if !skip_wal && let Some(p) = &self.persistence {
                 // The record of the failed write may be in the log already; the no-op that
                 // follows it wins at replay. A log that cannot take it fails the next write.
                 let _ = p.on_wal_record(&shard.name, shard.key, &wal_entry(&op).as_op());
@@ -939,17 +939,23 @@ impl SingleNodeEngine {
     /// releases the permits. The result of an index is its [`ShardAck`] or the error of the
     /// replication. A node without a hook returns an empty map.
     pub(crate) fn replicate_batch(&self, batch: WriteBatch) -> BatchAcks {
-        self.replicate_batch_excluding(batch, &BTreeMap::new())
+        self.replicate_batch_excluding(batch, &BTreeMap::new(), &BTreeMap::new())
     }
 
     pub(crate) fn replicate_batch_excluding(
         &self,
         batch: WriteBatch,
         wal_errors: &BTreeMap<ShardKey, QuorixError>,
+        failed_instances: &BTreeMap<ShardKey, u64>,
     ) -> BatchAcks {
         let mut failed_shards = Vec::new();
-        for (key, err) in wal_errors {
-            if let Ok(shard) = self.shard_by_key(*key) {
+        for (key, failed_instance_id) in failed_instances {
+            let Some(err) = wal_errors.get(key) else {
+                continue;
+            };
+            if let Ok(shard) = self.shard_by_key(*key)
+                && shard.instance_id == *failed_instance_id
+            {
                 if shard.mark_wal_failed(err) {
                     eprintln!(
                         "level=error component=replication event=primary_wal_failed index={} shard={} error={err}",

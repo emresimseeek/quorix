@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A shard that was opened again after a failed write to its WAL, or replaced by a recovery, did not wait for a commit of
+  the former instance that was still running. That commit could overwrite the manifest of the new one or delete its
+  segment files. Single document writes that waited meanwhile could be acknowledged and lost. Every replacement now waits
+  for commits, writers and WAL appends of the old instance, and a commit of an old instance is refused on disk
+  ([#332](https://github.com/emresimseeek/quorix/issues/332),
+  [#333](https://github.com/emresimseeek/quorix/issues/333)).
+- A `_bulk` request over several shards lost the check that its WAL records belong to the shard as it was opened, and a
+  refused batch marked the healthy replacement of the shard as failed
+  ([#334](https://github.com/emresimseeek/quorix/issues/334)).
+- `date_histogram` and `histogram` with a fixed interval counted buckets wrong, or returned none with `hard_bounds`, when
+  a column in ascending order had 1,024 or more documents in a row without a value, for example at the end of an index
+  that is sorted by this field
+  ([#335](https://github.com/emresimseeek/quorix/issues/335)).
 - A node with more than 2 MiB of cluster metadata outside the indices (templates, aliases, pipelines, security, plugin
   state) wrote a Raft snapshot that it could not read again, so it did not open after a restart. One index with more than
   2 MiB of metadata stopped the node when it wrote a snapshot. Both may now have 32 MiB, every snapshot is read back once
