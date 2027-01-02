@@ -1484,12 +1484,19 @@ where
     let fg_total: u64 = fg_seg_docs.iter().map(|d| d.len() as u64).sum();
 
     let mut bg_seg_docs: Vec<Vec<u32>> = if let Some(ref bg_query) = spec.background_filter {
-        let analyzers = AnalyzerRegistry::with_builtins();
+        let owned_analyzers;
+        let analyzers = match ctx.analyzers() {
+            Some(reg) => reg,
+            None => {
+                owned_analyzers = AnalyzerRegistry::with_builtins();
+                &owned_analyzers
+            }
+        };
         eval_query_doc_ids(
             bg_query,
             segments,
             sec,
-            &analyzers,
+            analyzers,
             ctx.breaker(),
             ctx.cancel(),
         )?
@@ -2118,8 +2125,15 @@ pub fn execute_significant_text_agg<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    let analyzers = AnalyzerRegistry::with_builtins();
-    let prep = prepare_significant_text(spec, segments, sec, ctx, &analyzers, fill_mask)?;
+    let owned_analyzers;
+    let analyzers = match ctx.analyzers() {
+        Some(reg) => reg,
+        None => {
+            owned_analyzers = AnalyzerRegistry::with_builtins();
+            &owned_analyzers
+        }
+    };
+    let prep = prepare_significant_text(spec, segments, sec, ctx, analyzers, fill_mask)?;
 
     let mut fg_sources = Vec::with_capacity(segments.len());
     let mut bg_sources = Vec::with_capacity(segments.len());
@@ -2137,7 +2151,7 @@ where
     }
 
     finalize_significant_text(
-        spec, sub_aggs, prep, fg_sources, bg_sources, segments, sec, ctx, tracker, &analyzers,
+        spec, sub_aggs, prep, fg_sources, bg_sources, segments, sec, ctx, tracker, analyzers,
     )
 }
 
@@ -2155,8 +2169,15 @@ pub async fn execute_significant_text_agg_async<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    let analyzers = AnalyzerRegistry::with_builtins();
-    let prep = prepare_significant_text(spec, segments, sec, ctx, &analyzers, fill_mask)?;
+    let owned_analyzers;
+    let analyzers = match ctx.analyzers() {
+        Some(reg) => reg,
+        None => {
+            owned_analyzers = AnalyzerRegistry::with_builtins();
+            &owned_analyzers
+        }
+    };
+    let prep = prepare_significant_text(spec, segments, sec, ctx, analyzers, fill_mask)?;
 
     let mut fg_sources = Vec::with_capacity(segments.len());
     let mut bg_sources = Vec::with_capacity(segments.len());
@@ -2170,7 +2191,7 @@ where
     }
 
     finalize_significant_text(
-        spec, sub_aggs, prep, fg_sources, bg_sources, segments, sec, ctx, tracker, &analyzers,
+        spec, sub_aggs, prep, fg_sources, bg_sources, segments, sec, ctx, tracker, analyzers,
     )
 }
 
@@ -2205,7 +2226,14 @@ where
         });
     }
 
-    let analyzers = AnalyzerRegistry::with_builtins();
+    let owned_analyzers;
+    let analyzers = match ctx.analyzers() {
+        Some(reg) => reg,
+        None => {
+            owned_analyzers = AnalyzerRegistry::with_builtins();
+            &owned_analyzers
+        }
+    };
     let opts = QueryExecOptions {
         knn_checked: true,
         ..QueryExecOptions::default()
@@ -2221,7 +2249,7 @@ where
                 q,
                 segments,
                 sec,
-                &analyzers,
+                analyzers,
                 ctx.breaker(),
                 ctx.cancel(),
             )
@@ -2268,8 +2296,7 @@ where
         // Map each matching doc_id -> sorted list of matching filter indices.
         let mut doc_matches: HashMap<u32, Vec<usize>> = HashMap::new();
         for (f_idx, query) in filter_queries.iter().enumerate() {
-            let (bits, _) =
-                execute_query_to_bitset(query, segment.as_ref(), sec, &analyzers, opts)?;
+            let (bits, _) = execute_query_to_bitset(query, segment.as_ref(), sec, analyzers, opts)?;
             bits.for_each_set_bit(|doc_id| {
                 if allowed_docs.contains(&doc_id) {
                     doc_matches.entry(doc_id).or_default().push(f_idx);

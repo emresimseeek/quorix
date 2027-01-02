@@ -768,12 +768,12 @@ fn push_must_not(clause: Query, out: &mut Vec<Query>) {
 
 #[inline]
 fn can_flatten_must_child(child: &BoolQuery) -> bool {
-    child.should.is_empty()
+    child.should.is_empty() && child.effective_minimum_should_match() == 0
 }
 
 #[inline]
 fn can_flatten_filter_child(child: &BoolQuery) -> bool {
-    child.should.is_empty() || child.effective_minimum_should_match() == 0
+    child.effective_minimum_should_match() == 0 && child.should.is_empty()
 }
 
 fn dedup_clauses(clauses: &mut Vec<Query>) {

@@ -1669,7 +1669,10 @@ fn try_plan_node(
             let mut seg_bitsets: Vec<Vec<Arc<FixedBitset>>> = (0..segments.len())
                 .map(|_| Vec::with_capacity(queries.len()))
                 .collect();
-            let az = analyzers.get_or_insert_with(AnalyzerRegistry::with_builtins);
+            let az = match ctx.analyzers() {
+                Some(reg) => reg,
+                None => analyzers.get_or_insert_with(AnalyzerRegistry::with_builtins),
+            };
             for q in &queries {
                 let resolved =
                     with_joins_resolved(q, segments, sec, az, ctx.breaker(), ctx.cancel())?;

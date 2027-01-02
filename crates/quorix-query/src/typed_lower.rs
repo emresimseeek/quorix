@@ -907,6 +907,9 @@ fn lower_match(
     if !keyword_reading(q.analyzer.as_ref()) {
         return original.clone();
     }
+    if q.field.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) {
+        return original.clone();
+    }
     let Some(field_type) = field_type_of(&q.field, segments, sec) else {
         return original.clone();
     };
@@ -930,6 +933,9 @@ fn lower_match_phrase(
     sec: &SecurityContext,
 ) -> Query {
     if !keyword_reading(q.analyzer.as_ref()) {
+        return original.clone();
+    }
+    if q.field.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) {
         return original.clone();
     }
     let Some(field_type) = field_type_of(&q.field, segments, sec) else {
@@ -960,6 +966,9 @@ fn lower_bool_prefix(
     sec: &SecurityContext,
 ) -> Query {
     if !keyword_reading(q.analyzer.as_ref()) {
+        return original.clone();
+    }
+    if q.field.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) {
         return original.clone();
     }
     let Some(field_type) = field_type_of(&q.field, segments, sec) else {
@@ -1389,5 +1398,46 @@ mod tests {
             constant_keyword_answer(&miss, "cc").unwrap(),
             Query::match_none()
         );
+    }
+
+    #[test]
+    fn index_prefix_skips_keyword_lowering() {
+        use std::sync::Arc;
+        let mut qseg =
+            quorix_index::QsegWriter::new(quorix_common::SegmentUlid::from_bytes([8; 16]), 1)
+                .expect("writer");
+        qseg.add_field_infos(&quorix_index::FieldInfosProto {
+            schema_version: 1,
+            fields: vec![field_entry(0, "sayt._index_prefix", "keyword")],
+        })
+        .expect("field infos");
+        let (bytes, _) = qseg.into_bytes().expect("bytes");
+        let reader = Arc::new(quorix_index::QsegReader::open_bytes(bytes).expect("open"));
+        let seg = quorix_index::QsegSegmentReader::from_qseg(reader, None, None).expect("seg");
+        let segments: Vec<&dyn SegmentReader> = vec![&seg];
+        let sec = SecurityContext::unrestricted();
+
+        let phrase = Query::MatchPhrase(MatchPhraseQuery::new("sayt._index_prefix", "I "));
+        assert_eq!(
+            lower_typed_leaf(phrase.clone(), &segments, &sec).unwrap(),
+            phrase
+        );
+
+        let m = Query::Match(MatchQuery {
+            field: "sayt._index_prefix".to_owned(),
+            query: "I ".to_owned(),
+            operator: crate::dsl::MatchOperator::Or,
+            minimum_should_match: None,
+            analyzer: None,
+            zero_terms_query: crate::dsl::ZeroTermsQuery::None,
+            fuzzy: None,
+            lenient: false,
+            boost: 1.0,
+            auto_generate_synonyms_phrase_query: true,
+        });
+        assert_eq!(lower_typed_leaf(m.clone(), &segments, &sec).unwrap(), m);
+
+        let mbp = Query::MatchBoolPrefix(MatchBoolPrefixQuery::new("sayt._index_prefix", "I "));
+        assert_eq!(lower_typed_leaf(mbp.clone(), &segments, &sec).unwrap(), mbp);
     }
 }

@@ -224,6 +224,7 @@ fn highlight_field_prepared_inner(
     }
     if cfg.highlight_type == HighlightType::Unified
         && cfg.boundary_scanner == BoundaryScanner::Chars
+        && cfg.number_of_fragments != 0
     {
         return Err(QuorixError::IllegalArgument {
             reason: "Invalid boundary scanner type: chars".to_owned(),
@@ -738,5 +739,32 @@ mod tests {
         );
         let fox = run("t", r#"{"match":{"t":"fox"}}"#, spec, text, &none);
         assert!(fox.is_empty());
+    }
+
+    #[test]
+    fn unified_chars_boundary_scanner_allowed_for_whole_field() {
+        let none = |_: &str| None;
+        let ok = run(
+            "t",
+            r#"{"match":{"t":"fox"}}"#,
+            r#"{"fields":{"t":{"type":"unified","boundary_scanner":"chars","number_of_fragments":0}}}"#,
+            TEXT,
+            &none,
+        );
+        assert_eq!(ok, ["quick brown <em>fox</em> jump lazy dog"]);
+
+        let registry = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let ctx = HighlightContext::without_segment(&registry, &sec);
+        let query = parse_query_dsl(r#"{"match":{"t":"fox"}}"#).unwrap();
+        let request = parse_highlight_request(
+            r#"{"fields":{"t":{"type":"unified","boundary_scanner":"chars","number_of_fragments":2}}}"#,
+        )
+        .unwrap();
+        let err = highlight_field("t", TEXT, &query, &request, &ctx).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid boundary scanner type: chars")
+        );
     }
 }

@@ -409,6 +409,7 @@ impl Query {
                     && a.slop == b.slop
                     && a.max_expansions == b.max_expansions
                     && a.analyzer == b.analyzer
+                    && a.search_analyzers == b.search_analyzers
                     && a.zero_terms_query == b.zero_terms_query
                     && a.boost.to_bits() == b.boost.to_bits()
             }
@@ -1583,6 +1584,8 @@ pub struct MultiMatchQuery {
     pub max_expansions: usize,
     /// Optional analyzer override (falls back to field mapping analyzer, then `"standard"`).
     pub analyzer: Option<String>,
+    /// Per-field `search_analyzer` mapping parameters (overrides the field's index analyzer).
+    pub search_analyzers: Vec<(String, String)>,
     /// Behavior when analysis produces zero terms (default `None`).
     pub zero_terms_query: ZeroTermsQuery,
     /// Matches every term with the given fuzziness.
@@ -1610,6 +1613,7 @@ impl MultiMatchQuery {
             slop: 0,
             max_expansions: DEFAULT_MAX_EXPANSIONS,
             analyzer: None,
+            search_analyzers: Vec::new(),
             zero_terms_query: ZeroTermsQuery::None,
             fuzzy: None,
             lenient: None,

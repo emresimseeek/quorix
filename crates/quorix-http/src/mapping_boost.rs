@@ -30,7 +30,35 @@ pub(crate) fn field_boosts(mapping: &IndexMapping) -> Vec<(String, f32)> {
     out
 }
 
-/// Sets the mapping boosts of a `query_string`, `simple_query_string` or `multi_match` query.
+/// The `boost` mapping parameters of the fields, and the `search_analyzer` parameters of
+/// `multi_match` queries.
+fn collect_search_analyzers<'a>(
+    fields: impl Iterator<Item = (&'a String, &'a FieldMapping)>,
+    parent: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    for (name, field) in fields {
+        let path = if parent.is_empty() {
+            name.clone()
+        } else {
+            format!("{parent}.{name}")
+        };
+        if let Some(sa) = quorix_index::field_search_analyzer(field) {
+            out.push((path.clone(), sa.to_owned()));
+        }
+        collect_search_analyzers(field.sub_fields.iter(), &path, out);
+    }
+}
+
+/// The fields of `mapping` that declare a `search_analyzer`.
+pub(crate) fn field_search_analyzers(mapping: &IndexMapping) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    collect_search_analyzers(mapping.fields.iter(), "", &mut out);
+    out
+}
+
+/// Sets the mapping boosts of a `query_string`, `simple_query_string` or `multi_match` query,
+/// and the per-field `search_analyzer` overrides of a `multi_match` query.
 pub(crate) fn attach(query: &Query, mapping: &IndexMapping) -> Option<Query> {
     match query {
         Query::QueryString(q) => {
@@ -46,6 +74,7 @@ pub(crate) fn attach(query: &Query, mapping: &IndexMapping) -> Option<Query> {
         Query::MultiMatch(q) => {
             let mut out = q.clone();
             out.mapping_boosts = field_boosts(mapping);
+            out.search_analyzers = field_search_analyzers(mapping);
             Some(Query::MultiMatch(out))
         }
         _ => None,

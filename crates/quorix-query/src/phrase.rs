@@ -1312,9 +1312,15 @@ fn prepare_phrase_state<'a>(
     }
 
     // On the hidden `._index_prefix` field, OpenSearch allows single-term queries (TermQuery)
-    // but returns MatchNoDocsQuery for multi-term phrase / phrase_prefix queries.
+    // and rejects multi-term phrase queries with `query_shard_exception`.
     if field.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) && group_phrase_slots(&tokens).len() > 1 {
-        return Ok(ResolvedPhraseEntry::empty_placeholder());
+        return Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalArgument {
+                reason: format!(
+                    "Can only use phrase queries on text fields - not on [{field}] which is of type [prefix]"
+                ),
+            },
+        ));
     }
 
     // Use the hidden `._index_phrase` shingle field when present in this segment (1.0.0 segments
@@ -1548,8 +1554,44 @@ fn compute_phrase_scoring<'a>(
                 .doc_count
                 .max(term_dfs.iter().copied().max().unwrap_or(0))
                 .max(1);
-            for df in term_dfs {
-                total_idf += f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
+            if slots.len() == 1 && slot_resolved[i].len() > 1 {
+                // Single-slot `match_phrase_prefix` scores as a disjunction of each expanded term
+                // with its own IDF, matching Lucene's `MultiPhraseQuery` / `PrefixQuery`.
+                let boost_factor = f64::from(field_stats.similarity.boost_factor());
+                let sim_model = field_stats.similarity.model();
+                let is_bool = field_stats.similarity.is_boolean();
+                let mut scorers = Vec::with_capacity(slot_resolved[i].len());
+                for (term_str, meta) in &slot_resolved[i] {
+                    let (df, ttf) = term_stat_cache
+                        .get(&(field.to_owned(), term_str.as_bytes().to_vec()))
+                        .filter(|(_, df)| *df > 0)
+                        .map_or(
+                            (u64::from(meta.doc_freq), meta.total_term_freq),
+                            |(fs, df)| (*df, fs.term_total_freq),
+                        );
+                    if is_bool {
+                        scorers.push(SingleSlotTerm::Boolean);
+                        total_idf += 1.0;
+                    } else if let Some(model) = sim_model {
+                        let pm = PhraseModel::new(model, &field_stats, &[(df, ttf)]);
+                        scorers.push(SingleSlotTerm::Model(pm));
+                        total_idf +=
+                            f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
+                    } else {
+                        let idf =
+                            f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32)
+                                * boost_factor;
+                        scorers.push(SingleSlotTerm::Bm25(idf));
+                        total_idf +=
+                            f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
+                    }
+                }
+                single_slot_term_idfs = Some(scorers);
+            } else {
+                for df in term_dfs {
+                    total_idf +=
+                        f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
+                }
             }
         } else {
             let mut term_dfs = Vec::with_capacity(slot.terms.len());

@@ -1108,3 +1108,76 @@ fn simple_query_string_alternating_operators_stay_bounded() {
         bool_depth(&q)
     );
 }
+
+#[test]
+fn query_string_wildcard_preserves_turkish_and_asciifolding() {
+    use quorix_analysis::{Analyzer, AsciiFoldingFilter, IcuLowercaseFilter, StandardTokenizer};
+    use quorix_query::QueryStringQuery;
+
+    let mut analyzers = AnalyzerRegistry::with_builtins();
+    let tr = Analyzer::builder(StandardTokenizer::new())
+        .token_filter(IcuLowercaseFilter::turkish())
+        .build();
+    analyzers.register_analyzer("tr_custom", Arc::new(tr));
+    let tr_ascii = Analyzer::builder(StandardTokenizer::new())
+        .token_filter(IcuLowercaseFilter::turkish())
+        .token_filter(AsciiFoldingFilter::new())
+        .build();
+    analyzers.register_analyzer("tr_ascii", Arc::new(tr_ascii));
+
+    let mut qseg = QsegWriter::new(ulid_from_seed(999), 1).expect("writer");
+    qseg.add_field_infos(&FieldInfosProto {
+        schema_version: 1,
+        fields: vec![
+            FieldInfoEntry {
+                field_id: 0,
+                name: "tr_body".to_owned(),
+                field_type: "text".to_owned(),
+                multi_valued: false,
+                indexed: true,
+                doc_values: false,
+                stored: false,
+                norms: true,
+                has_positions: true,
+                has_offsets: false,
+                analyzer: Some("tr_custom".to_owned()),
+                similarity: None,
+            },
+            FieldInfoEntry {
+                field_id: 1,
+                name: "tr_ascii".to_owned(),
+                field_type: "text".to_owned(),
+                multi_valued: false,
+                indexed: true,
+                doc_values: false,
+                stored: false,
+                norms: true,
+                has_positions: true,
+                has_offsets: false,
+                analyzer: Some("tr_ascii".to_owned()),
+                similarity: None,
+            },
+        ],
+    })
+    .expect("field infos");
+    let (bytes, _) = qseg.into_bytes().expect("bytes");
+    let reader = Arc::new(QsegReader::open_bytes(bytes).expect("open"));
+    let seg = QsegSegmentReader::from_qseg(reader, None, None).expect("seg");
+    let sec = SecurityContext::unrestricted();
+
+    for (field, expr, expected) in [
+        ("tr_body", "\u{0130}ST*", "ist*"),
+        ("tr_body", "I\u{015e}*", "\u{0131}\u{015f}*"),
+        ("tr_ascii", "\u{015e}\u{0130}R*", "sir*"),
+    ] {
+        let qs = QueryStringQuery {
+            default_field: Some(field.to_owned()),
+            ..QueryStringQuery::new(expr)
+        };
+        let lowered = parse_query_string(&qs, &[&seg], &sec, &analyzers).expect("parse");
+        match lowered {
+            Query::Wildcard(w) => assert_eq!(w.value, expected, "{field} {expr}"),
+            other => panic!("expected Wildcard for {field} {expr}, got {other:?}"),
+        }
+    }
+}

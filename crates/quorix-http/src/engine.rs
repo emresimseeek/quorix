@@ -18415,6 +18415,7 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
         breakers: &CircuitBreakerRegistry,
         cancel: Option<&CancellationToken>,
+        analyzers: &AnalyzerRegistry,
         matches: Option<&quorix_agg::MatchSource>,
         score_of: impl Fn(usize, u32) -> f32 + Sync,
     ) -> QuorixResult<BTreeMap<String, quorix_agg::AggResult>> {
@@ -18434,12 +18435,13 @@ impl SingleNodeEngine {
                 Some((unit_owners, unit_names)) => (unit_owners.as_slice(), unit_names.as_slice()),
                 None => (owners.as_slice(), scope.indices.as_slice()),
             };
-            let partial = quorix_agg::execute_partial(
+            let partial = quorix_agg::execute_partial_with_analyzers(
                 tree,
                 segments,
                 sec,
                 Some(breakers),
                 cancel,
+                Some(analyzers),
                 agg_owners,
                 agg_names,
                 matches,
@@ -18450,12 +18452,13 @@ impl SingleNodeEngine {
             return quorix_agg::finalize(partial, tree, Some(breakers), declared);
         }
         if scope.indices.len() > 1 || quorix_agg::needs_index_names(tree) {
-            return quorix_agg::execute_aggs_per_index(
+            return quorix_agg::execute_aggs_per_index_with_analyzers(
                 tree,
                 segments,
                 sec,
                 Some(breakers),
                 cancel,
+                Some(analyzers),
                 owners,
                 &scope.indices,
                 matches,
@@ -18463,21 +18466,23 @@ impl SingleNodeEngine {
             );
         }
         match matches {
-            Some(match_source) => quorix_agg::execute_aggs_with_matches_and_scores(
+            Some(match_source) => quorix_agg::execute_aggs_with_matches_and_scores_and_analyzers(
                 tree,
                 segments,
                 sec,
                 Some(breakers),
                 cancel,
+                Some(analyzers),
                 match_source,
                 score_of,
             ),
-            None => quorix_agg::star_tree::execute_aggs_with_star_tree_stats_cancel(
+            None => quorix_agg::star_tree::execute_aggs_with_star_tree_stats_cancel_and_analyzers(
                 tree,
                 segments,
                 sec,
                 Some(breakers),
                 cancel,
+                Some(analyzers),
             )
             .map(|(results, _)| results),
         }
@@ -18567,6 +18572,7 @@ impl SingleNodeEngine {
                     sec,
                     &breakers,
                     Some(&prepared.cancel),
+                    &prepared.analyzers,
                     None,
                     |_, _| 1.0,
                 )?;
@@ -18604,6 +18610,7 @@ impl SingleNodeEngine {
                     sec,
                     &breakers,
                     Some(&prepared.cancel),
+                    &prepared.analyzers,
                     Some(&match_source),
                     score_of,
                 )?;
@@ -18716,6 +18723,7 @@ impl SingleNodeEngine {
                     sec,
                     &breakers,
                     Some(&prepared.cancel),
+                    &prepared.analyzers,
                     None,
                     |_, _| 1.0,
                 )?;
@@ -18765,6 +18773,7 @@ impl SingleNodeEngine {
                     sec,
                     &breakers,
                     Some(&prepared.cancel),
+                    &prepared.analyzers,
                     Some(&match_source),
                     score_of,
                 )?;

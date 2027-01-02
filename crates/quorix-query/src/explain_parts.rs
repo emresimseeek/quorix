@@ -41,7 +41,13 @@ pub fn cross_fields_terms(
     for f in &mut fields {
         f.boost *= crate::mapping_boost::boost_of_field(&q.mapping_boosts, &f.name);
     }
-    let groups = group_fields_by_analyzer(&fields, q.analyzer.as_deref(), &[segment], sec);
+    let groups = group_fields_by_analyzer(
+        &fields,
+        q.analyzer.as_deref(),
+        &q.search_analyzers,
+        &[segment],
+        sec,
+    );
     let [(analyzer, group)] = groups.as_slice() else {
         return None;
     };

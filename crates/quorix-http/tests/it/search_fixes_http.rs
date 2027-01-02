@@ -1214,3 +1214,244 @@ async fn metadata_queries_keyword_wildcards_and_copy_to_highlight_108() {
     assert!(hits[2].get("highlight").is_some(), "d3: {hits:?}");
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn package1_query_and_highlight_fixes() {
+    let n = node().await;
+    put(
+        &n,
+        "p1",
+        json!({
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "analysis": {
+                    "analyzer": {
+                        "edge_idx": {
+                            "type": "custom",
+                            "tokenizer": "standard",
+                            "filter": ["lowercase", "edge_1_10"]
+                        },
+                        "edge_srch": {
+                            "type": "custom",
+                            "tokenizer": "standard",
+                            "filter": ["lowercase"]
+                        }
+                    },
+                    "filter": {
+                        "edge_1_10": {
+                            "type": "edge_ngram",
+                            "min_gram": 1,
+                            "max_gram": 10
+                        }
+                    }
+                }
+            },
+            "mappings": {
+                "properties": {
+                    "fuzzy_f": {"type": "text"},
+                    "body_multi": {"type": "text"},
+                    "sayt": {"type": "search_as_you_type"},
+                    "notes": {"type": "text"},
+                    "edge_name": {
+                        "type": "text",
+                        "analyzer": "edge_idx",
+                        "search_analyzer": "edge_srch"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+
+    bulk(
+        &n,
+        "p1",
+        &[
+            (
+                "d1".into(),
+                json!({
+                    "fuzzy_f": "siparis",
+                    "body_multi": ["birinci de\u{011f}er", "\u{0130}stanbul'da ikinci de\u{011f}er"],
+                    "sayt": "Istanbul",
+                    "notes": "sipari siparis sipari\u{015f}",
+                    "edge_name": "Anadolu"
+                })
+                .to_string(),
+            ),
+            (
+                "d2".into(),
+                json!({
+                    "fuzzy_f": "sipari",
+                    "sayt": "ispanya",
+                    "notes": "sipari\u{015f}ler anahtar",
+                    "edge_name": "Ankara"
+                })
+                .to_string(),
+            ),
+            (
+                "d3".into(),
+                json!({
+                    "fuzzy_f": "siparsa",
+                    "sayt": "internet",
+                    "notes": "siparis",
+                    "edge_name": "Atlas"
+                })
+                .to_string(),
+            ),
+            (
+                "d4".into(),
+                json!({
+                    "fuzzy_f": "siparsx",
+                    "sayt": "Ankara",
+                    "notes": "sipari\u{015f}ler",
+                    "edge_name": "Ahmet"
+                })
+                .to_string(),
+            ),
+            (
+                "d5".into(),
+                json!({
+                    "fuzzy_f": "siparsz",
+                    "sayt": "Izmir",
+                    "notes": "sipari",
+                    "edge_name": "Ege"
+                })
+                .to_string(),
+            ),
+            (
+                "d6".into(),
+                json!({
+                    "fuzzy_f": "fatura",
+                    "sayt": "Kuzey",
+                    "notes": "sipari\u{015f}ler",
+                    "edge_name": "Kuzey"
+                })
+                .to_string(),
+            ),
+        ],
+    )
+    .await;
+    let (st, _) = n
+        .call("POST", "/p1/_forcemerge?max_num_segments=1", "")
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. fuzzy with rewrite: constant_score ignores max_expansions.
+    let (st, fz) = search(
+        &n,
+        "p1",
+        json!({
+            "query": {
+                "fuzzy": {
+                    "fuzzy_f": {
+                        "value": "sipars",
+                        "fuzziness": "AUTO",
+                        "prefix_length": 5,
+                        "max_expansions": 1,
+                        "rewrite": "constant_score"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "fuzzy cs: {fz}");
+    assert_eq!(fz["hits"]["total"]["value"], 5, "fuzzy cs: {fz}");
+
+    // 2. match_phrase on ._index_prefix: single-term matches lowercased token; multi-term returns 400.
+    let (st, mp_ok) = search(
+        &n,
+        "p1",
+        json!({"query": {"match_phrase": {"sayt._index_prefix": "I "}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mp single: {mp_ok}");
+    assert_eq!(mp_ok["hits"]["total"]["value"], 4, "mp single: {mp_ok}");
+
+    let (st, mp_err) = search(
+        &n,
+        "p1",
+        json!({"query": {"match_phrase": {"sayt._index_prefix": "foo bar"}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "mp multi: {mp_err}");
+    let err_text = mp_err.to_string();
+    assert!(
+        err_text.contains("which is of type [prefix]"),
+        "mp multi error: {err_text}"
+    );
+
+    // 3. plain highlighter with no_match_size skips fallback when another value matched.
+    let (st, hl) = search(
+        &n,
+        "p1",
+        json!({
+            "query": {"match_phrase": {"body_multi": "birinci de\u{011f}er"}},
+            "highlight": {
+                "type": "plain",
+                "fields": {
+                    "body_multi": {
+                        "number_of_fragments": 3,
+                        "no_match_size": 150
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "plain hl: {hl}");
+    assert_eq!(
+        hl["hits"]["hits"][0]["highlight"]["body_multi"],
+        json!(["<em>birinci</em> <em>de\u{011f}er</em>"]),
+        "plain hl: {hl}"
+    );
+
+    // 4. single-slot match_phrase_prefix scores each expanded term with its own IDF.
+    let (st, mpp) = search(
+        &n,
+        "p1",
+        json!({"query": {"match_phrase_prefix": {"notes": {"query": "sip"}}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mpp: {mpp}");
+    let mpp_hits = mpp["hits"]["hits"].as_array().expect("mpp hits");
+    let d5_score = mpp_hits
+        .iter()
+        .find(|h| h["_id"] == "d5")
+        .and_then(|h| h["_score"].as_f64())
+        .expect("d5 score");
+    let d4_score = mpp_hits
+        .iter()
+        .find(|h| h["_id"] == "d4")
+        .and_then(|h| h["_score"].as_f64())
+        .expect("d4 score");
+    assert!(
+        d5_score > d4_score + 0.1,
+        "rare term d5 ({d5_score}) should outscore common term d4 ({d4_score}): {mpp}"
+    );
+
+    // 5. multi_match(bool_prefix) honors field search_analyzer instead of edge_ngram index analyzer.
+    let (st, mm) = search(
+        &n,
+        "p1",
+        json!({
+            "query": {
+                "multi_match": {
+                    "query": "ana",
+                    "type": "bool_prefix",
+                    "fields": ["edge_name"]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mm search_analyzer: {mm}");
+    assert_eq!(mm["hits"]["total"]["value"], 1, "mm search_analyzer: {mm}");
+    assert_eq!(
+        mm["hits"]["hits"][0]["_id"], "d1",
+        "mm search_analyzer: {mm}"
+    );
+
+    n.shutdown().await;
+}

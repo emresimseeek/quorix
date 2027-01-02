@@ -23,7 +23,7 @@ Quorix answers are compared with OpenSearch 3.10.1 before each release. This pag
 ## Analysis and text queries
 
 - `icu_tokenizer` and `thai` use ICU4X dictionaries instead of ICU4J/JDK dictionaries, so word boundaries can differ in Japanese, Chinese, Thai, Lao, Khmer, and Myanmar text.
-- In `1.3`, `query_string` wildcard and fuzzy terms containing Turkish uppercase dotted `İ` or dotless `I` (such as `İstan*`, `Iğd*`, `İstanbl~1`, `Iğdr~1`) return `0` hits on a `turkish`-analyzed field. `match` queries with `İ` and `I` work as expected.
+- Up to `1.3.0`, `query_string` wildcard and fuzzy terms containing Turkish uppercase dotted `İ` or dotless `I` (such as `İstan*`, `Iğd*`, `İstanbl~1`, `Iğdr~1`) return `0` hits on a `turkish`-analyzed field. `match` queries with `İ` and `I` work as expected.
 
 ## SQL, PPL, and scripting
 

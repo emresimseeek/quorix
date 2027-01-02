@@ -453,11 +453,9 @@ pub fn parse_query_string(
     let default_fields =
         expand_query_string_fields(&q.fields, q.default_field.as_deref(), segments, sec)?;
     let permitted = list_permitted_fields(segments, sec);
-    let normalized_fields: Vec<String> = permitted
-        .iter()
-        .filter(|(_, field_type, _)| matches!(field_type.as_str(), "text" | "match_only_text"))
-        .map(|(n, _, _)| n.clone())
-        .collect();
+    // Leave multi-term normalization to `text_normalize::normalize_multi_term_clauses` below so
+    // Turkish casing and `asciifolding` are not corrupted by a raw `str::to_lowercase()`.
+    let normalized_fields: Vec<String> = Vec::new();
     let visible_fields: Vec<String> = permitted.into_iter().map(|(n, _, _)| n).collect();
     let visible_aliases = named_fields(&lex_query_string(&q.query)?)
         .filter(|name| {
@@ -684,8 +682,11 @@ enum QsToken {
         upper_inclusive: bool,
     },
     /// Word/term; `has_unescaped_wildcard` indicates unescaped `*` or `?`.
+    /// When a wildcard term also contains escapes (`\*`, `\?`, `\\`), `raw_wildcard` keeps them
+    /// escaped for `compile_wildcard`.
     Term {
         value: String,
+        raw_wildcard: Option<String>,
         has_unescaped_wildcard: bool,
     },
 }
@@ -854,6 +855,7 @@ fn lex_query_string(input: &str) -> QuorixResult<Vec<QsToken>> {
             }
             _ => {
                 let mut term = String::new();
+                let mut raw_term = String::new();
                 let mut has_unescaped_wildcard = false;
                 let mut had_escape = false;
                 while i < chars.len() {
@@ -866,7 +868,12 @@ fn lex_query_string(input: &str) -> QuorixResult<Vec<QsToken>> {
                             return Err(parsing_err("trailing backslash in query_string"));
                         }
                         had_escape = true;
-                        term.push(chars[i + 1]);
+                        let next = chars[i + 1];
+                        if matches!(next, '*' | '?' | '\\') {
+                            raw_term.push('\\');
+                        }
+                        raw_term.push(next);
+                        term.push(next);
                         i += 2;
                         continue;
                     }
@@ -882,6 +889,7 @@ fn lex_query_string(input: &str) -> QuorixResult<Vec<QsToken>> {
                     if c == '*' || c == '?' {
                         has_unescaped_wildcard = true;
                     }
+                    raw_term.push(c);
                     term.push(c);
                     i += 1;
                 }
@@ -902,8 +910,10 @@ fn lex_query_string(input: &str) -> QuorixResult<Vec<QsToken>> {
                         _ => {}
                     }
                 }
+                let raw_wildcard = (has_unescaped_wildcard && had_escape).then_some(raw_term);
                 tokens.push(QsToken::Term {
                     value: term,
+                    raw_wildcard,
                     has_unescaped_wildcard,
                 });
             }
@@ -1169,6 +1179,7 @@ impl<'a> QsParser<'a> {
             Some(QsToken::Term {
                 value,
                 has_unescaped_wildcard: false,
+                ..
             }) => Some(value.as_str()),
             _ => None,
         };
@@ -1267,6 +1278,7 @@ impl<'a> QsParser<'a> {
                 Some(QsToken::Term {
                     value,
                     has_unescaped_wildcard: true,
+                    ..
                 }) if value == "*"
             )
         {
@@ -1430,6 +1442,7 @@ impl<'a> QsParser<'a> {
             }
             QsToken::Term {
                 value,
+                raw_wildcard,
                 has_unescaped_wildcard,
             } => {
                 // Bare `*` or `*:*`
@@ -1491,15 +1504,16 @@ impl<'a> QsParser<'a> {
                 }
 
                 if *has_unescaped_wildcard {
+                    let pattern = raw_wildcard.as_deref().unwrap_or(value.as_str());
                     if !self.opts.allow_leading_wildcard
-                        && (value.starts_with('*') || value.starts_with('?'))
+                        && (pattern.starts_with('*') || pattern.starts_with('?'))
                     {
                         return Err(parsing_err(format!(
                             "leading wildcard is not allowed when allow_leading_wildcard=false: [{value}]"
                         )));
                     }
                     if !self.opts.allow_expensive {
-                        let reason = if is_prefix_pattern(value) {
+                        let reason = if is_prefix_pattern(pattern) {
                             format!(
                                 "[prefix] queries cannot be executed when \
                                  '{EXPENSIVE_QUERIES}' is set to false. For optimised prefix \
@@ -1518,7 +1532,7 @@ impl<'a> QsParser<'a> {
                         |f, fb| {
                             Query::Wildcard(WildcardQuery {
                                 field: f.to_owned(),
-                                value: self.opts.normalize_term(f, value),
+                                value: self.opts.normalize_term(f, pattern),
                                 case_insensitive: self.opts.analyze_wildcard,
                                 rewrite: self.opts.rewrite,
                                 max_determinized_states: self.opts.max_determinized_states,
@@ -1713,12 +1727,20 @@ fn combine_across_fields(
     match query_type {
         // The explicit requirement marks one clause spread over several fields: a request-level
         // `minimum_should_match` does not count fields.
-        MultiMatchType::MostFields | MultiMatchType::BoolPrefix => Query::Bool(BoolQuery {
+        MultiMatchType::MostFields => Query::Bool(BoolQuery {
             should: built,
             minimum_should_match: Some(MinimumShouldMatch::integer(1)),
             boost,
             ..BoolQuery::default()
         }),
+        MultiMatchType::BoolPrefix if (tie_breaker - 1.0).abs() <= f32::EPSILON => {
+            Query::Bool(BoolQuery {
+                should: built,
+                minimum_should_match: Some(MinimumShouldMatch::integer(1)),
+                boost,
+                ..BoolQuery::default()
+            })
+        }
         _ => Query::DisMax(DisMaxQuery {
             queries: built,
             tie_breaker,
@@ -2309,5 +2331,58 @@ mod clause_tests {
         assert_eq!(occurrences(&q), (vec![], vec!["a", "b"], vec![]));
         let q = parse("a -b", &["t"], MatchOperator::Or);
         assert_eq!(occurrences(&q), (vec![], vec!["a"], vec!["b"]));
+    }
+
+    #[test]
+    fn escaped_wildcards_stay_literal_in_query_string() {
+        let q1 = parse(r"a\?b*", &["t"], MatchOperator::Or);
+        let Query::Wildcard(w1) = q1 else {
+            panic!("expected wildcard query, got {q1:?}");
+        };
+        assert_eq!(w1.value, r"a\?b*");
+        let dfa1 = crate::automaton::compile_wildcard(&w1.value, false, 10_000).unwrap();
+        assert!(dfa1.matches(b"a?b123"));
+        assert!(!dfa1.matches(b"axb123"));
+
+        let q2 = parse(r"a\\*", &["t"], MatchOperator::Or);
+        let Query::Wildcard(w2) = q2 else {
+            panic!("expected wildcard query, got {q2:?}");
+        };
+        assert_eq!(w2.value, r"a\\*");
+        let dfa2 = crate::automaton::compile_wildcard(&w2.value, false, 10_000).unwrap();
+        assert!(dfa2.matches(br"a\b123"));
+        assert!(!dfa2.matches(b"a*b123"));
+    }
+
+    #[test]
+    fn bool_prefix_uses_dis_max_when_tie_breaker_differs_from_one() {
+        let fields = vec![
+            ResolvedField {
+                name: "a".to_owned(),
+                boost: 1.0,
+            },
+            ResolvedField {
+                name: "b".to_owned(),
+                boost: 1.0,
+            },
+        ];
+        let dis = combine_across_fields(&fields, MultiMatchType::BoolPrefix, 0.3, 1.0, |f, fb| {
+            Query::MatchBoolPrefix(MatchBoolPrefixQuery {
+                boost: fb,
+                ..MatchBoolPrefixQuery::new(f, "fat")
+            })
+        });
+        let Query::DisMax(d) = dis else {
+            panic!("expected dis_max for tie_breaker=0.3, got {dis:?}");
+        };
+        assert!((d.tie_breaker - 0.3).abs() < f32::EPSILON);
+
+        let b = combine_across_fields(&fields, MultiMatchType::BoolPrefix, 1.0, 1.0, |f, fb| {
+            Query::MatchBoolPrefix(MatchBoolPrefixQuery {
+                boost: fb,
+                ..MatchBoolPrefixQuery::new(f, "fat")
+            })
+        });
+        assert!(matches!(b, Query::Bool(_)));
     }
 }

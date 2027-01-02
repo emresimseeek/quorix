@@ -123,6 +123,10 @@ impl IcuNormalizerFilter {
 }
 
 impl TokenFilter for IcuNormalizerFilter {
+    fn is_multi_term_aware(&self) -> bool {
+        true
+    }
+
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         if token.text.is_ascii() && self.form != NormalizationForm::NfkcCf {
             out.emit(token);
@@ -179,6 +183,10 @@ impl IcuFoldingFilter {
 }
 
 impl TokenFilter for IcuFoldingFilter {
+    fn is_multi_term_aware(&self) -> bool {
+        true
+    }
+
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         if token.text.is_ascii() && token.text.bytes().all(|b| !b.is_ascii_uppercase()) {
             out.emit(token);
