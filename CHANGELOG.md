@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A standalone node growing into a cluster reported `/_quorix/ready` as `200` before adopting and opening its existing
+  indices, could serve a stale green health report while opening a newly assigned primary from disk, made forwarded
+  `GET`/`HEAD` requests wait for an initializing primary instead of answering `503` immediately like OpenSearch, and
+  turned a read RPC failure to the only holder of an index into a misleading `this node holds no copy of index [...]`
+  error
+  ([#358](https://github.com/emresimseeek/quorix/issues/358)).
 - Clustered `_reindex` now forwards `dest.require_alias` through both the local structured bulk path and the remote
   NDJSON bulk action header instead of dropping it
   ([#356](https://github.com/emresimseeek/quorix/issues/356)).

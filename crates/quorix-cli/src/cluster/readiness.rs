@@ -375,8 +375,15 @@ pub fn spawn(
                     newly_skipped: Vec::new(),
                 }
             } else {
-                let caught_up = core.is_caught_up();
                 let applied = core.applied_state();
+                let state_version = core.state().state_version;
+                // Wait for standalone takeover to commit and apply before snapshotting initial
+                // targets; otherwise a growing founder latches ready while its state is still empty.
+                let caught_up = core.is_caught_up()
+                    && !super::takeover::has_untaken_metadata(&core.state_dir)
+                    && applied
+                        .as_deref()
+                        .is_some_and(|s| s.state_version >= state_version);
                 let eng = Arc::clone(&engine);
                 latch.evaluate(
                     Instant::now(),

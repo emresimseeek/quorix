@@ -631,19 +631,30 @@ async fn a_single_node_that_grows_keeps_its_documents() {
     let c = c_res.expect("start c");
 
     let a_id = a.cluster_core().expect("core").node_id.clone();
-    wait_for("three voters and books allocated", || async {
-        [&a, &b, &c].iter().all(|node| {
+    wait_for("three voters and books healthy", || async {
+        for node in [&a, &b, &c] {
             let core = node.cluster_core().expect("core");
             let state = core.state();
-            formed(node, 3)
+            if !(formed(node, 3)
                 && core.voters().len() == 3
                 && state.placement_version > 0
                 && state.index_by_name("books").is_some_and(|meta| {
                     meta.allocation.primary.is_some()
                         && meta.allocation.in_sync.len() == 1
                         && meta.allocation.recovering.is_empty()
-                })
-        })
+                }))
+            {
+                return false;
+            }
+            let Ok(health) = http_request(addr(node), "GET", "/_cluster/health/books", "").await
+            else {
+                return false;
+            };
+            if health.status != 200 || health.json().ok().is_none_or(|v| v["status"] != "green") {
+                return false;
+            }
+        }
+        true
     })
     .await;
 
@@ -765,12 +776,12 @@ async fn a_single_node_with_data_streams_grows_into_a_cluster() {
     let c = c_res.expect("start c");
 
     wait_for(
-        "three voters and both data stream generations ready",
+        "three voters and both data stream generations healthy",
         || async {
-            [&a, &b, &c].iter().all(|node| {
+            for node in [&a, &b, &c] {
                 let core = node.cluster_core().expect("core");
                 let state = core.state();
-                formed(node, 3)
+                if !(formed(node, 3)
                     && core.voters().len() == 3
                     && state.placement_version >= quorix_common::HISTORY_PLACEMENT_VERSION
                     && state.data_stream("logs").is_some_and(|ds| {
@@ -784,8 +795,25 @@ async fn a_single_node_with_data_streams_grows_into_a_cluster() {
                                         && meta.allocation.moves.is_empty()
                                 })
                             })
-                    })
-            })
+                    }))
+                {
+                    return false;
+                }
+                for name in &expected_backings {
+                    let Ok(health) =
+                        http_request(addr(node), "GET", &format!("/_cluster/health/{name}"), "")
+                            .await
+                    else {
+                        return false;
+                    };
+                    if health.status != 200
+                        || health.json().ok().is_none_or(|v| v["status"] != "green")
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
         },
     )
     .await;
@@ -859,23 +887,39 @@ async fn a_single_node_with_data_streams_grows_into_a_cluster() {
         .await
         .expect("cluster rollover");
     assert_eq!(rolled.status, 200, "{}", rolled.body);
-    wait_for("third data stream generation ready", || async {
-        [&a, &b, &c].iter().all(|node| {
+    wait_for("third data stream generation healthy", || async {
+        for node in [&a, &b, &c] {
             let state = node.cluster_core().expect("core").state();
-            state.data_stream("logs").is_some_and(|ds| {
-                ds.generation == 3
-                    && ds.backing_indices.len() == 3
-                    && ds.backing_indices[..2] == expected_backings[..]
-                    && ds.backing_indices.iter().all(|name| {
-                        state.index_by_name(name).is_some_and(|meta| {
-                            meta.allocation.primary.is_some()
-                                && meta.allocation.in_sync.len() == 1
-                                && meta.allocation.recovering.is_empty()
-                                && meta.allocation.moves.is_empty()
-                        })
+            let Some(ds) = state.data_stream("logs") else {
+                return false;
+            };
+            if !(ds.generation == 3
+                && ds.backing_indices.len() == 3
+                && ds.backing_indices[..2] == expected_backings[..]
+                && ds.backing_indices.iter().all(|name| {
+                    state.index_by_name(name).is_some_and(|meta| {
+                        meta.allocation.primary.is_some()
+                            && meta.allocation.in_sync.len() == 1
+                            && meta.allocation.recovering.is_empty()
+                            && meta.allocation.moves.is_empty()
                     })
-            })
-        })
+                }))
+            {
+                return false;
+            }
+            for name in &ds.backing_indices {
+                let Ok(health) =
+                    http_request(addr(node), "GET", &format!("/_cluster/health/{name}"), "").await
+                else {
+                    return false;
+                };
+                if health.status != 200 || health.json().ok().is_none_or(|v| v["status"] != "green")
+                {
+                    return false;
+                }
+            }
+        }
+        true
     })
     .await;
     let put4 = http_request(
@@ -977,4 +1021,213 @@ async fn joins_wait_until_standalone_metadata_is_taken_over() {
     .await;
     drop(core);
     cluster.shutdown().await;
+}
+
+/// While a growing node has adopted its standalone index into the cluster state but has not
+/// opened its shard files yet, health/cat/readiness/GET must not report the index as ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn growing_node_reports_initializing_and_not_ready_while_opening() {
+    use quorix_cli::cluster::engine_port::{SHARD_OPEN_HOLD, ShardOpenHold};
+
+    struct ResetHold(Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>);
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            if let Some(release) = self.0.take() {
+                let (lock, cv) = &*release;
+                *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                cv.notify_all();
+            }
+            *SHARD_OPEN_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    let dir = TempDir::new("grow-hold");
+    let a_ports = Ports {
+        control: reserved_port(),
+        data: reserved_port(),
+    };
+    let b_ports = Ports {
+        control: reserved_port(),
+        data: reserved_port(),
+    };
+    let c_ports = Ports {
+        control: reserved_port(),
+        data: reserved_port(),
+    };
+
+    let mut solo_cfg = config("a", &dir, Vec::new(), a_ports);
+    solo_cfg.initial_cluster_manager_nodes = Vec::new();
+    let solo = QuorixNode::start(solo_cfg).await.expect("start solo");
+    let created = http_request(
+        addr(&solo),
+        "PUT",
+        "/books",
+        r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+    )
+    .await
+    .expect("create books");
+    assert_eq!(created.status, 200, "{}", created.body);
+    let put = http_request(
+        addr(&solo),
+        "PUT",
+        "/books/_doc/1?refresh=true",
+        r#"{"title":"kept"}"#,
+    )
+    .await
+    .expect("put doc");
+    assert!(put.status == 200 || put.status == 201, "{}", put.body);
+    let books_uuid = solo
+        .engine()
+        .expect("solo engine")
+        .metadata_store()
+        .current_state()
+        .index_by_name("books")
+        .expect("books")
+        .uuid;
+    stop(solo).await;
+
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    *SHARD_OPEN_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some(ShardOpenHold {
+        index_uuid: books_uuid,
+        entered: entered_tx,
+        release: Arc::clone(&release),
+    });
+    let mut hold_guard = ResetHold(Some(Arc::clone(&release)));
+
+    let seeds = vec![
+        format!("127.0.0.1:{}", a_ports.control),
+        format!("127.0.0.1:{}", b_ports.control),
+        format!("127.0.0.1:{}", c_ports.control),
+    ];
+    let (a_res, b_res, c_res) = tokio::join!(
+        QuorixNode::start(config("a", &dir, seeds.clone(), a_ports)),
+        QuorixNode::start(config("b", &dir, seeds.clone(), b_ports)),
+        QuorixNode::start(config("c", &dir, seeds, c_ports)),
+    );
+    let a = a_res.expect("start a");
+    let b = b_res.expect("start b");
+    let c = c_res.expect("start c");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        entered_rx.wait_for(|v| *v),
+    )
+    .await
+    .expect("node a must hit SHARD_OPEN_HOLD")
+    .expect("watch open");
+
+    wait_for("three voters and books allocated", || async {
+        [&a, &b, &c].iter().all(|node| {
+            let core = node.cluster_core().expect("core");
+            let state = core.state();
+            formed(node, 3)
+                && core.voters().len() == 3
+                && state.placement_version > 0
+                && state.index_by_name("books").is_some_and(|meta| {
+                    meta.allocation.primary.is_some()
+                        && meta.allocation.in_sync.len() == 1
+                        && meta.allocation.recovering.is_empty()
+                })
+        })
+    })
+    .await;
+
+    wait_for("all nodes report books red and initializing", || async {
+        for node in [&a, &b, &c] {
+            let Ok(h) = http_request(addr(node), "GET", "/_cluster/health/books", "").await else {
+                return false;
+            };
+            let Ok(s) = http_request(addr(node), "GET", "/_cat/shards/books?format=json", "").await
+            else {
+                return false;
+            };
+            let h_ok = h.status == 200
+                && h.json().is_ok_and(|v| {
+                    v["status"] == "red" && v["initializing_shards"].as_u64() == Some(1)
+                });
+            let s_ok = s.status == 200
+                && s.json().is_ok_and(|v| {
+                    v.as_array()
+                        .is_some_and(|arr| arr.iter().any(|row| row["state"] == "INITIALIZING"))
+                });
+            if !h_ok || !s_ok {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    // The founder holding the unopened standalone index must not report ready yet.
+    let ready_a = http_request(addr(&a), "GET", "/_quorix/ready", "")
+        .await
+        .expect("ready on a");
+    assert_eq!(
+        ready_a.status, 503,
+        "node a must not report ready before books opens: {}",
+        ready_a.body
+    );
+
+    // GET answers 503 no_shard_available_action_exception immediately on every node while the
+    // primary initializes (matching OpenSearch), instead of waiting for shard open.
+    for (name, node) in [("a", &a), ("b", &b), ("c", &c)] {
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            http_request(addr(node), "GET", "/books/_doc/1", ""),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("GET on {name} must not hang while primary initializes"))
+        .expect("get doc");
+        assert_eq!(got.status, 503, "{name}: {}", got.body);
+        assert_eq!(
+            got.json().expect("json")["error"]["type"],
+            "no_shard_available_action_exception",
+            "{name}: {}",
+            got.body
+        );
+    }
+
+    if let Some(rel) = hold_guard.0.take() {
+        let (lock, cv) = &*rel;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        cv.notify_all();
+    }
+    *SHARD_OPEN_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+
+    for (name, node) in [("a", &a), ("b", &b), ("c", &c)] {
+        let h = http_request(
+            addr(node),
+            "GET",
+            "/_cluster/health/books?wait_for_status=green&timeout=15s",
+            "",
+        )
+        .await
+        .expect("wait green");
+        assert_eq!(h.status, 200, "{name}: {}", h.body);
+        assert_eq!(
+            h.json().expect("json")["status"],
+            "green",
+            "{name}: {}",
+            h.body
+        );
+        let g = http_request(addr(node), "GET", "/books/_doc/1", "")
+            .await
+            .expect("get after green");
+        assert_eq!(g.status, 200, "{name}: {}", g.body);
+        let json = g.json().expect("json");
+        assert_eq!(json["found"], true, "{name}: {}", g.body);
+        assert_eq!(json["_source"]["title"], "kept", "{name}: {}", g.body);
+    }
+
+    wait_for("node a reports ready after books opens", || async {
+        http_request(addr(&a), "GET", "/_quorix/ready", "")
+            .await
+            .is_ok_and(|r| r.status == 200)
+    })
+    .await;
+
+    stop(c).await;
+    stop(b).await;
+    stop(a).await;
 }

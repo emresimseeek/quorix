@@ -134,6 +134,10 @@ pub fn spawn(
                 None => true,
             };
             if need_apply {
+                // Mark the cached report dirty before entering `apply_cluster_state`, because
+                // opening existing shard files from disk can block while health and `_cat/shards`
+                // requests arrive on this node.
+                core.mark_local_open_dirty();
                 let port = Arc::clone(&engine);
                 let to_apply = Arc::clone(&state);
                 let listening = listeners.clone();

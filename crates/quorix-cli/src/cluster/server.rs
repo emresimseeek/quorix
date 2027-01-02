@@ -414,9 +414,13 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
     .await
     .map_err(|()| cancelled())?
     .map_err(|e| NodeCallError::from_quorix(&e, false))?;
-    wait_until_ready(cancel.cancelled(), core.wait_primaries_applied(deadline))
-        .await
-        .map_err(|()| cancelled())?;
+    // Match OpenSearch for GET/HEAD: answer 503 immediately while an assigned primary is still
+    // initializing, instead of waiting for shard open as writes and bulk requests do.
+    if !matches!(head.method.as_str(), "GET" | "HEAD") {
+        wait_until_ready(cancel.cancelled(), core.wait_primaries_applied(deadline))
+            .await
+            .map_err(|()| cancelled())?;
+    }
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
