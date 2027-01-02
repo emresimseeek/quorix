@@ -1595,7 +1595,12 @@ impl DiskNodePersistence {
             shards.drain().map(|(_, h)| h).collect()
         };
         for handle in handles {
-            Self::close_file_gate(&handle.file_gate);
+            // Only wait for `file_gate` when removing or reopening files. Node shutdown runs
+            // after `stop_merges` and `flush_all`, so a cancelled merge still blocked inside
+            // `write_segment` or `discard_segment` must not stall shutdown behind its read guard.
+            if let Ok(mut open) = handle.file_gate.try_write() {
+                *open = false;
+            }
             if let Ok(wal) = Arc::try_unwrap(handle.wal) {
                 let _ = self.block_on(wal.shutdown());
             }

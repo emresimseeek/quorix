@@ -36,8 +36,9 @@ async fn a_key_from_the_environment_works_after_a_restart() {
         format!(
             "network.host: 127.0.0.1\ndiscovery.type: single-node\npath.data: {}\n\
              plugins.ml_commons.connector.private_ip_enabled: true\n\
-             plugins.ml_commons.trusted_connector_endpoints_regex: ['^http://127.0.0.1:.*$']\n",
-            dir.join("data").display()
+             plugins.ml_commons.trusted_connector_endpoints_regex: ['^http://127.0.0.1:.*$']\n{}",
+            dir.join("data").display(),
+            quorix_cli::config::TEST_DISK_WATERMARKS_YML
         ),
     )
     .expect("write the config");

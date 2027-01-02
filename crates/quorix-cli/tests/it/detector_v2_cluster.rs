@@ -307,6 +307,7 @@ fn single_node_cfg(name: &str, data_dir: PathBuf, ports: Ports) -> NodeConfig {
             retry_count: 2,
         },
         node_left_delay: Duration::from_secs(600),
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     }
 }
@@ -404,6 +405,7 @@ async fn ad_v2_child_node_helper() {
             retry_count: 2,
         },
         node_left_delay: Duration::from_secs(600),
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     };
     let node = QuorixNode::start(cfg).await.expect("child start");

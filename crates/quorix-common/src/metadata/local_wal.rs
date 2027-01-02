@@ -376,10 +376,7 @@ impl LocalWalMetadataStore {
         fsync_parent_dir(path)?;
         let mut reopened = OpenOptions::new().read(true).write(true).open(&*path)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            reopened.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
+        restrict_wal_permissions(path, &reopened)?;
         reopened.seek(SeekFrom::Start(new_offset))?;
         *file = reopened;
         *offset = new_offset;
@@ -772,11 +769,26 @@ fn open_or_create_wal_file(path: &Path) -> QuorixResult<(File, bool)> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             let file = OpenOptions::new().read(true).write(true).open(path)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
+            restrict_wal_permissions(path, &file)?;
             Ok((file, false))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn restrict_wal_permissions(path: &Path, file: &File) -> QuorixResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        Ok(()) => Ok(()),
+        // The file is already open read+write; under Kubernetes fsGroup or another UID owner,
+        // `fchmod` fails with EPERM even though the process can legitimately read and write it.
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "level=warn component=metadata_wal event=chmod_skipped path={} mode=0600 error=\"{err}\"",
+                path.display()
+            );
+            Ok(())
         }
         Err(err) => Err(err.into()),
     }

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Graceful shutdown (`SIGTERM`) could hang past the termination grace period after flushing indices when a cancelled
+  background merge was still inside a segment file write (`write_segment` or `discard_segment`) holding the shard file
+  gate. `shutdown_all_wals` now uses `try_write()` on the file gate instead of blocking while shard removal and reopen
+  paths keep blocking
+  ([#411](https://github.com/emresimseeek/quorix/issues/411)).
+- A node whose `metadata.qwal` was owned by another UID while readable and writable by this process (for example via
+  Kubernetes `fsGroup`) failed to start when `fchmod(0600)` returned `EPERM`. It now logs a warning and starts; files
+  that cannot be opened read-write still refuse startup
+  ([#410](https://github.com/emresimseeek/quorix/issues/410)).
+- A node whose `cluster_uuid` file was damaged or unreadable silently generated and overwrote a new cluster UUID on
+  startup instead of refusing to start like `node_id`. It now fails with an error and leaves the file untouched
+  ([#409](https://github.com/emresimseeek/quorix/issues/409)).
 - SQL and PPL scan pushdown now follows OpenSearch 3.10.1 semantics: `CAST` and `TRY_CAST` are no longer stripped,
   multi-valued fields (`=`, `!=`, `NOT`, `IN`, `NOT IN`, ranges) and `text` fields are pushed as `Exact` so DataFusion
   does not re-filter against a single element or raw text, `=`/`!=`/`IN`/`NOT IN` on `text` fields with a `.keyword`

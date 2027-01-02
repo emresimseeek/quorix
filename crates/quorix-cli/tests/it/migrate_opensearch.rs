@@ -193,6 +193,7 @@ async fn an_import_gives_the_documents_that_the_node_of_the_snapshot_gave() {
             network_host: "127.0.0.1".to_owned(),
             http_port: 0,
             path_data: vec![scratch.join("data")],
+            disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
             ..NodeConfig::default()
         })
         .await
@@ -268,6 +269,7 @@ async fn target(version: &str, label: &str) -> (QuorixNode, SnapshotImportArgs, 
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
         path_data: vec![scratch.join("data")],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     })
     .await

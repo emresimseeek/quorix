@@ -168,6 +168,26 @@ impl Default for DiskWatermarks {
     }
 }
 
+/// Absolute byte threshold for test nodes so host disk pressure never blocks index creation.
+pub const TEST_DISK_WATERMARK_BYTES: &str = "1b";
+
+/// YAML snippet setting all three disk watermarks to [`TEST_DISK_WATERMARK_BYTES`] for test nodes.
+pub const TEST_DISK_WATERMARKS_YML: &str = "cluster.routing.allocation.disk.watermark.low: 1b\n\
+cluster.routing.allocation.disk.watermark.high: 1b\n\
+cluster.routing.allocation.disk.watermark.flood_stage: 1b\n";
+
+impl DiskWatermarks {
+    /// Byte-sized watermarks that never trigger on a usable host disk, for test nodes only.
+    #[must_use]
+    pub fn disabled_for_tests() -> Self {
+        Self {
+            low: TEST_DISK_WATERMARK_BYTES.to_owned(),
+            high: TEST_DISK_WATERMARK_BYTES.to_owned(),
+            flood_stage: TEST_DISK_WATERMARK_BYTES.to_owned(),
+        }
+    }
+}
+
 /// Optional per-pool overrides from `thread_pool.<name>.{size,queue_size}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThreadPoolOverrides {

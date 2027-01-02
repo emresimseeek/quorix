@@ -495,6 +495,7 @@ async fn bulk_answers_match_opensearch_on_single_and_cluster_nodes() {
         http_port: 0,
         path_data: vec![s_dir.0.join("data")],
         path_repo: vec![s_dir.0.join("repo")],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     };
     s_cfg.discovery_seed_hosts.clear();
@@ -2719,6 +2720,7 @@ async fn single_node_reopen_removes_unfinished_resize_target() {
         node_name: "solo".to_owned(),
         http_port: 0,
         path_data: vec![dir.0.clone()],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     };
     let node1 = QuorixNode::start(cfg()).await.expect("start solo 1");
@@ -2799,10 +2801,11 @@ path.data: {}\n\
 cluster.initial_cluster_manager_nodes: [\"c\"]\n\
 cluster.follower_check.interval: 200ms\n\
 cluster.follower_check.timeout: 500ms\n\
-cluster.follower_check.retry_count: 2\n",
+cluster.follower_check.retry_count: 2\n{}",
             ports_c.data,
             ports_c.control,
             data_c.display(),
+            quorix_cli::config::TEST_DISK_WATERMARKS_YML,
         ),
     )
     .expect("write c.yml");

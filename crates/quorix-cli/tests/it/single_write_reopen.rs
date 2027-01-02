@@ -79,6 +79,7 @@ async fn single_writes_go_on_after_a_failed_log() {
         path_data: vec![data],
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     })
     .await

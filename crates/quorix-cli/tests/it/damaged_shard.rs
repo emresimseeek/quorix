@@ -19,6 +19,7 @@ fn config(dir: &TempDir) -> NodeConfig {
         transport_port: 0,
         transport_control_port: 0,
         path_data: vec![dir.0.join("data")],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     }
 }

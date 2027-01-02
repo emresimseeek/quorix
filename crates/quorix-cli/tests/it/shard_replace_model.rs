@@ -87,6 +87,7 @@ async fn start_node(data: &Path) -> QuorixNode {
         index_buffer_size: Some(quorix_common::memory::IndexBufferSetting::Bytes(
             1024 * 1024,
         )),
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     })
     .await

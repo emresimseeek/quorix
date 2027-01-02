@@ -450,6 +450,7 @@ async fn clone_meta_dry_run_and_apply_to_live_quorix_node() {
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
         path_data: vec![tmp.path.clone()],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     };
     let node = QuorixNode::start(cfg)
@@ -735,6 +736,7 @@ async fn reindex_fails_when_the_source_gives_fewer_documents_than_it_has() {
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
         path_data: vec![tmp.path.clone()],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     })
     .await
@@ -853,6 +855,7 @@ async fn a_write_during_a_reindex_gets_the_default_pipeline_and_the_copies_do_no
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
         path_data: vec![tmp.path.clone()],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     })
     .await

@@ -493,8 +493,9 @@ fn write_cluster_node_cfg(
              discovery.seed_hosts: {seeds}\n\
              index.unassigned.node_left.delayed_timeout: 5m\n\
              path.data: {}\n\
-             plugins.security.disabled: true\n",
-            data_dir.display()
+             plugins.security.disabled: true\n{}",
+            data_dir.display(),
+            quorix_cli::config::TEST_DISK_WATERMARKS_YML
         ),
     )
     .expect("write node config");
@@ -514,8 +515,9 @@ fn single_node_sigkill_restart_shows_replayed_ops_without_refresh() {
              node.roles: [cluster_manager, data, ingest]\n\
              network.host: 127.0.0.1\n\
              path.data: {}\n\
-             plugins.security.disabled: true\n",
-            data_dir.display()
+             plugins.security.disabled: true\n{}",
+            data_dir.display(),
+            quorix_cli::config::TEST_DISK_WATERMARKS_YML
         ),
     )
     .expect("write config");

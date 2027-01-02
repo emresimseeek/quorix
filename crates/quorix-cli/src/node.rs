@@ -1455,14 +1455,30 @@ fn register_alone(
 }
 
 fn load_or_create_cluster_uuid(path: &std::path::Path) -> QuorixResult<IndexUuid> {
-    if let Ok(content) = std::fs::read_to_string(path)
-        && let Some(bytes) = parse_hyphenated_uuid(content.trim())
-    {
-        return Ok(IndexUuid::from_bytes(bytes));
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            if let Some(bytes) = parse_hyphenated_uuid(content.trim()) {
+                return Ok(IndexUuid::from_bytes(bytes));
+            }
+            // Match `load_or_create_node_id`: never silently replace a damaged identity file.
+            Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "the cluster uuid file {} is damaged; restore it from a backup instead of \
+                     regenerating a new cluster identity",
+                    path.display()
+                ),
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let uuid = IndexUuid::generate(&mut OsRng::new());
+            write_atomic(path, uuid.to_hyphenated_string().as_bytes())?;
+            Ok(uuid)
+        }
+        Err(err) => Err(QuorixError::Io {
+            reason: format!("failed to read the cluster uuid {}: {err}", path.display()),
+            caused_by: None,
+        }),
     }
-    let uuid = IndexUuid::generate(&mut OsRng::new());
-    write_atomic(path, uuid.to_hyphenated_string().as_bytes())?;
-    Ok(uuid)
 }
 
 fn parse_hyphenated_uuid(s: &str) -> Option<[u8; 16]> {
@@ -1549,6 +1565,7 @@ mod tests {
             transport_control_port: 0,
             path_data: vec![data_dir],
             path_repo: vec![base.join("unused"), allowed.clone()],
+            disk_watermarks: crate::DiskWatermarks::disabled_for_tests(),
             ..NodeConfig::default()
         };
         let node = QuorixNode::start(config)
@@ -1606,6 +1623,7 @@ mod tests {
             transport_control_port: 0,
             path_data: vec![data_dir],
             ml_keystore_path: Some(missing_ks),
+            disk_watermarks: crate::DiskWatermarks::disabled_for_tests(),
             ..NodeConfig::default()
         };
         let node = QuorixNode::start(config)
@@ -1623,6 +1641,39 @@ mod tests {
         node.shutdown_gracefully(Duration::from_secs(30))
             .await
             .expect("shutdown node");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_or_create_cluster_uuid_refuses_damaged_or_unreadable_file() {
+        let base = std::env::temp_dir().join(format!(
+            "quorix-cluster-uuid-test-{}-{}",
+            std::process::id(),
+            IndexUuid::generate(&mut OsRng::new()).to_hyphenated_string()
+        ));
+        std::fs::create_dir_all(&base).expect("temp dir");
+        let path = base.join("cluster_uuid");
+
+        let created = load_or_create_cluster_uuid(&path).expect("create");
+        let reloaded = load_or_create_cluster_uuid(&path).expect("reload");
+        assert_eq!(created, reloaded);
+
+        std::fs::write(&path, "not-a-uuid\n").expect("damage");
+        let err = load_or_create_cluster_uuid(&path).expect_err("damaged must fail");
+        assert!(err.to_string().contains("damaged"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read damaged"),
+            "not-a-uuid\n",
+            "damaged cluster_uuid must not be overwritten"
+        );
+
+        std::fs::remove_file(&path).expect("remove file");
+        std::fs::create_dir(&path).expect("dir in place of file");
+        assert!(
+            load_or_create_cluster_uuid(&path).is_err(),
+            "unreadable cluster_uuid must fail"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

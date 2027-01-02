@@ -66,6 +66,16 @@ pub fn config_with_roles(
     config_with(name, dir, seeds, ports, roles, false)
 }
 
+/// The disk of the computer that runs the tests must not decide their result. The tests of the
+/// watermarks themselves (label `disk-wm...`) hand in their own samples and need the defaults.
+fn watermarks_for(dir: &TempDir) -> quorix_cli::DiskWatermarks {
+    if dir.0.to_string_lossy().contains("-disk-wm") {
+        quorix_cli::DiskWatermarks::default()
+    } else {
+        quorix_cli::DiskWatermarks::disabled_for_tests()
+    }
+}
+
 /// Like [`config_with_roles`]; `secure` turns security on, with certificates between the nodes.
 pub fn config_with(
     name: &str,
@@ -93,6 +103,7 @@ pub fn config_with(
             retry_count: 2,
         },
         node_left_delay: Duration::from_secs(600),
+        disk_watermarks: watermarks_for(dir),
         ..NodeConfig::default()
     };
     if !roles.is_empty() {

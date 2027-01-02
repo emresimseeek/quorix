@@ -147,8 +147,10 @@ fn real_binary_boots_and_serves_opensearch_handshake() {
              http.port: 9200\n\
              path.data: {}\n\
              bootstrap.memory_lock: true\n\
-             discovery.type: single-node\n",
-            data_dir.display()
+             discovery.type: single-node\n\
+             {}",
+            data_dir.display(),
+            quorix_cli::config::TEST_DISK_WATERMARKS_YML
         ),
     )
     .expect("write config");
@@ -189,9 +191,11 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
              shutdown.drain_timeout: 15s\n\
              path.data:\n\
                - {}\n\
-               - {}\n",
+               - {}\n\
+             {}",
             dir0.display(),
-            dir1.display()
+            dir1.display(),
+            quorix_cli::config::TEST_DISK_WATERMARKS_YML
         ),
     )
     .expect("write config");

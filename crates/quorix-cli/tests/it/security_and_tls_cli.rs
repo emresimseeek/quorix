@@ -115,6 +115,7 @@ async fn cli_node_enforces_security_and_serves_https_tls() {
             ca_file: None,
             client_auth: false,
         }),
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     };
     let node = QuorixNode::start(cfg).await.expect("start secure node");

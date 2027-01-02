@@ -95,6 +95,7 @@ async fn osb_nyc_taxis_exact_hit_and_bucket_parity() {
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
         path_data: vec![temp.path().to_path_buf()],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     })
     .await
@@ -248,6 +249,7 @@ async fn osb_http_logs_exact_hit_and_bucket_parity() {
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
         path_data: vec![temp.path().to_path_buf()],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     })
     .await

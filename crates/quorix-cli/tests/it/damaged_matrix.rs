@@ -22,8 +22,9 @@ impl Server {
         std::fs::write(
             &config,
             format!(
-                "network.host: 127.0.0.1\npath.data: {}\nplugins.security.disabled: true\n",
-                dir.join("data").display()
+                "network.host: 127.0.0.1\npath.data: {}\nplugins.security.disabled: true\n{}",
+                dir.join("data").display(),
+                quorix_cli::config::TEST_DISK_WATERMARKS_YML
             ),
         )
         .expect("write the config");
