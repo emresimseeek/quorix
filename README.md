@@ -14,8 +14,8 @@
   <img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-orange">
 </p>
 
-> **Latest release: [1.3.0](CHANGELOG.md).** Quorix runs alone or as a [cluster](deploy/README.md) of several nodes. Read the
-> [known differences](CHANGELOG.md#known-differences) from OpenSearch before you move an application to it.
+> **Latest release: [1.3.0](CHANGELOG.md).** Start with the [user guide](guide/README.md). Quorix runs alone or as a [cluster](deploy/README.md) of several nodes. Read the
+> [known differences](guide/known-differences.md) from OpenSearch before you move an application to it.
 
 Quorix is a from-scratch Rust implementation of the OpenSearch 3.10.1 REST API. It runs as one native binary
 without a JVM, stores data in its own segment format, and aims to work with existing OpenSearch clients.

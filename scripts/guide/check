@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Run bash blocks in guide/*.md in one shell per page and verify JSON responses."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+DEFAULT_IMAGE = "ghcr.io/emresimseeek/quorix:1.3"
+FENCE_RE = re.compile(r"^```([a-zA-Z0-9_-]*)\s*$")
+HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
+ENV_MARKER = "__GUIDE_CHECK_ENV__"
+STATUS_MARKER = "__GUIDE_CHECK_STATUS__"
+BODY_END_MARKER = "__GUIDE_CHECK_BODY_END__"
+
+
+@dataclass
+class Block:
+    page: str
+    heading: str
+    line: int
+    command: str
+    kind: str  # "curl", "shell", "skip"
+    skip_reason: str
+    expected_json: Any | None
+    has_expected: bool
+    expect_http_error: bool
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def classify_bash_block(body: str, page_name: str) -> tuple[str, str]:
+    lines = [l.strip() for l in body.splitlines() if l.strip() and not l.strip().startswith("#")]
+    if not lines:
+        return "skip", "empty block"
+    first = lines[0]
+    joined = "\n".join(lines)
+    if page_name == "kubernetes.md":
+        return "skip", "requires a Kubernetes cluster (verified separately with kind)"
+    if re.search(r"\bdocker compose\b", joined):
+        return "skip", "docker compose requires repository compose files and multiple ports"
+    if re.search(r"\b(helm|kubectl|kind)\b", joined):
+        return "skip", "requires a Kubernetes cluster (verified separately with kind)"
+    if re.search(r"\bquorix\s+migrate\b", joined):
+        return "skip", "requires a running source OpenSearch cluster or snapshot directory"
+    if page_name == "clients.md" and re.match(r"^(pip|npm|go get)\b", first):
+        return "skip", "client SDK install command (verified in its own container)"
+    if first.startswith("curl ") or re.search(r"^curl\s", joined, re.M):
+        return "curl", ""
+    if re.match(r"^(mkdir|cd|openssl|printf|chmod|chown|export|docker run|docker rm|docker volume|docker exec|echo|cat|cp|rm)\b", first):
+        return "shell", ""
+    return "skip", "non-runnable snippet"
+
+
+def parse_page(path: Path) -> list[Block]:
+    """Extract bash blocks paired with optional expected JSON blocks."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    raw_blocks: list[tuple[int, str, str, str, str]] = []
+    heading = path.stem
+    i = 0
+    last_block_end = 0
+    while i < len(lines):
+        hm = HEADING_RE.match(lines[i])
+        if hm:
+            heading = hm.group(1).strip()
+            i += 1
+            continue
+        fm = FENCE_RE.match(lines[i])
+        if fm:
+            lang = fm.group(1).lower()
+            start = i + 1
+            prose_before = "\n".join(lines[last_block_end:i])
+            i += 1
+            body: list[str] = []
+            while i < len(lines) and not lines[i].startswith("```"):
+                body.append(lines[i])
+                i += 1
+            raw_blocks.append((start, lang, "\n".join(body).strip(), heading, prose_before))
+            last_block_end = i + 1
+        i += 1
+
+    blocks: list[Block] = []
+    idx = 0
+    while idx < len(raw_blocks):
+        line_no, lang, body, sec_heading, prose_before = raw_blocks[idx]
+        if lang in ("bash", "sh", "shell"):
+            kind, skip_reason = classify_bash_block(body, path.name)
+            expected_json: Any | None = None
+            has_expected = False
+            expect_err = bool(re.search(r"\b(401|403|404|409)\b", prose_before))
+            if kind == "curl" and idx + 1 < len(raw_blocks):
+                _next_line, next_lang, next_body, next_heading, prose_between = raw_blocks[idx + 1]
+                if next_lang == "json" and next_heading == sec_heading:
+                    expected_json = json.loads(next_body)
+                    has_expected = True
+                    if isinstance(expected_json, dict) and (
+                        "error" in expected_json
+                        or (isinstance(expected_json.get("status"), int) and expected_json["status"] >= 400)
+                    ):
+                        expect_err = True
+                    idx += 1
+                elif re.search(r"\b(401|403|404|409)\b", prose_between):
+                    expect_err = True
+            blocks.append(
+                Block(
+                    page=str(path),
+                    heading=sec_heading,
+                    line=line_no,
+                    command=body,
+                    kind=kind,
+                    skip_reason=skip_reason,
+                    expected_json=expected_json,
+                    has_expected=has_expected,
+                    expect_http_error=expect_err,
+                )
+            )
+        idx += 1
+    return blocks
+
+
+def wait_ready(url: str, admin_password: str | None = None, timeout_s: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    last_err = ""
+    while time.monotonic() < deadline:
+        proc = subprocess.run(
+            ["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "2", url],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        code = proc.stdout.strip()
+        if code in ("200", "401"):
+            if url.startswith("https://") and admin_password:
+                root_url = url.rsplit("/", 2)[0] + "/"
+                chk = subprocess.run(
+                    [
+                        "curl",
+                        "-sk",
+                        "-o",
+                        "/dev/null",
+                        "-w",
+                        "%{http_code}",
+                        "--max-time",
+                        "2",
+                        "-u",
+                        f"admin:{admin_password}",
+                        root_url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if chk.stdout.strip() == "200":
+                    return
+                last_err = f"admin bootstrap HTTP {chk.stdout.strip()}"
+            else:
+                return
+        else:
+            last_err = f"curl exit {proc.returncode}, HTTP {code}: {proc.stderr.strip()}"
+        time.sleep(0.25)
+    raise RuntimeError(f"Quorix did not become ready at {url}: {last_err}")
+
+
+def json_subset_match(expected: Any, actual: Any, path: str = "$") -> list[str]:
+    diffs: list[str] = []
+    if expected == "...":
+        return diffs
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return [f"{path}: expected object, got {type(actual).__name__} ({actual!r})"]
+        for key, val in expected.items():
+            if key not in actual:
+                diffs.append(f"{path}.{key}: missing in response")
+            else:
+                diffs.extend(json_subset_match(val, actual[key], f"{path}.{key}"))
+        return diffs
+    if isinstance(expected, list):
+        if not isinstance(actual, list):
+            return [f"{path}: expected array, got {type(actual).__name__} ({actual!r})"]
+        if len(expected) != len(actual):
+            return [f"{path}: expected length {len(expected)}, got {len(actual)}"]
+        for idx, (exp_item, act_item) in enumerate(zip(expected, actual)):
+            diffs.extend(json_subset_match(exp_item, act_item, f"{path}[{idx}]"))
+        return diffs
+    if isinstance(expected, bool) != isinstance(actual, bool):
+        return [f"{path}: expected {expected!r}, got {actual!r}"]
+    if expected != actual:
+        diffs.append(f"{path}: expected {expected!r}, got {actual!r}")
+    return diffs
+
+
+def rewrite_port_and_names(
+    cmd: str,
+    port: int,
+    container_map: dict[str, str],
+    volume_map: dict[str, str],
+) -> str:
+    """Only rewrite the published port, container names, and named Docker volumes."""
+    out = re.sub(r"(https?://(?:127\.0\.0\.1|localhost)):9200\b", rf"\1:{port}", cmd)
+    out = re.sub(r"-p\s+127\.0\.0\.1:9200:9200\b", f"-p 127.0.0.1:{port}:9200", out)
+    out = re.sub(r"(?<!://)(?<!:)\b(127\.0\.0\.1|localhost):9200\b", rf"\1:{port}", out)
+
+    def map_name(prefix: str, name: str) -> str:
+        if name not in container_map:
+            container_map[name] = f"quorix-guide-check-{os.getpid()}-{len(container_map)}-{name}"
+        return f"{prefix}{container_map[name]}"
+
+    out = re.sub(r"(--name\s+)([a-zA-Z0-9_.-]+)", lambda m: map_name(m.group(1), m.group(2)), out)
+    out = re.sub(
+        r"(docker\s+rm\s+(?:-[a-zA-Z]+\s+)*)([a-zA-Z0-9_.-]+)",
+        lambda m: map_name(m.group(1), m.group(2)),
+        out,
+    )
+
+    def map_vol(match: re.Match[str]) -> str:
+        vol = match.group(2)
+        if vol.startswith("/") or vol.startswith(".") or vol.startswith("$") or vol.startswith('"'):
+            return match.group(0)
+        if vol not in volume_map:
+            volume_map[vol] = f"quorix-guide-vol-{os.getpid()}-{len(volume_map)}-{vol}"
+        return f"{match.group(1)}{volume_map[vol]}{match.group(3)}"
+
+    out = re.sub(r"(-v\s+)([^:\s]+)(:)", map_vol, out)
+    out = re.sub(
+        r"(docker\s+volume\s+rm\s+)([a-zA-Z0-9_.-]+)",
+        lambda m: f"{m.group(1)}{volume_map.get(m.group(2), m.group(2))}",
+        out,
+    )
+    return out
+
+
+class PageShell:
+    """Persistent bash shell running every block of one page in one working directory."""
+
+    def __init__(self, cwd: Path) -> None:
+        self.proc = subprocess.Popen(
+            ["bash"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            cwd=str(cwd),
+            bufsize=1,
+        )
+
+    def run(self, script: str, timeout_s: float = 45.0) -> tuple[int, str]:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        token = f"__GUIDE_DONE_{time.monotonic_ns()}__"
+        payload = f"{script}\n__guide_rc=$?\nprintf '\\n{token}:%d\\n' \"$__guide_rc\"\n"
+        self.proc.stdin.write(payload)
+        self.proc.stdin.flush()
+
+        lines: list[str] = []
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            line = self.proc.stdout.readline()
+            if not line:
+                return 1, "".join(lines)
+            if line.startswith(f"{token}:"):
+                rc = int(line.split(":", 1)[1].strip())
+                return rc, "".join(lines)
+            lines.append(line)
+        raise TimeoutError(f"shell block timed out after {timeout_s}s")
+
+    def getenv(self, name: str) -> str:
+        rc, out = self.run(f'printf "%s" "${{{name}:-}}"')
+        return out.strip() if rc == 0 else ""
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write("exit 0\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                self.proc.kill()
+
+
+def run_page(path: Path, image: str, index: int) -> tuple[int, int, int, list[str]]:
+    blocks = parse_page(path)
+    runnable = [b for b in blocks if b.kind != "skip"]
+    skipped_blocks = [b for b in blocks if b.kind == "skip"]
+    for b in skipped_blocks:
+        print(f"SKIP {path.name}:{b.line} [{b.heading}]: {b.skip_reason}")
+    if not runnable:
+        if not skipped_blocks:
+            print(f"SKIP {path.name}: no bash blocks")
+        return 0, 0, len(skipped_blocks), []
+
+    page_starts_container = any(
+        b.kind == "shell" and re.search(r"\bdocker run\b", b.command) for b in runnable
+    )
+    port = free_port()
+    container_map: dict[str, str] = {}
+    volume_map: dict[str, str] = {}
+    auto_container: str | None = None
+    failures: list[str] = []
+    passed = 0
+
+    with tempfile.TemporaryDirectory(prefix="quorix-guide-") as tmpdir:
+        cwd = Path(tmpdir)
+        shell = PageShell(cwd)
+        try:
+            if not page_starts_container:
+                auto_container = f"quorix-guide-check-{os.getpid()}-{index}"
+                auto_cmd = [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    auto_container,
+                    "--memory",
+                    "512m",
+                    "-p",
+                    f"127.0.0.1:{port}:9200",
+                    "-e",
+                    "plugins.security.disabled=true",
+                ]
+                if path.name == "operation.md":
+                    auto_cmd.extend(
+                        [
+                            "-e",
+                            "path.repo=/var/lib/quorix/snapshots",
+                            "--mount",
+                            "type=tmpfs,destination=/var/lib/quorix/snapshots,tmpfs-mode=1777",
+                        ]
+                    )
+                auto_cmd.append(image)
+                subprocess.run(auto_cmd, check=True, stdout=subprocess.DEVNULL)
+                wait_ready(f"http://127.0.0.1:{port}/_quorix/live")
+
+            for block in runnable:
+                cmd = rewrite_port_and_names(block.command, port, container_map, volume_map)
+                label = f"{path.name}:{block.line} [{block.heading}]"
+
+                if block.kind == "shell":
+                    rc, out = shell.run(cmd)
+                    if rc != 0:
+                        failures.append(f"{label}: exit {rc}: {out.strip()[:400]}")
+                        print(f"FAIL {label}: exit {rc}: {out.strip()[:400]}")
+                        continue
+                    if re.search(r"\bdocker run\b", cmd):
+                        scheme = "https" if "http.tls.cert" in cmd else "http"
+                        admin_pw = shell.getenv("QUORIX_ADMIN_PASSWORD") or None
+                        try:
+                            wait_ready(f"{scheme}://127.0.0.1:{port}/_quorix/live", admin_pw)
+                        except RuntimeError as err:
+                            failures.append(f"{label}: {err}")
+                            print(f"FAIL {label}: {err}")
+                            continue
+                    passed += 1
+                    print(f"PASS {label} (shell)")
+                    continue
+
+                # Curl block: run as printed (with only port/container/volume rewritten) and capture HTTP code.
+                cmd_lines = cmd.splitlines()
+                curl_starts = [l for l in cmd_lines if re.match(r"^\s*curl\s", l)]
+                if len(curl_starts) == 1 and "|" not in cmd and not re.search(r"^[A-Z_]+=", cmd, re.M):
+                    wrapped = f"{cmd} -w '\\n{STATUS_MARKER}%{{http_code}}'"
+                else:
+                    wrapped = f"{cmd}\nprintf '\\n{STATUS_MARKER}200'"
+                rc, raw = shell.run(wrapped)
+                if rc != 0:
+                    failures.append(f"{label}: exit {rc}: {raw.strip()[:400]}")
+                    print(f"FAIL {label}: exit {rc}: {raw.strip()[:400]}")
+                    continue
+
+                status = 200
+                body = raw
+                if STATUS_MARKER in raw:
+                    body, status_str = raw.rsplit(STATUS_MARKER, 1)
+                    body = body.strip()
+                    try:
+                        status = int(status_str.strip())
+                    except ValueError:
+                        status = 0
+
+                if status >= 400 and not block.expect_http_error:
+                    failures.append(f"{label}: unexpected HTTP {status}: {body[:400]}")
+                    print(f"FAIL {label}: unexpected HTTP {status}: {body[:400]}")
+                    continue
+
+                if block.has_expected:
+                    try:
+                        actual_json = json.loads(body)
+                    except json.JSONDecodeError as err:
+                        failures.append(f"{label}: invalid JSON ({err}): {body[:400]}")
+                        print(f"FAIL {label}: invalid JSON ({err}): {body[:400]}")
+                        continue
+                    diffs = json_subset_match(block.expected_json, actual_json)
+                    if diffs:
+                        msg = f"JSON mismatch: {'; '.join(diffs[:5])}\n  actual: {body[:400]}"
+                        failures.append(f"{label}: {msg}")
+                        print(f"FAIL {label}: {msg}")
+                        continue
+
+                if "point_in_time" in block.command and "-X POST" in block.command:
+                    try:
+                        pit_id = json.loads(body).get("pit_id")
+                        if pit_id:
+                            b64 = base64.b64encode(pit_id.encode("utf-8")).decode("ascii")
+                            shell.run(f'PIT_ID=$(printf %s "{b64}" | base64 -d); export PIT_ID')
+                    except json.JSONDecodeError:
+                        pass
+
+                passed += 1
+                print(f"PASS {label} (HTTP {status})")
+        finally:
+            shell.close()
+            to_remove = list(container_map.values())
+            if auto_container:
+                to_remove.append(auto_container)
+            if to_remove:
+                subprocess.run(
+                    ["docker", "rm", "-fv", *to_remove],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            if volume_map:
+                subprocess.run(
+                    ["docker", "volume", "rm", "-f", *volume_map.values()],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+    return passed, len(failures), len(skipped_blocks), failures
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pages", nargs="*", help="Markdown files to check (default: guide/*.md)")
+    parser.add_argument("--image", default=DEFAULT_IMAGE, help=f"Docker image (default: {DEFAULT_IMAGE})")
+    args = parser.parse_args()
+
+    paths = [Path(p) for p in args.pages] if args.pages else sorted(Path("guide").glob("*.md"))
+
+    total_pass = 0
+    total_fail = 0
+    total_skip = 0
+    all_failures: list[str] = []
+
+    for idx, path in enumerate(paths):
+        p, f, s, errs = run_page(path, args.image, idx)
+        total_pass += p
+        total_fail += f
+        total_skip += s
+        all_failures.extend(errs)
+
+    print(f"\nSummary: {total_pass} passed, {total_fail} failed, {total_skip} skipped")
+    if all_failures:
+        for err in all_failures:
+            print(f"  - {err}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
