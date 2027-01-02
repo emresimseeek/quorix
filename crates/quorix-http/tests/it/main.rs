@@ -3,6 +3,7 @@
 mod admin_refusals;
 mod admin_routes;
 mod agg_leftovers_http;
+mod agg_paths_parity;
 mod alert_jobs_http;
 mod asynchronous_search_http;
 mod bounded_memory;

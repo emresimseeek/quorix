@@ -76,12 +76,7 @@ pub(super) fn total_hits_of(query: &str, body: &Value) -> TotalHits {
     }
 }
 
-/// One key of the sort of a search.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SortKey {
-    pub descending: bool,
-    pub missing_first: bool,
-}
+pub(super) use quorix_common::sort_merge::{SortKey, compare_sort, compare_values};
 
 /// The keys of the `sort` of a body; empty when it has none.
 pub(super) fn sort_keys(body: &Value) -> Vec<SortKey> {
@@ -122,57 +117,6 @@ pub(super) fn sort_keys(body: &Value) -> Vec<SortKey> {
             }
         })
         .collect()
-}
-
-fn compare_values(a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            _ => x
-                .as_f64()
-                .partial_cmp(&y.as_f64())
-                .unwrap_or(Ordering::Equal),
-        },
-        (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        _ => a.to_string().cmp(&b.to_string()),
-    }
-}
-
-/// Compares the sort values of two hits.
-fn compare_sort(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
-    for (i, key) in keys.iter().enumerate() {
-        let (x, y) = (a.get(i).unwrap_or(&NULL), b.get(i).unwrap_or(&NULL));
-        let order = match (x.is_null(), y.is_null()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => {
-                if key.missing_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            }
-            (false, true) => {
-                if key.missing_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            }
-            (false, false) => {
-                let order = compare_values(x, y);
-                if key.descending {
-                    order.reverse()
-                } else {
-                    order
-                }
-            }
-        };
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-    Ordering::Equal
 }
 
 fn score_of(hit: &Value) -> Option<f64> {

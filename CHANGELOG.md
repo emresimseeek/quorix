@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Building a `star_tree` segment whose header CRC32C varint length flipped across a boundary (for example 4 vs 5 bytes
+  at `2^28`) entered infinite recursion and aborted the node with a stack overflow (`SIGABRT`); header encoding now
+  converges iteratively with a bounded loop
+  ([#363](https://github.com/emresimseeek/quorix/issues/363)).
+- `star_tree` aggregations now fill empty intermediate `date_histogram` buckets when `min_doc_count` is `0`, and fall
+  back to the standard aggregation path for any option not explicitly supported by the star tree (including scripted
+  `terms`, `shard_min_doc_count`, `shard_size`, `value_type`, and `meta`)
+  ([#364](https://github.com/emresimseeek/quorix/issues/364)).
+- Request cache eligibility now uses an allow list over query and aggregation specs plus clock-read tracking, so
+  time-dependent or randomized searches (such as `query_string` / URI `?q=` ranges with `now`, time-reading scripts,
+  `random_score`, `terms_lookup`, and `derived` fields) are never served stale from the request cache
+  ([#365](https://github.com/emresimseeek/quorix/issues/365)).
+- Multi-index searches with `filter` or `filters` aggregations over `scaled_float` fields now rewrite sub-queries
+  against each target index's own mapping (including when the first index omits the field or uses a different
+  `scaling_factor`), and `terms.missing` IP literals are validated against every target index mapping
+  ([#366](https://github.com/emresimseeek/quorix/issues/366)).
+- Cross-cluster and multi-node search merges now share one sort-value comparator that orders `"-Infinity"` before finite
+  numbers and `"Infinity"` after them, preserves full `u64` precision above `2^53`, and compares IP addresses in
+  network byte order
+  ([#367](https://github.com/emresimseeek/quorix/issues/367)).
 - Indices with `index.translog.durability: async` kept writes in memory until a refresh or flush instead of syncing
   them after `index.translog.sync_interval` (default 5 s), so memory could grow without bound when
   `index.refresh_interval` was `-1` and a crash could lose everything since the last commit. A node now syncs waiting
