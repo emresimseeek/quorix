@@ -573,7 +573,7 @@ pub async fn check_disk_watermarks_with_edge(
         if *was_enabled {
             // Transition edge `true -> false`: release existing blocks once, then rest so any
             // manual block set afterwards remains untouched.
-            commit_blocks(core, released(&state)).await;
+            commit_blocks(core, &state, released(&state), &HashMap::new(), None).await;
             *was_enabled = false;
         }
         return;
@@ -599,7 +599,8 @@ pub async fn check_disk_watermarks_with_edge(
             continue;
         };
         known_levels.insert(node_id.clone(), level);
-        if committed.get(node_id).map(|u| u.level) != Some(level) {
+        let previous = committed.get(node_id).map(|u| u.level);
+        if previous != Some(level) {
             let record = NodeDiskUsage {
                 total_bytes: deciding.total_bytes,
                 available_bytes: deciding.available_bytes,
@@ -612,7 +613,20 @@ pub async fn check_disk_watermarks_with_edge(
                     value,
                 };
                 match commit_delta(core, delta).await {
-                    Ok(_) => state_changed = true,
+                    Ok(_) => {
+                        state_changed = true;
+                        if previous.is_some() || level != DiskUsageLevel::Normal {
+                            crate::disk_watermarks::log_node_stage_transition(
+                                &core.logger,
+                                "cluster",
+                                node.name.as_str(),
+                                previous,
+                                level,
+                                deciding,
+                                watermarks,
+                            );
+                        }
+                    }
                     Err(err) => core.logger.warn(
                         "cluster",
                         "disk_usage_commit_failed",
@@ -634,7 +648,7 @@ pub async fn check_disk_watermarks_with_edge(
         }
         hosting
     });
-    commit_blocks(core, blocks).await;
+    commit_blocks(core, &state, blocks, &fresh, Some(watermarks)).await;
 
     // Plan size-aware high-watermark evacuations using the leader's ephemeral shard sizes and
     // commit only the chosen `MoveCopy` decisions.
@@ -670,21 +684,52 @@ pub async fn check_disk_watermarks_with_edge(
     }
 }
 
-async fn commit_blocks(core: &Arc<ClusterCore>, blocks: crate::disk_watermarks::Blocks) {
+async fn commit_blocks(
+    core: &Arc<ClusterCore>,
+    state: &quorix_common::ClusterState,
+    blocks: crate::disk_watermarks::Blocks,
+    fresh: &HashMap<NodeId, Vec<quorix_common::VolumeDiskSpace>>,
+    watermarks: Option<quorix_common::DiskWatermarks>,
+) {
     for (uuid, value) in blocks.indices {
+        let blocked = value.is_some();
+        let meta = state.indices.get(&uuid);
+        let index_name = meta.map_or_else(|| uuid.to_string(), |m| m.name.clone());
+        let deciding = match (meta, watermarks) {
+            (Some(meta), Some(wm)) => {
+                let mut vols = Vec::new();
+                for (_, alloc) in meta.unit_allocations() {
+                    for node_id in alloc.wanted.iter().chain(alloc.in_sync.iter()) {
+                        if let Some(node_vols) = fresh.get(node_id) {
+                            vols.extend_from_slice(node_vols);
+                        }
+                    }
+                }
+                wm.classify_volumes(&vols).map(|(_, vol)| vol)
+            }
+            _ => None,
+        };
         let delta = ClusterStateDelta::UpdateSettings {
             index_uuid: uuid,
             update: crate::disk_watermarks::block_update(value),
         };
-        if let Err(err) = commit_delta(core, delta).await {
-            core.logger.warn(
+        match commit_delta(core, delta).await {
+            Ok(_) => crate::disk_watermarks::log_flood_block_transition(
+                &core.logger,
+                "cluster",
+                &index_name,
+                blocked,
+                deciding,
+                watermarks,
+            ),
+            Err(err) => core.logger.warn(
                 "cluster",
                 "flood_block_update_failed",
                 &[
                     ("index_uuid", &uuid.to_string()),
                     ("error", &err.to_string()),
                 ],
-            );
+            ),
         }
     }
     if let Some(value) = blocks.create_index {

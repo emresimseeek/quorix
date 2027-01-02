@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `top_hits` sorting on an unmapped field returned `200` on an empty index instead of `400 search_phase_execution_exception`
+  (`No mapping found for [...] in order to sort on`). It is now validated against the index mapping even with zero segments
+  ([#352](https://github.com/emresimseeek/quorix/issues/352)).
+- `PUT /{index}/_mapping` accepted updating a field with an existing `null_value` when `null_value` was omitted or set
+  to `null`. It now rejects the update with `400 illegal_argument_exception`, matching OpenSearch 3.10.1
+  ([#348](https://github.com/emresimseeek/quorix/issues/348)).
+- `composite` pagination with a formatted `date_histogram` source and non-UTC `time_zone` parsed `after_key` dates in
+  UTC instead of the source's `time_zone`, causing buckets to repeat on the next page. It now interprets `after_key` in
+  the source's `time_zone`
+  ([#346](https://github.com/emresimseeek/quorix/issues/346)).
+- `date_histogram` sub-day calendar floors (`second`, `minute`, `hour`) re-resolved local time with `.compatible()`,
+  collapsing post-fallback DST hours (such as `Europe/Istanbul` on `2015-11-08`) into the pre-fallback bucket. Sub-day
+  floors now preserve the instant's UTC offset
+  ([#345](https://github.com/emresimseeek/quorix/issues/345)).
+- `ignore_above` on `keyword` fields measured UTF-8 byte length instead of UTF-16 code units, silently ignoring valid
+  non-ASCII strings such as `"İstanbul"` and surrogate-pair strings. It now counts UTF-16 code units, matching OpenSearch
+  3.10.1. Indices written by Quorix 1.3.0 keep answering without reindexing; non-ASCII values that 1.3.0 skipped remain
+  absent until those documents are reindexed
+  ([#344](https://github.com/emresimseeek/quorix/issues/344)).
+- In a `_bulk` `update` with `_source: true` whose script set `ctx.op = 'delete'`, the response included
+  `get._source` for the deleted document. It now returns only `_seq_no`, `_primary_term`, and `found: true`, matching
+  OpenSearch 3.10.1
+  ([#350](https://github.com/emresimseeek/quorix/issues/350)).
+- `derivative` pipeline aggregations with `unit` omitted `normalized_value` on gap buckets instead of emitting
+  `"normalized_value": null` as OpenSearch 3.10.1 does
+  ([#351](https://github.com/emresimseeek/quorix/issues/351)).
+- `PUT /{index}/_alias/{name}` silently ignored unknown fields whose value was a JSON array and returned `200`. It now
+  returns `400 illegal_argument_exception`, matching OpenSearch 3.10.1
+  ([#349](https://github.com/emresimseeek/quorix/issues/349)).
+- `composite` aggregations rejected `null`, `true`, and `false` literals in `after` with `400 parsing_exception`
+  (`invalid JSON literal; expected null`). The parser now consumes the leading byte before matching the literal
+  ([#347](https://github.com/emresimseeek/quorix/issues/347)).
+- Indexing the first array value into an existing numeric or date field dropped `coerce` and `ignore_malformed` from its
+  live mapping (and dropped `search_analyzer`/`search_quote_analyzer` metadata on text fields), causing later malformed
+  documents to fail with `400 mapper_parsing_exception`. `field_shell_from_existing` now preserves those fields
+  ([#343](https://github.com/emresimseeek/quorix/issues/343)).
+- Disk watermark stage transitions and flood-stage index block changes logged nothing. The node now emits one warning
+  with the index (or node), used disk share, and active limit whenever a stage or flood-stage block changes, instead of
+  repeating on every check
+  ([#353](https://github.com/emresimseeek/quorix/issues/353)).
 - Over TCP, calls to a node that vanished without closing its connection, for example behind a firewall, timed out with
   `408` until the system gave the connection up after about 15 minutes. A connection that received nothing during such a
   call is now closed, and the connections to a node that restarted or left are dropped, as QUIC does

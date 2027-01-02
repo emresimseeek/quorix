@@ -6122,14 +6122,17 @@ impl<'a> AggParser<'a> {
         match self.peek_ws() {
             Some(b'"') => Ok(CompositeKeyValue::String(self.read_string()?)),
             Some(b'n') => {
+                self.parser.read.eat(1);
                 self.parse_literal_after_first(b"null")?;
                 Ok(CompositeKeyValue::Null)
             }
             Some(b't') => {
+                self.parser.read.eat(1);
                 self.parse_literal_after_first(b"true")?;
                 Ok(CompositeKeyValue::Bool(true))
             }
             Some(b'f') => {
+                self.parser.read.eat(1);
                 self.parse_literal_after_first(b"false")?;
                 Ok(CompositeKeyValue::Bool(false))
             }

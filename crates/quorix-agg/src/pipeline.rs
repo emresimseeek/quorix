@@ -866,6 +866,11 @@ fn extract_metric_value(
                 value,
                 normalized_value,
                 ..
+            }
+            | PipelineResult::DerivativeNormalized {
+                value,
+                normalized_value,
+                ..
             } => match sub_path {
                 [] => Ok(*value),
                 [k] if k == "value" => Ok(*value),
@@ -1943,9 +1948,8 @@ fn execute_derivative(
                 (Some(unit_ms), Some(k), Some(pk)) if k > pk => finite(diff / ((k - pk) / unit_ms)),
                 _ => scale.and_then(|s| finite(diff * s)),
             };
-            b.sub_aggs.insert(
-                name.to_owned(),
-                AggResult::Pipeline(PipelineResult::Derivative {
+            let result = if spec.unit.is_some() {
+                PipelineResult::DerivativeNormalized {
                     value,
                     value_as_string: format_optional_value(value, spec.format.as_deref()),
                     normalized_value,
@@ -1953,8 +1957,20 @@ fn execute_derivative(
                         normalized_value,
                         spec.format.as_deref(),
                     ),
-                }),
-            );
+                }
+            } else {
+                PipelineResult::Derivative {
+                    value,
+                    value_as_string: format_optional_value(value, spec.format.as_deref()),
+                    normalized_value,
+                    normalized_value_as_string: format_optional_value(
+                        normalized_value,
+                        spec.format.as_deref(),
+                    ),
+                }
+            };
+            b.sub_aggs
+                .insert(name.to_owned(), AggResult::Pipeline(result));
         }
         prev = effective;
         prev_key = this_key;

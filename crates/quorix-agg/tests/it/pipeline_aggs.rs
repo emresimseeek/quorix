@@ -366,7 +366,7 @@ fn parent_pipeline_aggs_and_all_moving_fn_builtins() {
     // derivative: omitted on bucket 0; diffs are 10, 20, 40; normalized_value = diff / 24
     assert!(!buckets[0].sub_aggs.contains_key("deriv"));
     match &buckets[3].sub_aggs["deriv"] {
-        AggResult::Pipeline(PipelineResult::Derivative {
+        AggResult::Pipeline(PipelineResult::DerivativeNormalized {
             value,
             normalized_value,
             ..
@@ -852,4 +852,48 @@ fn histogram_derivative_numeric_unit_normalization() {
         other => panic!("unexpected h: {other:?}"),
     };
     assert!(buckets.len() >= 2);
+}
+
+#[test]
+fn derivative_with_unit_emits_null_normalized_value_on_gap_bucket() {
+    let jan = BASE_DAY_MS;
+    let feb = jan + 31 * 86_400_000;
+    let apr = feb + 60 * 86_400_000;
+    let seg = build_segment(
+        8,
+        vec![Some(10.0), Some(20.0), Some(50.0)],
+        vec![Some(jan), Some(feb), Some(apr)],
+        vec![Some("a"), Some("a"), Some("a")],
+    );
+    let json = r#"{
+        "h": {
+            "date_histogram": { "field": "ts", "calendar_interval": "month", "min_doc_count": 0 },
+            "aggs": {
+                "s": { "sum": { "field": "sales" } },
+                "drv_unit": { "derivative": { "buckets_path": "s", "unit": "day" } },
+                "drv_plain": { "derivative": { "buckets_path": "s" } }
+            }
+        }
+    }"#;
+    let tree = parse_aggs(json).expect("parse aggs");
+    let res =
+        execute_aggs(&tree, &[seg], &SecurityContext::unrestricted(), None).expect("exec aggs");
+    let v = serde_json::to_value(&res["h"]).expect("serialize");
+    let gap = v["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .find(|b| b["doc_count"] == 0)
+        .expect("gap bucket");
+    let drv_unit = gap["drv_unit"].as_object().expect("drv_unit object");
+    assert!(
+        drv_unit.contains_key("normalized_value"),
+        "gap bucket missing normalized_value: {drv_unit:?}"
+    );
+    assert!(drv_unit["normalized_value"].is_null());
+    let drv_plain = gap["drv_plain"].as_object().expect("drv_plain object");
+    assert!(
+        !drv_plain.contains_key("normalized_value"),
+        "derivative without unit must omit normalized_value: {drv_plain:?}"
+    );
 }

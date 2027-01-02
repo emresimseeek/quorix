@@ -12,8 +12,8 @@ use quorix_common::metadata::allocation_rules::AllocationSettings;
 use quorix_common::{
     CLUSTER_CREATE_INDEX_BLOCK, ClusterState, ClusterStateDelta, DISK_THRESHOLD_ENABLED,
     DISK_USAGE_CUSTOM_KIND, DISK_WATERMARK_FLOOD_STAGE, DISK_WATERMARK_HIGH, DISK_WATERMARK_LOW,
-    DiskUsageLevel, DiskWatermarks, IndexMetadata, IndexSettingsUpdate, IndexUuid, NodeDiskUsage,
-    NodeId, VolumeDiskSpace, cluster_create_index_block, disk_usage_map,
+    DiskUsageLevel, DiskWatermarkValue, DiskWatermarks, IndexMetadata, IndexSettingsUpdate,
+    IndexUuid, NodeDiskUsage, NodeId, VolumeDiskSpace, cluster_create_index_block, disk_usage_map,
     transient_create_index_block,
 };
 use quorix_http::{EngineMetadataStore, SingleNodeEngine};
@@ -132,6 +132,95 @@ pub(crate) fn create_index_delta(value: Option<&str>) -> ClusterStateDelta {
     }
 }
 
+fn format_watermark_limit(value: DiskWatermarkValue) -> String {
+    match value {
+        DiskWatermarkValue::Percent(pct) => format!("{pct:.1}%"),
+        DiskWatermarkValue::Bytes(bytes) => format!("{bytes}b"),
+    }
+}
+
+fn format_used_share(vol: VolumeDiskSpace) -> String {
+    if vol.total_bytes == 0 {
+        return "unknown".to_owned();
+    }
+    let used = vol.total_bytes.saturating_sub(vol.available_bytes);
+    let pct = (used as f64 / vol.total_bytes as f64) * 100.0;
+    format!("{pct:.1}%")
+}
+
+fn stage_name(level: DiskUsageLevel) -> &'static str {
+    match level {
+        DiskUsageLevel::Normal => "normal",
+        DiskUsageLevel::Low => "low",
+        DiskUsageLevel::High => "high",
+        DiskUsageLevel::FloodStage => "flood_stage",
+    }
+}
+
+fn stage_limit(level: DiskUsageLevel, watermarks: DiskWatermarks) -> DiskWatermarkValue {
+    match level {
+        DiskUsageLevel::FloodStage => watermarks.flood_stage,
+        DiskUsageLevel::High => watermarks.high,
+        DiskUsageLevel::Low | DiskUsageLevel::Normal => watermarks.low,
+    }
+}
+
+/// Logs one warning when a node transitions between disk watermark stages.
+pub(crate) fn log_node_stage_transition(
+    logger: &NodeLogger,
+    component: &str,
+    node: &str,
+    from: Option<DiskUsageLevel>,
+    to: DiskUsageLevel,
+    deciding: VolumeDiskSpace,
+    watermarks: DiskWatermarks,
+) {
+    let used = format_used_share(deciding);
+    let limit_val = if to == DiskUsageLevel::Normal {
+        from.map_or(watermarks.low, |prev| stage_limit(prev, watermarks))
+    } else {
+        stage_limit(to, watermarks)
+    };
+    let limit = format_watermark_limit(limit_val);
+    logger.warn(
+        component,
+        "disk_watermark_stage_changed",
+        &[
+            ("node", node),
+            ("from", from.map_or("unknown", stage_name)),
+            ("to", stage_name(to)),
+            ("used", &used),
+            ("limit", &limit),
+        ],
+    );
+}
+
+/// Logs one warning when an index enters or leaves the flood-stage write block.
+pub(crate) fn log_flood_block_transition(
+    logger: &NodeLogger,
+    component: &str,
+    index: &str,
+    blocked: bool,
+    deciding: Option<VolumeDiskSpace>,
+    watermarks: Option<DiskWatermarks>,
+) {
+    let event = if blocked {
+        "flood_stage_block_applied"
+    } else {
+        "flood_stage_block_released"
+    };
+    let used = deciding.map_or_else(|| "unknown".to_owned(), format_used_share);
+    let limit = watermarks.map_or_else(
+        || "disabled".to_owned(),
+        |wm| format_watermark_limit(if blocked { wm.flood_stage } else { wm.high }),
+    );
+    logger.warn(
+        component,
+        event,
+        &[("index", index), ("used", &used), ("limit", &limit)],
+    );
+}
+
 /// The disk check of a node without a cluster, which has no leader that would do it.
 pub(crate) struct Standalone {
     engine: Arc<SingleNodeEngine>,
@@ -230,7 +319,7 @@ impl Standalone {
         let state = self.store.current_state();
         let Some(watermarks) = watermarks(&state, &self.configured) else {
             if self.was_enabled.swap(false, Ordering::Relaxed) {
-                self.write(&state, released(&state));
+                self.write(&state, released(&state), None, None);
             }
             return;
         };
@@ -241,7 +330,8 @@ impl Standalone {
         else {
             return;
         };
-        if disk_usage_map(&state).get(&self.node_id).map(|u| u.level) != Some(level) {
+        let previous = disk_usage_map(&state).get(&self.node_id).map(|u| u.level);
+        if previous != Some(level) {
             let record = NodeDiskUsage {
                 total_bytes: deciding.total_bytes,
                 available_bytes: deciding.available_bytes,
@@ -256,26 +346,52 @@ impl Standalone {
                         value,
                     },
                 );
+                if previous.is_some() || level != DiskUsageLevel::Normal {
+                    log_node_stage_transition(
+                        &self.logger,
+                        "quorix-cli",
+                        self.node_id.as_str(),
+                        previous,
+                        level,
+                        deciding,
+                        watermarks,
+                    );
+                }
             }
         }
         let state = self.store.current_state();
         let levels = HashMap::from([(self.node_id.clone(), level)]);
         // Every index of a node on its own is on that node.
         let blocks = planned(&state, &levels, |_| HashSet::from([self.node_id.clone()]));
-        self.write(&state, blocks);
+        self.write(&state, blocks, Some(deciding), Some(watermarks));
     }
 
-    fn write(&self, state: &ClusterState, blocks: Blocks) {
+    fn write(
+        &self,
+        state: &ClusterState,
+        blocks: Blocks,
+        deciding: Option<VolumeDiskSpace>,
+        watermarks: Option<DiskWatermarks>,
+    ) {
         for (uuid, value) in blocks.indices {
             let Some(meta) = state.indices.values().find(|meta| meta.uuid == uuid) else {
                 continue;
             };
-            if let Err(err) = self.engine.update_settings(&meta.name, block_update(value)) {
-                self.logger.warn(
+            let blocked = value.is_some();
+            match self.engine.update_settings(&meta.name, block_update(value)) {
+                Ok(_) => log_flood_block_transition(
+                    &self.logger,
+                    "quorix-cli",
+                    &meta.name,
+                    blocked,
+                    deciding,
+                    watermarks,
+                ),
+                Err(err) => self.logger.warn(
                     "quorix-cli",
                     "flood_block_update_failed",
                     &[("index", &meta.name), ("error", &err.to_string())],
-                );
+                ),
             }
         }
         if let Some(value) = blocks.create_index
@@ -294,5 +410,27 @@ impl Standalone {
             self.logger
                 .warn("quorix-cli", event, &[("error", &err.to_string())]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quorix_common::IndexUuid;
+
+    #[test]
+    fn flood_block_log_formats_index_used_share_and_limit() {
+        let vol = VolumeDiskSpace {
+            device_id: 1,
+            total_bytes: 1000,
+            available_bytes: 40,
+        };
+        let wm = DiskWatermarks::default();
+        assert_eq!(format_used_share(vol), "96.0%");
+        assert_eq!(format_watermark_limit(wm.flood_stage), "95.0%");
+        assert_eq!(format_watermark_limit(wm.high), "90.0%");
+        assert_eq!(stage_name(DiskUsageLevel::FloodStage), "flood_stage");
+        let state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        assert!(released(&state).indices.is_empty());
     }
 }

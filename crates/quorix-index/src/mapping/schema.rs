@@ -3768,6 +3768,15 @@ fn build_field_mapping(
         };
         set_meta_value(&mut field, FIELD_META_NULL_VALUE_TYPE, sent_as);
         field.null_value = Some(null_value.text);
+    } else if is_update
+        && let Some(ex) = existing
+        && let Some(old) = ex.null_value.as_deref()
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Mapper for [{leaf_name}] conflicts with existing mapper:\n\tCannot update parameter [null_value] from [{old}] to [null]"
+            ),
+        });
     }
     if let Some(copy_to) = raw.copy_to {
         field.copy_to = copy_to;
