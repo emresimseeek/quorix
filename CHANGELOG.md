@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Abandoned or cancelled `_search`, `_update_by_query`, and `_reindex` requests running Painless scripts with long loops
+  kept executing until the end of the current 1,024-document batch. Script execution now checks task cancellation at
+  entry and every 4,096 loop iterations (uncatchable by `try/catch`) across filter, score, `function_score`,
+  `minimum_should_match`, sort, aggregation, and by-query update scripts
+  ([#407](https://github.com/emresimseeek/quorix/issues/407)).
 - SQL and PPL scan pushdown now follows OpenSearch 3.10.1 semantics: `CAST` and `TRY_CAST` are no longer stripped,
   multi-valued fields (`=`, `!=`, `NOT`, `IN`, `NOT IN`, ranges) and `text` fields are pushed as `Exact` so DataFusion
   does not re-filter against a single element or raw text, `=`/`!=`/`IN`/`NOT IN` on `text` fields with a `.keyword`

@@ -178,6 +178,7 @@ impl<'d, 'i> Tier1Runtime<'d, 'i> {
 fn error_from_code(code: i32) -> ScriptError {
     match code {
         crate::runtime_error::ERR_FUEL_EXHAUSTED => ScriptError::FuelExhausted,
+        crate::runtime_error::ERR_CANCELLED => ScriptError::Cancelled,
         crate::runtime_error::ERR_CALL_DEPTH_EXCEEDED => ScriptError::CallDepthExceeded,
         crate::runtime_error::ERR_NULL_POINTER => ScriptError::NullPointer,
         crate::runtime_error::ERR_DIVISION_BY_ZERO => ScriptError::DivisionByZero,
@@ -1547,6 +1548,7 @@ fn is_uncatchable_error(err: &ScriptError) -> bool {
         err,
         ScriptError::NotInTier1(_)
             | ScriptError::FuelExhausted
+            | ScriptError::Cancelled
             | ScriptError::CallDepthExceeded
             | ScriptError::MemoryLimitExceeded { .. }
             | ScriptError::Compile(_)

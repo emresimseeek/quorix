@@ -733,3 +733,65 @@ fn uncaught_thrown_exception_parity() {
         ScriptError::GenericException("c".to_owned())
     );
 }
+
+#[test]
+fn cancel_stops_loops_and_bypasses_catch_in_both_tiers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let src = "try { long s = 1; for (int i = 0; i < 999999; i++) { s = (s * 31 + i) % 1000003; } return s; } catch (Exception e) { return -1L; }";
+    let tier0 = compile_tier0(src, ScriptContext::PainlessTest).expect("tier0");
+    let tier1 = compile_tier1(src, ScriptContext::PainlessTest).expect("tier1");
+
+    // Pre-cancelled token exits immediately before running any loop iteration.
+    let pre = AtomicBool::new(true);
+    let inputs = Tier0Inputs::new().with_cancel(&pre);
+    let mut arena0 = ScriptArena::with_default_limits();
+    let mut arena1 = ScriptArena::with_default_limits();
+    assert!(matches!(
+        Tier0Vm::new().execute(&tier0, &mut arena0, &inputs),
+        Err(ScriptError::Cancelled)
+    ));
+    assert!(matches!(
+        tier1.execute(&mut arena1, &inputs),
+        Err(ScriptError::Cancelled)
+    ));
+
+    // Mid-loop cancellation aborts both Tier-0 and Tier-1 JIT without being caught.
+    for is_tier1 in [false, true] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let started = Arc::new(AtomicBool::new(false));
+        let started_bg = Arc::clone(&started);
+        let loop_src = "try { while (true) { int x = 1; } } catch (Exception e) { return -1; }";
+        let handle = std::thread::spawn(move || {
+            let mut arena = ScriptArena::with_default_limits();
+            let inputs = Tier0Inputs::new().with_cancel(&cancel);
+            if is_tier1 {
+                let compiled = Tier1JitEngine::new()
+                    .with_fuel(i64::MAX / 2)
+                    .compile(loop_src, ScriptContext::PainlessTest)
+                    .expect("t1");
+                started_bg.store(true, Ordering::Release);
+                compiled.execute(&mut arena, &inputs)
+            } else {
+                let compiled = compile_tier0(loop_src, ScriptContext::PainlessTest).expect("t0");
+                started_bg.store(true, Ordering::Release);
+                Tier0Vm::new()
+                    .with_fuel(i64::MAX / 2)
+                    .execute(&compiled, &mut arena, &inputs)
+            }
+        });
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        trigger.store(true, Ordering::Release);
+        let res = handle.join().expect("join");
+        assert!(
+            matches!(res, Err(ScriptError::Cancelled)),
+            "expected Cancelled (tier1={is_tier1}), got {res:?}"
+        );
+    }
+}

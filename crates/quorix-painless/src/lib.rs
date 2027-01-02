@@ -89,7 +89,9 @@ pub use token::{Keyword, RegexLiteral, Span, Token, TokenKind};
 pub use typecheck::{IntoScript, TypeChecker, compile_to_ir, typecheck};
 pub use value::{ChunkHandle, DefValue, MAX_STRUCTURAL_EQ_DEPTH, ValueTag};
 pub use vm::{DEFAULT_FUEL_LIMIT, ExecutionOutput, MAX_ARRAY_SIZE, Tier0Inputs, Tier0Vm};
-pub use vm_ctx::{DEFAULT_MAX_CALL_DEPTH, SCRIPT_OK, ScriptHelperVtable, ScriptVmCtx};
+pub use vm_ctx::{
+    CANCEL_CHECK_MASK, DEFAULT_MAX_CALL_DEPTH, SCRIPT_OK, ScriptHelperVtable, ScriptVmCtx,
+};
 
 /// Canonical crate identifier for diagnostics and workspace checks.
 pub const CRATE_NAME: &str = "quorix-painless";

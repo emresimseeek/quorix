@@ -3421,6 +3421,10 @@ fn write_typed_page_docs(
             }
         }
         written = queue_actions_to_typed(writer, doc, batch, &mut typed_batch);
+        if matches!(written, Err(QuorixError::TaskCancelled { .. })) {
+            written = Ok(());
+            break;
+        }
         if written.is_err() {
             break;
         }
@@ -3472,7 +3476,11 @@ fn drain_pages(
     cluster: Option<&Arc<dyn ClusterByQuery>>,
 ) -> QuorixResult<WorkerOutcome> {
     let mutator = match &plan.script {
-        Some(spec) => Some(CompiledSourceMutator::compile_update(spec)?),
+        Some(spec) => {
+            let mut m = CompiledSourceMutator::compile_update(spec)?;
+            m.set_cancel(Some(&worker.cancel));
+            Some(m)
+        }
         None => None,
     };
     let mut writer = Writer {
@@ -3557,6 +3565,7 @@ fn drain_pages(
                     match writer.write_doc(doc, &mut batch, retry_429, attempt == 0) {
                         Ok(true) => next_retry.push(doc),
                         Ok(false) => {}
+                        Err(QuorixError::TaskCancelled { .. }) => break,
                         Err(err) => {
                             written = Err(err);
                             break;

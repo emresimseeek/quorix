@@ -12,6 +12,8 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::arena::ScriptArena;
 use crate::runtime_error::ScriptError;
 use crate::value::{ChunkHandle, DefValue, ValueTag};
@@ -20,6 +22,8 @@ use crate::value::{ChunkHandle, DefValue, ValueTag};
 pub const SCRIPT_OK: i32 = 0;
 /// Default maximum nested script call depth (guards against stack overflow).
 pub const DEFAULT_MAX_CALL_DEPTH: u32 = 128;
+/// Bitmask for polling the cancellation flag every 4,096 loop back-edges.
+pub const CANCEL_CHECK_MASK: i64 = 0xFFF;
 
 /// Per-script runtime context shared with JIT-compiled code as a hidden first
 /// pointer argument (`*mut ScriptVmCtx`).
@@ -43,6 +47,8 @@ pub struct ScriptVmCtx {
     pub err: Option<ScriptError>,
     /// Opaque host runtime pointer used by Tier-1 JIT helpers.
     pub host: *mut std::ffi::c_void,
+    /// Optional cooperative cancellation flag polled at script entry and every 4,096 loop iterations.
+    pub cancel: *const AtomicBool,
 }
 
 impl ScriptVmCtx {
@@ -59,17 +65,48 @@ impl ScriptVmCtx {
             err_code: SCRIPT_OK,
             err: None,
             host: std::ptr::null_mut(),
+            cancel: std::ptr::null(),
         }
     }
 
+    /// Returns `true` when an attached cooperative cancellation flag is set.
+    #[inline]
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        if self.cancel.is_null() {
+            return false;
+        }
+        // SAFETY: When non-null, `self.cancel` comes from a live `&AtomicBool`
+        // borrowed for the synchronous duration of the script invocation.
+        let flag = unsafe { &*self.cancel };
+        flag.load(Ordering::Relaxed)
+    }
+
+    /// Checks the attached cancellation flag, returning [`SCRIPT_OK`] or latching
+    /// [`ScriptError::Cancelled`].
+    #[inline]
+    pub fn check_cancel(&mut self) -> i32 {
+        if self.err.is_some() {
+            return self.err_code;
+        }
+        if self.is_cancelled() {
+            return self.set_error(ScriptError::Cancelled);
+        }
+        SCRIPT_OK
+    }
+
     /// Consumes one unit of fuel, returning [`SCRIPT_OK`] or latching
-    /// [`ScriptError::FuelExhausted`] when `fuel <= 0`.
+    /// [`ScriptError::FuelExhausted`] when `fuel <= 0` or [`ScriptError::Cancelled`]
+    /// when an attached cancellation flag is set.
     pub fn check_fuel(&mut self) -> i32 {
         if self.err.is_some() {
             return self.err_code;
         }
         if self.fuel <= 0 {
             return self.set_error(ScriptError::FuelExhausted);
+        }
+        if (self.fuel & CANCEL_CHECK_MASK) == 0 && self.is_cancelled() {
+            return self.set_error(ScriptError::Cancelled);
         }
         self.fuel -= 1;
         SCRIPT_OK
@@ -144,6 +181,8 @@ pub struct ScriptHelperVtable {
     pub map_get: extern "C" fn(*mut ScriptVmCtx, u64, u64, u64, u64) -> i32,
     /// Consumes one unit of fuel.
     pub check_fuel: extern "C" fn(*mut ScriptVmCtx) -> i32,
+    /// Polls the attached cooperative cancellation flag.
+    pub check_cancel: extern "C" fn(*mut ScriptVmCtx) -> i32,
     /// Increments call depth with a recursion guard.
     pub enter_call: extern "C" fn(*mut ScriptVmCtx) -> i32,
     /// Decrements call depth.
@@ -218,6 +257,7 @@ impl ScriptHelperVtable {
             map_insert: helper_map_insert,
             map_get: helper_map_get,
             check_fuel: helper_check_fuel,
+            check_cancel: helper_check_cancel,
             enter_call: helper_enter_call,
             exit_call: helper_exit_call,
             structural_eq: helper_structural_eq,
@@ -539,6 +579,13 @@ extern "C" fn helper_check_fuel(ctx_ptr: *mut ScriptVmCtx) -> i32 {
     ctx.check_fuel()
 }
 
+extern "C" fn helper_check_cancel(ctx_ptr: *mut ScriptVmCtx) -> i32 {
+    let Some(ctx) = ctx_from_raw(ctx_ptr) else {
+        return ScriptError::NullPointer.error_code();
+    };
+    ctx.check_cancel()
+}
+
 extern "C" fn helper_enter_call(ctx_ptr: *mut ScriptVmCtx) -> i32 {
     let Some(ctx) = ctx_from_raw(ctx_ptr) else {
         return ScriptError::NullPointer.error_code();
@@ -649,6 +696,10 @@ mod tests {
             ScriptError::NullPointer.error_code()
         );
         assert_eq!(
+            (vtable.check_cancel)(std::ptr::null_mut()),
+            ScriptError::NullPointer.error_code()
+        );
+        assert_eq!(
             (vtable.enter_call)(std::ptr::null_mut()),
             ScriptError::NullPointer.error_code()
         );
@@ -682,5 +733,20 @@ mod tests {
         assert_eq!(ctx.exit_call(), SCRIPT_OK);
         assert_eq!(ctx.exit_call(), SCRIPT_OK);
         assert_eq!(ctx.call_depth, 0);
+    }
+
+    #[test]
+    fn check_fuel_polls_cancel_flag_every_4096_iterations() {
+        let mut arena = ScriptArena::with_default_limits();
+        let vtable = ScriptHelperVtable::default_vtable();
+        let cancel = AtomicBool::new(true);
+        let mut ctx = ScriptVmCtx::new(&mut arena, &vtable, 4097);
+        ctx.cancel = std::ptr::from_ref(&cancel);
+        assert_eq!(ctx.check_fuel(), SCRIPT_OK);
+        assert_eq!(ctx.fuel, 4096);
+        assert_eq!(ctx.check_fuel(), ScriptError::Cancelled.error_code());
+        assert!(matches!(ctx.take_error(), Some(ScriptError::Cancelled)));
+        assert_eq!(ctx.check_cancel(), ScriptError::Cancelled.error_code());
+        assert!(matches!(ctx.take_error(), Some(ScriptError::Cancelled)));
     }
 }
