@@ -1934,6 +1934,7 @@ struct TypedBulkAction {
     pipeline: Option<String>,
     version: Option<u64>,
     version_type: Option<&'static str>,
+    require_alias: bool,
 }
 
 impl TypedBulkAction {
@@ -1954,7 +1955,7 @@ impl TypedBulkAction {
             version_type: self.version_type.map(std::borrow::Cow::Borrowed),
             retry_on_conflict: None,
             pipeline: self.pipeline.as_deref().map(std::borrow::Cow::Borrowed),
-            require_alias: None,
+            require_alias: self.require_alias.then_some(true),
             source_filter: None,
             source: crate::core_handler::BulkItemSource::Bytes(self.source.clone()),
             parse_error: None,
@@ -1991,6 +1992,7 @@ impl TypedBulkAction {
                 self.pipeline.as_deref(),
                 self.version,
                 self.version_type,
+                self.require_alias,
             );
         }
     }
@@ -2349,6 +2351,7 @@ impl ClusterBatch {
         pipeline: Option<&str>,
         version: Option<u64>,
         version_type: Option<&str>,
+        require_alias: bool,
     ) {
         let start = self.ndjson.len();
         let mut header = Map::new();
@@ -2373,6 +2376,9 @@ impl ClusterBatch {
         }
         if let Some(vt) = version_type {
             header.insert("version_type".to_owned(), json!(vt));
+        }
+        if require_alias {
+            header.insert("require_alias".to_owned(), json!(true));
         }
         let mut wrap = Map::new();
         wrap.insert(op.to_owned(), Value::Object(header));
@@ -2579,6 +2585,7 @@ impl Writer<'_> {
                     pipeline: None,
                     version: None,
                     version_type: None,
+                    require_alias: false,
                 });
                 Ok(())
             }
@@ -2629,6 +2636,7 @@ impl Writer<'_> {
                         pipeline: None,
                         version: None,
                         version_type: None,
+                        require_alias: false,
                     });
                 } else {
                     typed_batch.push(TypedBulkAction {
@@ -2642,6 +2650,7 @@ impl Writer<'_> {
                         pipeline: self.plan.pipeline.clone(),
                         version: None,
                         version_type: None,
+                        require_alias: false,
                     });
                 }
                 Ok(())
@@ -2720,6 +2729,7 @@ impl Writer<'_> {
                         pipeline: None,
                         version: version.and_then(|v| u64::try_from(v).ok()),
                         version_type: None,
+                        require_alias: false,
                     });
                 } else {
                     let op = if dest.create {
@@ -2742,6 +2752,7 @@ impl Writer<'_> {
                         pipeline: dest.pipeline.clone(),
                         version: version.and_then(|v| u64::try_from(v).ok()),
                         version_type: vt,
+                        require_alias: dest.require_alias,
                     });
                 }
                 Ok(())
@@ -4363,6 +4374,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         cluster_batch.push_delete("b", "2", Some(2), Some(1), None, None, None);
         cluster_batch.push_write(
@@ -4376,6 +4388,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         let meta = &cluster_batch.meta;
         let answer = json!({
@@ -4899,6 +4912,7 @@ mod tests {
             pipeline: None,
             version: None,
             version_type: None,
+            require_alias: false,
         };
         let actions = vec![
             mk(crate::sax::BulkOp::Index, "1", None),
@@ -5126,6 +5140,7 @@ mod tests {
             pipeline: None,
             version: None,
             version_type: None,
+            require_alias: false,
         };
         send_typed_batch(
             rt.handle(),
@@ -5488,6 +5503,7 @@ mod tests {
             if_primary_term: None,
             version: Some(ver),
             version_type: Some(vt),
+            require_alias: false,
         };
         let actions = vec![
             mk_action("miss_ext", "external", 8),
@@ -5806,5 +5822,39 @@ mod tests {
         live.rethrottle(20.0);
         assert_eq!(workers[0].2.throttle.requests_per_second(), 0.00005);
         assert_eq!(workers[1].2.throttle.requests_per_second(), 20.0);
+    }
+
+    #[test]
+    fn clustered_reindex_forwards_require_alias() {
+        let mk = |require_alias| TypedBulkAction {
+            op: crate::sax::BulkOp::Index,
+            index: "dst_alias".to_owned(),
+            id: Some("1".to_owned()),
+            source: crate::Bytes::from_static(br#"{"a":1}"#),
+            if_seq_no: None,
+            if_primary_term: None,
+            routing: None,
+            pipeline: None,
+            version: None,
+            version_type: None,
+            require_alias,
+        };
+        let with_guard = mk(true);
+        assert_eq!(with_guard.to_owned_bulk_item().require_alias, Some(true));
+        let mut batch = ClusterBatch::default();
+        with_guard.push_to_cluster_batch(&mut batch);
+        let ndjson = String::from_utf8(batch.ndjson).expect("utf8");
+        let first_line: Value =
+            serde_json::from_str(ndjson.lines().next().expect("header")).expect("json");
+        assert_eq!(first_line["index"]["require_alias"], json!(true));
+
+        let without_guard = mk(false);
+        assert_eq!(without_guard.to_owned_bulk_item().require_alias, None);
+        let mut batch2 = ClusterBatch::default();
+        without_guard.push_to_cluster_batch(&mut batch2);
+        let ndjson2 = String::from_utf8(batch2.ndjson).expect("utf8");
+        let first_line2: Value =
+            serde_json::from_str(ndjson2.lines().next().expect("header")).expect("json");
+        assert!(first_line2["index"].get("require_alias").is_none());
     }
 }

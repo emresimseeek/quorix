@@ -1195,6 +1195,20 @@ pub fn execute_pipeline_batch_with_neural(
     depth: usize,
 ) -> QuorixResult<Vec<Option<QuorixError>>> {
     let mut errors: Vec<Option<QuorixError>> = vec![None; docs.len()];
+    execute_pipeline_batch_with_neural_into(pipeline, docs, &mut errors, lookup, neural, depth)?;
+    Ok(errors)
+}
+
+/// Same as [`execute_pipeline_batch_with_neural`], reusing `errors` across chained stages so
+/// documents that already failed an earlier pipeline are skipped in subsequent stages.
+pub fn execute_pipeline_batch_with_neural_into(
+    pipeline: &PipelineDef,
+    docs: &mut [IngestDoc],
+    errors: &mut [Option<QuorixError>],
+    lookup: PipelineLookup<'_>,
+    neural: Option<&dyn NeuralInferenceProvider>,
+    depth: usize,
+) -> QuorixResult<()> {
     let batched = neural.is_some()
         && pipeline
             .processors
@@ -1209,9 +1223,12 @@ pub fn execute_pipeline_batch_with_neural(
             runtime: None,
         };
         for (doc, slot) in docs.iter_mut().zip(errors.iter_mut()) {
+            if doc.dropped || slot.is_some() {
+                continue;
+            }
             *slot = exec.run_pipeline(pipeline, doc, depth).err().map(|f| f.err);
         }
-        return Ok(errors);
+        return Ok(());
     }
     let mut exec = Exec {
         lookup,
@@ -1225,27 +1242,33 @@ pub fn execute_pipeline_batch_with_neural(
         let provider = neural.expect("batched implies a provider");
         match proc_cfg.kind_name.as_str() {
             "text_embedding" => {
-                if let Err(err) = exec_batch_text_embedding(proc_cfg, docs, &mut errors, provider)
-                    && !proc_cfg.ignore_failure
-                {
-                    for e in &mut errors {
-                        if e.is_none() {
-                            *e = Some(err.clone());
-                        }
-                    }
-                }
+                let failures =
+                    exec_batch_text_embedding(proc_cfg, docs, errors, &finished, provider)?;
+                apply_batch_neural_failures(
+                    &mut exec,
+                    proc_cfg,
+                    pipeline,
+                    docs,
+                    errors,
+                    &mut finished,
+                    depth,
+                    failures,
+                );
                 continue;
             }
             "sparse_encoding" => {
-                if let Err(err) = exec_batch_sparse_encoding(proc_cfg, docs, &mut errors, provider)
-                    && !proc_cfg.ignore_failure
-                {
-                    for e in &mut errors {
-                        if e.is_none() {
-                            *e = Some(err.clone());
-                        }
-                    }
-                }
+                let failures =
+                    exec_batch_sparse_encoding(proc_cfg, docs, errors, &finished, provider)?;
+                apply_batch_neural_failures(
+                    &mut exec,
+                    proc_cfg,
+                    pipeline,
+                    docs,
+                    errors,
+                    &mut finished,
+                    depth,
+                    failures,
+                );
                 continue;
             }
             _ => {}
@@ -1273,7 +1296,82 @@ pub fn execute_pipeline_batch_with_neural(
             }
         }
     }
-    Ok(errors)
+    Ok(())
+}
+
+struct BatchNeuralFailure {
+    doc_idx: usize,
+    err: QuorixError,
+    is_conditional: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_batch_neural_failures(
+    exec: &mut Exec<'_>,
+    proc_cfg: &ProcessorConfig,
+    pipeline: &PipelineDef,
+    docs: &mut [IngestDoc],
+    errors: &mut [Option<QuorixError>],
+    finished: &mut [bool],
+    depth: usize,
+    failures: Vec<BatchNeuralFailure>,
+) {
+    for f in failures {
+        let doc = &mut docs[f.doc_idx];
+        if doc.dropped || errors[f.doc_idx].is_some() || finished[f.doc_idx] {
+            continue;
+        }
+        if f.is_conditional {
+            let failure = Box::new(ExecError {
+                err: f.err,
+                processor_type: "conditional".to_owned(),
+                tag: proc_cfg.tag.clone(),
+                pipeline: pipeline.id.clone(),
+            });
+            if pipeline.on_failure.is_empty() {
+                errors[f.doc_idx] = Some(failure.err);
+            } else {
+                finished[f.doc_idx] = true;
+                if let Err(f2) = exec.run_failure_handlers(
+                    &pipeline.on_failure,
+                    pipeline,
+                    &failure,
+                    doc,
+                    depth,
+                    true,
+                ) {
+                    errors[f.doc_idx] = Some(f2.err);
+                }
+            }
+            continue;
+        }
+        if proc_cfg.ignore_failure {
+            continue;
+        }
+        let failure = Box::new(ExecError {
+            err: f.err,
+            processor_type: proc_cfg.kind_name.clone(),
+            tag: proc_cfg.tag.clone(),
+            pipeline: pipeline.id.clone(),
+        });
+        if let Err(unhandled) = exec.finish_failure(proc_cfg, pipeline, failure, doc, depth) {
+            if pipeline.on_failure.is_empty() {
+                errors[f.doc_idx] = Some(unhandled.err);
+            } else {
+                finished[f.doc_idx] = true;
+                if let Err(f2) = exec.run_failure_handlers(
+                    &pipeline.on_failure,
+                    pipeline,
+                    &unhandled,
+                    doc,
+                    depth,
+                    true,
+                ) {
+                    errors[f.doc_idx] = Some(f2.err);
+                }
+            }
+        }
+    }
 }
 
 fn execute_single_processor(
@@ -1568,9 +1666,10 @@ fn proc_text_embedding(
 fn exec_batch_text_embedding(
     cfg: &ProcessorConfig,
     docs: &mut [IngestDoc],
-    errors: &mut [Option<QuorixError>],
+    errors: &[Option<QuorixError>],
+    finished: &[bool],
     provider: &dyn NeuralInferenceProvider,
-) -> QuorixResult<()> {
+) -> QuorixResult<Vec<BatchNeuralFailure>> {
     let p = &cfg.raw_params;
     let model_id = require_str(p, "model_id", "text_embedding")?;
     let field_map = parse_string_map(p.get("field_map"));
@@ -1585,10 +1684,11 @@ fn exec_batch_text_embedding(
 
     let mut texts: Vec<String> = Vec::new();
     let mut slots: Vec<Slot> = Vec::new();
+    let mut failures: Vec<BatchNeuralFailure> = Vec::new();
     let mut rt = None;
 
     for (doc_idx, doc) in docs.iter().enumerate() {
-        if doc.dropped || errors[doc_idx].is_some() {
+        if doc.dropped || errors[doc_idx].is_some() || finished[doc_idx] {
             continue;
         }
         if let Some(ref cond) = cfg.condition {
@@ -1596,7 +1696,11 @@ fn exec_batch_text_embedding(
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(err) => {
-                    errors[doc_idx] = Some(err);
+                    failures.push(BatchNeuralFailure {
+                        doc_idx,
+                        err,
+                        is_conditional: true,
+                    });
                     continue;
                 }
             }
@@ -1641,17 +1745,35 @@ fn exec_batch_text_embedding(
     }
 
     if texts.is_empty() {
-        return Ok(());
+        return Ok(failures);
     }
+
+    let fail_slots = |mut failures: Vec<BatchNeuralFailure>, slots: &[Slot], err: QuorixError| {
+        let mut seen = std::collections::BTreeSet::new();
+        for s in slots {
+            if seen.insert(s.doc_idx) {
+                failures.push(BatchNeuralFailure {
+                    doc_idx: s.doc_idx,
+                    err: err.clone(),
+                    is_conditional: false,
+                });
+            }
+        }
+        Ok(failures)
+    };
 
     let all_vecs = match provider.embed_dense(model_id, &texts) {
         Ok(vecs) if vecs.len() == texts.len() => vecs.into_iter().map(Ok).collect::<Vec<_>>(),
         Ok(vecs) => {
-            return Err(illegal(format!(
-                "[text_embedding] provider returned {} embeddings for {} inputs",
-                vecs.len(),
-                texts.len()
-            )));
+            return fail_slots(
+                failures,
+                &slots,
+                illegal(format!(
+                    "[text_embedding] provider returned {} embeddings for {} inputs",
+                    vecs.len(),
+                    texts.len()
+                )),
+            );
         }
         Err(batch_err) => {
             if matches!(
@@ -1662,7 +1784,7 @@ fn exec_batch_text_embedding(
                     | QuorixError::Forbidden { .. }
             ) || slots.len() <= 1
             {
-                return Err(batch_err);
+                return fail_slots(failures, &slots, batch_err);
             }
             let mut per_item = Vec::with_capacity(texts.len());
             let mut cursor = 0usize;
@@ -1704,31 +1826,42 @@ fn exec_batch_text_embedding(
                 }
             }
             if let Some(err) = slot_err {
-                if !cfg.ignore_failure {
-                    errors[slot.doc_idx] = Some(err);
-                }
+                failures.push(BatchNeuralFailure {
+                    doc_idx: slot.doc_idx,
+                    err,
+                    is_conditional: false,
+                });
             } else if let Err(err) =
                 docs[slot.doc_idx].set_field(&slot.dst_field, IngestValue::Array(arr))
-                && !cfg.ignore_failure
             {
-                errors[slot.doc_idx] = Some(err);
+                failures.push(BatchNeuralFailure {
+                    doc_idx: slot.doc_idx,
+                    err,
+                    is_conditional: false,
+                });
             }
         } else if let Some(res) = opt_vecs[slot.start].take() {
             match res {
                 Ok(v) => {
                     if let Err(err) =
                         docs[slot.doc_idx].set_field(&slot.dst_field, float_vec_to_ingest(v))
-                        && !cfg.ignore_failure
                     {
-                        errors[slot.doc_idx] = Some(err);
+                        failures.push(BatchNeuralFailure {
+                            doc_idx: slot.doc_idx,
+                            err,
+                            is_conditional: false,
+                        });
                     }
                 }
-                Err(err) if !cfg.ignore_failure => errors[slot.doc_idx] = Some(err),
-                Err(_) => {}
+                Err(err) => failures.push(BatchNeuralFailure {
+                    doc_idx: slot.doc_idx,
+                    err,
+                    is_conditional: false,
+                }),
             }
         }
     }
-    Ok(())
+    Ok(failures)
 }
 
 fn proc_text_image_embedding(
@@ -1821,9 +1954,10 @@ fn proc_sparse_encoding(
 fn exec_batch_sparse_encoding(
     cfg: &ProcessorConfig,
     docs: &mut [IngestDoc],
-    errors: &mut [Option<QuorixError>],
+    errors: &[Option<QuorixError>],
+    finished: &[bool],
     provider: &dyn NeuralInferenceProvider,
-) -> QuorixResult<()> {
+) -> QuorixResult<Vec<BatchNeuralFailure>> {
     let p = &cfg.raw_params;
     let model_id = require_str(p, "model_id", "sparse_encoding")?;
     let field_map = parse_string_map(p.get("field_map"));
@@ -1840,10 +1974,11 @@ fn exec_batch_sparse_encoding(
 
     let mut texts: Vec<String> = Vec::new();
     let mut slots: Vec<Slot> = Vec::new();
+    let mut failures: Vec<BatchNeuralFailure> = Vec::new();
     let mut rt = None;
 
     for (doc_idx, doc) in docs.iter().enumerate() {
-        if doc.dropped || errors[doc_idx].is_some() {
+        if doc.dropped || errors[doc_idx].is_some() || finished[doc_idx] {
             continue;
         }
         if let Some(ref cond) = cfg.condition {
@@ -1851,7 +1986,11 @@ fn exec_batch_sparse_encoding(
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(err) => {
-                    errors[doc_idx] = Some(err);
+                    failures.push(BatchNeuralFailure {
+                        doc_idx,
+                        err,
+                        is_conditional: true,
+                    });
                     continue;
                 }
             }
@@ -1896,17 +2035,35 @@ fn exec_batch_sparse_encoding(
     }
 
     if texts.is_empty() {
-        return Ok(());
+        return Ok(failures);
     }
+
+    let fail_slots = |mut failures: Vec<BatchNeuralFailure>, slots: &[Slot], err: QuorixError| {
+        let mut seen = std::collections::BTreeSet::new();
+        for s in slots {
+            if seen.insert(s.doc_idx) {
+                failures.push(BatchNeuralFailure {
+                    doc_idx: s.doc_idx,
+                    err: err.clone(),
+                    is_conditional: false,
+                });
+            }
+        }
+        Ok(failures)
+    };
 
     let all_maps = match provider.encode_sparse(model_id, &texts) {
         Ok(maps) if maps.len() == texts.len() => maps.into_iter().map(Ok).collect::<Vec<_>>(),
         Ok(maps) => {
-            return Err(illegal(format!(
-                "[sparse_encoding] provider returned {} sparse maps for {} inputs",
-                maps.len(),
-                texts.len()
-            )));
+            return fail_slots(
+                failures,
+                &slots,
+                illegal(format!(
+                    "[sparse_encoding] provider returned {} sparse maps for {} inputs",
+                    maps.len(),
+                    texts.len()
+                )),
+            );
         }
         Err(batch_err) => {
             if matches!(
@@ -1917,7 +2074,7 @@ fn exec_batch_sparse_encoding(
                     | QuorixError::Forbidden { .. }
             ) || slots.len() <= 1
             {
-                return Err(batch_err);
+                return fail_slots(failures, &slots, batch_err);
             }
             let mut per_item = Vec::with_capacity(texts.len());
             for slot in &slots {
@@ -1960,14 +2117,19 @@ fn exec_batch_sparse_encoding(
                 }
             }
             if let Some(err) = slot_err {
-                if !cfg.ignore_failure {
-                    errors[slot.doc_idx] = Some(err);
-                }
+                failures.push(BatchNeuralFailure {
+                    doc_idx: slot.doc_idx,
+                    err,
+                    is_conditional: false,
+                });
             } else if let Err(err) =
                 docs[slot.doc_idx].set_field(&slot.dst_field, IngestValue::Array(arr))
-                && !cfg.ignore_failure
             {
-                errors[slot.doc_idx] = Some(err);
+                failures.push(BatchNeuralFailure {
+                    doc_idx: slot.doc_idx,
+                    err,
+                    is_conditional: false,
+                });
             }
         } else if let Some(res) = opt_maps[slot.start].take() {
             match res {
@@ -1975,17 +2137,23 @@ fn exec_batch_sparse_encoding(
                     let pruned = prune_sparse_map(m, prune_type, prune_ratio);
                     if let Err(err) =
                         docs[slot.doc_idx].set_field(&slot.dst_field, sparse_map_to_ingest(pruned))
-                        && !cfg.ignore_failure
                     {
-                        errors[slot.doc_idx] = Some(err);
+                        failures.push(BatchNeuralFailure {
+                            doc_idx: slot.doc_idx,
+                            err,
+                            is_conditional: false,
+                        });
                     }
                 }
-                Err(err) if !cfg.ignore_failure => errors[slot.doc_idx] = Some(err),
-                Err(_) => {}
+                Err(err) => failures.push(BatchNeuralFailure {
+                    doc_idx: slot.doc_idx,
+                    err,
+                    is_conditional: false,
+                }),
             }
         }
     }
-    Ok(())
+    Ok(failures)
 }
 
 pub(crate) fn float_vec_to_ingest(vec: Vec<f32>) -> IngestValue {
@@ -3376,5 +3544,298 @@ mod tests {
             err.reason,
             "[field] either field or exclude_field must be set"
         );
+    }
+
+    struct MockNeuralProvider;
+
+    impl NeuralInferenceProvider for MockNeuralProvider {
+        fn embed_dense(&self, _model_id: &str, texts: &[String]) -> QuorixResult<Vec<Vec<f32>>> {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                if t.contains("bad") {
+                    return Err(illegal(format!("bad embed input: {t}")));
+                }
+                if t.contains("fatal") {
+                    return Err(QuorixError::CircuitBreaking {
+                        reason: "breaker tripped".to_owned(),
+                        bytes_wanted: 1,
+                        bytes_limit: 0,
+                        durability: None,
+                    });
+                }
+                out.push(vec![t.len() as f32, 1.0]);
+            }
+            Ok(out)
+        }
+
+        fn embed_text_image(
+            &self,
+            _model_id: &str,
+            _text: Option<&str>,
+            _image_b64: Option<&str>,
+        ) -> QuorixResult<Vec<f32>> {
+            Ok(vec![1.0])
+        }
+
+        fn encode_sparse(
+            &self,
+            _model_id: &str,
+            texts: &[String],
+        ) -> QuorixResult<Vec<std::collections::HashMap<String, f32>>> {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                if t.contains("bad") {
+                    return Err(illegal(format!("bad sparse input: {t}")));
+                }
+                let mut m = std::collections::HashMap::new();
+                m.insert(t.clone(), 1.0);
+                out.push(m);
+            }
+            Ok(out)
+        }
+
+        fn rerank(
+            &self,
+            _model_id: &str,
+            _query: &str,
+            documents: &[String],
+        ) -> QuorixResult<Vec<f32>> {
+            Ok(vec![1.0; documents.len()])
+        }
+
+        fn generate_rag(
+            &self,
+            _model_id: &str,
+            _prompt: &str,
+            _context_docs: &[String],
+        ) -> QuorixResult<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn batch_pipeline_matches_single_doc_across_chains_and_on_failure() {
+        let provider = MockNeuralProvider;
+        let lookup = |_: &str| None;
+
+        // 1. Chained initial + final pipeline: failure in initial skips final and never poisons healthy docs.
+        let initial = PipelineDef::parse(
+            "init",
+            br#"{"processors":[{"fail":{"if":"ctx.kind == 'init_fail'","message":"boom"}}]}"#,
+        )
+        .unwrap();
+        let final_p = PipelineDef::parse(
+            "fin",
+            br#"{"processors":[
+                {"text_embedding":{"model_id":"m1","field_map":{"text":"vec"}}},
+                {"sparse_encoding":{"model_id":"s1","field_map":{"text":"sp"}}}
+            ]}"#,
+        )
+        .unwrap();
+
+        let make_docs = || -> Vec<IngestDoc> {
+            (0..20)
+                .map(|i| {
+                    let mut src = BTreeMap::new();
+                    let kind = match i % 5 {
+                        0 => "ok",
+                        1 => "init_fail",
+                        2 => "bad_neural",
+                        3 => "no_text",
+                        _ => "ok_two",
+                    };
+                    src.insert("kind".to_owned(), IngestValue::Str(kind.to_owned()));
+                    match kind {
+                        "bad_neural" => {
+                            src.insert("text".to_owned(), IngestValue::Str("bad input".to_owned()));
+                        }
+                        "no_text" => {}
+                        _ => {
+                            src.insert("text".to_owned(), IngestValue::Str(format!("doc-{i}")));
+                        }
+                    }
+                    IngestDoc::new("idx".to_owned(), Some(i.to_string()), None, src)
+                })
+                .collect()
+        };
+
+        let mut single_docs = make_docs();
+        let mut single_errs: Vec<Option<QuorixError>> = Vec::new();
+        for doc in &mut single_docs {
+            let mut err =
+                execute_pipeline_with_neural(&initial, doc, &lookup, Some(&provider), false, 0)
+                    .err();
+            if err.is_none() && !doc.dropped {
+                err =
+                    execute_pipeline_with_neural(&final_p, doc, &lookup, Some(&provider), false, 0)
+                        .err();
+            }
+            single_errs.push(err);
+        }
+
+        let mut batch_docs = make_docs();
+        let mut batch_errs = vec![None; batch_docs.len()];
+        execute_pipeline_batch_with_neural_into(
+            &initial,
+            &mut batch_docs,
+            &mut batch_errs,
+            &lookup,
+            Some(&provider),
+            0,
+        )
+        .unwrap();
+        execute_pipeline_batch_with_neural_into(
+            &final_p,
+            &mut batch_docs,
+            &mut batch_errs,
+            &lookup,
+            Some(&provider),
+            0,
+        )
+        .unwrap();
+
+        for i in 0..batch_docs.len() {
+            assert_eq!(
+                batch_errs[i].is_some(),
+                single_errs[i].is_some(),
+                "error mismatch on doc {i}: batch={:?} single={:?}",
+                batch_errs[i],
+                single_errs[i]
+            );
+            assert_eq!(batch_docs[i].dropped, single_docs[i].dropped, "doc {i}");
+            assert_eq!(batch_docs[i].source, single_docs[i].source, "doc {i}");
+        }
+
+        // 2. `pipeline.on_failure` terminates a doc before downstream neural processors run,
+        //    and also handles neural processor failures and conditional failures.
+        let p_on_fail = PipelineDef::parse(
+            "p_fail",
+            br#"{
+                "processors": [
+                    {"fail":{"if":"ctx.kind == 'early'","message":"early stop"}},
+                    {"text_embedding":{"if":"ctx.kind == 'cond_err' ? ctx.missing.x : true","model_id":"m1","field_map":{"text":"vec"}}},
+                    {"sparse_encoding":{"model_id":"s1","field_map":{"text":"sp"}}}
+                ],
+                "on_failure": [
+                    {"set":{"field":"handled","value":true}},
+                    {"set":{"field":"handled_by","value":"{{_ingest.on_failure_processor_type}}"}}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let make_fail_docs = || {
+            vec![
+                IngestDoc::new(
+                    "idx".to_owned(),
+                    Some("0".to_owned()),
+                    None,
+                    BTreeMap::from([
+                        ("kind".to_owned(), IngestValue::Str("early".to_owned())),
+                        ("text".to_owned(), IngestValue::Str("hello".to_owned())),
+                    ]),
+                ),
+                IngestDoc::new(
+                    "idx".to_owned(),
+                    Some("1".to_owned()),
+                    None,
+                    BTreeMap::from([
+                        ("kind".to_owned(), IngestValue::Str("ok".to_owned())),
+                        ("text".to_owned(), IngestValue::Str("bad".to_owned())),
+                    ]),
+                ),
+                IngestDoc::new(
+                    "idx".to_owned(),
+                    Some("2".to_owned()),
+                    None,
+                    BTreeMap::from([
+                        ("kind".to_owned(), IngestValue::Str("ok".to_owned())),
+                        ("text".to_owned(), IngestValue::Str("good".to_owned())),
+                    ]),
+                ),
+                IngestDoc::new(
+                    "idx".to_owned(),
+                    Some("3".to_owned()),
+                    None,
+                    BTreeMap::from([
+                        ("kind".to_owned(), IngestValue::Str("cond_err".to_owned())),
+                        ("text".to_owned(), IngestValue::Str("good".to_owned())),
+                    ]),
+                ),
+            ]
+        };
+
+        let mut single_fail_docs = make_fail_docs();
+        let single_fail_errs: Vec<_> = single_fail_docs
+            .iter_mut()
+            .map(|d| {
+                execute_pipeline_with_neural(&p_on_fail, d, &lookup, Some(&provider), false, 0)
+                    .err()
+            })
+            .collect();
+        let mut batch_fail_docs = make_fail_docs();
+        let batch_fail_errs = execute_pipeline_batch_with_neural(
+            &p_on_fail,
+            &mut batch_fail_docs,
+            &lookup,
+            Some(&provider),
+            0,
+        )
+        .unwrap();
+
+        for i in 0..batch_fail_docs.len() {
+            assert_eq!(
+                batch_fail_errs[i].is_some(),
+                single_fail_errs[i].is_some(),
+                "on_failure doc {i}"
+            );
+            assert_eq!(
+                batch_fail_docs[i].source, single_fail_docs[i].source,
+                "on_failure source mismatch on doc {i}"
+            );
+        }
+        // Early-terminated doc 0 must not have run neural processors.
+        assert!(!batch_fail_docs[0].source.contains_key("vec"));
+        assert!(!batch_fail_docs[0].source.contains_key("sp"));
+        assert_eq!(
+            batch_fail_docs[0].source.get("handled"),
+            Some(&IngestValue::Bool(true))
+        );
+        // Conditional failure on doc 3 must report `conditional`.
+        assert_eq!(
+            batch_fail_docs[3].source.get("handled_by"),
+            Some(&IngestValue::Str("conditional".to_owned()))
+        );
+
+        // 3. Fatal batch neural error only fails participating docs (skips docs without input).
+        let mut fatal_docs = vec![
+            IngestDoc::new(
+                "idx".to_owned(),
+                Some("0".to_owned()),
+                None,
+                BTreeMap::from([("text".to_owned(), IngestValue::Str("fatal".to_owned()))]),
+            ),
+            IngestDoc::new(
+                "idx".to_owned(),
+                Some("1".to_owned()),
+                None,
+                BTreeMap::from([("other".to_owned(), IngestValue::Str("keep".to_owned()))]),
+            ),
+        ];
+        let p_embed = PipelineDef::parse(
+            "p_emb",
+            br#"{"processors":[{"text_embedding":{"model_id":"m1","field_map":{"text":"vec"}}}]}"#,
+        )
+        .unwrap();
+        let fatal_errs = execute_pipeline_batch_with_neural(
+            &p_embed,
+            &mut fatal_docs,
+            &lookup,
+            Some(&provider),
+            0,
+        )
+        .unwrap();
+        assert!(fatal_errs[0].is_some());
+        assert!(fatal_errs[1].is_none());
     }
 }
