@@ -158,6 +158,7 @@ impl Sim {
             path_repo: vec![self.disk.root().join("repos")],
             network_host: "127.0.0.1".to_owned(),
             http_port: 0,
+            disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
             ..NodeConfig::default()
         }
     }

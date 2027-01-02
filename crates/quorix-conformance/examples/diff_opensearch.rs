@@ -95,6 +95,7 @@ async fn main() -> ExitCode {
             network_host: "127.0.0.1".to_owned(),
             http_port: 0,
             path_data: vec![dir.clone()],
+            disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
             ..NodeConfig::default()
         };
         let node = match QuorixNode::start(cfg).await {

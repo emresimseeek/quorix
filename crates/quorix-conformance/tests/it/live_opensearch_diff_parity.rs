@@ -97,6 +97,7 @@ async fn start_quorix() -> (QuorixNode, TempDataDir, String) {
         http_port: 0,
         path_data: vec![temp.path().to_path_buf()],
         security_enabled: false,
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     })
     .await

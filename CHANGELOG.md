@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Graceful shutdown (`SIGTERM`) could hang past the termination grace period after flushing indices when a cancelled
+  background merge was still inside a segment file write (`write_segment` or `discard_segment`) holding the shard file
+  gate. `shutdown_all_wals` now uses `try_write()` on the file gate instead of blocking while shard removal and reopen
+  paths keep blocking
+  ([#411](https://github.com/emresimseeek/quorix/issues/411)).
+- A node whose `metadata.qwal` was owned by another UID while readable and writable by this process (for example via
+  Kubernetes `fsGroup`) failed to start when `fchmod(0600)` returned `EPERM`. It now logs a warning and starts; files
+  that cannot be opened read-write still refuse startup
+  ([#410](https://github.com/emresimseeek/quorix/issues/410)).
+- A node whose `cluster_uuid` file was damaged or unreadable silently generated and overwrote a new cluster UUID on
+  startup instead of refusing to start like `node_id`. It now fails with an error and leaves the file untouched
+  ([#409](https://github.com/emresimseeek/quorix/issues/409)).
 - Abandoned or cancelled `_search`, `_update_by_query`, and `_reindex` requests running Painless scripts with long loops
   kept executing until the end of the current 1,024-document batch. Script execution now checks task cancellation at
   entry and every 4,096 loop iterations (uncatchable by `try/catch`) across filter, score, `function_score`,

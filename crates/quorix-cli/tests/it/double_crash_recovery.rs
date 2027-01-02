@@ -121,8 +121,9 @@ fn double_crash_preserves_flushed_and_wal_docs_with_monotonic_seq_no() {
              node.roles: [cluster_manager, data, ingest]\n\
              network.host: 127.0.0.1\n\
              path.data: {}\n\
-             plugins.security.disabled: true\n",
-            data_dir.display()
+             plugins.security.disabled: true\n{}",
+            data_dir.display(),
+            quorix_cli::config::TEST_DISK_WATERMARKS_YML
         ),
     )
     .expect("write config");
@@ -266,8 +267,9 @@ fn flushed_deletes_survive_a_crash_with_the_same_document_count() {
              node.roles: [cluster_manager, data, ingest]\n\
              network.host: 127.0.0.1\n\
              path.data: {}\n\
-             plugins.security.disabled: true\n",
-            data_dir.display()
+             plugins.security.disabled: true\n{}",
+            data_dir.display(),
+            quorix_cli::config::TEST_DISK_WATERMARKS_YML
         ),
     )
     .expect("write config");

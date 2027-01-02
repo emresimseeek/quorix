@@ -68,6 +68,7 @@ async fn tier2_chaos_50_cycles_zero_data_loss_and_zero_checksum_errors() {
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
         path_data: vec![data_dir.path().to_path_buf()],
+        disk_watermarks: quorix_cli::DiskWatermarks::disabled_for_tests(),
         ..NodeConfig::default()
     })
     .await
