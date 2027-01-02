@@ -84,6 +84,17 @@ impl SegmentReader for OverlaySegment {
         self.inner.term_dict(field_id, sec)
     }
 
+    fn completion_companion(
+        &self,
+        parent_field: &str,
+        sec: &SecurityContext,
+    ) -> Option<(
+        crate::term_dict::FieldTermDictReader<'_>,
+        ScopedPostings<'_>,
+    )> {
+        self.inner.completion_companion(parent_field, sec)
+    }
+
     fn postings(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedPostings<'_>> {
         if self.overlay(field_id).is_some() {
             return None;

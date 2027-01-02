@@ -476,6 +476,14 @@ impl SegmentReader for DerivedOverlaySegment {
         }
     }
 
+    fn completion_companion(
+        &self,
+        parent_field: &str,
+        sec: &SecurityContext,
+    ) -> Option<(quorix_index::FieldTermDictReader<'_>, ScopedPostings<'_>)> {
+        self.inner.completion_companion(parent_field, sec)
+    }
+
     fn postings(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedPostings<'_>> {
         match self.route(field_id) {
             Some((overlay, id)) => overlay.postings(id, sec),

@@ -2,6 +2,7 @@
 
 mod adaptive_sorted_range;
 mod async_search;
+mod completion_parity;
 mod derived_fields;
 mod explain_join;
 mod explain_sltr;

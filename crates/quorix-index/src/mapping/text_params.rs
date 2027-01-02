@@ -908,10 +908,16 @@ pub const FAST_PHRASE_SUFFIX: &str = "._index_phrase";
 /// Suffix of the hidden edge n-gram field created for `index_prefixes`.
 pub const INDEX_PREFIX_SUFFIX: &str = "._index_prefix";
 
-/// Whether `name` is an internal hidden text subfield (`._index_phrase` or `._index_prefix`).
+/// Suffix of the hidden analyzed completion companion field.
+pub const INDEX_COMPLETION_SUFFIX: &str = "._index_completion";
+
+/// Whether `name` is an internal hidden subfield (`._index_phrase`, `._index_prefix`, or
+/// `._index_completion`).
 #[must_use]
 pub fn is_hidden_text_subfield(name: &str) -> bool {
-    name.ends_with(FAST_PHRASE_SUFFIX) || name.ends_with(INDEX_PREFIX_SUFFIX)
+    name.ends_with(FAST_PHRASE_SUFFIX)
+        || name.ends_with(INDEX_PREFIX_SUFFIX)
+        || name.ends_with(INDEX_COMPLETION_SUFFIX)
 }
 
 /// Indexing options of `field` for the DWPT; the default when nothing differs from OpenSearch's

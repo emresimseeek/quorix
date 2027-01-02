@@ -622,7 +622,13 @@ fn add_inverted_sections(
         } else {
             IndexOptions::Positions
         };
-        let has_freqs = field.kind() != DwptFieldKind::Text || field.text_options().freqs;
+        let is_completion_companion = field
+            .name()
+            .ends_with(quorix_index::INDEX_COMPLETION_SUFFIX);
+        let has_freqs = !is_completion_companion
+            && (field.kind() != DwptFieldKind::Text || field.text_options().freqs);
+        let mut completion_summary =
+            is_completion_companion.then(quorix_index::CompletionSummaryBuilder::new);
         let mut entries: Vec<(u32, TermMeta)> = Vec::with_capacity(arena.term_count());
         // Documents with a value; a field with one value per document has as many as postings.
         let mut field_docs = 0_u64;
@@ -631,6 +637,12 @@ fn add_inverted_sections(
             .then(|| quorix_common::FixedBitset::new_empty(doc_count));
         for term_id in arena.sorted_term_ids() {
             if arena.term_str(term_id).is_none() {
+                continue;
+            }
+            if is_completion_companion
+                && arena.term_bytes(term_id).and_then(|b| b.first())
+                    != Some(&quorix_index::COMPLETION_LEAF_TAG)
+            {
                 continue;
             }
             let (posting_meta, pos_meta_opt) = if emit_positions {
@@ -666,9 +678,13 @@ fn add_inverted_sections(
             } else {
                 let mut p_stream = postings.begin_term(has_freqs);
                 let mut err: Option<QuorixError> = None;
+                let mut first_doc_id: Option<u32> = None;
                 let visited = arena.for_each_posting_by_id(term_id, |doc_id, tf| {
                     if err.is_some() {
                         return;
+                    }
+                    if first_doc_id.is_none() {
+                        first_doc_id = Some(doc_id);
                     }
                     match &mut seen {
                         Some(seen) => seen.set(doc_id),
@@ -684,6 +700,13 @@ fn add_inverted_sections(
                 if visited == 0 {
                     continue;
                 }
+                if let Some(builder) = completion_summary.as_mut()
+                    && let Some(first_doc) = first_doc_id
+                    && let Some(term_bytes) = arena.term_bytes(term_id)
+                    && let Some(weight) = quorix_index::completion_leaf_weight_auto(term_bytes)
+                {
+                    builder.push(&term_bytes[1..], weight, first_doc);
+                }
                 (p_stream.finish().map_err(internal)?, None)
             };
             let mut meta = TermMeta::from(&posting_meta);
@@ -695,6 +718,22 @@ fn add_inverted_sections(
         if entries.is_empty() {
             continue;
         }
+        let summary_entries: Vec<(Vec<u8>, TermMeta)> = match completion_summary {
+            Some(builder) => {
+                let mut out = Vec::new();
+                for (summary_term, anchor_doc) in builder.finish() {
+                    let mut p_stream = postings.begin_term(false);
+                    p_stream.push(anchor_doc, 1, 0).map_err(internal)?;
+                    if let Some(seen) = seen.as_mut() {
+                        seen.set(anchor_doc);
+                    }
+                    let posting_meta = p_stream.finish().map_err(internal)?;
+                    out.push((summary_term, TermMeta::from(&posting_meta)));
+                }
+                out
+            }
+            None => Vec::new(),
+        };
         let field_docs = match (field.kind(), &seen) {
             (DwptFieldKind::Text, _) => u64::from(field.docs_with_field()),
             (_, Some(seen)) => u64::from(seen.count_ones()),
@@ -706,9 +745,13 @@ fn add_inverted_sections(
                 field_docs,
                 entries
                     .iter()
-                    .filter_map(|&(id, m)| arena.term_bytes(id).map(|b| (b, m))),
+                    .filter_map(|&(id, m)| arena.term_bytes(id).map(|b| (b, m)))
+                    .chain(summary_entries.iter().map(|(b, m)| (b.as_slice(), *m))),
             )
             .map_err(internal)?;
+        if is_completion_companion {
+            writer.add_valid_completion_companion(field.field_id().as_u32());
+        }
         any = true;
     }
     if any {

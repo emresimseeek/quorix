@@ -1426,15 +1426,18 @@ fn drop_incomplete_hidden_fields(
     let Some(proto) = merged_field_infos.as_mut() else {
         return Ok(dropped);
     };
-    let hidden: Vec<(u32, String, String)> = proto
+    let hidden: Vec<(u32, String, String, bool)> = proto
         .fields
         .iter()
         .filter_map(|f| {
+            if let Some(parent) = f.name.strip_suffix(crate::mapping::INDEX_COMPLETION_SUFFIX) {
+                return Some((f.field_id, f.name.clone(), parent.to_owned(), true));
+            }
             let parent = f
                 .name
                 .strip_suffix(crate::mapping::FAST_PHRASE_SUFFIX)
                 .or_else(|| f.name.strip_suffix(crate::mapping::INDEX_PREFIX_SUFFIX))?;
-            Some((f.field_id, f.name.clone(), parent.to_owned()))
+            Some((f.field_id, f.name.clone(), parent.to_owned(), false))
         })
         .collect();
     if hidden.is_empty() {
@@ -1459,10 +1462,23 @@ fn drop_incomplete_hidden_fields(
         })
         .collect::<QuorixResult<_>>()?;
 
-    for (fid, hidden_name, parent_name) in hidden {
-        let incomplete = input_names.iter().any(|opt| {
-            opt.as_ref()
-                .is_some_and(|names| names.contains(&parent_name) && !names.contains(&hidden_name))
+    for (fid, hidden_name, parent_name, is_completion) in hidden {
+        let incomplete = input_names.iter().enumerate().any(|(idx, opt)| {
+            let Some(names) = opt.as_ref() else {
+                return false;
+            };
+            if names.contains(&parent_name) && !names.contains(&hidden_name) {
+                return true;
+            }
+            // Drop completion companions that lack the footer marker written by versions that
+            // maintain leaf completeness and rebuild the summary tree on merge.
+            is_completion
+                && names.contains(&hidden_name)
+                && !inputs[idx]
+                    .qseg
+                    .footer()
+                    .valid_completion_companions
+                    .contains(&fid)
         });
         if incomplete {
             dropped.insert(fid);
@@ -2243,9 +2259,17 @@ fn merge_inverted_sections(
                 .and_then(|c| c.norms_for_field(FieldId::new(field_id)))
                 .unwrap_or(&[][..]),
         };
-        let (field_has_positions, field_has_offsets) = merged_field_infos
+        let (field_has_positions, field_has_offsets, is_completion_companion) = merged_field_infos
             .and_then(|infos| infos.fields.iter().find(|f| f.field_id == field_id))
-            .map_or((true, true), |f| (f.has_positions, f.has_offsets));
+            .map_or((true, true, false), |f| {
+                (
+                    f.has_positions,
+                    f.has_offsets,
+                    f.name.ends_with(crate::mapping::INDEX_COMPLETION_SUFFIX),
+                )
+            });
+        let mut completion_summary =
+            is_completion_companion.then(crate::mapping::CompletionSummaryBuilder::new);
         let mut field_docs_seen = FixedBitset::new_empty(live_doc_count);
         // The field's document count is only known after its last term; it is set before finish.
         let mut field_writer = term_dict_writer.begin_field(field_id, 0)?;
@@ -2282,7 +2306,14 @@ fn merge_inverted_sections(
                 }
             }
 
-            let has_freqs = popped.iter().any(|(_, m)| m.has_freqs());
+            // Old summary levels are rebuilt from the surviving leaf terms after the heap ends.
+            if is_completion_companion
+                && current_term.first() != Some(&crate::mapping::COMPLETION_LEAF_TAG)
+            {
+                continue;
+            }
+
+            let has_freqs = !is_completion_companion && popped.iter().any(|(_, m)| m.has_freqs());
             let all_have_positions =
                 field_has_positions && popped.iter().all(|(_, m)| m.has_positions());
             let all_have_offsets = all_have_positions
@@ -2511,7 +2542,30 @@ fn merge_inverted_sections(
             }
 
             field_writer.add_term(&current_term, merged_meta)?;
+            if let Some(builder) = completion_summary.as_mut()
+                && let Some(weight) = crate::mapping::completion_leaf_weight_auto(&current_term)
+            {
+                builder.push(&current_term[1..], weight, merged_postings[0].doc_id);
+            }
             emitted_terms = true;
+        }
+
+        if let Some(builder) = completion_summary {
+            for (summary_term, anchor_doc) in builder.finish() {
+                let single = [PostingInput::new(anchor_doc, 1, 0)];
+                let posting_meta = postings_writer.write_term_auto(
+                    &single,
+                    false,
+                    live_doc_count,
+                    options.dense_bitset_config,
+                )?;
+                field_writer.add_term(&summary_term, TermMeta::from(&posting_meta))?;
+                field_docs_seen.set(anchor_doc);
+                emitted_terms = true;
+            }
+            if emitted_terms {
+                qseg_writer.add_valid_completion_companion(field_id);
+            }
         }
 
         field_writer.set_doc_count(if emitted_terms {

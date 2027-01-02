@@ -1118,6 +1118,16 @@ impl<'a> FieldTermDictReader<'a> {
         }
     }
 
+    /// Returns a forward iterator positioned at the first term `>= start` without stopping at a
+    /// prefix boundary.
+    pub fn seek_iter(&self, start: &[u8]) -> TermDictIter<'a> {
+        if start.is_empty() {
+            self.iter_all()
+        } else {
+            TermDictIter::new_seek(self.clone(), start.to_vec())
+        }
+    }
+
     /// Fully verifies this field's `XXH3-64`, FST CRC32C, `block_offsets` monotonicity and 64B
     /// alignment, suffix-block padding, global term ordering, FST floor-key mapping for every
     /// block boundary, and corpus statistics agreement.
@@ -1781,6 +1791,7 @@ fn parse_block_header(block: &[u8]) -> Result<BlockHeader<'_>, TermDictError> {
 pub struct TermDictIter<'a> {
     reader: FieldTermDictReader<'a>,
     prefix: Option<Vec<u8>>,
+    stop_on_prefix: bool,
     initialized: bool,
     done: bool,
     block_idx: usize,
@@ -1801,6 +1812,7 @@ impl<'a> TermDictIter<'a> {
         Self {
             reader,
             prefix,
+            stop_on_prefix: true,
             initialized: false,
             done: false,
             block_idx: 0,
@@ -1813,6 +1825,13 @@ impl<'a> TermDictIter<'a> {
             pos: 0,
             cur_term: Vec::new(),
             skip_below: Vec::new(),
+        }
+    }
+
+    fn new_seek(reader: FieldTermDictReader<'a>, start: Vec<u8>) -> Self {
+        Self {
+            stop_on_prefix: false,
+            ..Self::new(reader, Some(start))
         }
     }
 
@@ -1908,7 +1927,7 @@ impl<'a> TermDictIter<'a> {
                     {
                         continue;
                     }
-                    if !self.cur_term.starts_with(prefix) {
+                    if self.stop_on_prefix && !self.cur_term.starts_with(prefix) {
                         self.done = true;
                         return Ok(None);
                     }
@@ -1942,7 +1961,8 @@ impl<'a> TermDictIter<'a> {
                     return Err(err);
                 }
             };
-            if let Some(prefix) = self.prefix.as_deref()
+            if self.stop_on_prefix
+                && let Some(prefix) = self.prefix.as_deref()
                 && !self.cur_term.starts_with(prefix)
             {
                 self.done = true;

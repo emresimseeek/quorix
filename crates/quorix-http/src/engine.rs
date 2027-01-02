@@ -2887,6 +2887,7 @@ pub(crate) struct BulkIndexTarget {
     pub(crate) registry: FieldIdRegistry,
     pub(crate) unit_count: u32,
     pub(crate) data_stream: Option<Arc<DataStreamBulkTarget>>,
+    pub(crate) completion_analyzers: Option<Arc<AnalyzerRegistry>>,
 }
 
 /// One shard unit's eligible `_bulk` items grouped for parallel indexing.
@@ -3106,13 +3107,47 @@ fn run_bulk_worker(
             }
             continue;
         }
-        let Some(fields) = resolve_dwpt_fields_snapshot(registry, &prepared) else {
+        let Some(mut fields) = resolve_dwpt_fields_snapshot(registry, &prepared) else {
             out.push(BulkIndexOutcome::NeedsSequential);
             if preserve_order_on_fallback {
                 deferred_rest = true;
             }
             continue;
         };
+        let companion_terms = if let Some(analyzers) = target.completion_analyzers.as_deref() {
+            match build_completion_companion_terms(&prepared, mapping, analyzers) {
+                Ok(terms) => terms,
+                Err(err) => {
+                    out.push(BulkIndexOutcome::Failed(name_document(
+                        shard,
+                        input.id.as_deref(),
+                        err,
+                    )));
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let mut resolved_companions = Vec::with_capacity(companion_terms.len());
+        let mut missing_companion = false;
+        for (name, val) in companion_terms {
+            let Some(fid) = registry.get(&name) else {
+                missing_companion = true;
+                break;
+            };
+            resolved_companions.push((fid, name, val));
+        }
+        if missing_companion {
+            out.push(BulkIndexOutcome::NeedsSequential);
+            if preserve_order_on_fallback {
+                deferred_rest = true;
+            }
+            continue;
+        }
+        for (fid, name, val) in &resolved_companions {
+            fields.push((*fid, name.as_str(), DwptFieldValue::Keyword(val.as_str())));
+        }
         let doc_id = match doc_id_for_write(
             input.id.as_deref(),
             input.auto_id,
@@ -4450,6 +4485,12 @@ fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
                     &text_field_options_with_subfields(&path, field, registry),
                 );
             }
+            if field.field_type == FieldType::Completion
+                && let Some(comp_fid) =
+                    registry.get(&format!("{path}{}", quorix_index::INDEX_COMPLETION_SUFFIX))
+            {
+                pool.set_field_doc_values(comp_fid, false);
+            }
             if !field.sub_fields.is_empty() {
                 walk(&path, &field.sub_fields, registry, pool);
             }
@@ -4483,6 +4524,93 @@ fn text_field_options_with_subfields(
         }
     }
     options
+}
+
+/// Returns `true` when `mapping` contains at least one `completion` field (including multi-fields).
+fn mapping_has_completion_fields(mapping: &IndexMapping) -> bool {
+    fn walk(fields: &BTreeMap<String, FieldMapping>) -> bool {
+        fields
+            .values()
+            .any(|f| f.field_type == FieldType::Completion || walk(&f.sub_fields))
+    }
+    walk(&mapping.fields)
+}
+
+/// Builds the hidden `<field>._index_completion` leaf terms (`0x00 ...`) for every completion
+/// value in `prepared`, analyzed with the field's index analyzer.
+fn build_completion_companion_terms(
+    prepared: &PreparedDocument<'_>,
+    mapping: &IndexMapping,
+    analyzers: &AnalyzerRegistry,
+) -> QuorixResult<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for field in &prepared.fields {
+        let Some(fm) = mapping.get_field_path(&field.field_name) else {
+            continue;
+        };
+        if fm.field_type != FieldType::Completion {
+            continue;
+        }
+        let quorix_index::MappedValue::Keyword(raw_term) = &field.value else {
+            continue;
+        };
+        let decoded = quorix_index::decode_completion_term(raw_term);
+        let analyzer = fm.analyzer.as_deref().unwrap_or("simple");
+        let preserve_sep = quorix_index::completion_preserve_separators(fm);
+        let preserve_pos = quorix_index::completion_preserve_position_increments(fm);
+        let tokens = quorix_query::analyze_suggest_tokens(analyzers, analyzer, decoded.input)?;
+        let token_refs: Vec<(&str, u32)> = tokens
+            .iter()
+            .map(|t| (t.term.as_str(), t.pos_inc))
+            .collect();
+        let mut keys =
+            quorix_index::join_completion_tokens(&token_refs, preserve_sep, preserve_pos);
+        keys.retain(|k| !k.is_empty());
+        if keys.is_empty() {
+            continue;
+        }
+        let defs = quorix_index::completion_contexts(fm);
+        let comp_name = format!(
+            "{}{}",
+            field.field_name,
+            quorix_index::INDEX_COMPLETION_SUFFIX
+        );
+        for (form_idx, key) in keys.iter().enumerate() {
+            let earlier: Vec<&[u8]> = keys[..form_idx].iter().map(Vec::as_slice).collect();
+            if defs.is_empty() {
+                let leaf = quorix_index::encode_completion_leaf(
+                    None,
+                    key,
+                    decoded.weight,
+                    decoded.input,
+                    &earlier,
+                );
+                if let Ok(text) = String::from_utf8(leaf) {
+                    out.push((comp_name.clone(), text));
+                }
+            } else {
+                for &(ctx_name, ctx_val) in &decoded.contexts {
+                    let Some(ctx_idx) = defs.iter().position(|d| d.name == ctx_name) else {
+                        continue;
+                    };
+                    if ctx_idx > 0x7F {
+                        continue;
+                    }
+                    let leaf = quorix_index::encode_completion_leaf(
+                        Some((ctx_idx as u8, ctx_val.as_bytes())),
+                        key,
+                        decoded.weight,
+                        decoded.input,
+                        &earlier,
+                    );
+                    if let Ok(text) = String::from_utf8(leaf) {
+                        out.push((comp_name.clone(), text));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Resolves prepared field names to `FieldId`s against the shard registry, taking only a read
@@ -7494,6 +7622,12 @@ impl SingleNodeEngine {
                     {
                         pool_inner.register_field_analyzer(field_id, analyzer_name, analyzer);
                     }
+                }
+                if field.field_type == FieldType::Completion
+                    && let Some(comp_fid) =
+                        registry.get(&format!("{path}{}", quorix_index::INDEX_COMPLETION_SUFFIX))
+                {
+                    pool_inner.set_field_doc_values(comp_fid, false);
                 }
             }
         }
@@ -12024,6 +12158,8 @@ impl SingleNodeEngine {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
+            let completion_analyzers = mapping_has_completion_fields(&unit_mapping)
+                .then(|| self.analyzers_for_index(&shard.name));
             out.push(Arc::new(BulkIndexTarget {
                 shard,
                 metadata: Arc::clone(&metadata),
@@ -12032,6 +12168,7 @@ impl SingleNodeEngine {
                 registry,
                 unit_count,
                 data_stream: data_stream.clone(),
+                completion_analyzers,
             }));
         }
         Ok(Some(out))
@@ -14335,6 +14472,24 @@ impl SingleNodeEngine {
         let join_values =
             crate::join_field::join_values(&state.metadata.mapping, canonical, &doc_id_string)?;
         let mut fields = resolve_dwpt_fields(&shard.registry, &prepared);
+        let companion_terms: Vec<(FieldId, String, String)> =
+            if mapping_has_completion_fields(&state.metadata.mapping) {
+                let analyzers = self.analyzers_for_index(&shard.name);
+                let raw = build_completion_companion_terms(
+                    &prepared,
+                    &state.metadata.mapping,
+                    &analyzers,
+                )?;
+                let mut reg = shard.registry.write().unwrap_or_else(|p| p.into_inner());
+                raw.into_iter()
+                    .map(|(name, val)| (reg.get_or_assign(&name), name, val))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        for (fid, name, val) in &companion_terms {
+            fields.push((*fid, name.as_str(), DwptFieldValue::Keyword(val.as_str())));
+        }
         if let Some(join) = &join_values {
             fields.retain(|(_, name, _)| *name != join.field.as_str());
             let mut registry = shard.registry.write().unwrap_or_else(|p| p.into_inner());

@@ -257,6 +257,12 @@ impl FieldIdRegistry {
         while let Some((path, field)) = stack.pop() {
             if field.field_type != FieldType::Object {
                 let _ = self.get_or_assign(&path);
+                if field.field_type == FieldType::Completion {
+                    let _ = self.get_or_assign(&format!(
+                        "{path}{}",
+                        crate::mapping::INDEX_COMPLETION_SUFFIX
+                    ));
+                }
                 if field.field_type == FieldType::Text && field.indexed {
                     let params = crate::mapping::field_params(field);
                     if params.index_phrases {
