@@ -4593,6 +4593,9 @@ dependencies = [
  "quorix-analysis",
  "quorix-cluster",
  "quorix-common",
+ "quorix-http-cat",
+ "quorix-http-codec",
+ "quorix-http-router",
  "quorix-index",
  "quorix-plugins",
  "quorix-query",
@@ -4607,6 +4610,35 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "quorix-http-cat"
+version = "1.3.0"
+dependencies = [
+ "hyper",
+ "quorix-common",
+ "quorix-http-codec",
+]
+
+[[package]]
+name = "quorix-http-codec"
+version = "1.3.0"
+dependencies = [
+ "bumpalo",
+ "ciborium",
+ "hashbrown 0.17.2",
+ "hyper",
+ "quorix-common",
+ "serde_json",
+ "sonic-rs",
+]
+
+[[package]]
+name = "quorix-http-router"
+version = "1.3.0"
+dependencies = [
+ "quorix-common",
 ]
 
 [[package]]

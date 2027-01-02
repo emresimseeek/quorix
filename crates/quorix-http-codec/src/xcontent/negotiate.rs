@@ -5,7 +5,7 @@ use hyper::header::ACCEPT;
 use quorix_common::{QuorixError, QuorixResult};
 
 use super::XContentType;
-use crate::params::SupportedContentType;
+use crate::content_type::SupportedContentType;
 
 /// Parses a `?format=` query parameter value into an [`XContentType`].
 pub fn parse_format_param(raw: &str) -> QuorixResult<XContentType> {

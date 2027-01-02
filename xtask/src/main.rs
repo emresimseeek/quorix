@@ -1,4 +1,4 @@
-//! Pure-Rust workspace automation and 19-crate acyclic DAG verification (`cargo xtask`).
+//! Pure-Rust workspace automation and 22-crate acyclic DAG verification (`cargo xtask`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 mod chaos;
 mod release_pipeline;
 
-/// Allowed internal dependency edges for all 19 Quorix production/conformance crates.
+/// Allowed internal dependency edges for all 22 Quorix production/conformance crates.
 ///
 /// Key architectural invariant: `quorix-agg -> quorix-query` is strictly one-way,
 /// and `quorix-search` coordinates above both.
@@ -108,9 +108,15 @@ const ALLOWED_DAG: &[(&str, &[&str])] = &[
             "quorix-ml",
         ],
     ),
+    ("quorix-http-router", &["quorix-common"]),
+    ("quorix-http-codec", &["quorix-common"]),
+    ("quorix-http-cat", &["quorix-common", "quorix-http-codec"]),
     (
         "quorix-http",
         &[
+            "quorix-http-cat",
+            "quorix-http-codec",
+            "quorix-http-router",
             "quorix-common",
             "quorix-analysis",
             "quorix-index",
@@ -157,6 +163,7 @@ const ALLOWED_DAG: &[(&str, &[&str])] = &[
 struct CargoMetadata {
     packages: Vec<MetadataPackage>,
     workspace_members: Vec<String>,
+    workspace_root: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,6 +251,82 @@ fn main() -> ExitCode {
     }
 }
 
+/// Hard per-crate `src/` `.rs` line ceilings (ratchet down after each split step; never raised).
+const LINE_CEILINGS: &[(&str, usize)] = &[
+    ("quorix-http", 187_000),
+    ("quorix-index", 130_000),
+    ("quorix-query", 89_000),
+    ("quorix-cli", 75_000),
+    ("quorix-plugins", 68_000),
+    ("quorix-painless", 65_000),
+    ("quorix-agg", 55_000),
+    ("quorix-analysis", 46_000),
+    ("quorix-common", 40_000),
+    ("quorix-search", 38_000),
+    ("quorix-conformance", 30_000),
+    ("quorix-storage", 28_000),
+    ("quorix-sql-ppl", 28_000),
+    ("quorix-vector", 21_000),
+    ("quorix-http-router", 20_000),
+    ("quorix-cluster", 19_000),
+    ("quorix-transport", 16_000),
+    ("quorix-security", 15_000),
+    ("quorix-ml", 14_000),
+    ("quorix-raft", 11_000),
+    ("quorix-http-codec", 7_000),
+    ("quorix-http-cat", 5_000),
+];
+
+fn count_rs_lines(dir: &Path) -> Result<usize, String> {
+    let mut total = 0usize;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?
+            .path();
+        if path.is_dir() {
+            total += count_rs_lines(&path)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let bytes =
+                fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            total += bytes.iter().filter(|&&b| b == b'\n').count();
+        }
+    }
+    Ok(total)
+}
+
+fn check_line_ceilings(counts: &BTreeMap<String, usize>) -> Result<Vec<String>, String> {
+    let mut errors = Vec::new();
+    let mut notes = Vec::new();
+    let ceilings: BTreeMap<&str, usize> = LINE_CEILINGS.iter().copied().collect();
+
+    for name in counts.keys() {
+        if !ceilings.contains_key(name.as_str()) {
+            errors.push(format!("missing line ceiling entry for crate `{name}`"));
+        }
+    }
+    for (&name, &ceiling) in &ceilings {
+        let Some(&actual) = counts.get(name) else {
+            errors.push(format!("line ceiling entry for missing crate `{name}`"));
+            continue;
+        };
+        if actual > ceiling {
+            errors.push(format!(
+                "crate `{name}` src has {actual} lines, exceeding ceiling {ceiling} (split instead of raising)"
+            ));
+        } else if actual * 10 < ceiling * 9 {
+            notes.push(format!(
+                "note: `{name}` is at {actual} lines (>10% below ceiling {ceiling}); ratchet ceiling down"
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(notes)
+}
+
 fn run_check_dag() -> Result<String, String> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let output = Command::new(cargo)
@@ -289,7 +372,19 @@ fn run_check_dag() -> Result<String, String> {
         graph.insert(pkg.name.clone(), internal_deps);
     }
 
-    let summary = validate_workspace_dag(&graph)?;
+    let mut summary = validate_workspace_dag(&graph)?;
+    let root = Path::new(&metadata.workspace_root);
+    let mut src_counts = BTreeMap::new();
+    for name in graph.keys().filter(|n| n.starts_with("quorix-")) {
+        src_counts.insert(
+            name.clone(),
+            count_rs_lines(&root.join("crates").join(name).join("src"))?,
+        );
+    }
+    for note in check_line_ceilings(&src_counts)? {
+        summary.push('\n');
+        summary.push_str(&note);
+    }
     for pkg in &metadata.packages {
         for target in &pkg.targets {
             if member_ids.contains(pkg.id.as_str()) && target.kind.iter().any(|k| k == "test") {
@@ -759,9 +854,21 @@ mod tests {
     }
 
     #[test]
-    fn canonical_19_crate_dag_passes() {
+    fn canonical_22_crate_dag_passes() {
         let res = validate_workspace_dag(&canonical_graph());
         assert!(res.is_ok(), "unexpected error: {res:?}");
+    }
+
+    #[test]
+    fn line_ceiling_blocks_growth() {
+        let mut counts = BTreeMap::new();
+        for &(name, ceiling) in LINE_CEILINGS {
+            counts.insert(name.to_owned(), ceiling);
+        }
+        assert!(check_line_ceilings(&counts).is_ok());
+        counts.insert("quorix-http-cat".to_owned(), 5_001);
+        let err = check_line_ceilings(&counts).expect_err("exceeding ceiling must fail");
+        assert!(err.contains("quorix-http-cat"), "{err}");
     }
 
     #[test]

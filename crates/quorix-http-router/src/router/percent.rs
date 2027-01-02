@@ -9,7 +9,7 @@ use super::RouteError;
 /// Segments without `%` borrow directly from the request slice with zero heap
 /// allocations. Encoded `%2F` sequences decode to `/` inside the returned
 /// segment without splitting it.
-pub(crate) fn decode_segment<'req>(raw: &'req str) -> Result<Cow<'req, str>, RouteError> {
+pub fn decode_segment<'req>(raw: &'req str) -> Result<Cow<'req, str>, RouteError> {
     let bytes = raw.as_bytes();
     if !bytes.contains(&b'%') {
         return Ok(Cow::Borrowed(raw));
