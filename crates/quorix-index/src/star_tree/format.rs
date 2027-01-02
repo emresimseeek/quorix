@@ -239,9 +239,9 @@ impl DateCalendarGranularity {
         const MS_PER_DAY: i64 = 86_400_000;
 
         match self {
-            Self::Minute => epoch_ms.div_euclid(MS_PER_MINUTE) * MS_PER_MINUTE,
-            Self::Hour => epoch_ms.div_euclid(MS_PER_HOUR) * MS_PER_HOUR,
-            Self::Day => epoch_ms.div_euclid(MS_PER_DAY) * MS_PER_DAY,
+            Self::Minute => epoch_ms.saturating_sub(epoch_ms.rem_euclid(MS_PER_MINUTE)),
+            Self::Hour => epoch_ms.saturating_sub(epoch_ms.rem_euclid(MS_PER_HOUR)),
+            Self::Day => epoch_ms.saturating_sub(epoch_ms.rem_euclid(MS_PER_DAY)),
             Self::Month | Self::Quarter | Self::Year => {
                 let days = epoch_ms.div_euclid(MS_PER_DAY);
                 let (year, month, _day) = civil_from_days(days);
@@ -251,7 +251,7 @@ impl DateCalendarGranularity {
                     Self::Month => month,
                     _ => unreachable!(),
                 };
-                days_from_civil(year, floored_month, 1) * MS_PER_DAY
+                days_from_civil(year, floored_month, 1).saturating_mul(MS_PER_DAY)
             }
         }
     }

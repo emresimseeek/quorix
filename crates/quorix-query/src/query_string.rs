@@ -515,7 +515,100 @@ pub fn parse_query_string(
         lowered =
             crate::phrase_positions::drop_positionless_phrases(lowered, segments, sec, analyzers);
     }
+    let fields = list_permitted_fields(segments, sec);
+    let kind_of = |field: &str| {
+        fields
+            .iter()
+            .find(|(name, _, _)| name == field)
+            .map(|(_, kind, _)| kind.clone())
+    };
+    lowered = reject_numeric_date_math_ranges(lowered, q.is_lenient(), &kind_of)?;
     crate::scaled::encode_scaled_leaves(lowered, segments, sec, q.is_lenient())
+}
+
+fn is_date_math_text(text: &str) -> bool {
+    text == "now"
+        || text.starts_with("now+")
+        || text.starts_with("now-")
+        || text.starts_with("now/")
+        || text.contains("||")
+}
+
+fn numeric_date_math_bound(r: &RangeQuery) -> Option<&str> {
+    for bound in [&r.lower, &r.upper] {
+        if let RangeBound::Included(RangeValue::Keyword(s))
+        | RangeBound::Excluded(RangeValue::Keyword(s)) = bound
+            && is_date_math_text(s)
+        {
+            return Some(s.as_str());
+        }
+    }
+    None
+}
+
+fn reject_numeric_date_math_ranges(
+    query: Query,
+    lenient: bool,
+    kind_of: &dyn Fn(&str) -> Option<String>,
+) -> QuorixResult<Query> {
+    match query {
+        Query::Bool(b) => {
+            let map = |list: Vec<Query>| -> QuorixResult<Vec<Query>> {
+                list.into_iter()
+                    .map(|q| reject_numeric_date_math_ranges(q, lenient, kind_of))
+                    .collect()
+            };
+            Ok(Query::Bool(BoolQuery {
+                must: map(b.must)?,
+                filter: map(b.filter)?,
+                should: map(b.should)?,
+                must_not: map(b.must_not)?,
+                minimum_should_match: b.minimum_should_match,
+                boost: b.boost,
+            }))
+        }
+        Query::DisMax(d) => {
+            let queries = d
+                .queries
+                .into_iter()
+                .map(|q| reject_numeric_date_math_ranges(q, lenient, kind_of))
+                .collect::<QuorixResult<Vec<_>>>()?;
+            Ok(Query::DisMax(DisMaxQuery {
+                queries,
+                tie_breaker: d.tie_breaker,
+                boost: d.boost,
+            }))
+        }
+        Query::Range(ref r)
+            if matches!(
+                kind_of(&r.field).as_deref(),
+                Some(
+                    "byte"
+                        | "short"
+                        | "integer"
+                        | "long"
+                        | "unsigned_long"
+                        | "half_float"
+                        | "float"
+                        | "double"
+                        | "scaled_float"
+                )
+            ) =>
+        {
+            if let Some(bound) = numeric_date_math_bound(r) {
+                if lenient {
+                    return Ok(Query::MatchNone(MatchNoneQuery));
+                }
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: format!("For input string: \"{bound}\""),
+                    },
+                ));
+            }
+            Ok(query)
+        }
+        other => Ok(other),
+    }
 }
 
 /// Takes the clauses out of a lowered query that run only while
@@ -2384,5 +2477,29 @@ mod clause_tests {
             })
         });
         assert!(matches!(b, Query::Bool(_)));
+    }
+
+    #[test]
+    fn numeric_range_date_math_errors_unless_lenient() {
+        let range = Query::Range(RangeQuery {
+            relation: crate::dsl::RangeRelation::Intersects,
+            field: "ts".to_owned(),
+            lower: RangeBound::Included(RangeValue::Keyword("now-10m".to_owned())),
+            upper: RangeBound::Included(RangeValue::Keyword("now".to_owned())),
+            boost: 1.0,
+        });
+        let kind_of = |f: &str| (f == "ts").then(|| "long".to_owned());
+        let err = reject_numeric_date_math_ranges(range.clone(), false, &kind_of)
+            .expect_err("strict query_string must reject date math on long");
+        assert!(err.to_string().contains("For input string: \"now-10m\""));
+
+        let lenient_out =
+            reject_numeric_date_math_ranges(range.clone(), true, &kind_of).expect("lenient ok");
+        assert!(matches!(lenient_out, Query::MatchNone(_)));
+
+        let date_kind = |f: &str| (f == "ts").then(|| "date".to_owned());
+        let date_out =
+            reject_numeric_date_math_ranges(range, false, &date_kind).expect("date field allowed");
+        assert!(matches!(date_out, Query::Range(_)));
     }
 }

@@ -115,21 +115,12 @@ pub fn decode_doc_values_bytes(bytes: &[u8]) -> Result<Cow<'_, [u8]>, DocValuesE
             actual: actual_crc,
         });
     }
-    let decoded = zstd::bulk::decompress(&bytes[16..], raw_len).map_err(|_| {
+    let decoded = crate::sidecar::decompress_zstd_exact(&bytes[16..], raw_len).map_err(|err| {
         DocValuesError::InvalidDirectory {
             entry_idx: 0,
-            reason: "QDV2 Zstd decompression failed".to_owned(),
+            reason: format!("QDV2 Zstd decompression failed: {err}"),
         }
     })?;
-    if decoded.len() != raw_len {
-        return Err(DocValuesError::InvalidDirectory {
-            entry_idx: 0,
-            reason: format!(
-                "QDV2 decompressed length mismatch: expected {raw_len}, got {}",
-                decoded.len()
-            ),
-        });
-    }
     Ok(Cow::Owned(decoded))
 }
 

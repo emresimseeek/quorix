@@ -780,6 +780,8 @@ impl SingleNodeEngine {
             idle_quiet_since_ms: AtomicU64::new(0),
             deletes_at_last_refresh: AtomicU64::new(0),
             compaction_in_progress: AtomicBool::new(false),
+            compaction_failures: std::sync::atomic::AtomicU32::new(0),
+            compaction_retry_after_ms: AtomicU64::new(0),
             running_merge_cancel: Mutex::new(None),
             force_merges_waiting: AtomicUsize::new(0),
             merges_stopped,

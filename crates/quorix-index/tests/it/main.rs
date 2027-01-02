@@ -1,5 +1,6 @@
 //! Integration tests of `quorix-index`: one program, one module per topic.
 
+mod abort_paths;
 mod bkd_1d;
 mod bkd_nd;
 mod block_join_and_index_sort;
