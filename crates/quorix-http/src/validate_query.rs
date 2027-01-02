@@ -1,51 +1,11 @@
 //! Reading the request of `_validate/query` and the text of its errors.
 
-use quorix_common::{IndexMetadata, QuorixError};
-use quorix_query::Query;
+use quorix_common::QuorixError;
 
 use crate::sax::{DocArenaPool, parse_document_dedup};
 use crate::server::HttpRequestContext;
 
-/// The Java-style text of an error, as `explain` shows it: `ParsingException[reason]`.
-pub(crate) fn exception_text(err: &QuorixError) -> String {
-    let class = match err {
-        QuorixError::Parsing { .. } => "ParsingException",
-        QuorixError::IllegalArgument { .. } => "IllegalArgumentException",
-        QuorixError::QueryShard { .. } => "QueryShardException",
-        _ => "OpenSearchException",
-    };
-    format!("{class}[{}]", err.formatted_reason())
-}
-
-/// Fails when `query` cannot be built against the mapping of `meta`.
-pub(crate) fn check_against_mapping(
-    meta: &IndexMetadata,
-    query: &Query,
-    rules: &crate::field_rules::FieldRules<'_>,
-) -> Result<(), QuorixError> {
-    let visible = rules.visible_mapping_cow(&meta.mapping);
-    let owned;
-    let target = match visible {
-        std::borrow::Cow::Borrowed(_) => meta,
-        std::borrow::Cow::Owned(mapping) => {
-            owned = IndexMetadata {
-                mapping,
-                ..meta.clone()
-            };
-            &owned
-        }
-    };
-    crate::core_handler::validate_query_against_meta(target, query)?;
-    quorix_query::reject_unfit_values(query, &|field| {
-        if !rules.is_allowed(field) {
-            return None;
-        }
-        meta.mapping
-            .get_field_path(field)
-            .map(|f| f.field_type.as_str().to_owned())
-    })?;
-    crate::field_query_checks::check_field_queries(target, query)
-}
+pub(crate) use crate::field_query_checks::exception_text;
 
 /// Fails a body that is an empty object when no `q` parameter stands in for the query.
 pub(crate) fn require_query(ctx: &HttpRequestContext) -> Result<(), QuorixError> {

@@ -35,6 +35,23 @@ pub const DEFAULT_CORS_ALLOW_HEADERS: &str =
 pub const DEFAULT_CORS_MAX_AGE_SECS: u64 = 1_728_000;
 
 pub use quorix_http_codec::SupportedContentType;
+/// Parses an optional boolean query parameter (`""` and `"true"` are `true`, `"false"` is `false`).
+pub fn param_bool(
+    params: &BTreeMap<String, String>,
+    name: &str,
+    default: bool,
+) -> QuorixResult<bool> {
+    match params.get(name).map(String::as_str) {
+        None => Ok(default),
+        Some("" | "true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Failed to parse value [{other}] as only [true] or [false] are allowed for parameter [{name}]"
+            ),
+        }),
+    }
+}
 
 /// Percent-decodes an `application/x-www-form-urlencoded` query key or value
 /// (`+` -> `' '`, `%XX` -> raw byte, strict UTF-8 validation).

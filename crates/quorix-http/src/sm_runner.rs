@@ -9,7 +9,9 @@ use crate::ism_jobs::LiveSmHost;
 
 /// Runs the snapshot management workflows that are due at `now_ms`.
 pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
-    let Some(jobs) = engine.ism_backend().jobs().map(|jobs| Arc::clone(&jobs.sm)) else {
+    let Some(jobs) = crate::ism_live_backend::ism_backend(engine)
+        .and_then(|backend| backend.jobs().map(|jobs| Arc::clone(&jobs.sm)))
+    else {
         return;
     };
     if !jobs.has_active_policies() {

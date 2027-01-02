@@ -92,7 +92,7 @@ impl Node {
     }
 
     async fn start() -> Self {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         Self::start_with_engine(engine).await
     }
 
@@ -527,7 +527,7 @@ async fn templates_and_aliases_survive_wal_restart() {
             LocalWalMetadataStore::open(&wal_path, cluster_uuid, "wal-test").expect("open wal"),
         );
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-        let engine = SingleNodeEngine::with_store_and_persistence(
+        let engine = quorix_http::engine_with_store_and_persistence(
             store,
             pools,
             DEFAULT_INDEXING_BUFFER_BYTES,
@@ -826,7 +826,7 @@ async fn dynamic_templates_merge_simulate_create_and_search() {
 
 #[tokio::test]
 async fn trailing_dot_field_names_match_opensearch_across_mapping_template_and_search() {
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let legacy_meta = engine
         .create_index("dot-legacy", b"{}")
         .expect("legacy index create");

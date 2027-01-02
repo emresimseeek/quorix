@@ -56,7 +56,7 @@ fn open_engine(
     cluster: Arc<dyn ClusterService>,
 ) -> Arc<SingleNodeEngine> {
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_local(Arc::clone(store)),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -228,7 +228,11 @@ fn ad_v2_replay_matches_window_query_and_rebuilds_after_reopen() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     let det = make_detector("d-replay", "d-replay", vec!["host"], 4, None);
     ad.create_detector(det).expect("create");
     ad.start_detector("d-replay", None).expect("start");
@@ -438,7 +442,11 @@ fn ad_v2_replay_matches_window_query_and_rebuilds_after_reopen() {
         .expect("persist");
 
     let reopened = reopen_with_docs(engine, &store, &["metrics", RESULT_INDEX, CHECKPOINT_INDEX]);
-    let ad2 = reopened.job_hooks().ad().expect("ad2").clone();
+    let ad2 = crate::alerting_jobs::job_hooks(&reopened)
+        .expect("job hooks")
+        .ad()
+        .expect("ad2")
+        .clone();
     assert_eq!(
         ad2.detector_total_updates("d-replay").unwrap_or(0),
         0,
@@ -536,9 +544,15 @@ fn ad_v2_strict_mget_errors_and_corrupt_checkpoint_as_missing() {
         !crate::job_access::is_local(&engine, CHECKPOINT_INDEX, crate::job_access::Access::Read),
         "CHECKPOINT_INDEX must be remote"
     );
-    let cp_store = IndexCheckpointStore::new(Arc::downgrade(engine.job_hooks()));
+    let cp_store = IndexCheckpointStore::new(Arc::downgrade(
+        &crate::alerting_jobs::job_hooks(&engine).expect("job hooks"),
+    ));
     // Corrupt/wrong-schema/wrong-fingerprint/wrong-identity checkpoints count as missing and get overwritten.
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     let det = make_detector("d-bad", "d-bad", vec!["host"], 4, None);
     ad.create_detector(det.clone()).unwrap();
     ad.start_detector("d-bad", None).unwrap();
@@ -634,7 +648,11 @@ fn ad_v2_strict_mget_errors_and_corrupt_checkpoint_as_missing() {
     );
     create_metrics_index(&lengine);
     lengine.create_index(CHECKPOINT_INDEX, br#"{"mappings":{"dynamic":false,"properties":{"detector_id":{"type":"keyword"},"detector_instance_id":{"type":"keyword"},"stream_id":{"type":"keyword"},"entity_key":{"type":"keyword"},"config_fingerprint":{"type":"keyword"},"last_window_end_ms":{"type":"long"},"updated_time_ms":{"type":"long"},"schema_version":{"type":"integer"},"model_b64":{"type":"keyword","index":false}}}}"#).unwrap();
-    let lad = lengine.job_hooks().ad().expect("ad").clone();
+    let lad = crate::alerting_jobs::job_hooks(&lengine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     lad.create_detector(make_detector("d-ov", "d-ov", vec!["host"], 4, None))
         .unwrap();
     lad.start_detector("d-ov", None).unwrap();
@@ -712,7 +730,11 @@ fn ad_v2_strict_mget_errors_and_corrupt_checkpoint_as_missing() {
         &lstore,
         &["metrics", RESULT_INDEX, CHECKPOINT_INDEX],
     );
-    let lad2 = reopened.job_hooks().ad().unwrap().clone();
+    let lad2 = crate::alerting_jobs::job_hooks(&reopened)
+        .expect("job hooks")
+        .ad()
+        .unwrap()
+        .clone();
     let before_seqs: Vec<(String, i64)> = after_seqs
         .iter()
         .map(|(id, _)| {
@@ -772,7 +794,9 @@ fn ad_v2_create_only_results_with_stream_id() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let rstore = IndexResultStore::new(Arc::downgrade(engine.job_hooks()));
+    let rstore = IndexResultStore::new(Arc::downgrade(
+        &crate::alerting_jobs::job_hooks(&engine).expect("job hooks"),
+    ));
     let r1 = AnomalyResultRecord {
         detector_id: "d1".to_owned(),
         task_id: None,
@@ -841,7 +865,11 @@ fn ad_v2_checkpoint_failure_never_stalls_rt_and_breaker_reserves_before_alloc() 
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     ad.set_checkpoint_store(Arc::new(AlwaysFailCpStore));
     ad.create_detector(make_detector("d-ro", "d-ro", vec!["host"], 4, None))
         .unwrap();
@@ -916,7 +944,11 @@ fn ad_v2_historical_interruption_stops_task_on_reopen() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     let range = DetectionDateRange {
         start_time_ms: 0,
         end_time_ms: 10 * MINUTE_MS,
@@ -931,7 +963,11 @@ fn ad_v2_historical_interruption_stops_task_on_reopen() {
         .expect("persist");
 
     let reopened = reopen_with_docs(engine, &store, &["metrics", RESULT_INDEX]);
-    let ad2 = reopened.job_hooks().ad().expect("ad2").clone();
+    let ad2 = crate::alerting_jobs::job_hooks(&reopened)
+        .expect("job hooks")
+        .ad()
+        .expect("ad2")
+        .clone();
     let after = ad2.get_task(&task.task_id).expect("task exists");
     assert_eq!(
         after.state,
@@ -952,7 +988,11 @@ fn ad_v2_ttl_and_delete_by_detector_cleanup() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     ad.create_detector(make_detector("d-sw", "d-sw", vec!["host"], 4, None))
         .unwrap();
     ad.create_detector(make_detector("d-keep", "d-keep", vec!["host"], 4, None))
@@ -1028,7 +1068,11 @@ fn ad_v2_running_update_refused_and_111_identity_persisted() {
         &store,
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     let router = AdPluginRouter::new(Arc::clone(&ad));
     ad.create_detector(make_detector("d-run", "d-run", vec![], 4, None))
         .unwrap();
@@ -1199,7 +1243,11 @@ fn ad_v2_seeded_random_faults_and_real_reopen_match_clean_run() {
         &clean_store,
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
-    let clean_ad = clean_engine.job_hooks().ad().expect("ad").clone();
+    let clean_ad = crate::alerting_jobs::job_hooks(&clean_engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     clean_ad
         .create_detector(make_detector("d-cmp", "d-cmp", vec!["host"], 4, None))
         .unwrap();
@@ -1228,7 +1276,11 @@ fn ad_v2_seeded_random_faults_and_real_reopen_match_clean_run() {
         &fault_store,
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     ad.create_detector(make_detector("d-cmp", "d-cmp", vec!["host"], 4, None))
         .unwrap();
     ad.start_detector("d-cmp", None).unwrap();
@@ -1253,15 +1305,23 @@ fn ad_v2_seeded_random_faults_and_real_reopen_match_clean_run() {
     for w in 1..=18u64 {
         let mut retries = 0;
         loop {
-            let ad_cur = engine.job_hooks().ad().expect("ad").clone();
+            let ad_cur = crate::alerting_jobs::job_hooks(&engine)
+                .expect("job hooks")
+                .ad()
+                .expect("ad")
+                .clone();
             let cp = Arc::new(FaultyCpStore {
-                inner: IndexCheckpointStore::new(Arc::downgrade(engine.job_hooks())),
+                inner: IndexCheckpointStore::new(Arc::downgrade(
+                    &crate::alerting_jobs::job_hooks(&engine).expect("job hooks"),
+                )),
                 fail_mget: AtomicBool::new(retries == 0 && rng.next_usize(5) == 0),
                 fail_save: AtomicBool::new(rng.next_usize(4) == 0),
                 conflict_save: AtomicBool::new(rng.next_usize(4) == 0),
             });
             let rs = Arc::new(FaultyResultStore {
-                inner: IndexResultStore::new(Arc::downgrade(engine.job_hooks())),
+                inner: IndexResultStore::new(Arc::downgrade(
+                    &crate::alerting_jobs::job_hooks(&engine).expect("job hooks"),
+                )),
                 fail_next: AtomicBool::new(retries == 0 && rng.next_usize(5) == 0),
             });
             ad_cur.set_checkpoint_store(cp);
@@ -1275,11 +1335,17 @@ fn ad_v2_seeded_random_faults_and_real_reopen_match_clean_run() {
             assert!(retries <= 5, "window {w} failed to recover");
         }
         if w % 4 == 0 {
-            let ad_cur = engine.job_hooks().ad().expect("ad").clone();
+            let ad_cur = crate::alerting_jobs::job_hooks(&engine)
+                .expect("job hooks")
+                .ad()
+                .expect("ad")
+                .clone();
             let items =
                 ad_cur.collect_due_checkpoints(Some("d-cmp"), 25, 0, anchor + w * MINUTE_MS, true);
             if !items.is_empty() {
-                let s = IndexCheckpointStore::new(Arc::downgrade(engine.job_hooks()));
+                let s = IndexCheckpointStore::new(Arc::downgrade(
+                    &crate::alerting_jobs::job_hooks(&engine).expect("job hooks"),
+                ));
                 let out = s.save_batch(&items);
                 ad_cur.apply_checkpoint_outcomes(&items, &out, anchor + w * MINUTE_MS);
             }
@@ -1320,7 +1386,11 @@ fn ad_v2_blocker1_no_double_learn_inside_same_interval() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     let det = make_detector("d-b1", "d-b1", vec!["host"], 4, None);
     ad.create_detector(det).unwrap();
     ad.start_detector("d-b1", None).unwrap();
@@ -1347,7 +1417,11 @@ fn ad_v2_blocker1_no_double_learn_inside_same_interval() {
     // Simulate crash/reopen BEFORE last_window_end_ms moved: fresh engine loads checkpoint whose
     // own cursor is already == anchor + MINUTE_MS, so window 1 is skipped instead of learned twice.
     let reopened = reopen_with_docs(engine, &store, &["metrics", RESULT_INDEX, CHECKPOINT_INDEX]);
-    let ad2 = reopened.job_hooks().ad().unwrap().clone();
+    let ad2 = crate::alerting_jobs::job_hooks(&reopened)
+        .expect("job hooks")
+        .ad()
+        .unwrap()
+        .clone();
     let snap2 = ad2.realtime_job_snapshots()[0].clone();
     assert!(run_realtime(&reopened, &ad2, &snap2, anchor + MINUTE_MS));
     assert_eq!(
@@ -1396,7 +1470,11 @@ fn ad_v2_blocker4_historical_results_first_retry_then_failed() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().unwrap().clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .unwrap()
+        .clone();
     let base = 1_700_000_000_000u64;
     let range = DetectionDateRange {
         start_time_ms: base,
@@ -1436,8 +1514,8 @@ fn ad_v2_blocker4_historical_results_first_retry_then_failed() {
     assert_eq!(ad.stats().total_windows_processed, 0);
     // Restart while the bulk failed: FAILED state was committed through the gate and survives reopen.
     let reopened = reopen_with_docs(engine, &store, &["metrics", RESULT_INDEX]);
-    let after = reopened
-        .job_hooks()
+    let after = crate::alerting_jobs::job_hooks(&reopened)
+        .expect("job hooks")
         .ad()
         .unwrap()
         .get_task(&task.task_id)
@@ -1613,7 +1691,11 @@ fn ad_v2_blocker9_replay_filters_observed_discards_foreign_pairs_and_shortens_k(
         )
         .unwrap();
     engine.create_index(RESULT_INDEX, br#"{}"#).unwrap();
-    let ad = engine.job_hooks().ad().unwrap().clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .unwrap()
+        .clone();
     let det = make_detector("d-b9", "d-b9", vec!["host", "region"], 4, None);
     ad.create_detector(det).unwrap();
     ad.start_detector("d-b9", None).unwrap();
@@ -1743,7 +1825,11 @@ fn ad_v2_should_stop_flushes_outside_gate_and_oldest_first() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().unwrap().clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .unwrap()
+        .clone();
     ad.create_detector(make_detector("d-sh", "d-sh", vec!["host"], 4, None))
         .unwrap();
     ad.start_detector("d-sh", None).unwrap();
@@ -1847,7 +1933,11 @@ fn ad_v2_rt_write_fails_three_times_then_next_window_succeeds() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().unwrap().clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .unwrap()
+        .clone();
     ad.create_detector(make_detector("d-f2rt", "d-f2rt", vec![], 4, None))
         .unwrap();
     let rt_task = ad.start_detector("d-f2rt", None).unwrap();
@@ -1880,7 +1970,9 @@ fn ad_v2_rt_write_fails_three_times_then_next_window_succeeds() {
     }
     let rs = Arc::new(FailNTimes {
         remaining: std::sync::atomic::AtomicUsize::new(3),
-        inner: IndexResultStore::new(Arc::downgrade(engine.job_hooks())),
+        inner: IndexResultStore::new(Arc::downgrade(
+            &crate::alerting_jobs::job_hooks(&engine).expect("job hooks"),
+        )),
     });
     ad.set_result_store(rs.clone());
     let snap0 = ad.realtime_job_snapshots()[0].clone();
@@ -1982,7 +2074,11 @@ fn ad_v2_unreadable_checkpoint_triggers_replay_instead_of_stopping() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().unwrap().clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .unwrap()
+        .clone();
     ad.create_detector(make_detector("d-f3", "d-f3", vec!["host"], 4, None))
         .unwrap();
     ad.start_detector("d-f3", None).unwrap();
@@ -1996,7 +2092,9 @@ fn ad_v2_unreadable_checkpoint_triggers_replay_instead_of_stopping() {
     }
     engine.refresh_index("metrics").unwrap();
     let faulty = Arc::new(FaultyCpStore {
-        inner: IndexCheckpointStore::new(Arc::downgrade(engine.job_hooks())),
+        inner: IndexCheckpointStore::new(Arc::downgrade(
+            &crate::alerting_jobs::job_hooks(&engine).expect("job hooks"),
+        )),
         fail_mget: AtomicBool::new(true),
         fail_save: AtomicBool::new(false),
         conflict_save: AtomicBool::new(false),
@@ -2018,7 +2116,11 @@ fn ad_v2_refused_entity_in_replay_dropped_immediately() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().unwrap().clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .unwrap()
+        .clone();
     ad.create_detector(make_detector("d-f4", "d-f4", vec!["host"], 4, None))
         .unwrap();
     ad.start_detector("d-f4", None).unwrap();
@@ -2256,7 +2358,11 @@ fn ad_v2_review4_checkpoint_external_gte_long_ttl_and_shared_eviction() {
         Arc::new(StandaloneCluster::new("node-a".parse().unwrap())),
     );
     create_metrics_index(&engine);
-    let ad = engine.job_hooks().ad().unwrap().clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .unwrap()
+        .clone();
     let mut long_det = make_detector("d-r4-long", "d-r4-long", vec![], 4, None);
     long_det.detection_interval_minutes = 8 * 24 * 60; // 8 days
     ad.create_detector(long_det).unwrap();

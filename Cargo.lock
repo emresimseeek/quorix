@@ -4577,6 +4577,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "quorix-engine"
+version = "1.3.0"
+dependencies = [
+ "bumpalo",
+ "fancy-regex 0.21.0",
+ "hashbrown 0.17.2",
+ "hyper",
+ "jiff",
+ "quorix-agg",
+ "quorix-analysis",
+ "quorix-cluster",
+ "quorix-common",
+ "quorix-http-cat",
+ "quorix-http-codec",
+ "quorix-http-proto",
+ "quorix-index",
+ "quorix-plugins",
+ "quorix-query",
+ "quorix-search",
+ "quorix-security",
+ "regex",
+ "serde",
+ "serde_json",
+ "sonic-rs",
+ "tokio",
+]
+
+[[package]]
 name = "quorix-http"
 version = "1.3.0"
 dependencies = [
@@ -4593,6 +4621,7 @@ dependencies = [
  "quorix-analysis",
  "quorix-cluster",
  "quorix-common",
+ "quorix-engine",
  "quorix-http-cat",
  "quorix-http-codec",
  "quorix-http-proto",

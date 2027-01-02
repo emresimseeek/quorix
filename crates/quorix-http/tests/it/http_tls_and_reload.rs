@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
     FullBytesBody, HttpServerConfig, NodeHandshakeInfo, QuorixHttpServer, SecuritySslState,
-    SingleNodeEngine, UnifiedHttpHandler,
+    UnifiedHttpHandler,
 };
 use quorix_security::{
     ClientAuthMode, HotReloadCertResolver, HttpTlsConfig, ReloadCertsReport, sha256_fingerprint_hex,
@@ -227,7 +227,7 @@ async fn https_tls13_require_client_auth_and_hot_reload_certs() {
             ),
     );
 
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let handler = Arc::new(UnifiedHttpHandler::new(
         engine,
         NodeHandshakeInfo::default(),

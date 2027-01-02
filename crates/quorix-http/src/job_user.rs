@@ -58,8 +58,7 @@ fn scoped_context(
 }
 
 fn security_enforced(engine: &SingleNodeEngine) -> bool {
-    engine
-        .http_security_state()
+    crate::security_gate::http_security_state(engine)
         .is_some_and(|state| state.mode() == crate::security_gate::HttpSecurityMode::Enforced)
         || !engine.security_config_store().has_no_internal_users()
 }
@@ -102,8 +101,7 @@ pub(crate) fn resolve_security(
             else {
                 return denied_context(creator);
             };
-            let now = engine
-                .http_security_state()
+            let now = crate::security_gate::http_security_state(engine)
                 .map_or_else(system_secs, |state| state.now_secs());
             if now >= exp {
                 return denied_context(creator);
@@ -133,7 +131,7 @@ pub(crate) fn resolve_security(
         Some(AUTHENTICATED_BY_API_KEY) => {
             let (Some(key_id), Some(http_sec)) = (
                 creator.principal.attributes.get(API_KEY_ID_ATTR),
-                engine.http_security_state(),
+                crate::security_gate::http_security_state(engine),
             ) else {
                 return denied_context(creator);
             };
@@ -149,7 +147,7 @@ pub(crate) fn resolve_security(
         Some(AUTHENTICATED_BY_BEARER) => {
             let (Some(hash), Some(http_sec)) = (
                 creator.principal.attributes.get(TOKEN_HASH_ATTR),
-                engine.http_security_state(),
+                crate::security_gate::http_security_state(engine),
             ) else {
                 return denied_context(creator);
             };
@@ -278,7 +276,7 @@ mod tests {
         Arc<HttpSecurityState>,
         OnBehalfOfKeys,
     ) {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         let store = Arc::clone(engine.security_config_store());
         store.set_cluster_name("cluster-jobs");
         store
@@ -335,7 +333,7 @@ mod tests {
         gate.add_api_key("k1", "secret-1", "api_user", vec!["logs_reader".to_owned()]);
         gate.add_bearer_token("tok-1", "bearer_user", vec!["logs_reader".to_owned()]);
         let gate = Arc::new(gate);
-        engine.set_http_security_state(Arc::clone(&gate));
+        crate::security_gate::set_http_security_state(&engine, Arc::clone(&gate));
         (engine, gate, keys)
     }
 

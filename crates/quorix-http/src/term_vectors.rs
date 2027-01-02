@@ -784,158 +784,156 @@ pub(crate) fn root_of_failure(error: &QuorixError) -> Option<&CausedBy> {
     }
 }
 
-impl SingleNodeEngine {
-    /// The term vectors of a stored document (`id`) or of `inline_doc`, as the user of `sec` may
-    /// see them.
-    pub fn term_vectors(
-        &self,
-        req: &TermVectorsRequest,
-        sec: &SecurityContext,
-    ) -> QuorixResult<TermVectorsResult> {
-        let started = Instant::now();
-        let index = req.index.as_deref().unwrap_or_default();
-        self.check_primaries_of(index, |name| {
-            let id = req.id.as_deref().unwrap_or("null");
-            format!("termvectors [{name}][{id}]: routing [null]")
+/// The term vectors of a stored document (`id`) or of `inline_doc`, as the user of `sec` may
+/// see them.
+pub fn term_vectors(
+    engine: &SingleNodeEngine,
+    req: &TermVectorsRequest,
+    sec: &SecurityContext,
+) -> QuorixResult<TermVectorsResult> {
+    let started = Instant::now();
+    let index = req.index.as_deref().unwrap_or_default();
+    engine.check_primaries_of(index, |name| {
+        let id = req.id.as_deref().unwrap_or("null");
+        format!("termvectors [{name}][{id}]: routing [null]")
+    })?;
+    let routing = engine.read_routing(index, req.routing.as_deref())?;
+    let shard = if req.inline_doc.is_some() {
+        engine.shard(index)?
+    } else {
+        engine.shard_for_doc(
+            index,
+            req.id.as_deref().unwrap_or_default(),
+            routing.as_deref(),
+        )?
+    };
+    let rules = crate::field_rules::FieldRules::for_index(engine, sec, &shard.name);
+    let limited = !rules.hides_nothing();
+    // Field rules alone, without the rights of a user, only choose the fields of the answer.
+    let by_segments = limited && (sec.access.is_some() || rules.has_dls());
+    let sec = rules.as_security_context();
+    let meta = {
+        let state = SingleNodeEngine::lock(&shard);
+        crate::indices_ops::check_read_allowed(&state.metadata)?;
+        Arc::clone(&state.metadata)
+    };
+    let split = engine.unit_count_for(&meta) > 1;
+    let mut result = TermVectorsResult {
+        index: shard.name.clone(),
+        id: req.id.clone(),
+        version: 0,
+        found: false,
+        took_ms: 0,
+        term_vectors: Vec::new(),
+    };
+    let source = if let Some(doc) = &req.inline_doc {
+        Bytes::copy_from_slice(doc)
+    } else {
+        let id = req.id.as_deref().unwrap_or_default();
+        crate::routing_ops::check_read(&meta, id, routing.as_deref())?;
+        // Rules are applied to segments: a user with rules sees refreshed documents only.
+        let doc = if by_segments {
+            engine.get_limited_doc_with_routing(&shard.name, id, routing.as_deref(), sec)?
+        } else {
+            let mut state = SingleNodeEngine::lock(&shard);
+            // The hidden fields are dropped below; the whole source is never handed out.
+            let internal = SecurityContext::unrestricted();
+            SingleNodeEngine::read_locked(&shard, &mut state, id, req.realtime, &internal)?
+        };
+        let Some(doc) = doc.filter(|doc| {
+            split
+                || !crate::routing_ops::misrouted(
+                    &meta,
+                    id,
+                    doc.routing.as_deref(),
+                    routing.as_deref(),
+                )
+        }) else {
+            return Ok(result);
+        };
+        if let Some(expected) = req.version
+            && u64::try_from(expected) != Ok(doc.version)
+        {
+            return Err(failed(&QuorixError::VersionConflict {
+                index: shard.name.clone(),
+                index_uuid: Some(meta.uuid.to_string()),
+                shard: Some(quorix_common::ShardId::new(shard.key.shard)),
+                reason: format!(
+                    "[{id}]: version conflict, current version [{}] is different than the one provided [{expected}]",
+                    doc.version
+                ),
+            }));
+        }
+        result.version = doc.version;
+        doc.source
+    };
+    result.found = true;
+
+    let mapping = shard.unscoped_mapping.load_full();
+    let mut source: Value =
+        serde_json::from_slice(&source).map_err(|e| QuorixError::MapperParsing {
+            reason: format!("failed to parse: {e}"),
+            index: None,
+            caused_by: None,
         })?;
-        let routing = self.read_routing(index, req.routing.as_deref())?;
-        let shard = if req.inline_doc.is_some() {
-            self.shard(index)?
-        } else {
-            self.shard_for_doc(
-                index,
-                req.id.as_deref().unwrap_or_default(),
-                routing.as_deref(),
-            )?
-        };
-        let rules = crate::field_rules::FieldRules::for_index(self, sec, &shard.name);
-        let limited = !rules.hides_nothing();
-        // Field rules alone, without the rights of a user, only choose the fields of the answer.
-        let by_segments = limited && (sec.access.is_some() || rules.has_dls());
-        let sec = rules.as_security_context();
-        let meta = {
-            let state = Self::lock(&shard);
-            crate::indices_ops::check_read_allowed(&state.metadata)?;
-            Arc::clone(&state.metadata)
-        };
-        let split = self.unit_count_for(&meta) > 1;
-        let mut result = TermVectorsResult {
-            index: shard.name.clone(),
-            id: req.id.clone(),
-            version: 0,
-            found: false,
-            took_ms: 0,
-            term_vectors: Vec::new(),
-        };
-        let source = if let Some(doc) = &req.inline_doc {
-            Bytes::copy_from_slice(doc)
-        } else {
-            let id = req.id.as_deref().unwrap_or_default();
-            crate::routing_ops::check_read(&meta, id, routing.as_deref())?;
-            // Rules are applied to segments: a user with rules sees refreshed documents only.
-            let doc = if by_segments {
-                self.get_limited_doc_with_routing(&shard.name, id, routing.as_deref(), sec)?
-            } else {
-                let mut state = Self::lock(&shard);
-                // The hidden fields are dropped below; the whole source is never handed out.
-                let internal = SecurityContext::unrestricted();
-                Self::read_locked(&shard, &mut state, id, req.realtime, &internal)?
-            };
-            let Some(doc) = doc.filter(|doc| {
-                split
-                    || !crate::routing_ops::misrouted(
-                        &meta,
-                        id,
-                        doc.routing.as_deref(),
-                        routing.as_deref(),
-                    )
-            }) else {
-                return Ok(result);
-            };
-            if let Some(expected) = req.version
-                && u64::try_from(expected) != Ok(doc.version)
-            {
-                return Err(failed(&QuorixError::VersionConflict {
-                    index: shard.name.clone(),
-                    index_uuid: Some(meta.uuid.to_string()),
-                    shard: Some(quorix_common::ShardId::new(shard.key.shard)),
-                    reason: format!(
-                        "[{id}]: version conflict, current version [{}] is different than the one provided [{expected}]",
-                        doc.version
-                    ),
-                }));
-            }
-            result.version = doc.version;
-            doc.source
-        };
-        result.found = true;
-
-        let mapping = shard.unscoped_mapping.load_full();
-        let mut source: Value =
-            serde_json::from_slice(&source).map_err(|e| QuorixError::MapperParsing {
-                reason: format!("failed to parse: {e}"),
-                index: None,
-                caused_by: None,
-            })?;
-        if limited {
-            drop_hidden("", &mut source, &rules);
-        }
-        let mut doc = TvDoc {
-            source,
-            meta: &meta,
-            mapping: &mapping,
-            indexed: None,
-        };
-        let analyzers = self.analyzers_for_index(&shard.name);
-        let fields = answer_fields(req, &mapping, &rules);
-        let mut vectors: Vec<(Plan<'_>, BTreeMap<String, Vec<Tok>>)> = Vec::new();
-        for field in &fields {
-            let plans = plans_of(req, field, &analyzers)?;
-            for plan in plans {
-                let values = plan.values(&mut doc).map_err(|e| failed(&e))?;
-                let mut terms: BTreeMap<String, Vec<Tok>> = BTreeMap::new();
-                for tok in plan.tokens(&values) {
-                    terms.entry(tok.text.clone()).or_default().push(tok);
-                }
-                if !terms.is_empty() {
-                    vectors.push((plan, terms));
-                    break;
-                }
-            }
-        }
-
-        let counts_needed = req.field_statistics || req.term_statistics || req.filter.is_some();
-        let counted = if !counts_needed || vectors.is_empty() {
-            Vec::new()
-        } else {
-            let scope = Arc::new(self.open_targets(std::slice::from_ref(&shard.name))?);
-            let (scope, seg_sec) = self.limit_scope(scope, sec)?;
-            let segments = &scope.snapshot.segments;
-            if by_segments {
-                visible_statistics(segments, &seg_sec, &rules, &meta, &mapping, &vectors)?
-            } else {
-                vectors
-                    .iter()
-                    .map(|(plan, terms)| {
-                        // The path of a flat object is no field of its own.
-                        if plan.field.mapping.field_type == FieldType::FlatObject {
-                            return Ok(Counted::default());
-                        }
-                        dictionary_statistics(segments, &seg_sec, &plan.field.name, terms.keys())
-                    })
-                    .collect::<QuorixResult<_>>()?
-            }
-        };
-        let mut counted = counted.into_iter();
-        for (plan, terms) in vectors {
-            let counted = counted.next().unwrap_or_default();
-            let vector = field_vector(req, &plan, terms, &counted).map_err(|e| failed(&e))?;
-            result.term_vectors.push(vector);
-        }
-        hash_order(&mut result.term_vectors);
-        result.took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Ok(result)
+    if limited {
+        drop_hidden("", &mut source, &rules);
     }
+    let mut doc = TvDoc {
+        source,
+        meta: &meta,
+        mapping: &mapping,
+        indexed: None,
+    };
+    let analyzers = engine.analyzers_for_index(&shard.name);
+    let fields = answer_fields(req, &mapping, &rules);
+    let mut vectors: Vec<(Plan<'_>, BTreeMap<String, Vec<Tok>>)> = Vec::new();
+    for field in &fields {
+        let plans = plans_of(req, field, &analyzers)?;
+        for plan in plans {
+            let values = plan.values(&mut doc).map_err(|e| failed(&e))?;
+            let mut terms: BTreeMap<String, Vec<Tok>> = BTreeMap::new();
+            for tok in plan.tokens(&values) {
+                terms.entry(tok.text.clone()).or_default().push(tok);
+            }
+            if !terms.is_empty() {
+                vectors.push((plan, terms));
+                break;
+            }
+        }
+    }
+
+    let counts_needed = req.field_statistics || req.term_statistics || req.filter.is_some();
+    let counted = if !counts_needed || vectors.is_empty() {
+        Vec::new()
+    } else {
+        let scope = Arc::new(engine.open_targets(std::slice::from_ref(&shard.name))?);
+        let (scope, seg_sec) = engine.limit_scope(scope, sec)?;
+        let segments = &scope.snapshot.segments;
+        if by_segments {
+            visible_statistics(segments, &seg_sec, &rules, &meta, &mapping, &vectors)?
+        } else {
+            vectors
+                .iter()
+                .map(|(plan, terms)| {
+                    // The path of a flat object is no field of its own.
+                    if plan.field.mapping.field_type == FieldType::FlatObject {
+                        return Ok(Counted::default());
+                    }
+                    dictionary_statistics(segments, &seg_sec, &plan.field.name, terms.keys())
+                })
+                .collect::<QuorixResult<_>>()?
+        }
+    };
+    let mut counted = counted.into_iter();
+    for (plan, terms) in vectors {
+        let counted = counted.next().unwrap_or_default();
+        let vector = field_vector(req, &plan, terms, &counted).map_err(|e| failed(&e))?;
+        result.term_vectors.push(vector);
+    }
+    hash_order(&mut result.term_vectors);
+    result.took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(result)
 }
 
 /// The fields of the mapping that the answer may show, by name.
@@ -1566,7 +1564,7 @@ pub(crate) async fn op_termvectors(
         if let Some(named) = request.index.as_deref().filter(|named| **named != *index) {
             crate::access::check_expression(&eng, &sec, named, &["indices:data/read/tv"])?;
         }
-        eng.term_vectors(&request, &sec)
+        term_vectors(&eng, &request, &sec)
     })
     .await?;
     let mut out = Vec::with_capacity(256);
@@ -1591,7 +1589,7 @@ pub(crate) async fn op_mtermvectors(
             let index = request.index.as_deref().unwrap_or_default();
             crate::access::check_expression(&eng, &sec, index, &["indices:data/read/mtv[shard]"])?;
             // A failure belongs to its document only.
-            list.push(eng.term_vectors(request, &sec).map_err(|error| {
+            list.push(term_vectors(&eng, request, &sec).map_err(|error| {
                 let id = request.id.clone().unwrap_or_else(|| i.to_string());
                 (index.to_owned(), id, error)
             }));
@@ -1839,5 +1837,33 @@ mod tests {
             let error = read(body).expect_err(reason).to_string();
             assert!(error.contains(reason), "{body}: {error}");
         }
+    }
+
+    #[test]
+    fn realtime_term_vectors_reads_unflushed_doc() {
+        let engine = crate::new_engine().expect("engine");
+        engine
+            .create_index("a", br#"{"settings":{"refresh_interval":"-1"}}"#)
+            .expect("create");
+        engine
+            .index_doc(
+                "a",
+                Some("n5"),
+                br#"{"n":5}"#,
+                &crate::engine::WriteOptions::default(),
+            )
+            .expect("index");
+        let tv = term_vectors(
+            &engine,
+            &TermVectorsRequest {
+                index: Some("a".to_owned()),
+                id: Some("n5".to_owned()),
+                realtime: true,
+                ..TermVectorsRequest::default()
+            },
+            &SecurityContext::unrestricted(),
+        )
+        .expect("termvectors");
+        assert!(tv.found);
     }
 }

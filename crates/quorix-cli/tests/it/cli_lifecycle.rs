@@ -410,3 +410,102 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
     let status2 = child2.wait().expect("wait for second quorix exit");
     assert_eq!(status2.code(), Some(0));
 }
+
+#[cfg(unix)]
+#[test]
+fn replays_persisted_1_3_0_durable_state_across_binary_start() {
+    use quorix_cli::metadata_state_dir;
+    use quorix_common::{ClusterStateDelta, LocalWalMetadataStore};
+
+    let tmp = TempDir::new("durable-state-replay");
+    let data_dir = tmp.path().join("data");
+    let state_dir = metadata_state_dir(std::slice::from_ref(&data_dir));
+    std::fs::create_dir_all(&state_dir).expect("create _state dir");
+
+    let cluster_uuid = IndexUuid::from_bytes([0x31; 16]);
+    std::fs::write(
+        state_dir.join("cluster_uuid"),
+        cluster_uuid.to_hyphenated_string(),
+    )
+    .expect("write cluster_uuid");
+
+    {
+        let store = LocalWalMetadataStore::open(
+            state_dir.join("metadata.qwal"),
+            cluster_uuid,
+            "durable-replay-cluster",
+        )
+        .expect("open metadata wal");
+        store
+            .apply_delta_sync(ClusterStateDelta::PutCustom {
+                kind: "cluster_settings".to_owned(),
+                id: "persistent".to_owned(),
+                value: r#"{"search.max_buckets":"\"1234\"","gone.setting":"\"x\""}"#.to_owned(),
+            })
+            .expect("put persistent settings");
+        store
+            .apply_delta_sync(ClusterStateDelta::PutCustom {
+                kind: "cluster_settings".to_owned(),
+                id: "transient".to_owned(),
+                value: r#"{"search.max_buckets":"\"999\""}"#.to_owned(),
+            })
+            .expect("put transient settings");
+        store
+            .apply_delta_sync(ClusterStateDelta::PutCustom {
+                kind: "stored_script".to_owned(),
+                id: "s1".to_owned(),
+                value: r#"{"id":"s1","lang":"painless","source":"ctx.x = 1"}"#.to_owned(),
+            })
+            .expect("put stored script");
+    }
+
+    let cfg_path = tmp.path().join("quorix.yml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "cluster.name: durable-replay-cluster\n\
+             node.name: durable-replay-node\n\
+             network.host: 127.0.0.1\n\
+             http.port: 9200\n\
+             path.data: {}\n\
+             discovery.type: single-node\n",
+            data_dir.display()
+        ),
+    )
+    .expect("write config");
+
+    let (mut child, port) = server_process::start(&cfg_path);
+
+    let settings_resp = http_request(
+        port,
+        "GET",
+        "/_cluster/settings?include_defaults=false",
+        None,
+        "",
+    )
+    .expect("GET /_cluster/settings");
+    assert_eq!(settings_resp.status, 200, "body: {}", settings_resp.body);
+    let settings: Value = serde_json::from_str(&settings_resp.body).expect("settings JSON");
+    assert_eq!(settings["persistent"]["search"]["max_buckets"], "1234");
+    assert_eq!(
+        settings["persistent"]["archived"]["gone"]["setting"], "x",
+        "unknown persisted setting must be archived: {}",
+        settings_resp.body
+    );
+    assert!(
+        settings["transient"].get("search").is_none(),
+        "transient settings must not survive single-node restart: {}",
+        settings_resp.body
+    );
+
+    let script_resp =
+        http_request(port, "GET", "/_scripts/s1", None, "").expect("GET /_scripts/s1");
+    assert_eq!(script_resp.status, 200, "body: {}", script_resp.body);
+    let script: Value = serde_json::from_str(&script_resp.body).expect("script JSON");
+    assert_eq!(script["found"], true);
+    assert_eq!(script["script"]["source"], "ctx.x = 1");
+
+    send_sigterm(child.id());
+    let status = child.wait().expect("wait for quorix exit");
+    assert_eq!(status.code(), Some(0), "expected clean exit code 0");
+}

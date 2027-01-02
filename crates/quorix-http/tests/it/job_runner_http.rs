@@ -80,7 +80,7 @@ async fn rollup_and_transform_created_over_http_fill_their_target_indices() {
         },
         0,
     );
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let config = HttpServerConfig::default()
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .with_header_read_timeout(Duration::from_secs(5));
@@ -214,7 +214,7 @@ async fn an_ism_rollover_created_over_http_moves_the_write_alias() {
         },
         0,
     );
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let config = HttpServerConfig::default()
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .with_header_read_timeout(Duration::from_secs(5));

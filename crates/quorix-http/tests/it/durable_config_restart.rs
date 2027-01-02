@@ -57,7 +57,12 @@ fn open_engine(wal: &Path) -> QuorixResult<Arc<SingleNodeEngine>> {
         "durable-cfg",
     )?);
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    SingleNodeEngine::with_store_and_persistence(store, pools, DEFAULT_INDEXING_BUFFER_BYTES, None)
+    quorix_http::engine_with_store_and_persistence(
+        store,
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        None,
+    )
 }
 
 fn script(id: &str) -> StoredScriptRecord {
@@ -410,7 +415,7 @@ async fn failed_write_returns_error_and_leaves_memory_unchanged() {
         fail: AtomicBool::new(false),
     });
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = quorix_http::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&flaky) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,

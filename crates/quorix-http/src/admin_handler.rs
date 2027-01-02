@@ -3394,7 +3394,9 @@ impl UnifiedHttpHandler {
     /// Lets the jobs of the node send requests to this handler.
     pub fn bind_jobs(self: &Arc<Self>) {
         #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
-        self.engine().job_hooks().bind_handler(Arc::downgrade(self));
+        if let Some(hooks) = crate::alerting_jobs::job_hooks(self.engine()) {
+            hooks.bind_handler(Arc::downgrade(self));
+        }
         #[cfg(not(any(feature = "all-plugins", feature = "plugin-ism")))]
         let _ = self;
     }
@@ -3415,7 +3417,7 @@ impl UnifiedHttpHandler {
 
 impl HttpHandler for UnifiedHttpHandler {
     fn bind_http_security(&self, state: Arc<crate::security_gate::HttpSecurityState>) {
-        self.engine().set_http_security_state(state);
+        crate::security_gate::set_http_security_state(self.engine(), state);
     }
 
     fn handle(&self, mut ctx: HttpRequestContext) -> BoxFuture<'_, Resp> {

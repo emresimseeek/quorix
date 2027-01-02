@@ -8,8 +8,7 @@ use std::sync::Arc;
 
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
-    HttpSecurityMode, HttpServerConfig, NodeHandshakeInfo, QuorixHttpServer, SingleNodeEngine,
-    UnifiedHttpHandler,
+    HttpSecurityMode, HttpServerConfig, NodeHandshakeInfo, QuorixHttpServer, UnifiedHttpHandler,
 };
 use quorix_security::{SecurityConfigStore, base64_encode};
 use serde_json::{Value, json};
@@ -104,7 +103,7 @@ fn seed_user(store: &SecurityConfigStore, user: &str, password: &str, roles: &[&
 
 #[tokio::test]
 async fn enforced_security_requires_verified_basic_credentials_and_admin_rbac() {
-    let engine = Arc::new(SingleNodeEngine::new().expect("engine"));
+    let engine = Arc::new(quorix_http::new_engine().expect("engine"));
     let store = Arc::clone(engine.security_config_store());
     seed_user(&store, "admin", "admin-pass", &["all_access"]);
     seed_user(&store, "alice", "alice-pass", &["read_user"]);
@@ -316,7 +315,7 @@ struct SecuredServer {
 
 impl SecuredServer {
     async fn start() -> Self {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let store = Arc::clone(engine.security_config_store());
         seed_user(&store, "admin", "admin-pass", &["all_access"]);
         let handler = Arc::new(UnifiedHttpHandler::new(
@@ -1001,7 +1000,7 @@ async fn names_in_the_path_that_are_no_indices_do_not_replace_the_check() {
 
 #[tokio::test]
 async fn sql_cursor_is_bound_to_its_owner() {
-    let engine = Arc::new(SingleNodeEngine::new().expect("engine"));
+    let engine = Arc::new(quorix_http::new_engine().expect("engine"));
     let store = Arc::clone(engine.security_config_store());
     seed_user(&store, "alice", "alice-pass", &["all_access"]);
     seed_user(&store, "bob", "bob-pass", &["all_access"]);

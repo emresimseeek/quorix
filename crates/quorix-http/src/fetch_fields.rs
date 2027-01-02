@@ -16,12 +16,7 @@ use crate::engine::{EngineSearchResult, SearchScope};
 const DEFAULT_DATE_FORMAT: &str = "strict_date_optional_time||epoch_millis";
 const DEFAULT_DATE_NANOS_FORMAT: &str = "strict_date_optional_time_nanos||epoch_millis";
 
-/// One entry of the `fields` array: a field name or pattern and an optional format.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FieldAndFormat {
-    pub field: String,
-    pub format: Option<String>,
-}
+pub(crate) use crate::engine_state::FieldAndFormat;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Num {

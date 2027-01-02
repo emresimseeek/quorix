@@ -233,7 +233,7 @@ impl Reply {
 
 impl Node {
     async fn start(security_mode: HttpSecurityMode) -> Self {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let config = HttpServerConfig::default()
             .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_security_mode(security_mode)
@@ -1933,7 +1933,7 @@ async fn remote_only_scroll_and_pit_enforce_owner_and_reject_tampered_cursors() 
     }
 
     // Start local node with Basic users, API keys, and static bearer tokens.
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let config = HttpServerConfig::default()
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .with_security_mode(HttpSecurityMode::Enforced)

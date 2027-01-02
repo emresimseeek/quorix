@@ -1946,9 +1946,13 @@ fn fetch_section(
     } else {
         let mut copy = index_result(input.result, index);
         let started = Instant::now();
-        let _ = input
-            .engine
-            .populate_inner_hits(sub, &input.request.query, &mut copy, input.sec);
+        let _ = crate::inner_hits::populate_inner_hits(
+            input.engine,
+            sub,
+            &input.request.query,
+            &mut copy,
+            input.sec,
+        );
         nanos(started)
     };
     let stored_fields = with_hits

@@ -1887,8 +1887,18 @@ async fn handle_request<H: HttpHandler + ?Sized>(
     let security_mode = security.mode();
 
     let mut matched = matched;
-    if let Err(err) = crate::index_date_math::resolve_route(&mut matched) {
-        return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
+    for param in &mut matched.params {
+        if crate::index_date_math::INDEX_PARAMS.contains(&param.name) && param.value.contains('<') {
+            match crate::index_date_math::resolve_text(&param.value) {
+                Ok(resolved) => param.value = resolved,
+                Err(err) => {
+                    return maybe_close_http1(
+                        finalize_response(error_response(&err), &meta),
+                        version,
+                    );
+                }
+            }
+        }
     }
 
     if !node_identity

@@ -288,7 +288,9 @@ pub(crate) fn run_bounded(
 /// Runs the monitors and workflows whose schedule is due at `now_ms`.
 #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
 pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
-    let hooks = engine.job_hooks();
+    let Some(hooks) = job_hooks(engine) else {
+        return;
+    };
     let Some(alerting) = hooks.alerting() else {
         return;
     };
@@ -306,7 +308,7 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
     }
     let mut due: Vec<(u64, quorix_plugins::ScheduleEntry)> = entries
         .into_iter()
-        .filter_map(|entry| due_slot(hooks, &entry, now_ms).map(|slot| (slot, entry)))
+        .filter_map(|entry| due_slot(&hooks, &entry, now_ms).map(|slot| (slot, entry)))
         .collect();
     if due.is_empty() {
         return;
@@ -330,7 +332,7 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
             (key, job)
         })
         .collect();
-    run_bounded(hooks, jobs);
+    run_bounded(&hooks, jobs);
 }
 
 #[cfg(not(any(feature = "all-plugins", feature = "plugin-alerting")))]
@@ -903,6 +905,31 @@ fn json_to_def(
     }
 }
 
+static JOB_HOOKS: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, Arc<JobHooks>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn set_job_hooks(engine_id: u64, hooks: Arc<JobHooks>) {
+    JOB_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(engine_id, hooks);
+}
+
+pub(crate) fn job_hooks(engine: &SingleNodeEngine) -> Option<Arc<JobHooks>> {
+    JOB_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&engine.instance_id())
+        .cloned()
+}
+
+pub(crate) fn release_job_hooks(engine_id: u64) {
+    JOB_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&engine_id);
+}
+
 /// Default [`crate::engine_state::ScheduledJobsHook`] running alerting and detector jobs.
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub(crate) struct DefaultScheduledJobsHook;
@@ -923,7 +950,7 @@ mod tests {
 
     #[test]
     fn job_security_resolves_current_identity() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         let store = engine.security_config_store();
         store
             .upsert_resource(

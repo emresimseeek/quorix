@@ -93,7 +93,7 @@ fn open_engine(wal_path: &PathBuf, kms: Arc<dyn KeyEncryptionProvider>) -> Arc<S
             .expect("wal"),
     );
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_store_and_persistence(
+    let engine = quorix_http::engine_with_store_and_persistence(
         wal,
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,

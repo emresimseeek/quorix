@@ -17,8 +17,7 @@ use hyper_util::rt::TokioIo;
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
     FullBytesBody, HttpServerConfig, OPENAPI_ROUTES, PriorityDfaRouter, QuorixHttpServer,
-    SECURITY_API_OPERATIONS, SECURITY_API_ROUTE_COUNT, ServerHandle, SingleNodeEngine,
-    UnifiedHttpHandler,
+    SECURITY_API_OPERATIONS, SECURITY_API_ROUTE_COUNT, ServerHandle, UnifiedHttpHandler,
 };
 use quorix_security::{SecurityAuditEvent, SecurityConfigStore, verify_password};
 use serde_json::{Value, json};
@@ -107,7 +106,7 @@ struct Node {
 
 impl Node {
     async fn start() -> Self {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let store = Arc::clone(engine.security_config_store());
         let config = HttpServerConfig::default()
             .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))

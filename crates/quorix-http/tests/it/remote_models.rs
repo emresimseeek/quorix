@@ -282,7 +282,7 @@ fn open_engine_with_wal(
         .expect("open wal"),
     );
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_store_and_persistence(
+    let engine = quorix_http::engine_with_store_and_persistence(
         store,
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -882,7 +882,7 @@ async fn remote_models_happy_path_errors_redaction_and_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssrf_defaults_redirects_and_missing_kms_fail_closed() {
     let (fake_addr, _fake_state, fake_stop) = start_fake_ml_server().await;
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     engine.set_neural_provider(Arc::new(MlHttpNeuralProvider::new(
         Arc::clone(engine.ml_state()),
         Arc::clone(engine.ml_runtime()),
@@ -2108,7 +2108,7 @@ async fn sync_waiter_default_follows_two_thread_pool() {
         )
         .expect("2-thread pools"),
     );
-    let engine = SingleNodeEngine::with_store_and_persistence(
+    let engine = quorix_http::engine_with_store_and_persistence(
         store,
         Arc::clone(&pools),
         DEFAULT_INDEXING_BUFFER_BYTES,

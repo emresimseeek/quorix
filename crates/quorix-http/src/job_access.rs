@@ -903,7 +903,7 @@ mod tests {
             targets: Mutex::new(Vec::new()),
             replies: Mutex::new(VecDeque::new()),
         });
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         let store = engine.metadata_store();
         for (id, raft_id, roles) in [
             (&mgr, 1u64, vec!["cluster_manager".to_owned()]),
@@ -984,5 +984,492 @@ mod tests {
         assert_eq!(stats.max_primary_shard_size_bytes, 512);
         assert_eq!(stats.segments, 2);
         assert_eq!(*cluster.targets.lock().unwrap(), vec![None, None]);
+    }
+
+    #[test]
+    fn rollover_stats_retries_on_newer_state_and_skips_stats_without_conditions() {
+        use crate::engine::{
+            DEFAULT_INDEXING_BUFFER_BYTES, EngineMetadataStore, SyncMetadataStore, fresh_uuid,
+        };
+        use hyper::body::Bytes;
+        use quorix_common::{
+            ApplyOutcome, ClusterStateDelta, IndexMapping, IndexSettings, QuorixResult,
+            ThreadPoolRegistry,
+        };
+        use quorix_index::RolloverConditions;
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+
+        use crate::cluster_service::{ClusterService, NodeHttpRequest, NodeHttpResponse};
+        use quorix_common::{BoxFuture, ClusterNode, ClusterState, MetadataStore, NodeId};
+
+        struct ControlledStore {
+            state: Mutex<Arc<ClusterState>>,
+            tx: tokio::sync::watch::Sender<u64>,
+        }
+
+        impl ControlledStore {
+            fn new(initial: ClusterState) -> Arc<Self> {
+                let (tx, _) = tokio::sync::watch::channel(initial.state_version);
+                Arc::new(Self {
+                    state: Mutex::new(Arc::new(initial)),
+                    tx,
+                })
+            }
+        }
+
+        impl MetadataStore for ControlledStore {
+            fn current_state(&self) -> Arc<ClusterState> {
+                Arc::clone(&self.state.lock().unwrap_or_else(|p| p.into_inner()))
+            }
+
+            fn last_leader_contact_ms(&self) -> u64 {
+                0
+            }
+
+            fn wait_for_security_epoch(
+                &self,
+                _epoch: u64,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, QuorixResult<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+
+            fn apply_delta(
+                &self,
+                delta: ClusterStateDelta,
+            ) -> BoxFuture<'_, QuorixResult<ApplyOutcome>> {
+                let res = self.apply_delta_sync(delta);
+                Box::pin(std::future::ready(res))
+            }
+
+            fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+                self.tx.subscribe()
+            }
+        }
+
+        impl SyncMetadataStore for ControlledStore {
+            fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome> {
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let applied = guard.apply_delta_pure(delta)?;
+                let version = applied.next_state.state_version;
+                *guard = Arc::new(applied.next_state);
+                let _ = self.tx.send(version);
+                Ok(applied.outcome)
+            }
+        }
+
+        type ReplyFn = Box<dyn FnOnce() -> QuorixResult<NodeHttpResponse> + Send>;
+
+        struct ScriptedCluster {
+            me: NodeId,
+            calls: AtomicUsize,
+            replies: Mutex<VecDeque<ReplyFn>>,
+        }
+
+        impl ClusterService for ScriptedCluster {
+            fn local_node_id(&self) -> NodeId {
+                self.me.clone()
+            }
+
+            fn cluster_manager(&self) -> Option<NodeId> {
+                Some(self.me.clone())
+            }
+
+            fn is_clustered(&self) -> bool {
+                true
+            }
+
+            fn node_http(
+                &self,
+                _node: &quorix_common::NodeId,
+                _request: NodeHttpRequest,
+            ) -> BoxFuture<'_, QuorixResult<NodeHttpResponse>> {
+                Box::pin(std::future::ready(Err(QuorixError::ServiceUnavailable {
+                    reason: "unexpected node_http".to_owned(),
+                })))
+            }
+
+            fn job_http(
+                &self,
+                node: Option<&NodeId>,
+                _request: NodeHttpRequest,
+            ) -> QuorixResult<NodeHttpResponse> {
+                assert!(node.is_none(), "expected routed stats request");
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let reply = self
+                    .replies
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pop_front()
+                    .expect("scripted reply");
+                reply()
+            }
+        }
+
+        let json_resp = |status: u16, body: &str| {
+            Ok(NodeHttpResponse {
+                status,
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                body: Bytes::from(body.to_owned()),
+            })
+        };
+
+        let mk_node = |id: &NodeId, raft_id: u64, roles: Vec<&str>| ClusterNode {
+            id: id.clone(),
+            raft_id,
+            name: id.as_str().to_owned(),
+            control_addr: "127.0.0.1:1".to_owned(),
+            data_addr: "127.0.0.1:2".to_owned(),
+            http_addr: "127.0.0.1:3".to_owned(),
+            roles: roles.into_iter().map(str::to_owned).collect(),
+            version: "1.0.7".to_owned(),
+            attributes: BTreeMap::new(),
+            present: true,
+            placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+            process_id: id.as_str().to_owned(),
+        };
+
+        let node_a: NodeId = "node-a".parse().expect("id");
+        let node_b: NodeId = "node-b".parse().expect("id");
+        let node_c: NodeId = "node-c".parse().expect("id");
+        let raw_store = ControlledStore::new(ClusterState::empty(fresh_uuid(), "rollover-test"));
+        let store =
+            EngineMetadataStore::from_sync(Arc::clone(&raw_store) as Arc<dyn SyncMetadataStore>);
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk_node(&node_a, 1, vec!["data", "cluster_manager"]),
+            })
+            .expect("join a");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk_node(&node_b, 2, vec!["data", "cluster_manager"]),
+            })
+            .expect("join b");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk_node(&node_c, 3, vec!["cluster_manager"]),
+            })
+            .expect("join c");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: vec![node_a.clone(), node_b.clone(), node_c.clone()],
+            })
+            .expect("placement v1");
+        for (id, raft_id, roles) in [
+            (&node_a, 1, vec!["data", "cluster_manager"]),
+            (&node_b, 2, vec!["data", "cluster_manager"]),
+            (&node_c, 3, vec!["cluster_manager"]),
+        ] {
+            store
+                .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                    node: mk_node(id, raft_id, roles),
+                })
+                .expect("rejoin v4");
+        }
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                nodes: vec![node_a.clone(), node_b.clone(), node_c.clone()],
+            })
+            .expect("placement v4");
+
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = crate::engine_with_engine_store_and_persistence(
+            Arc::clone(&store),
+            pools,
+            DEFAULT_INDEXING_BUFFER_BYTES,
+            None,
+        )
+        .expect("engine");
+        let cluster = Arc::new(ScriptedCluster {
+            me: node_c.clone(),
+            calls: AtomicUsize::new(0),
+            replies: Mutex::new(VecDeque::new()),
+        });
+        engine.set_cluster(Arc::clone(&cluster) as Arc<dyn ClusterService>);
+
+        engine
+            .put_index_template(quorix_common::IndexTemplate {
+                name: "logs-tpl".to_owned(),
+                index_patterns: vec!["logs*".to_owned()],
+                priority: 1,
+                composed_of: Vec::new(),
+                template: quorix_common::TemplateBody {
+                    settings_json: Some(
+                        r#"{"number_of_shards":1,"number_of_replicas":0}"#.to_owned(),
+                    ),
+                    mappings_json: Some(
+                        r#"{"properties":{"@timestamp":{"type":"date"}}}"#.to_owned(),
+                    ),
+                    aliases: BTreeMap::new(),
+                },
+                version: None,
+                meta_json: None,
+                allow_auto_create: None,
+                data_stream: Some(quorix_common::DataStreamSpec::default()),
+            })
+            .expect("template");
+        engine.create_data_stream("logs").expect("create stream");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("runtime");
+
+        // 1. max_age-only and unconditional rollovers skip shard stats completely.
+        cluster.replies.lock().unwrap().push_back(Box::new(move || {
+            Err(QuorixError::ServiceUnavailable {
+                reason: "should not be called".to_owned(),
+            })
+        }));
+        let age_only = RolloverConditions {
+            max_age: Some(("1h".to_owned(), 3_600_000)),
+            ..RolloverConditions::default()
+        };
+        let dry = engine
+            .rollover_with_runtime(
+                "logs",
+                None,
+                &age_only,
+                b"",
+                true,
+                Some(rt.handle().clone()),
+            )
+            .expect("max_age dry_run");
+        assert!(!dry.rolled_over);
+        assert_eq!(cluster.calls.load(Ordering::Relaxed), 0);
+        let unconditional = engine
+            .rollover_with_runtime(
+                "logs",
+                None,
+                &RolloverConditions::default(),
+                b"",
+                false,
+                Some(rt.handle().clone()),
+            )
+            .expect("unconditional rollover");
+        assert!(unconditional.rolled_over);
+        assert_eq!(cluster.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            store
+                .current_state()
+                .data_stream("logs")
+                .unwrap()
+                .generation,
+            2
+        );
+        cluster.replies.lock().unwrap().clear();
+
+        // 2. State already moved to a new primary while the first stats call was in flight.
+        let ds_now = store.current_state().data_stream("logs").unwrap().clone();
+        let gen2_name = ds_now.current_write_index().unwrap().to_owned();
+        let gen2_meta = store
+            .current_state()
+            .index_by_name(&gen2_name)
+            .unwrap()
+            .clone();
+        let gen2_primary = gen2_meta.allocation.primary.clone().expect("primary");
+        let gen2_other = if gen2_primary == node_a {
+            node_b.clone()
+        } else {
+            node_a.clone()
+        };
+        {
+            let store = Arc::clone(&store);
+            let gen2_uuid = gen2_meta.uuid;
+            let gen2_primary = gen2_primary.clone();
+            let gen2_other = gen2_other.clone();
+            cluster.replies.lock().unwrap().push_back(Box::new(move || {
+                store
+                    .apply_delta_sync(ClusterStateDelta::NodeLeft {
+                        node_id: gen2_primary,
+                    })
+                    .expect("primary left");
+                store
+                    .apply_delta_sync(ClusterStateDelta::AllocatePrimary {
+                        index_uuid: gen2_uuid,
+                        shard: 0,
+                        node_id: gen2_other,
+                        empty: true,
+                        accept_data_loss: true,
+                        defer_replicas: false,
+                    })
+                    .expect("allocate new primary");
+                json_resp(
+                    200,
+                    r#"{"_shards":{"total":0,"successful":0,"failed":0},"indices":{}}"#,
+                )
+            }));
+        }
+        let gen2_ok_body = format!(
+            r#"{{"_shards":{{"total":1,"successful":1,"failed":0}},"indices":{{"{gen2_name}":{{"shards":{{"0":[{{"routing":{{"primary":true}},"docs":{{"count":2}},"store":{{"size_in_bytes":120}}}}]}}}}}}}}"#
+        );
+        cluster
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || json_resp(200, &gen2_ok_body)));
+        let max_docs_2 = RolloverConditions {
+            max_docs: Some(2),
+            ..RolloverConditions::default()
+        };
+        let rolled2 = engine
+            .rollover_with_runtime(
+                "logs",
+                None,
+                &max_docs_2,
+                b"",
+                false,
+                Some(rt.handle().clone()),
+            )
+            .expect("retry after in-flight state move");
+        assert!(rolled2.rolled_over);
+        assert_eq!(cluster.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            store
+                .current_state()
+                .data_stream("logs")
+                .unwrap()
+                .generation,
+            3
+        );
+
+        // 3. Peer answered without primary before this node saw the newer state; waits on watch
+        //    and ignores the misleading non-primary doc count (999).
+        let gen3_name = store
+            .current_state()
+            .data_stream("logs")
+            .unwrap()
+            .current_write_index()
+            .unwrap()
+            .to_owned();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let stale_body = format!(
+            r#"{{"_shards":{{"total":1,"successful":1,"failed":0}},"indices":{{"{gen3_name}":{{"shards":{{"0":[{{"routing":{{"primary":false}},"docs":{{"count":999}},"store":{{"size_in_bytes":999}}}}]}}}}}}}}"#
+        );
+        let gen3_low_body = format!(
+            r#"{{"_shards":{{"total":1,"successful":1,"failed":0}},"indices":{{"{gen3_name}":{{"shards":{{"0":[{{"routing":{{"primary":true}},"docs":{{"count":1}},"store":{{"size_in_bytes":50}}}}]}}}}}}}}"#
+        );
+        cluster.replies.lock().unwrap().push_back(Box::new(move || {
+            let _ = entered_tx.send(());
+            json_resp(200, &stale_body)
+        }));
+        cluster
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || json_resp(200, &gen3_low_body)));
+        let engine_bg = Arc::clone(&engine);
+        let handle = rt.handle().clone();
+        let cond_bg = max_docs_2.clone();
+        let waiter = std::thread::spawn(move || {
+            engine_bg.rollover_with_runtime("logs", None, &cond_bg, b"", false, Some(handle))
+        });
+        entered_rx.recv().expect("first stats call entered");
+        let gen2_primary_raft = if gen2_primary == node_a { 1 } else { 2 };
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk_node(
+                    &gen2_primary,
+                    gen2_primary_raft,
+                    vec!["data", "cluster_manager"],
+                ),
+            })
+            .expect("advance cluster state");
+        let gen3_outcome = waiter.join().expect("join").expect("wait retry outcome");
+        assert!(
+            !gen3_outcome.rolled_over,
+            "must judge max_docs from the real primary (1), not stale non-primary (999)"
+        );
+        assert_eq!(cluster.calls.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            store
+                .current_state()
+                .data_stream("logs")
+                .unwrap()
+                .generation,
+            3
+        );
+
+        // 4. Concurrent rollover during stats retry must not roll over twice.
+        {
+            let store = Arc::clone(&store);
+            let gen3_name = gen3_name.clone();
+            cluster.replies.lock().unwrap().push_back(Box::new(move || {
+                store
+                    .apply_delta_sync(ClusterStateDelta::RolloverDataStream {
+                        name: "logs".to_owned(),
+                        expected_generation: 3,
+                        new_backing_index: ".ds-logs-2026.12.25-000004".to_owned(),
+                        new_backing_uuid: fresh_uuid(),
+                        settings: IndexSettings {
+                            number_of_shards: 1,
+                            number_of_replicas: 0,
+                            ..IndexSettings::default()
+                        },
+                        mapping: IndexMapping::default(),
+                        shards: Vec::new(),
+                        primary_terms: Vec::new(),
+                    })
+                    .expect("concurrent rollover");
+                json_resp(
+                    200,
+                    r#"{"_shards":{"total":0,"successful":0,"failed":0},"indices":{}}"#,
+                )
+            }));
+            let _ = gen3_name;
+        }
+        let gen3_high_body = format!(
+            r#"{{"_shards":{{"total":1,"successful":1,"failed":0}},"indices":{{"{gen3_name}":{{"shards":{{"0":[{{"routing":{{"primary":true}},"docs":{{"count":2}},"store":{{"size_in_bytes":120}}}}]}}}}}}}}"#
+        );
+        cluster
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || json_resp(200, &gen3_high_body)));
+        let conflict = engine.rollover_with_runtime(
+            "logs",
+            None,
+            &max_docs_2,
+            b"",
+            false,
+            Some(rt.handle().clone()),
+        );
+        assert!(conflict.is_err(), "expected generation conflict");
+        assert_eq!(
+            store
+                .current_state()
+                .data_stream("logs")
+                .unwrap()
+                .generation,
+            4
+        );
+        assert_eq!(cluster.calls.load(Ordering::Relaxed), 6);
+
+        // 5. Hard shard failure fails closed without retrying.
+        cluster.replies.lock().unwrap().push_back(Box::new(move || {
+            json_resp(
+                200,
+                r#"{"_shards":{"total":1,"successful":0,"failed":1,"failures":[{"shard":0}]}}"#,
+            )
+        }));
+        let failed = engine.rollover_with_runtime(
+            "logs",
+            None,
+            &max_docs_2,
+            b"",
+            false,
+            Some(rt.handle().clone()),
+        );
+        assert!(matches!(
+            failed,
+            Err(QuorixError::ServiceUnavailable { .. })
+        ));
+        assert_eq!(cluster.calls.load(Ordering::Relaxed), 7);
     }
 }

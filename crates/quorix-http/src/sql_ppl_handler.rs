@@ -13,8 +13,8 @@ use hyper::header::CONTENT_TYPE;
 use hyper::{Response, StatusCode};
 use quorix_common::{CancellationToken, QuorixError, QuorixResult};
 use quorix_plugins::quorix_sql_ppl::{
-    DatasourceRecord, LocalIndexMember, LogicalPlan, OutputFormat, PplExecutor, PplLogicalPlan,
-    QuorixSqlExecutor, QuorixTableProvider, annotate_explain_sources, collect_ppl_doc_value_fields,
+    LocalIndexMember, LogicalPlan, OutputFormat, PplExecutor, PplLogicalPlan, QuorixSqlExecutor,
+    QuorixTableProvider, annotate_explain_sources, collect_ppl_doc_value_fields,
     collect_ppl_tables, collect_sql_doc_value_fields, collect_sql_multi_value_fields,
     collect_sql_tables, explain_ppl_plan, explain_sql_plan, extract_quorix_error, parse_and_lower,
     parse_and_lower_ppl, plan_mentions_index_col_ppl, plan_mentions_index_col_sql,
@@ -1101,49 +1101,7 @@ fn op_settings_update(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
     ))
 }
 
-pub(crate) fn parse_datasource_record(body: &Value) -> QuorixResult<DatasourceRecord> {
-    let name = body
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| QuorixError::IllegalArgument {
-            reason: "Missing required datasource field 'name'".to_owned(),
-        })?
-        .to_owned();
-    let connector = body
-        .get("connector")
-        .and_then(Value::as_str)
-        .unwrap_or("OPENSEARCH")
-        .to_owned();
-    let description = body
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let allowed_roles = body
-        .get("allowedRoles")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let properties = body.get("properties").cloned().unwrap_or_else(|| json!({}));
-    let status = body
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("ACTIVE")
-        .to_owned();
-    Ok(DatasourceRecord {
-        name,
-        connector,
-        description,
-        allowed_roles,
-        properties,
-        status,
-    })
-}
+pub(crate) use crate::durable_state::parse_datasource_record;
 
 fn op_datasource_create(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let body = parse_body_json(ctx)?;

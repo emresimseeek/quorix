@@ -18,7 +18,7 @@ use quorix_http::ml_handler::ML_API_OPERATIONS;
 use quorix_http::router::{HttpMethod, PriorityDfaRouter};
 use quorix_http::{
     FullBytesBody, HttpServerConfig, NodeHandshakeInfo, QuorixHttpServer, ServerHandle,
-    SingleNodeEngine, UnifiedHttpHandler,
+    UnifiedHttpHandler,
 };
 use quorix_plugins::quorix_ml::{AeadAlgorithm, MockKmsProvider, RemoteClientConfig, SsrfPolicy};
 use serde_json::{Value, json};
@@ -52,7 +52,7 @@ fn breakers() -> CircuitBreakerRegistry {
 }
 
 async fn start_server() -> (ServerHandle, SocketAddr) {
-    let engine = SingleNodeEngine::new().expect("single node engine");
+    let engine = quorix_http::new_engine().expect("single node engine");
     let kms = Arc::new(MockKmsProvider::new("kek-test", AeadAlgorithm::Aes256Gcm).expect("kms"));
     engine.set_ml_kms(kms);
     engine.ml_runtime().set_client_config(RemoteClientConfig {

@@ -72,7 +72,7 @@ async fn spawn_test_server() -> (SocketAddr, ServerHandle, Arc<SingleNodeEngine>
         },
         0,
     );
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let config = HttpServerConfig::default()
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .with_header_read_timeout(Duration::from_secs(5));

@@ -13,18 +13,25 @@ pub use self::cursors::{
     execute_pit_search_with_local, execute_scroll_page_with_local, extract_cross_pit_id,
     pit_remote_access_targets,
 };
+pub(crate) use self::cursors::{
+    pit_context_count, release_remote_contexts, remote_pit_contexts, remote_scroll_contexts,
+    scroll_context_count, sweep_remote_contexts,
+};
+use crate::remote_cluster_runtime::effective_addresses;
+pub use crate::remote_cluster_runtime::{
+    ParsedSeed, RemoteClusterCredentials, RemoteClusterRuntime, is_forbidden_cluster_setting,
+    parse_seed_endpoint, sync_from_settings, validate_cluster_setting,
+};
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hyper::StatusCode;
 use quorix_cluster::{RemoteClusterConfig, RemoteClusterRegistry, RemoteClusterStatus};
-use quorix_common::{QuorixError, QuorixResult, SecurityContext, wildcard_match};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -32,13 +39,9 @@ use self::merge::{
     merge_count, merge_field_caps, merge_resolve_index, prefix_field_caps_response,
     prefix_resolve_index_response,
 };
-use crate::cluster_settings::stored_text;
-use crate::engine::{ClusterSettings, SingleNodeEngine};
+use crate::engine::SingleNodeEngine;
 use crate::json_out::{write_bool, write_json_str, write_key, write_u64};
-use crate::reindex_remote::{
-    DEFAULT_TIMEOUT, MAX_RESPONSE_BYTES, RawCallError, RemoteSpec, encode_index, split_host,
-    time_value,
-};
+use crate::reindex_remote::{DEFAULT_TIMEOUT, RawCallError, RemoteSpec, encode_index, time_value};
 use crate::server::{FullBytesBody, json_response};
 
 /// Upper bound on seeds probed per remote cluster in `/_remote/info`.
@@ -52,9 +55,6 @@ const MAX_INFO_PROBE_BYTES: usize = 1024 * 1024;
 
 /// Upper bound on timeout allowed for one remote cluster call.
 const MAX_REMOTE_SEARCH_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Upper bound on concurrent outbound remote cluster HTTP(S) calls per node.
-const MAX_CONCURRENT_REMOTE_CALLS: usize = 64;
 
 /// Query parameters stripped before forwarding to a remote cluster.
 const STRIPPED_FORWARD_PARAMS: &[&str] = &[
@@ -87,262 +87,6 @@ fn typed(status: u16, error_type: &str, reason: impl Into<String>) -> QuorixErro
     }
 }
 
-/// Basic Auth credentials for one remote cluster, loaded strictly from the node config file or
-/// environment (never from cluster settings).
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct RemoteClusterCredentials {
-    /// Username sent to the remote cluster.
-    pub username: Option<String>,
-    /// Password sent to the remote cluster.
-    pub password: Option<String>,
-}
-
-impl RemoteClusterCredentials {
-    /// Returns `true` when either a username or a password is configured.
-    #[must_use]
-    pub const fn has_credentials(&self) -> bool {
-        self.username.is_some() || self.password.is_some()
-    }
-}
-
-impl fmt::Debug for RemoteClusterCredentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteClusterCredentials")
-            .field("username", &self.username.as_deref().map(|_| "<set>"))
-            .field("password", &self.password.as_deref().map(|_| "<redacted>"))
-            .finish()
-    }
-}
-
-/// Per-node runtime state for cross-cluster HTTP(S) calls: allowlist, operator-configured static
-/// seeds/configs, and credentials that never enter cluster state.
-#[derive(Debug)]
-pub struct RemoteClusterRuntime {
-    allowlist: RwLock<Vec<String>>,
-    static_configs: RwLock<BTreeMap<String, RemoteClusterConfig>>,
-    static_seeds: RwLock<BTreeMap<String, BTreeSet<String>>>,
-    credentials: RwLock<BTreeMap<String, RemoteClusterCredentials>>,
-    max_response_bytes: AtomicUsize,
-    round_robin: AtomicUsize,
-    call_permits: Arc<Semaphore>,
-}
-
-impl Default for RemoteClusterRuntime {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RemoteClusterRuntime {
-    /// Creates an empty runtime with a closed (deny-all) allowlist for runtime-set addresses.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            allowlist: RwLock::new(Vec::new()),
-            static_configs: RwLock::new(BTreeMap::new()),
-            static_seeds: RwLock::new(BTreeMap::new()),
-            credentials: RwLock::new(BTreeMap::new()),
-            max_response_bytes: AtomicUsize::new(MAX_RESPONSE_BYTES),
-            round_robin: AtomicUsize::new(0),
-            call_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REMOTE_CALLS)),
-        }
-    }
-
-    /// Sets `cluster.remote.allowlist` (`host:port` patterns where `*` matches any run).
-    pub fn set_allowlist(&self, patterns: Vec<String>) {
-        *self
-            .allowlist
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = patterns;
-    }
-
-    /// Installs credentials loaded from node config file or environment.
-    pub fn set_credentials(&self, creds: BTreeMap<String, RemoteClusterCredentials>) {
-        *self
-            .credentials
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = creds;
-    }
-
-    /// Sets credentials for one remote cluster alias.
-    pub fn set_alias_credentials(&self, alias: impl Into<String>, creds: RemoteClusterCredentials) {
-        self.credentials
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(alias.into(), creds);
-    }
-
-    /// Overrides the maximum response size accepted from a remote cluster (bounded to 100 MiB).
-    pub fn set_max_response_bytes(&self, bytes: usize) {
-        self.max_response_bytes
-            .store(bytes.clamp(1, MAX_RESPONSE_BYTES), Ordering::Relaxed);
-    }
-
-    fn max_response_bytes(&self) -> usize {
-        self.max_response_bytes.load(Ordering::Relaxed)
-    }
-
-    /// Registers a static remote cluster config from node startup configuration and records its
-    /// exact seed endpoints (scheme, host, port, and path prefix) as operator-trusted for that
-    /// alias.
-    pub fn register_static(
-        &self,
-        registry: &RemoteClusterRegistry,
-        config: RemoteClusterConfig,
-    ) -> QuorixResult<()> {
-        let mut trusted = BTreeSet::new();
-        for raw in effective_addresses(&config) {
-            if let Ok(parsed) = parse_seed_endpoint(raw) {
-                trusted.insert(parsed.endpoint_key());
-            }
-        }
-        let alias = config.alias.clone();
-        let mut static_configs = self
-            .static_configs
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut static_seeds = self
-            .static_seeds
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.register(config.clone())?;
-        static_configs.insert(alias.clone(), config);
-        static_seeds.insert(alias, trusted);
-        Ok(())
-    }
-
-    fn credentials_for(&self, alias: &str) -> Option<RemoteClusterCredentials> {
-        self.credentials
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(alias)
-            .cloned()
-    }
-
-    fn is_static_endpoint(&self, alias: &str, seed: &ParsedSeed) -> bool {
-        let key = seed.endpoint_key();
-        self.static_seeds
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(alias)
-            .is_some_and(|seeds| seeds.contains(&key))
-    }
-
-    fn is_allowed(&self, alias: &str, seed: &ParsedSeed) -> bool {
-        let authority = seed.authority();
-        let in_allowlist = self
-            .allowlist
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|pattern| wildcard_match(pattern, &authority));
-        if in_allowlist {
-            return true;
-        }
-        self.is_static_endpoint(alias, seed)
-    }
-
-    fn static_configs_snapshot(&self) -> BTreeMap<String, RemoteClusterConfig> {
-        self.static_configs
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn next_seed_offset(&self) -> usize {
-        self.round_robin.fetch_add(1, Ordering::Relaxed)
-    }
-}
-
-/// Parsed HTTP(S) endpoint for a remote cluster seed or proxy address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedSeed {
-    /// `"http"` or `"https"`.
-    pub scheme: String,
-    /// Lowercase host (with brackets if IPv6).
-    pub host: String,
-    /// TCP port (1..=65535).
-    pub port: u16,
-    /// Optional base path prefix without trailing slash.
-    pub path_prefix: String,
-}
-
-impl ParsedSeed {
-    /// Canonical `host:port` authority string.
-    #[must_use]
-    pub fn authority(&self) -> String {
-        format!("{}:{}", self.host, self.port)
-    }
-
-    /// Canonical `scheme://host:port(/prefix)?` endpoint key used to bind credentials to static
-    /// operator-configured targets and prevent TLS downgrade.
-    #[must_use]
-    pub fn endpoint_key(&self) -> String {
-        format!(
-            "{}://{}:{}{}",
-            self.scheme, self.host, self.port, self.path_prefix
-        )
-    }
-}
-
-/// Parses `http(s)://host:port(/prefix)?` or bare `host:port` (defaulting to `http`).
-/// Rejects embedded credentials, wildcards, query strings, fragments, and control characters.
-pub fn parse_seed_endpoint(raw: &str) -> QuorixResult<ParsedSeed> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(illegal("remote cluster seed must not be empty"));
-    }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(illegal(
-            "remote cluster seed must not contain whitespace or control characters",
-        ));
-    }
-    if trimmed.contains('@') {
-        return Err(illegal(
-            "remote cluster seed must not embed credentials; configure username and password in the node config file or environment",
-        ));
-    }
-    if trimmed.contains('?') || trimmed.contains('#') {
-        return Err(illegal(
-            "remote cluster seed must not contain query strings or fragments",
-        ));
-    }
-    let candidate = if trimmed.contains("://") {
-        trimmed.to_owned()
-    } else {
-        format!("http://{trimmed}")
-    };
-    let (scheme, host, port, path) = split_host(&candidate).ok_or_else(|| {
-        illegal(
-            "remote cluster seed must be [http(s)://]host:port(/prefix)? but was invalid"
-                .to_string(),
-        )
-    })?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err(illegal(format!(
-            "unsupported remote cluster scheme [{scheme}]; only [http] and [https] are allowed"
-        )));
-    }
-    if port == 0 {
-        return Err(illegal(
-            "remote cluster seed port must be between 1 and 65535",
-        ));
-    }
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower.contains('*') || path.contains("..") {
-        return Err(illegal(
-            "remote cluster seed must not contain wildcards or path traversal",
-        ));
-    }
-    Ok(ParsedSeed {
-        scheme,
-        host: host_lower,
-        port,
-        path_prefix: path.trim_end_matches('/').to_owned(),
-    })
-}
-
 /// Strips any embedded `user:pass@` authority portion before rendering a seed in `/_remote/info`.
 fn sanitize_seed_display(raw: &str) -> String {
     if let Some((scheme, rest)) = raw.split_once("://") {
@@ -353,183 +97,6 @@ fn sanitize_seed_display(raw: &str) -> String {
     } else {
         raw.rsplit_once('@').map_or(raw, |(_, a)| a).to_owned()
     }
-}
-
-fn effective_addresses(config: &RemoteClusterConfig) -> Vec<&str> {
-    if config.mode.eq_ignore_ascii_case("proxy")
-        && let Some(proxy) = config.proxy_address.as_deref()
-        && !proxy.trim().is_empty()
-    {
-        return vec![proxy.trim()];
-    }
-    config
-        .seeds
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .collect()
-}
-
-/// Returns `true` when `key` is a remote-cluster setting that must never be stored in or read
-/// from dynamic cluster settings (credentials, allowlist, TLS config).
-#[must_use]
-pub fn is_forbidden_cluster_setting(key: &str) -> bool {
-    if key == "cluster.remote.allowlist" || key.starts_with("cluster.remote.ssl.") {
-        return true;
-    }
-    if let Some(rest) = key.strip_prefix("cluster.remote.")
-        && let Some((_alias, field)) = rest.split_once('.')
-    {
-        return matches!(field, "username" | "password" | "api_key" | "headers")
-            || field.starts_with("headers.")
-            || field.starts_with("ssl.");
-    }
-    false
-}
-
-/// Validates dynamic `cluster.remote.*` setting values accepted via `_cluster/settings`.
-pub fn validate_cluster_setting(key: &str, value: &str) -> QuorixResult<()> {
-    let Some(rest) = key.strip_prefix("cluster.remote.") else {
-        return Ok(());
-    };
-    let Some((alias, field)) = rest.split_once('.') else {
-        return Ok(());
-    };
-    if alias.trim().is_empty() || alias.contains([':', ',', '*']) {
-        return Err(illegal(format!(
-            "invalid remote cluster alias [{alias}] in setting [{key}]"
-        )));
-    }
-    match field {
-        "skip_unavailable" | "transport.compress" => {
-            if value != "true" && value != "false" {
-                return Err(illegal(format!(
-                    "Failed to parse value [{value}] for setting [{key}] as only [true] or [false] are allowed."
-                )));
-            }
-        }
-        "mode" => {
-            if !matches!(value, "sniff" | "proxy") {
-                return Err(illegal(format!(
-                    "invalid value [{value}] for setting [{key}]; expected [sniff] or [proxy]"
-                )));
-            }
-        }
-        "node_connections" | "proxy_socket_connections" => {
-            let parsed = value.trim().parse::<u32>().map_err(|_| {
-                illegal(format!(
-                    "Failed to parse value [{value}] for setting [{key}]"
-                ))
-            })?;
-            if parsed == 0 {
-                return Err(illegal(format!(
-                    "Failed to parse value [{value}] for setting [{key}] must be >= 1"
-                )));
-            }
-        }
-        "seeds" | "proxy_address" => {
-            for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                parse_seed_endpoint(item)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Rebuilds settings-managed entries of [`RemoteClusterRegistry`] from `settings`, preserving
-/// static configs unless overridden and clearing removed aliases.
-pub(crate) fn sync_from_settings(
-    registry: &RemoteClusterRegistry,
-    runtime: &RemoteClusterRuntime,
-    settings: &ClusterSettings,
-) {
-    let static_configs = runtime.static_configs_snapshot();
-    let global_connect =
-        stored_text(settings, "cluster.remote.connect").is_none_or(|v| v != "false");
-    let global_max_conns = stored_text(settings, "cluster.remote.connections_per_cluster")
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|n| *n > 0);
-    let global_timeout = stored_text(settings, "cluster.remote.initial_connect_timeout");
-
-    // Collect all alias keys present in persistent or transient settings (transient wins).
-    let mut alias_keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for map in [&settings.persistent, &settings.transient] {
-        for key in map.keys() {
-            let Some(rest) = key.strip_prefix("cluster.remote.") else {
-                continue;
-            };
-            let Some((alias, field)) = rest.split_once('.') else {
-                continue;
-            };
-            if alias.is_empty() || alias == "node" || is_forbidden_cluster_setting(key) {
-                continue;
-            }
-            if let Some(text) = stored_text(settings, key) {
-                alias_keys
-                    .entry(alias.to_owned())
-                    .or_default()
-                    .insert(field.to_owned(), text);
-            }
-        }
-    }
-
-    let mut desired: Vec<RemoteClusterConfig> = Vec::new();
-    for (alias, fields) in alias_keys {
-        let mut cfg = static_configs
-            .get(&alias)
-            .cloned()
-            .unwrap_or_else(|| RemoteClusterConfig::new(&alias, Vec::new()));
-        cfg.from_settings = true;
-        cfg.connect = global_connect;
-        if global_max_conns.is_some() {
-            cfg.max_connections_per_cluster = global_max_conns;
-        }
-        if global_timeout.is_some() {
-            cfg.initial_connect_timeout.clone_from(&global_timeout);
-        }
-        if let Some(seeds) = fields.get("seeds") {
-            cfg.seeds = seeds
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-        }
-        if let Some(mode) = fields.get("mode") {
-            cfg.mode.clone_from(mode);
-        }
-        if let Some(proxy) = fields.get("proxy_address") {
-            cfg.proxy_address = (!proxy.trim().is_empty()).then(|| proxy.trim().to_owned());
-        }
-        if let Some(skip) = fields.get("skip_unavailable") {
-            cfg.skip_unavailable = skip.trim().eq_ignore_ascii_case("true");
-        }
-        if let Some(name) = fields.get("cluster_name") {
-            cfg.cluster_name = (!name.trim().is_empty()).then(|| name.trim().to_owned());
-        }
-        if let Some(server_name) = fields.get("server_name") {
-            cfg.server_name =
-                (!server_name.trim().is_empty()).then(|| server_name.trim().to_owned());
-        }
-        if let Some(conns) = fields.get("node_connections") {
-            cfg.node_connections = conns.trim().parse::<u32>().ok().filter(|n| *n > 0);
-        }
-        let has_endpoint = !cfg.seeds.is_empty()
-            || (cfg.mode.eq_ignore_ascii_case("proxy") && cfg.proxy_address.is_some());
-        if has_endpoint {
-            desired.push(cfg);
-        }
-    }
-
-    // Re-add static configs that have no dynamic override keys.
-    for (alias, cfg) in static_configs {
-        if !desired.iter().any(|c| c.alias == alias) {
-            desired.push(cfg);
-        }
-    }
-
-    let _ = registry.replace_settings_entries(desired);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2131,7 +1698,7 @@ mod tests {
         assert!(validate_remote_pattern("logs\x1b").is_err());
         assert!(validate_remote_pattern("logs-*").is_ok());
 
-        let eng = SingleNodeEngine::new().expect("engine");
+        let eng = crate::new_engine().expect("engine");
         let mut params = BTreeMap::new();
         params.insert("timeout".to_owned(), "1h".to_owned());
         let cfg = RemoteClusterConfig::new("east", vec!["127.0.0.1:9200".to_owned()]);

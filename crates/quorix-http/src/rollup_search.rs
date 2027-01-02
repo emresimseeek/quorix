@@ -34,40 +34,40 @@ fn is_marked(body: &serde_json::Value) -> bool {
 
 const ROLLUP_SETTING: &str = "index.plugins.rollup_index";
 
-impl SingleNodeEngine {
-    /// Whether the index `name` carries the rollup setting.
-    pub(crate) fn is_flagged_rollup_index(&self, name: &str) -> bool {
-        self.metadata_store()
-            .current_state()
-            .index_by_name(name)
-            .is_some_and(|meta| {
-                meta.settings
-                    .extra
-                    .get(ROLLUP_SETTING)
-                    .is_some_and(|value| value == "true")
-            })
-    }
-
-    /// Whether any index carries the rollup setting. The indices are scanned once per version of
-    /// the cluster state, not once per search.
-    pub(crate) fn has_rollup_flag(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        let state = self.metadata_store().current_state();
-        let version = state.state_version.saturating_add(1) << 1;
-        let seen = self.rollup_flag_seen.load(Ordering::Relaxed);
-        if seen & !1 == version {
-            return seen & 1 == 1;
-        }
-        let any = state.indices.iter().any(|(_, meta)| {
+/// Whether the index `name` carries the rollup setting.
+pub(crate) fn is_flagged_rollup_index(engine: &SingleNodeEngine, name: &str) -> bool {
+    engine
+        .metadata_store()
+        .current_state()
+        .index_by_name(name)
+        .is_some_and(|meta| {
             meta.settings
                 .extra
                 .get(ROLLUP_SETTING)
                 .is_some_and(|value| value == "true")
-        });
-        self.rollup_flag_seen
-            .store(version | u64::from(any), Ordering::Relaxed);
-        any
+        })
+}
+
+/// Whether any index carries the rollup setting. The indices are scanned once per version of
+/// the cluster state, not once per search.
+pub(crate) fn has_rollup_flag(engine: &SingleNodeEngine) -> bool {
+    use std::sync::atomic::Ordering;
+    let state = engine.metadata_store().current_state();
+    let version = state.state_version.saturating_add(1) << 1;
+    let seen = engine.rollup_flag_seen.load(Ordering::Relaxed);
+    if seen & !1 == version {
+        return seen & 1 == 1;
     }
+    let any = state.indices.iter().any(|(_, meta)| {
+        meta.settings
+            .extra
+            .get(ROLLUP_SETTING)
+            .is_some_and(|value| value == "true")
+    });
+    engine
+        .rollup_flag_seen
+        .store(version | u64::from(any), Ordering::Relaxed);
+    any
 }
 
 /// A search after the rollup rewrite.
@@ -119,15 +119,13 @@ pub(crate) fn prepare(
 ) -> QuorixResult<Prepared> {
     use quorix_common::QuorixError;
 
-    let Some(rollups) = engine
-        .ism_backend()
-        .jobs()
-        .map(|jobs| jobs.rollups.rollup_engine())
+    let Some(rollups) = crate::ism_live_backend::ism_backend(engine)
+        .and_then(|backend| backend.jobs().map(|jobs| jobs.rollups.rollup_engine()))
     else {
         return Ok(Prepared::default());
     };
     let jobs = rollups.list_jobs();
-    let flagged = engine.has_rollup_flag();
+    let flagged = has_rollup_flag(engine);
     if jobs.is_empty() && !flagged {
         return Ok(Prepared::default());
     }
@@ -149,7 +147,7 @@ pub(crate) fn prepare(
     let without_job = targets
         .iter()
         .zip(&by_target)
-        .position(|(target, owners)| owners.is_empty() && engine.is_flagged_rollup_index(target));
+        .position(|(target, owners)| owners.is_empty() && is_flagged_rollup_index(engine, target));
     if without_job.is_none() && by_target.iter().all(Vec::is_empty) {
         return Ok(Prepared::default());
     }

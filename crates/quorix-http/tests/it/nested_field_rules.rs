@@ -37,7 +37,7 @@ impl SecuredServer {
             },
             0,
         );
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let store = Arc::clone(engine.security_config_store());
         store
             .upsert_resource(

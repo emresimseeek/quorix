@@ -993,6 +993,42 @@ fn unavailable_response(reason: &str) -> Response<FullBytesBody> {
     response
 }
 
+static HTTP_SECURITY_STATES: std::sync::LazyLock<Mutex<HashMap<u64, Arc<HttpSecurityState>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Attaches `state` to `engine` so background tasks can validate live credentials, and mirrors
+/// whether enforcement is active onto `engine`'s lock-free flag.
+pub fn set_http_security_state(
+    engine: &crate::engine::SingleNodeEngine,
+    state: Arc<HttpSecurityState>,
+) {
+    engine.set_security_enforced(state.mode() == HttpSecurityMode::Enforced);
+    HTTP_SECURITY_STATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(engine.instance_id(), state);
+}
+
+/// Returns the HTTP security state attached to `engine`, when one has been bound.
+#[must_use]
+pub fn http_security_state(
+    engine: &crate::engine::SingleNodeEngine,
+) -> Option<Arc<HttpSecurityState>> {
+    HTTP_SECURITY_STATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&engine.instance_id())
+        .cloned()
+}
+
+/// Removes any security state stored for a dropped engine instance id.
+pub(crate) fn release_http_security_state(engine_id: u64) {
+    HTTP_SECURITY_STATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&engine_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

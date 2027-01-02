@@ -12,18 +12,18 @@ publish.workspace = true
 
 [features]
 default = ["all-plugins"]
-all-plugins = ["quorix-plugins/all-plugins"]
-plugin-ism = ["quorix-plugins/plugin-ism"]
-plugin-alerting = ["quorix-plugins/plugin-alerting"]
-plugin-ad = ["quorix-plugins/plugin-ad"]
-plugin-rollups = ["quorix-plugins/plugin-rollups"]
-plugin-ltr = ["quorix-plugins/plugin-ltr"]
-plugin-relevance = ["quorix-plugins/plugin-relevance"]
-plugin-flow = ["quorix-plugins/plugin-flow"]
-plugin-geo = ["quorix-plugins/plugin-geo"]
-plugin-obs = ["quorix-plugins/plugin-obs"]
-plugin-secana = ["quorix-plugins/plugin-secana"]
-plugin-wasm = ["quorix-plugins/plugin-wasm"]
+all-plugins = ["quorix-plugins/all-plugins", "quorix-engine/all-plugins"]
+plugin-ism = ["quorix-plugins/plugin-ism", "quorix-engine/plugin-ism"]
+plugin-alerting = ["quorix-plugins/plugin-alerting", "quorix-engine/plugin-alerting"]
+plugin-ad = ["quorix-plugins/plugin-ad", "quorix-engine/plugin-ad"]
+plugin-rollups = ["quorix-plugins/plugin-rollups", "quorix-engine/plugin-rollups"]
+plugin-ltr = ["quorix-plugins/plugin-ltr", "quorix-engine/plugin-ltr"]
+plugin-relevance = ["quorix-plugins/plugin-relevance", "quorix-engine/plugin-relevance"]
+plugin-flow = ["quorix-plugins/plugin-flow", "quorix-engine/plugin-flow"]
+plugin-geo = ["quorix-plugins/plugin-geo", "quorix-engine/plugin-geo"]
+plugin-obs = ["quorix-plugins/plugin-obs", "quorix-engine/plugin-obs"]
+plugin-secana = ["quorix-plugins/plugin-secana", "quorix-engine/plugin-secana"]
+plugin-wasm = ["quorix-plugins/plugin-wasm", "quorix-engine/plugin-wasm"]
 
 [dependencies]
 quorix-common.workspace = true
@@ -39,6 +39,7 @@ quorix-http-router.workspace = true
 quorix-http-codec.workspace = true
 quorix-http-cat.workspace = true
 quorix-http-proto.workspace = true
+quorix-engine = { workspace = true, default-features = false }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "http1", "http2"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
@@ -59,6 +60,7 @@ zstd = "0.14.5"
 [dev-dependencies]
 criterion = { workspace = true, default-features = false, features = ["cargo_bench_support"] }
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
+quorix-engine = { workspace = true, default-features = false, features = ["test-support"] }
 quorix-test-tls.workspace = true
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 

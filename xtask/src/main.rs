@@ -1,4 +1,4 @@
-//! Pure-Rust workspace automation and 24-crate acyclic DAG verification (`cargo xtask`).
+//! Pure-Rust workspace automation and 25-crate acyclic DAG verification (`cargo xtask`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 mod chaos;
 mod release_pipeline;
 
-/// Allowed internal dependency edges for all 24 Quorix workspace crates (23 production/conformance plus dev-only `quorix-test-tls`).
+/// Allowed internal dependency edges for all 25 Quorix workspace crates (24 production/conformance plus dev-only `quorix-test-tls`).
 ///
 /// Key architectural invariant: `quorix-agg -> quorix-query` is strictly one-way,
 /// and `quorix-search` coordinates above both.
@@ -124,8 +124,26 @@ const ALLOWED_DAG: &[(&str, &[&str])] = &[
         &["quorix-common", "quorix-http-router", "quorix-http-codec"],
     ),
     (
+        "quorix-engine",
+        &[
+            "quorix-http-proto",
+            "quorix-http-cat",
+            "quorix-http-codec",
+            "quorix-common",
+            "quorix-analysis",
+            "quorix-index",
+            "quorix-query",
+            "quorix-agg",
+            "quorix-search",
+            "quorix-cluster",
+            "quorix-security",
+            "quorix-plugins",
+        ],
+    ),
+    (
         "quorix-http",
         &[
+            "quorix-engine",
             "quorix-http-proto",
             "quorix-http-cat",
             "quorix-http-codec",
@@ -267,7 +285,8 @@ fn main() -> ExitCode {
 
 /// Hard per-crate `src/` `.rs` line ceilings (ratchet down after each split step; never raised).
 const LINE_CEILINGS: &[(&str, usize)] = &[
-    ("quorix-http", 183_000),
+    ("quorix-http", 110_000),
+    ("quorix-engine", 75_000),
     ("quorix-http-proto", 4_500),
     ("quorix-index", 130_000),
     ("quorix-query", 89_000),
@@ -312,7 +331,7 @@ fn count_rs_lines(dir: &Path) -> Result<usize, String> {
     Ok(total)
 }
 
-/// Hard non-test line ceiling for `crates/quorix-http/src/engine.rs` and each file under `engine/`.
+/// Hard non-test line ceiling for `crates/quorix-engine/src/engine.rs` and each file under `engine/`.
 const ENGINE_FILE_NON_TEST_CEILING: usize = 2_800;
 
 fn count_non_test_lines(source: &str) -> usize {
@@ -330,7 +349,7 @@ fn count_non_test_lines(source: &str) -> usize {
 }
 
 fn check_engine_file_ceilings(root: &Path) -> Result<(), String> {
-    let src_dir = root.join("crates/quorix-http/src");
+    let src_dir = root.join("crates/quorix-engine/src");
     let mut paths = vec![src_dir.join("engine.rs")];
     let engine_dir = src_dir.join("engine");
     if engine_dir.is_dir() {
@@ -451,6 +470,7 @@ fn run_check_dag() -> Result<String, String> {
 
     let mut summary = validate_workspace_dag(&graph)?;
     let root = Path::new(&metadata.workspace_root);
+    check_unscoped_mapping_allowlist(root)?;
     let mut src_counts = BTreeMap::new();
     for name in graph.keys().filter(|n| n.starts_with("quorix-")) {
         src_counts.insert(
@@ -473,6 +493,94 @@ fn run_check_dag() -> Result<String, String> {
         }
     }
     Ok(summary)
+}
+
+const UNSCOPED_MAPPING_ALLOWLIST: &[&str] = &[
+    "by_query.rs",
+    "core_handler.rs",
+    "derived_overlay.rs",
+    "engine/bulk.rs",
+    "engine/index_lifecycle.rs",
+    "engine/partial_aggs.rs",
+    "engine/query_rewrite.rs",
+    "engine/replica.rs",
+    "engine/search.rs",
+    "engine/search_scope.rs",
+    "engine/shard.rs",
+    "engine/stats.rs",
+    "engine/writes.rs",
+    "fetch_fields.rs",
+    "inner_hits.rs",
+    "ltr_sltr.rs",
+    "percolate_body.rs",
+    "profile.rs",
+    "stored_hit_fields.rs",
+    "term_vectors.rs",
+    "user_scope.rs",
+];
+
+fn check_unscoped_mapping_allowlist(root: &Path) -> Result<(), String> {
+    let mut violations = Vec::new();
+    for crate_name in ["quorix-engine", "quorix-http"] {
+        let src_dir = root.join("crates").join(crate_name).join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files)?;
+        for path in files {
+            let rel = path
+                .strip_prefix(&src_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "field_rules.rs" {
+                continue;
+            }
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            check_unscoped_mapping_source(&rel, &text, &mut violations);
+        }
+    }
+    if violations.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "unscoped mapping or field-type helper violations:\n{}",
+        violations.join("\n")
+    ))
+}
+
+fn check_unscoped_mapping_source(rel: &str, text: &str, violations: &mut Vec<String>) {
+    if text.contains("unscoped_mapping") && !UNSCOPED_MAPPING_ALLOWLIST.contains(&rel) {
+        violations.push(format!("{rel}: unexpected unscoped_mapping access"));
+    }
+    if text.contains("field_or_flat_leaf_type_for_targets(") && rel != "engine/field_validation.rs"
+    {
+        violations.push(format!(
+            "{rel}: use field_or_flat_leaf_type_for_targets_sec"
+        ));
+    }
+    if text.contains(".field_kind(") && !matches!(rel, "cluster_settings.rs" | "scripts_handler.rs")
+    {
+        violations.push(format!("{rel}: use field_kind_sec"));
+    }
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?
+            .path();
+        if path.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// Every test program links the whole engine again, so a crate has one, `tests/it`. Any other
@@ -1041,5 +1149,24 @@ mod tests {
         let err = evaluate_benchmarks(&baseline, &current, 5.0).expect_err("missing must fail");
         assert!(err.contains("priority_dfa_routing/mixed"));
         assert!(err.contains("MISSING"));
+    }
+
+    #[test]
+    fn unscoped_mapping_check_enforces_engine_and_http_allowlists() {
+        let mut v = Vec::new();
+        check_unscoped_mapping_source("engine/search.rs", "x.unscoped_mapping()", &mut v);
+        assert!(v.is_empty());
+        check_unscoped_mapping_source("new_handler.rs", "x.unscoped_mapping()", &mut v);
+        check_unscoped_mapping_source(
+            "engine/search.rs",
+            "field_or_flat_leaf_type_for_targets(a)",
+            &mut v,
+        );
+        check_unscoped_mapping_source(
+            "engine/field_validation.rs",
+            "field_or_flat_leaf_type_for_targets(a)",
+            &mut v,
+        );
+        assert_eq!(v.len(), 2, "{v:?}");
     }
 }

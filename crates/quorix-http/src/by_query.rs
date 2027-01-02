@@ -4787,7 +4787,7 @@ mod tests {
 
     #[test]
     fn local_snapshot_pager_isolates_snapshot_applies_rules_and_releases() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine.create_index("s", b"{}").expect("create");
         let docs = [
             (
@@ -5099,7 +5099,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("rt");
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine.create_index("dst", b"{}").expect("create");
         engine
             .set_replication_hook(Arc::new(NotPrimaryHook))
@@ -5195,7 +5195,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("rt");
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine.create_index("rd_dst", b"{}").expect("create");
         let mk_plan = |vk: VersionKind| Plan {
             kind: Kind::Reindex,
@@ -5338,7 +5338,7 @@ mod tests {
                         max_docs: u64,
                         script: Option<&str>,
                         expect: (u64, u64, u64, u64, u64)| {
-            let engine = SingleNodeEngine::new().expect("engine");
+            let engine = crate::new_engine().expect("engine");
             engine.create_index(idx, b"{}").expect("create");
             for i in 0..seed_conflicts {
                 engine
@@ -5425,7 +5425,7 @@ mod tests {
             );
             assert_eq!(got, expect, "cluster case {idx}");
 
-            let engine2 = SingleNodeEngine::new().expect("engine2");
+            let engine2 = crate::new_engine().expect("engine2");
             engine2.create_index(idx, b"{}").expect("create2");
             for i in 0..seed_conflicts {
                 engine2
@@ -5482,7 +5482,7 @@ mod tests {
 
     #[test]
     fn delete_not_found_with_external_version_matches_on_local_and_routed_paths() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine.create_index("dn_dst", b"{}").expect("create");
         engine
             .index_doc(

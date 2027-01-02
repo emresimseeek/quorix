@@ -21,7 +21,7 @@ use quorix_common::{
 use quorix_http::ingest::{IngestDoc, PipelineDef, execute_pipeline};
 use quorix_http::{
     CoreHttpHandler, FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle,
-    SingleNodeEngine, UnifiedHttpHandler,
+    UnifiedHttpHandler,
 };
 use quorix_search::{
     ByQueryExecutionResult, ByQueryIndexBackend, ByQueryScanBatch, ByQueryService,
@@ -68,7 +68,7 @@ async fn start_node() -> Node {
         .await
         .expect("bind");
     let addr = server.local_addr();
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let handler = Arc::new(CoreHttpHandler::new(Arc::clone(&engine), info));
     let handle = server.start(handler);
     Node {
@@ -451,7 +451,7 @@ async fn start_full_node() -> Node {
         .await
         .expect("bind");
     let addr = server.local_addr();
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let handler = Arc::new(UnifiedHttpHandler::new(engine, info));
     let handle = server.start(handler);
     Node {

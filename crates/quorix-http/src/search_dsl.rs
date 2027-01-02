@@ -6,7 +6,6 @@
 //! [`quorix_query::parse_query_dsl_bytes`] for the streaming Query DSL parser.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use quorix_agg::{
     AggKind, AggTree, MetricAggSpec, PercentileMethod, PipelineAggSpec, TopHitsSpec,
@@ -125,46 +124,7 @@ fn parse_err(reason: impl Into<String>) -> QuorixError {
     }
 }
 
-/// Parses an OpenSearch duration string (`"500ms"`, `"5s"`, `"1m"`, `"2h"`, `"1d"`, `"-1"`).
-///
-/// Returns `Ok(None)` for `-1` (no timeout).
-pub fn parse_timeout(raw: &str) -> QuorixResult<Option<Duration>> {
-    let s = raw.trim();
-    if s == "-1" {
-        return Ok(None);
-    }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(s.len());
-    let (num, unit) = s.split_at(split);
-    let value: f64 = num.parse().map_err(|_| {
-        illegal(format!(
-            "failed to parse setting [timeout] with value [{raw}]"
-        ))
-    })?;
-    let secs = match unit {
-        "nanos" => value / 1e9,
-        "micros" => value / 1e6,
-        "ms" => value / 1e3,
-        "s" => value,
-        "m" => value * 60.0,
-        "h" => value * 3600.0,
-        "d" => value * 86_400.0,
-        "" if value == 0.0 => 0.0,
-        _ => {
-            return Err(illegal(format!(
-                "failed to parse setting [timeout] with value [{raw}] as a time value: unit is missing or unrecognized"
-            )));
-        }
-    };
-    let secs = secs.max(0.0);
-    let duration = Duration::try_from_secs_f64(secs).map_err(|_| {
-        illegal(format!(
-            "failed to parse setting [timeout] with value [{raw}] as a time value: value is out of range"
-        ))
-    })?;
-    Ok(Some(duration))
-}
+pub use crate::async_search_store::parse_timeout;
 
 fn parse_bool_param(name: &str, raw: &str) -> QuorixResult<bool> {
     match raw {
@@ -3649,6 +3609,8 @@ pub fn write_signed(out: &mut Vec<u8>, v: i64) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn no_params() -> BTreeMap<String, String> {

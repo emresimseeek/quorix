@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
-    HttpSecurityMode, HttpServerConfig, NodeHandshakeInfo, QuorixHttpServer, SingleNodeEngine,
-    UnifiedHttpHandler, job_runner::run_jobs_once,
+    HttpSecurityMode, HttpServerConfig, NodeHandshakeInfo, QuorixHttpServer, UnifiedHttpHandler,
+    job_runner::run_jobs_once,
 };
 use quorix_security::base64_encode;
 use serde_json::{Value, json};
@@ -94,7 +94,7 @@ fn delete_policy() -> String {
 
 #[tokio::test]
 async fn policy_of_a_user_without_delete_right_cannot_delete_an_index() {
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let store = Arc::clone(engine.security_config_store());
     let user = |name: &str, password: &str, role: &str| {
         store

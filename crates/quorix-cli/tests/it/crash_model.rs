@@ -220,7 +220,7 @@ impl NodeDisk {
             LocalWalMetadataStore::open(&meta, self.node_id, self.label).expect("meta store"),
         );
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-        let engine = SingleNodeEngine::with_store_and_persistence(
+        let engine = quorix_http::engine_with_store_and_persistence(
             Arc::clone(&store),
             pools,
             DEFAULT_INDEXING_BUFFER_BYTES,
@@ -1079,7 +1079,7 @@ fn reopen_faulting(
             LocalWalMetadataStore::open(&meta, disk.node_id, disk.label).expect("meta store"),
         );
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-        let engine = SingleNodeEngine::with_store_and_persistence(
+        let engine = quorix_http::engine_with_store_and_persistence(
             Arc::clone(&store),
             pools,
             DEFAULT_INDEXING_BUFFER_BYTES,
@@ -1127,7 +1127,7 @@ async fn single_copy_disk_persistence_fault_injection_crash_model() {
             LocalWalMetadataStore::open(&meta, disk.node_id, disk.label).expect("meta store"),
         );
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-        let engine = SingleNodeEngine::with_store_and_persistence(
+        let engine = quorix_http::engine_with_store_and_persistence(
             Arc::clone(&store),
             pools,
             DEFAULT_INDEXING_BUFFER_BYTES,

@@ -86,7 +86,7 @@ fn breakers() -> CircuitBreakerRegistry {
 
 impl Node {
     async fn start() -> Self {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let config = HttpServerConfig::default()
             .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_header_read_timeout(Duration::from_secs(5));
@@ -705,17 +705,16 @@ async fn validate_query_explain_and_termvectors_with_fls() {
     // Direct engine FLS test on term_vectors: `secret` MUST be filtered out!
     let fls_sec =
         SecurityContext::unrestricted().with_fls(FlsPolicy::Include(vec!["body".to_owned()]));
-    let tv_fls = node
-        .engine
-        .term_vectors(
-            &TermVectorsRequest {
-                index: Some("art".to_owned()),
-                id: Some("1".to_owned()),
-                ..TermVectorsRequest::default()
-            },
-            &fls_sec,
-        )
-        .expect("term_vectors fls");
+    let tv_fls = quorix_http::term_vectors::term_vectors(
+        &node.engine,
+        &TermVectorsRequest {
+            index: Some("art".to_owned()),
+            id: Some("1".to_owned()),
+            ..TermVectorsRequest::default()
+        },
+        &fls_sec,
+    )
+    .expect("term_vectors fls");
     assert!(tv_fls.term_vectors.iter().any(|f| f.field == "body"));
     assert!(!tv_fls.term_vectors.iter().any(|f| f.field == "secret"));
 

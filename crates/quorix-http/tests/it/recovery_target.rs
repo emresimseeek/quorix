@@ -100,7 +100,7 @@ fn engine() -> Arc<SingleNodeEngine> {
         "recovery-target",
     ));
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    SingleNodeEngine::with_store_and_persistence(
+    quorix_http::engine_with_store_and_persistence(
         store,
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,

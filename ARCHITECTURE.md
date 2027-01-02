@@ -22,9 +22,9 @@ This guide describes Quorix's project goals, toolchain policy, workspace layout,
 
 ---
 
-## 24-Crate Acyclic Workspace Layout
+## 25-Crate Acyclic Workspace Layout
 
-All 24 workspace crates (23 production/conformance plus `quorix-test-tls` for dev-dependencies) live in a flat layout under `crates/quorix-*`, orchestrated by a pure-Rust `xtask/` crate (`.cargo/config.toml` alias `cargo xtask`).
+All 25 workspace crates (24 production/conformance plus `quorix-test-tls` for dev-dependencies) live in a flat layout under `crates/quorix-*`, orchestrated by a pure-Rust `xtask/` crate (`.cargo/config.toml` alias `cargo xtask`).
 
 Supporting top-level directories:
 - `proto/` — Shared Protobuf definitions (RPC, OpenRaft, `.qseg`/`.qmeta` metadata).
@@ -76,7 +76,7 @@ The `quorix` server forms its cluster with `quorix-transport` and `quorix-raft`,
 
 ## Strict Dependency DAG Rules
 
-- **Zero cycles** are allowed across all 24 workspace crates.
+- **Zero cycles** are allowed across all 25 workspace crates.
 - **`quorix-agg` → `quorix-query` must remain strictly one-way.** `quorix-query` must never depend on `quorix-agg`.
 - **`quorix-search`** sits above both `quorix-query` and `quorix-agg` (plus `quorix-vector` and `quorix-painless`) to coordinate search and aggregation execution.
 - Validate the dependency DAG on every `Cargo.toml` change via:

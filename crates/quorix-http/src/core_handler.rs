@@ -9,7 +9,6 @@
 
 pub(crate) mod steps;
 
-pub(crate) use steps::HeldSearch;
 pub use steps::{InnerSearch, Plan, Rendered, apply_response_pipeline, plan};
 
 use std::borrow::Cow;
@@ -19,13 +18,12 @@ use std::time::{Duration, Instant};
 
 use hyper::body::Bytes;
 use hyper::{Method, Response, StatusCode};
-use quorix_common::FieldMapping;
 use quorix_common::{
     BoxFuture, FieldType, OpenSearchErrorBody, OpenSearchErrorEnvelope, QuorixError, QuorixResult,
     RootCause, SecurityContext,
 };
 use quorix_index::{ConcurrencyCheck, VersionType};
-use quorix_query::{Query, RangeBound, RangeValue, moment};
+use quorix_query::{Query, moment};
 use quorix_search::{SearchRequest, SourceFilter};
 
 use crate::doc_reads::{
@@ -260,22 +258,7 @@ fn empty(status: StatusCode) -> Resp {
     json_response(status, Bytes::new())
 }
 
-pub(crate) fn param_bool(
-    params: &BTreeMap<String, String>,
-    name: &str,
-    default: bool,
-) -> QuorixResult<bool> {
-    match params.get(name).map(String::as_str) {
-        None => Ok(default),
-        Some("" | "true") => Ok(true),
-        Some("false") => Ok(false),
-        Some(other) => Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "Failed to parse value [{other}] as only [true] or [false] are allowed for parameter [{name}]"
-            ),
-        }),
-    }
-}
+pub(crate) use quorix_http_proto::params::param_bool;
 
 fn param_num<T: std::str::FromStr>(
     params: &BTreeMap<String, String>,
@@ -1584,229 +1567,7 @@ fn refuse_remote_indices(expr: Option<&str>) -> QuorixResult<()> {
     }
 }
 
-fn lookup_field_mapping<'a>(
-    meta: &'a quorix_common::IndexMetadata,
-    path: &str,
-) -> Option<&'a FieldMapping> {
-    let field = meta.mapping.get_field_path(path)?;
-    // Resolve one alias hop so query validation checks the target field's type and analyzer.
-    if field.field_type == FieldType::Alias
-        && let Some(target) = field.alias_path.as_deref()
-        && let Some(resolved) = meta.mapping.get_field_path(target)
-    {
-        return Some(resolved);
-    }
-    Some(field)
-}
-
-fn is_text_like_field(ft: FieldType) -> bool {
-    matches!(
-        ft,
-        FieldType::Text
-            | FieldType::Keyword
-            | FieldType::Wildcard
-            | FieldType::ConstantKeyword
-            | FieldType::MatchOnlyText
-            | FieldType::SearchAsYouType
-            | FieldType::FlatObject
-    )
-}
-
-fn is_numeric_field(ft: FieldType) -> bool {
-    matches!(
-        ft,
-        FieldType::Byte
-            | FieldType::Short
-            | FieldType::Integer
-            | FieldType::Long
-            | FieldType::UnsignedLong
-            | FieldType::HalfFloat
-            | FieldType::Float
-            | FieldType::Double
-            | FieldType::ScaledFloat
-    )
-}
-
-fn range_bound_keyword(bound: &RangeBound) -> Option<&str> {
-    match bound {
-        RangeBound::Included(RangeValue::Keyword(s))
-        | RangeBound::Excluded(RangeValue::Keyword(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-/// Rank feature fields only answer `rank_feature` queries.
-fn reject_rank_feature_field(meta: &quorix_common::IndexMetadata, field: &str) -> QuorixResult<()> {
-    if let Some(mapping) = lookup_field_mapping(meta, field)
-        && matches!(
-            mapping.field_type,
-            FieldType::RankFeature | FieldType::RankFeatures
-        )
-    {
-        return Err(QuorixError::QueryShard {
-            reason: format!(
-                "Queries on [{}] fields are not supported",
-                mapping.field_type
-            ),
-            cause: None,
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_query_against_meta(
-    meta: &quorix_common::IndexMetadata,
-    query: &Query,
-) -> QuorixResult<()> {
-    match query {
-        Query::CombinedFields(q) => {
-            let mut shared: Option<String> = None;
-            for spec in &q.fields {
-                let name = spec.split('^').next().unwrap_or(spec);
-                if let Some(mapping) = lookup_field_mapping(meta, name)
-                    && !name.contains('*')
-                    && matches!(
-                        mapping.field_type,
-                        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
-                    )
-                {
-                    let analyzer = quorix_index::field_search_analyzer(mapping)
-                        .or(mapping.analyzer.as_deref())
-                        .unwrap_or("default")
-                        .to_owned();
-                    match &shared {
-                        Some(first) if *first != analyzer => {
-                            return Err(QuorixError::IllegalArgument {
-                                reason: "All fields in [combined_fields] query must have the same search analyzer"
-                                    .to_owned(),
-                            });
-                        }
-                        _ => shared = Some(analyzer),
-                    }
-                }
-            }
-            for spec in &q.fields {
-                let name = spec.split('^').next().unwrap_or(spec);
-                if name.contains('*') {
-                    continue;
-                }
-                if let Some(mapping) = lookup_field_mapping(meta, name)
-                    && !matches!(
-                        mapping.field_type,
-                        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
-                    )
-                {
-                    return Err(QuorixError::query_creation_failed(
-                        QuorixError::IllegalArgument {
-                            reason: format!(
-                                "Field [{name}] of type [{}] does not support [combined_fields] queries",
-                                mapping.field_type.as_str()
-                            ),
-                        },
-                    ));
-                }
-            }
-        }
-        Query::Wildcard(q) => {
-            if let Some(mapping) = lookup_field_mapping(meta, &q.field)
-                && !is_text_like_field(mapping.field_type)
-                && mapping.field_type != quorix_common::FieldType::Derived
-            {
-                return Err(QuorixError::QueryShard {
-                    reason: format!(
-                        "Can only use wildcard queries on keyword and text fields - not on [{}] which is of type [{}]",
-                        q.field,
-                        mapping.field_type.as_str()
-                    ),
-                    cause: None,
-                });
-            }
-        }
-        Query::Prefix(q) => {
-            if let Some(mapping) = lookup_field_mapping(meta, &q.field)
-                && !is_text_like_field(mapping.field_type)
-                && mapping.field_type != quorix_common::FieldType::Derived
-            {
-                return Err(QuorixError::QueryShard {
-                    reason: format!(
-                        "Can only use prefix queries on keyword and text fields - not on [{}] which is of type [{}]",
-                        q.field,
-                        mapping.field_type.as_str()
-                    ),
-                    cause: None,
-                });
-            }
-        }
-        Query::Range(q) => {
-            reject_rank_feature_field(meta, &q.field)?;
-            if let Some(mapping) = lookup_field_mapping(meta, &q.field) {
-                for bound in [&q.lower, &q.upper] {
-                    if let Some(raw) = range_bound_keyword(bound) {
-                        let floating = matches!(
-                            mapping.field_type,
-                            FieldType::Float
-                                | FieldType::HalfFloat
-                                | FieldType::Double
-                                | FieldType::ScaledFloat
-                        );
-                        let unparsable = if floating {
-                            // Java accepts surrounding whitespace and `f`/`d` suffixes.
-                            quorix_query::float_lit::parse_java_f64(raw).is_err()
-                        } else {
-                            raw.parse::<f64>().is_err()
-                        };
-                        if is_numeric_field(mapping.field_type) && unparsable {
-                            return Err(QuorixError::query_creation_failed(
-                                QuorixError::IllegalArgument {
-                                    reason: format!("For input string: \"{raw}\""),
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        Query::Term(q) => reject_rank_feature_field(meta, &q.field)?,
-        Query::Match(q) => reject_rank_feature_field(meta, &q.field)?,
-        Query::RankFeature(q) => {
-            if let Some(mapping) = lookup_field_mapping(meta, &q.field) {
-                if mapping.field_type != FieldType::RankFeature {
-                    return Err(QuorixError::QueryShard {
-                        reason: format!(
-                            "[rank_feature] query only works on [rank_feature] fields and features of [rank_features] fields, not [{}]",
-                            mapping.field_type
-                        ),
-                        cause: None,
-                    });
-                }
-                if matches!(q.function, quorix_query::RankFeatureFunction::Log { .. })
-                    && !quorix_index::mapping::schema::field_positive_score_impact(mapping)
-                {
-                    return Err(QuorixError::QueryShard {
-                        reason: "failed to create query: Cannot use the [log] function with a field that has a negative score impact as it would trigger negative scores".to_owned(),
-                        cause: None,
-                    });
-                }
-            }
-        }
-        Query::Bool(b) => {
-            for sub in b
-                .must
-                .iter()
-                .chain(&b.filter)
-                .chain(&b.should)
-                .chain(&b.must_not)
-            {
-                validate_query_against_meta(meta, sub)?;
-            }
-        }
-        Query::ConstantScore(c) => validate_query_against_meta(meta, &c.filter)?,
-        Query::Nested(n) => validate_query_against_meta(meta, &n.query)?,
-        Query::FunctionScore(f) => validate_query_against_meta(meta, &f.query)?,
-        _ => {}
-    }
-    Ok(())
-}
+pub(crate) use crate::field_query_checks::validate_query_against_meta;
 
 fn validate_query_field_types(
     engine: &SingleNodeEngine,
@@ -2602,8 +2363,7 @@ impl SearchRun<'_> {
 
         normalize_sort_values_and_order(engine, scope, &request.sort, result);
         if quorix_query::joining::query_has_inner_hits(&request.query) {
-            engine
-                .populate_inner_hits(scope, &request.query, result, sec)
+            crate::inner_hits::populate_inner_hits(engine, scope, &request.query, result, sec)
                 .map_err(|err| self.fetch_failed(err))?;
         }
         engine.populate_ignored_metadata(scope, result, sec);
@@ -6550,7 +6310,7 @@ mod shard_answer_tests {
             "wal-repl-test",
         ));
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-        let engine = SingleNodeEngine::with_store_and_persistence(
+        let engine = crate::engine_with_store_and_persistence(
             store,
             pools,
             8 * 1024 * 1024,
@@ -6758,7 +6518,7 @@ mod shard_answer_tests {
             }
         }
 
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine.enable_multi_shard_for_test("split_wait");
         engine
             .create_index(
@@ -6875,7 +6635,7 @@ mod shard_answer_tests {
             .expect("single-blocking runtime");
 
         rt.block_on(async {
-            let engine = SingleNodeEngine::new().expect("engine");
+            let engine = crate::new_engine().expect("engine");
             engine
                 .create_index("search_ok", br#"{}"#)
                 .expect("create index");
@@ -6954,7 +6714,7 @@ mod shard_answer_tests {
 
     #[test]
     fn bulk_delete_matches_opensearch_for_missing_versions_and_repeated_ids() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine.create_index("del_t", b"{}").expect("create");
         let a = engine
             .index_doc("del_t", Some("a"), br#"{"n":1}"#, &WriteOptions::default())
@@ -7109,7 +6869,7 @@ mod shard_answer_tests {
             "wal-fail-test",
         ));
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-        let engine = SingleNodeEngine::with_store_and_persistence(
+        let engine = crate::engine_with_store_and_persistence(
             store,
             pools,
             8 * 1024 * 1024,
@@ -7212,7 +6972,7 @@ mod shard_answer_tests {
 
     #[test]
     fn mixed_bulk_preserves_seq_no_order_across_index_delete_and_update() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine
             .create_index("seq_ord", br#"{"settings":{"number_of_shards":1}}"#)
             .expect("create");
@@ -7273,7 +7033,7 @@ mod shard_answer_tests {
 
     #[test]
     fn bulk_refuses_internal_and_update_versions_before_executing() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine
             .create_index("bv", br#"{"settings":{"number_of_shards":1}}"#)
             .expect("create");
@@ -7454,7 +7214,7 @@ mod shard_answer_tests {
 
     #[test]
     fn bulk_noop_update_reports_shard_copies() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine
             .create_index("noop_s", br#"{"settings":{"number_of_replicas":0}}"#)
             .expect("create");
@@ -7500,7 +7260,7 @@ mod shard_answer_tests {
 
     #[test]
     fn bulk_pipeline_reroute_and_alias_keep_item_order() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine
             .create_index("pa", br#"{"settings":{"number_of_shards":1}}"#)
             .expect("create pa");
@@ -7612,7 +7372,7 @@ mod shard_answer_tests {
 
     #[test]
     fn bulk_pipeline_error_reports_rewritten_id() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine
             .create_index(
                 "pe_idx",
@@ -7680,7 +7440,7 @@ mod shard_answer_tests {
             }
         }
         let setup = || {
-            let engine = SingleNodeEngine::new().expect("engine");
+            let engine = crate::new_engine().expect("engine");
             engine
                 .create_index("ma", br#"{"settings":{"number_of_shards":1}}"#)
                 .expect("create ma");
@@ -8071,7 +7831,7 @@ mod shard_answer_tests {
 
     #[test]
     fn bulk_require_alias_checks_post_pipeline_index_on_both_paths() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine
             .create_index("ra_src", br#"{"settings":{"number_of_shards":1}}"#)
             .expect("create ra_src");
@@ -8165,7 +7925,7 @@ mod shard_answer_tests {
     fn bulk_sequential_item_id_prevents_alias_move_reordering() {
         // Verify that a sequential item (e.g. `routing` on `mb_alias/shared_id`) keeps any other
         // item naming `shared_id` (even on a different concrete index) off the fast path.
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         engine
             .create_index("sm_a", br#"{"settings":{"number_of_shards":1}}"#)
             .expect("create sm_a");
