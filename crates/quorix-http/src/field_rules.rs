@@ -389,10 +389,16 @@ mod tests {
         "by_query.rs",
         "core_handler.rs",
         "derived_overlay.rs",
-        "engine.rs",
+        "engine/bulk.rs",
+        "engine/index_lifecycle.rs",
         "engine/partial_aggs.rs",
+        "engine/query_rewrite.rs",
         "engine/replica.rs",
+        "engine/search.rs",
+        "engine/search_scope.rs",
+        "engine/shard.rs",
         "engine/stats.rs",
+        "engine/writes.rs",
         "fetch_fields.rs",
         "inner_hits.rs",
         "ltr_sltr.rs",
@@ -438,7 +444,9 @@ mod tests {
             {
                 violations.push(format!("{rel}: unexpected unscoped_mapping access"));
             }
-            if text.contains("field_or_flat_leaf_type_for_targets(") && rel != "engine.rs" {
+            if text.contains("field_or_flat_leaf_type_for_targets(")
+                && rel != "engine/field_validation.rs"
+            {
                 violations.push(format!(
                     "{rel}: use field_or_flat_leaf_type_for_targets_sec"
                 ));

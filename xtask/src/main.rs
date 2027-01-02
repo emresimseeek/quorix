@@ -302,6 +302,67 @@ fn count_rs_lines(dir: &Path) -> Result<usize, String> {
     Ok(total)
 }
 
+/// Hard non-test line ceiling for `crates/quorix-http/src/engine.rs` and each file under `engine/`.
+const ENGINE_FILE_NON_TEST_CEILING: usize = 2_800;
+
+fn count_non_test_lines(source: &str) -> usize {
+    let lines: Vec<&str> = source.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim() == "#[cfg(test)]"
+            && lines
+                .get(i + 1)
+                .is_some_and(|next| next.trim().starts_with("mod tests"))
+        {
+            return i;
+        }
+    }
+    lines.len()
+}
+
+fn check_engine_file_ceilings(root: &Path) -> Result<(), String> {
+    let src_dir = root.join("crates/quorix-http/src");
+    let mut paths = vec![src_dir.join("engine.rs")];
+    let engine_dir = src_dir.join("engine");
+    if engine_dir.is_dir() {
+        let mut sub: Vec<_> = fs::read_dir(&engine_dir)
+            .map_err(|e| format!("failed to read {}: {e}", engine_dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to read entry in {}: {e}", engine_dir.display()))?
+            .into_iter()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !n.ends_with("_tests.rs") && n != "test_helpers.rs")
+            })
+            .collect();
+        sub.sort();
+        paths.extend(sub);
+    }
+
+    let mut errors = Vec::new();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let source = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let non_test = count_non_test_lines(&source);
+        if non_test > ENGINE_FILE_NON_TEST_CEILING {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            errors.push(format!(
+                "engine file `{}` has {non_test} non-test lines, exceeding ceiling {ENGINE_FILE_NON_TEST_CEILING}",
+                rel.display()
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(())
+}
+
 fn check_line_ceilings(counts: &BTreeMap<String, usize>) -> Result<Vec<String>, String> {
     let mut errors = Vec::new();
     let mut notes = Vec::new();
@@ -391,6 +452,7 @@ fn run_check_dag() -> Result<String, String> {
         summary.push('\n');
         summary.push_str(&note);
     }
+    check_engine_file_ceilings(root)?;
     for pkg in &metadata.packages {
         for target in &pkg.targets {
             if member_ids.contains(pkg.id.as_str()) && target.kind.iter().any(|k| k == "test") {
@@ -875,6 +937,14 @@ mod tests {
         counts.insert("quorix-http-cat".to_owned(), 5_001);
         let err = check_line_ceilings(&counts).expect_err("exceeding ceiling must fail");
         assert!(err.contains("quorix-http-cat"), "{err}");
+    }
+
+    #[test]
+    fn engine_non_test_line_count_stops_at_cfg_test_mod() {
+        let src = "fn a() {}\nfn b() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        assert_eq!(count_non_test_lines(src), 2);
+        let no_tests = "fn a() {}\nfn b() {}\nfn c() {}\n";
+        assert_eq!(count_non_test_lines(no_tests), 3);
     }
 
     #[test]
