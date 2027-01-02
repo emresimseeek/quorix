@@ -42,7 +42,7 @@ use crate::runtime_error::{
 };
 use crate::token::Span;
 use crate::value::ValueTag;
-use crate::vm_ctx::{ScriptHelperVtable, ScriptVmCtx};
+use crate::vm_ctx::{CANCEL_CHECK_MASK, ScriptHelperVtable, ScriptVmCtx};
 
 use super::runtime::{
     CMP_EQ, CMP_FULL_MATCH, CMP_GE, CMP_GT, CMP_LE, CMP_LT, CMP_MATCH, CMP_NE, CMP_REF_EQ,
@@ -63,6 +63,7 @@ const OFF_LIST_PUSH: i32 = offset_of!(ScriptHelperVtable, list_push) as i32;
 const OFF_ALLOC_MAP: i32 = offset_of!(ScriptHelperVtable, alloc_map) as i32;
 const OFF_MAP_INSERT: i32 = offset_of!(ScriptHelperVtable, map_insert) as i32;
 const OFF_SET_ERROR: i32 = offset_of!(ScriptHelperVtable, set_error) as i32;
+const OFF_CHECK_CANCEL: i32 = offset_of!(ScriptHelperVtable, check_cancel) as i32;
 const OFF_LOAD_CONST: i32 = offset_of!(ScriptHelperVtable, load_const) as i32;
 const OFF_LOAD_GLOBAL: i32 = offset_of!(ScriptHelperVtable, load_global) as i32;
 const OFF_STATIC_FIELD: i32 = offset_of!(ScriptHelperVtable, static_field) as i32;
@@ -1696,6 +1697,24 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
             .ins()
             .brif(positive, cont, &[], error_block, &[code_val.into()]);
         self.builder.switch_to_block(cont);
+        // Poll cooperative cancellation every 4,096 loop back-edges on a cold branch.
+        // Jumps straight to `error_block` so `try/catch` cannot swallow cancellation.
+        let mask = self.builder.ins().iconst(types::I64, CANCEL_CHECK_MASK);
+        let masked = self.builder.ins().band(fuel, mask);
+        let should_check = self.builder.ins().icmp_imm_s(IntCC::Equal, masked, 0);
+        let cancel_block = self.builder.create_block();
+        let dec_block = self.builder.create_block();
+        self.builder.set_cold_block(cancel_block);
+        self.builder
+            .ins()
+            .brif(should_check, cancel_block, &[], dec_block, &[]);
+        self.builder.switch_to_block(cancel_block);
+        let status = self.call_helper_raw(OFF_CHECK_CANCEL, &[self.ptr_ty], &[self.ctx_ptr]);
+        let ok = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 0);
+        self.builder
+            .ins()
+            .brif(ok, dec_block, &[], error_block, &[status.into()]);
+        self.builder.switch_to_block(dec_block);
         let next = self.builder.ins().iadd_imm_s(fuel, -1);
         self.builder
             .ins()

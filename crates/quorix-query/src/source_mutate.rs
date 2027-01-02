@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use quorix_common::{QuorixError, QuorixResult};
+use quorix_common::{CancellationToken, QuorixError, QuorixResult};
 use quorix_painless::{
     CompiledBytecode, DefValue, SCRIPT_ARENA_MAX_CHUNKS, ScriptArena, ScriptContext, Tier0Inputs,
     Tier0Vm, ValueTag, compile_tier0,
@@ -80,6 +80,7 @@ pub struct CompiledSourceMutator {
     arena: ScriptArena,
     source: String,
     lang: String,
+    cancel: Option<CancellationToken>,
 }
 
 impl std::fmt::Debug for CompiledSourceMutator {
@@ -116,7 +117,14 @@ impl CompiledSourceMutator {
             arena,
             source: spec.source.clone(),
             lang: spec.lang.clone(),
+            cancel: None,
         })
+    }
+
+    /// Binds a cooperative cancellation token checked at script entry and every 4,096 loop
+    /// iterations.
+    pub fn set_cancel(&mut self, cancel: Option<&CancellationToken>) {
+        self.cancel = cancel.cloned();
     }
 
     /// Executes the script against `input`, detecting whether `ctx._source` was mutated and
@@ -203,7 +211,7 @@ impl CompiledSourceMutator {
             )
             .map_err(map_script_err)?;
 
-        let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+        let inputs = inputs_with_cancel(self.cancel.as_ref(), params_dv, ctx_dv);
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
             .map_err(|err| {
@@ -348,7 +356,7 @@ impl CompiledSourceMutator {
                 .map_insert(ctx, key, value)
                 .map_err(map_script_err)?;
         }
-        let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+        let inputs = inputs_with_cancel(self.cancel.as_ref(), params_dv, ctx_dv);
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
             .map_err(|err| {
@@ -612,7 +620,7 @@ impl CompiledSourceMutator {
     /// Evaluates an ingest `if` condition script, returning its boolean result.
     pub fn eval_ingest_condition(&mut self, doc: &IngestScriptDoc<'_>) -> QuorixResult<bool> {
         let (params_dv, ctx_dv, _, _, _) = self.prepare_ingest_ctx(doc)?;
-        let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+        let inputs = inputs_with_cancel(self.cancel.as_ref(), params_dv, ctx_dv);
         let out = self
             .vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
@@ -634,7 +642,7 @@ impl CompiledSourceMutator {
     /// Runs a compiled ingest script against `doc` and returns the mutated source and metadata.
     pub fn apply_ingest(&mut self, doc: &IngestScriptDoc<'_>) -> QuorixResult<IngestScriptResult> {
         let (params_dv, ctx_dv, ctx, keys, k_source) = self.prepare_ingest_ctx(doc)?;
-        let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+        let inputs = inputs_with_cancel(self.cancel.as_ref(), params_dv, ctx_dv);
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
             .map_err(|err| {
@@ -927,6 +935,18 @@ impl IngestScriptRuntime {
             version_type: result_meta.4,
         })
     }
+}
+
+fn inputs_with_cancel<'a>(
+    cancel: Option<&'a CancellationToken>,
+    params_dv: DefValue,
+    ctx_dv: DefValue,
+) -> Tier0Inputs<'a> {
+    let mut inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+    if let Some(tok) = cancel {
+        inputs = inputs.with_cancel(tok.cancel_flag());
+    }
+    inputs
 }
 
 /// An update script that failed: `illegal_argument_exception` "failed to execute script" with the

@@ -6368,6 +6368,7 @@ fn eval_single_segment_sorted<'a>(
                 sec,
                 analyzers,
                 Some(&mut nested_filter_cache),
+                Some(cancel),
                 &mut col_scratch,
             )?;
 

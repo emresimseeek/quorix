@@ -425,3 +425,52 @@ fn security_context_fls_and_dls_fail_closed() {
         "DLS-excluded doc must not be loaded"
     );
 }
+
+#[test]
+fn search_and_update_scripts_map_cancel_to_task_cancelled() {
+    let cancel = quorix_common::CancellationToken::new();
+    cancel.cancel();
+
+    let mut filter = CompiledSearchScript::compile(
+        &ScriptSpec::painless(
+            "long s = 1; for (int i = 0; i < 999999; i++) { s = (s * 31 + i) % 1000003; } return s >= 0",
+        ),
+        ScriptContext::Filter,
+    )
+    .expect("compile filter");
+    filter.set_cancel(Some(&cancel));
+    let err = filter
+        .eval_with_params(&[], None)
+        .expect_err("cancelled tier0 filter");
+    assert!(
+        matches!(err, quorix_common::QuorixError::TaskCancelled { .. }),
+        "expected TaskCancelled, got {err:?}"
+    );
+    filter.maybe_promote_tier1(2_000);
+    let err = filter
+        .eval_with_params(&[], None)
+        .expect_err("cancelled tier1 filter");
+    assert!(
+        matches!(err, quorix_common::QuorixError::TaskCancelled { .. }),
+        "expected TaskCancelled, got {err:?}"
+    );
+
+    let mut mutator = quorix_query::CompiledSourceMutator::compile_update(&ScriptSpec::painless(
+        "long s = 1; for (int i = 0; i < 999999; i++) { s = (s * 31 + i) % 1000003; } ctx._source.s = s;",
+    ))
+    .expect("compile update");
+    mutator.set_cancel(Some(&cancel));
+    let err = mutator
+        .apply_by_query(&quorix_query::ByQueryDoc {
+            index: "items",
+            id: "1",
+            version: 1,
+            routing: None,
+            source_json: br#"{}"#,
+        })
+        .expect_err("cancelled update");
+    assert!(
+        matches!(err, quorix_common::QuorixError::TaskCancelled { .. }),
+        "expected TaskCancelled, got {err:?}"
+    );
+}
