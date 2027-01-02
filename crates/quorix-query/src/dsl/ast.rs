@@ -19,6 +19,26 @@ use quorix_index::{
     parse_strict_date_optional_time,
 };
 
+/// Returns `true` if `text` contains the word `now` (ASCII case-insensitive), used to reject
+/// relative date-math expressions from request caching.
+#[must_use]
+pub fn contains_now_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i..i + 3].eq_ignore_ascii_case(b"now") {
+            let before_ok = i == 0 || !is_word(bytes[i - 1]);
+            let after_ok = i + 3 == bytes.len() || !is_word(bytes[i + 3]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Top-level Query DSL AST node.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Query {
@@ -162,6 +182,89 @@ impl Query {
     #[must_use]
     pub const fn is_match_none(&self) -> bool {
         matches!(self, Self::MatchNone(_))
+    }
+
+    /// Returns `true` only when every part of this query is known not to depend on wall-clock
+    /// time, randomness, scripts, or external mutable lookups.
+    #[must_use]
+    pub fn is_request_cacheable(&self) -> bool {
+        match self {
+            Self::MatchAll(_)
+            | Self::MatchNone(_)
+            | Self::Term(_)
+            | Self::Terms(_)
+            | Self::Ids(_)
+            | Self::Slice(_)
+            | Self::Exists(_)
+            | Self::Prefix(_)
+            | Self::Range(_)
+            | Self::Match(_)
+            | Self::MatchPhrase(_)
+            | Self::MatchPhrasePrefix(_)
+            | Self::MatchBoolPrefix(_)
+            | Self::MultiMatch(_)
+            | Self::CombinedFields(_)
+            | Self::CommonTerms(_)
+            | Self::TermsSet(_)
+            | Self::Wildcard(_)
+            | Self::Regexp(_)
+            | Self::Fuzzy(_)
+            | Self::Intervals(_)
+            | Self::Span(_)
+            | Self::GeoBoundingBox(_)
+            | Self::GeoDistance(_)
+            | Self::GeoPolygon(_)
+            | Self::GeoGrid(_)
+            | Self::GeoShape(_)
+            | Self::XyShape(_)
+            | Self::MoreLikeThis(_)
+            | Self::Pinned(_)
+            | Self::DistanceFeature(_)
+            | Self::RankFeature(_)
+            | Self::RankFeatures(_)
+            | Self::NeuralSparse(_)
+            | Self::ParentId(_) => true,
+            Self::Bool(q) => {
+                q.must.iter().all(Self::is_request_cacheable)
+                    && q.filter.iter().all(Self::is_request_cacheable)
+                    && q.should.iter().all(Self::is_request_cacheable)
+                    && q.must_not.iter().all(Self::is_request_cacheable)
+            }
+            Self::ConstantScore(q) => q.filter.is_request_cacheable(),
+            Self::Boosting(q) => {
+                q.positive.is_request_cacheable() && q.negative.is_request_cacheable()
+            }
+            Self::DisMax(q) => q.queries.iter().all(Self::is_request_cacheable),
+            Self::FunctionScore(q) => {
+                q.query.is_request_cacheable()
+                    && q.functions.iter().all(|f| {
+                        f.filter.as_ref().is_none_or(Self::is_request_cacheable)
+                            && match &f.kind {
+                                None
+                                | Some(ScoreFunctionKind::FieldValueFactor(_))
+                                | Some(ScoreFunctionKind::Decay(_)) => true,
+                                Some(ScoreFunctionKind::RandomScore(_))
+                                | Some(ScoreFunctionKind::ScriptScore(_)) => false,
+                            }
+                    })
+            }
+            Self::QueryString(q) => !contains_now_token(&q.query),
+            Self::SimpleQueryString(q) => !contains_now_token(&q.query),
+            Self::Nested(q) => q.query.is_request_cacheable(),
+            Self::HasChild(q) => q.query.is_request_cacheable(),
+            Self::HasParent(q) => q.query.is_request_cacheable(),
+            Self::Hybrid(q) => {
+                q.queries.iter().all(Self::is_request_cacheable)
+                    && q.filter.as_deref().is_none_or(Self::is_request_cacheable)
+            }
+            Self::Knn(_)
+            | Self::KnnResolved(_)
+            | Self::Neural(_)
+            | Self::TermsLookup(_)
+            | Self::Script(_)
+            | Self::ScriptScore(_)
+            | Self::Sltr(_) => false,
+        }
     }
 
     /// Returns the explicit boost multiplier carried by this query node (`0.0` for `match_none`).

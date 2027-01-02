@@ -758,7 +758,7 @@ fn encode_section(
     // Placeholder CRC inside protobuf will be overwritten after framing header encoding.
     header.header_crc32c = 0;
     let proto_bytes_draft = header.encode_to_vec();
-    let mut header_proto_len = proto_bytes_draft.len();
+    let header_proto_len = proto_bytes_draft.len();
 
     let mut out = Vec::with_capacity(
         STAR_TREE_SECTION_HEADER_LEN + header_proto_len + nodes.len() * STAR_TREE_NODE_LEN + 256,
@@ -866,21 +866,15 @@ fn encode_section(
     header.header_crc32c = crc;
     let final_proto = header.encode_to_vec();
 
-    // Wait: if adding CRC varint grew the protobuf length, adjust cleanly once (max 5 bytes).
+    // Wait: if adding CRC varint grew the protobuf length, adjust iteratively without recursion.
     if final_proto.len() != header_proto_len {
-        let delta = final_proto.len() - header_proto_len;
-        let old_dict = dict_offset as usize;
-        // Rebuild cleanly with exact proto length (shift dict/nodes/metrics preserving 64B alignment).
-        let _ = delta;
-        let _ = old_dict;
-        header_proto_len = final_proto.len();
         return encode_section_with_fixed_crc(
             header,
             dim_kinds,
             sorted_dicts,
             nodes,
             metrics,
-            header_proto_len,
+            final_proto.len(),
         );
     }
 
@@ -900,134 +894,123 @@ fn encode_section_with_fixed_crc(
     sorted_dicts: &[SortedDict],
     nodes: &[StarTreeNode],
     metrics: &StarTreeMetrics,
-    reserved_proto_len: usize,
+    initial_reserved_proto_len: usize,
 ) -> Result<Vec<u8>, StarTreeError> {
     let node_count = nodes.len() as u32;
     let agg_doc_count = metrics.agg_doc_count as u32;
     let dim_count = dim_kinds.len() as u16;
     let metric_count = metrics.metric_count as u16;
 
-    // Reserve exact space for the protobuf header with full CRC32C field (fixed at 5 bytes max).
-    let mut out = vec![0u8; STAR_TREE_SECTION_HEADER_LEN + reserved_proto_len];
+    // A CRC32C varint length can flip between 4 and 5 bytes when `header_proto_len` shrinks by 1,
+    // causing naive recursion to ping-pong forever. Try bumping `reserved_proto_len` iteratively
+    // so `dict_offset`/`total_len` produce an independent CRC until `proto.len() == header_proto_len`.
+    let mut reserved_proto_len = initial_reserved_proto_len;
+    for _ in 0..64 {
+        let mut out = vec![0u8; STAR_TREE_SECTION_HEADER_LEN + reserved_proto_len];
 
-    let dict_offset = out.len() as u64;
-    for (kind, dict) in dim_kinds.iter().zip(sorted_dicts.iter()) {
-        match (kind, dict) {
-            (StarTreeDimensionKind::Keyword, SortedDict::Keyword(values)) => {
-                out.extend_from_slice(&(values.len() as u32).to_le_bytes());
-                out.push(*kind as u8);
-                out.extend_from_slice(&[0u8; 3]);
-                let mut offsets = Vec::with_capacity(values.len() + 1);
-                let mut blob = Vec::new();
-                offsets.push(0u32);
-                for s in values {
-                    blob.extend_from_slice(s.as_bytes());
-                    offsets.push(blob.len() as u32);
+        let dict_offset = out.len() as u64;
+        for (kind, dict) in dim_kinds.iter().zip(sorted_dicts.iter()) {
+            match (kind, dict) {
+                (StarTreeDimensionKind::Keyword, SortedDict::Keyword(values)) => {
+                    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                    out.push(*kind as u8);
+                    out.extend_from_slice(&[0u8; 3]);
+                    let mut offsets = Vec::with_capacity(values.len() + 1);
+                    let mut blob = Vec::new();
+                    offsets.push(0u32);
+                    for s in values {
+                        blob.extend_from_slice(s.as_bytes());
+                        offsets.push(blob.len() as u32);
+                    }
+                    for off in offsets {
+                        out.extend_from_slice(&off.to_le_bytes());
+                    }
+                    out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&blob);
                 }
-                for off in offsets {
-                    out.extend_from_slice(&off.to_le_bytes());
+                (
+                    StarTreeDimensionKind::Numeric | StarTreeDimensionKind::Date,
+                    SortedDict::NumericOrDate(values),
+                ) => {
+                    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                    out.push(*kind as u8);
+                    out.extend_from_slice(&[0u8; 3]);
+                    for &v in values {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
                 }
-                out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-                out.extend_from_slice(&blob);
+                _ => unreachable!(),
             }
-            (
-                StarTreeDimensionKind::Numeric | StarTreeDimensionKind::Date,
-                SortedDict::NumericOrDate(values),
-            ) => {
-                out.extend_from_slice(&(values.len() as u32).to_le_bytes());
-                out.push(*kind as u8);
-                out.extend_from_slice(&[0u8; 3]);
-                for &v in values {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            _ => unreachable!(),
         }
-    }
 
-    pad_to_align(&mut out, STAR_TREE_ALIGN);
-    let nodes_offset = out.len() as u64;
-    for node in nodes {
-        out.extend_from_slice(&node.to_le_bytes());
-    }
+        pad_to_align(&mut out, STAR_TREE_ALIGN);
+        let nodes_offset = out.len() as u64;
+        for node in nodes {
+            out.extend_from_slice(&node.to_le_bytes());
+        }
 
-    pad_to_align(&mut out, STAR_TREE_ALIGN);
-    let metrics_offset = out.len() as u64;
-    for &c in &metrics.doc_counts {
-        out.extend_from_slice(&c.to_le_bytes());
-    }
-    pad_to_align(&mut out, STAR_TREE_ALIGN);
-    for m_idx in 0..metrics.metric_count {
-        for &c in &metrics.counts[m_idx] {
+        pad_to_align(&mut out, STAR_TREE_ALIGN);
+        let metrics_offset = out.len() as u64;
+        for &c in &metrics.doc_counts {
             out.extend_from_slice(&c.to_le_bytes());
         }
         pad_to_align(&mut out, STAR_TREE_ALIGN);
-        for &s in &metrics.sums[m_idx] {
-            out.extend_from_slice(&s.to_le_bytes());
+        for m_idx in 0..metrics.metric_count {
+            for &c in &metrics.counts[m_idx] {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            pad_to_align(&mut out, STAR_TREE_ALIGN);
+            for &s in &metrics.sums[m_idx] {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            pad_to_align(&mut out, STAR_TREE_ALIGN);
+            for &mn in &metrics.mins[m_idx] {
+                out.extend_from_slice(&mn.to_le_bytes());
+            }
+            pad_to_align(&mut out, STAR_TREE_ALIGN);
+            for &mx in &metrics.maxs[m_idx] {
+                out.extend_from_slice(&mx.to_le_bytes());
+            }
+            pad_to_align(&mut out, STAR_TREE_ALIGN);
         }
-        pad_to_align(&mut out, STAR_TREE_ALIGN);
-        for &mn in &metrics.mins[m_idx] {
-            out.extend_from_slice(&mn.to_le_bytes());
+
+        let total_len = (out.len() + STAR_TREE_TRAILER_LEN) as u64;
+        let base_header = StarTreeSectionHeader {
+            header_proto_len: reserved_proto_len as u32,
+            node_count,
+            agg_doc_count,
+            dim_count,
+            metric_count,
+            dict_offset,
+            nodes_offset,
+            metrics_offset,
+            total_len,
+            header_crc32c: 0,
+        };
+        let min_candidate = {
+            header.header_crc32c = 0;
+            header.encode_to_vec().len()
+        };
+        let max_candidate = reserved_proto_len;
+        for candidate in min_candidate..=max_candidate {
+            let mut adjusted = base_header;
+            adjusted.header_proto_len = candidate as u32;
+            let (adj_bytes, adj_crc) = adjusted.encode();
+            header.header_crc32c = adj_crc;
+            let proto = header.encode_to_vec();
+            if proto.len() == candidate {
+                out[..STAR_TREE_SECTION_HEADER_LEN].copy_from_slice(&adj_bytes);
+                out[STAR_TREE_SECTION_HEADER_LEN..STAR_TREE_SECTION_HEADER_LEN + proto.len()]
+                    .copy_from_slice(&proto);
+                let checksum = xxh3_64(&out);
+                out.extend_from_slice(&checksum.to_le_bytes());
+                return Ok(out);
+            }
         }
-        pad_to_align(&mut out, STAR_TREE_ALIGN);
-        for &mx in &metrics.maxs[m_idx] {
-            out.extend_from_slice(&mx.to_le_bytes());
-        }
-        pad_to_align(&mut out, STAR_TREE_ALIGN);
+        reserved_proto_len = reserved_proto_len.saturating_add(1);
     }
 
-    let total_len = (out.len() + STAR_TREE_TRAILER_LEN) as u64;
-    let sec_header = StarTreeSectionHeader {
-        header_proto_len: reserved_proto_len as u32,
-        node_count,
-        agg_doc_count,
-        dim_count,
-        metric_count,
-        dict_offset,
-        nodes_offset,
-        metrics_offset,
-        total_len,
-        header_crc32c: 0,
-    };
-    let (header_bytes, crc) = sec_header.encode();
-    header.header_crc32c = crc;
-    let final_proto = header.encode_to_vec();
-    if final_proto.len() > reserved_proto_len {
-        return encode_section_with_fixed_crc(
-            header,
-            dim_kinds,
-            sorted_dicts,
-            nodes,
-            metrics,
-            final_proto.len(),
-        );
-    }
-    out[..STAR_TREE_SECTION_HEADER_LEN].copy_from_slice(&header_bytes);
-    out[STAR_TREE_SECTION_HEADER_LEN..STAR_TREE_SECTION_HEADER_LEN + final_proto.len()]
-        .copy_from_slice(&final_proto);
-    // Note: if final_proto.len() < reserved_proto_len, store exact proto len via a second pass
-    if final_proto.len() < reserved_proto_len {
-        let mut adjusted = sec_header;
-        adjusted.header_proto_len = final_proto.len() as u32;
-        let (adj_bytes, adj_crc) = adjusted.encode();
-        header.header_crc32c = adj_crc;
-        let reproto = header.encode_to_vec();
-        out[..STAR_TREE_SECTION_HEADER_LEN].copy_from_slice(&adj_bytes);
-        out[STAR_TREE_SECTION_HEADER_LEN..STAR_TREE_SECTION_HEADER_LEN + reproto.len()]
-            .copy_from_slice(&reproto);
-        if reproto.len() != adjusted.header_proto_len as usize {
-            return encode_section_with_fixed_crc(
-                header,
-                dim_kinds,
-                sorted_dicts,
-                nodes,
-                metrics,
-                reproto.len(),
-            );
-        }
-    }
-
-    let checksum = xxh3_64(&out);
-    out.extend_from_slice(&checksum.to_le_bytes());
-    Ok(out)
+    Err(StarTreeError::InvalidConfig {
+        reason: "failed to converge on fixed STAR_TREE header_crc32c protobuf length".to_owned(),
+    })
 }

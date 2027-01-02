@@ -1229,17 +1229,9 @@ impl SingleNodeEngine {
                 Some((unit_owners, unit_names)) => (unit_owners.as_slice(), unit_names.as_slice()),
                 None => (owners.as_slice(), scope.indices.as_slice()),
             };
-            let partial = quorix_agg::execute_partial_with_analyzers(
-                tree,
-                segments,
-                sec,
-                Some(breakers),
-                cancel,
-                Some(analyzers),
-                agg_owners,
-                agg_names,
-                matches,
-                score_of,
+            let partial = self.execute_partial_for_scope(
+                scope, tree, segments, sec, breakers, cancel, analyzers, owners, agg_owners,
+                agg_names, matches, &score_of,
             )?;
             let declared = declared_fields(self, scope, shards, sec);
             let declared = (!declared.is_empty()).then_some(&declared);

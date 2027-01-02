@@ -15,12 +15,13 @@ use quorix_index::{
 };
 
 use crate::ast::{
-    AggKind, AggResult, AggTree, BucketKey, CalendarInterval, DateHistogramBucket,
-    DateHistogramResult, DateHistogramSpec, MetricAggSpec, MetricResult, TermsAggSpec, TermsBucket,
-    TermsResult,
+    AggKind, AggResult, AggSpec, AggTree, BucketKey, CalendarInterval, DateHistogramBucket,
+    DateHistogramResult, DateHistogramSpec, FieldMetricSpec, MetricAggSpec, MetricResult,
+    TermsAggSpec, TermsBucket, TermsResult,
 };
 use crate::executor::execute_aggs_with_masks;
-use crate::histogram::format_epoch_millis;
+use crate::histogram::{format_epoch_millis, next_calendar_ms};
+use crate::traits::{AggContext, too_many_buckets_error};
 use quorix_query::SelectionMask;
 
 /// Diagnostics emitted by [`execute_aggs_with_star_tree_stats`] proving whether `STAR_TREE`
@@ -91,7 +92,7 @@ pub fn execute_aggs_with_star_tree_stats_cancel_and_analyzers(
         && !tree.is_empty()
         && !sec.has_dls()
         && tree_is_star_tree_eligible(tree)
-        && let Some((results, stats)) = try_execute_via_star_tree(tree, segments, sec)?
+        && let Some((results, stats)) = try_execute_via_star_tree(tree, segments, sec, breaker)?
     {
         return Ok((results, stats));
     }
@@ -111,10 +112,16 @@ pub fn execute_aggs_with_star_tree_stats_cancel_and_analyzers(
 /// Checks whether the entire [`AggTree`] shape is eligible for star-tree fast-path execution.
 fn tree_is_star_tree_eligible(tree: &AggTree) -> bool {
     for (_, spec) in tree.iter() {
-        if !spec.sub_aggs.is_empty() || !spec.value_sources.is_empty() {
+        let AggSpec {
+            kind,
+            sub_aggs,
+            value_sources,
+            meta,
+        } = spec;
+        if !sub_aggs.is_empty() || !value_sources.is_empty() || meta.is_some() {
             return false;
         }
-        match &spec.kind {
+        match kind {
             AggKind::Metric(m) => {
                 let ok = match m {
                     MetricAggSpec::Sum(f)
@@ -122,9 +129,7 @@ fn tree_is_star_tree_eligible(tree: &AggTree) -> bool {
                     | MetricAggSpec::Max(f)
                     | MetricAggSpec::Avg(f)
                     | MetricAggSpec::ValueCount(f)
-                    | MetricAggSpec::Stats(f) => {
-                        f.missing.is_none() && f.format.is_none() && f.script.is_none()
-                    }
+                    | MetricAggSpec::Stats(f) => is_field_metric_eligible(f),
                     MetricAggSpec::ExtendedStats(_)
                     | MetricAggSpec::WeightedAvg(_)
                     | MetricAggSpec::Cardinality(_)
@@ -184,25 +189,74 @@ fn tree_is_star_tree_eligible(tree: &AggTree) -> bool {
     true
 }
 
-fn is_date_histogram_eligible(dh: &DateHistogramSpec) -> bool {
-    if dh.fixed_interval.is_some()
-        || dh.time_zone.is_some()
-        || dh.offset.is_some()
-        || dh.extended_bounds.is_some()
-        || dh.hard_bounds.is_some()
-        || dh.missing.is_some()
-        || dh.format.is_some()
-        || !dh.order.is_empty()
-    {
-        return false;
-    }
-    dh.calendar_interval
-        .and_then(calendar_to_star_tree_granularity)
-        .is_some()
+/// Exhaustive allow list over every [`FieldMetricSpec`] field: any new field fails to compile
+/// until classified here.
+fn is_field_metric_eligible(f: &FieldMetricSpec) -> bool {
+    let FieldMetricSpec {
+        field: _,
+        missing,
+        format,
+        value_type,
+        script,
+    } = f;
+    missing.is_none() && format.is_none() && value_type.is_none() && script.is_none()
 }
 
+/// Exhaustive allow list over every [`DateHistogramSpec`] field: any new field fails to compile
+/// until classified here.
+fn is_date_histogram_eligible(dh: &DateHistogramSpec) -> bool {
+    let DateHistogramSpec {
+        field: _,
+        fixed_interval,
+        calendar_interval,
+        time_zone,
+        offset,
+        min_doc_count: _,
+        extended_bounds,
+        hard_bounds,
+        format,
+        keyed: _,
+        missing,
+        order,
+    } = dh;
+    fixed_interval.is_none()
+        && time_zone.is_none()
+        && offset.is_none()
+        && extended_bounds.is_none()
+        && hard_bounds.is_none()
+        && format.is_none()
+        && missing.is_none()
+        && order.is_empty()
+        && calendar_interval
+            .and_then(calendar_to_star_tree_granularity)
+            .is_some()
+}
+
+/// Exhaustive allow list over every [`TermsAggSpec`] field: any new field fails to compile until
+/// classified here.
 fn is_terms_eligible(t: &TermsAggSpec) -> bool {
-    t.include.is_none() && t.exclude.is_none() && t.missing.is_none() && t.order.is_empty()
+    let TermsAggSpec {
+        field: _,
+        size: _,
+        shard_size,
+        min_doc_count: _,
+        shard_min_doc_count,
+        show_term_doc_count_error: _,
+        order,
+        include,
+        exclude,
+        missing,
+        collect_mode: _,
+        script,
+        global_ordinals: _,
+    } = t;
+    shard_size.is_none()
+        && shard_min_doc_count.is_none()
+        && order.is_empty()
+        && include.is_none()
+        && exclude.is_none()
+        && missing.is_none()
+        && script.is_none()
 }
 
 fn star_tree_supports_tree(st: &ScopedStarTree<'_>, tree: &AggTree) -> bool {
@@ -275,6 +329,7 @@ fn try_execute_via_star_tree(
     tree: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
 ) -> QuorixResult<Option<(BTreeMap<String, AggResult>, StarTreeExecutionStats)>> {
     // Gate 1: every segment must yield a valid fail-closed ScopedStarTree supporting every agg.
     let mut scoped_trees: Vec<ScopedStarTree<'_>> = Vec::with_capacity(segments.len());
@@ -351,6 +406,9 @@ fn try_execute_via_star_tree(
                 out.insert(name.clone(), AggResult::Metric(result));
             }
             AggKind::DateHistogram(dh) => {
+                let cal = dh
+                    .calendar_interval
+                    .expect("calendar interval validated by eligibility");
                 let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
                 for st in &scoped_trees {
                     let (buckets, eval_stats) = st.eval_date_histogram(&dh.field, None, &[])?;
@@ -360,18 +418,43 @@ fn try_execute_via_star_tree(
                         *counts.entry(b.key_ms).or_insert(0) += b.doc_count;
                     }
                 }
+                let utc = &jiff::tz::TimeZone::UTC;
                 let mut buckets = Vec::with_capacity(counts.len());
-                for (key_ms, doc_count) in counts {
-                    if doc_count < dh.min_doc_count {
-                        continue;
+                if dh.min_doc_count == 0
+                    && let (Some(&first), Some(&last)) =
+                        (counts.keys().next(), counts.keys().next_back())
+                {
+                    let limit = AggContext::new(breaker).max_buckets();
+                    let mut key = first;
+                    while key <= last {
+                        if buckets.len() as u64 >= limit {
+                            return Err(too_many_buckets_error(limit, limit.saturating_add(1)));
+                        }
+                        let doc_count = counts.get(&key).copied().unwrap_or(0);
+                        buckets.push(DateHistogramBucket {
+                            key,
+                            key_as_string: format_epoch_millis(key, utc),
+                            doc_count,
+                            sub_aggs: BTreeMap::new(),
+                        });
+                        let next = next_calendar_ms(key, cal, utc)?;
+                        if next <= key {
+                            break;
+                        }
+                        key = next;
                     }
-                    let key_as_string = format_epoch_millis(key_ms, &jiff::tz::TimeZone::UTC);
-                    buckets.push(DateHistogramBucket {
-                        key: key_ms,
-                        key_as_string,
-                        doc_count,
-                        sub_aggs: BTreeMap::new(),
-                    });
+                } else {
+                    for (key_ms, doc_count) in counts {
+                        if doc_count < dh.min_doc_count {
+                            continue;
+                        }
+                        buckets.push(DateHistogramBucket {
+                            key: key_ms,
+                            key_as_string: format_epoch_millis(key_ms, utc),
+                            doc_count,
+                            sub_aggs: BTreeMap::new(),
+                        });
+                    }
                 }
                 let result = if dh.keyed {
                     let mut keyed_map = indexmap::IndexMap::new();

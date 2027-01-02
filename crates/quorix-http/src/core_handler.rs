@@ -3532,28 +3532,30 @@ fn run_search_as_with_filters(
         Some(_) => b"{}",
         None => effective_body,
     };
-    let (mut parsed, shard_parse_error) =
+    let (parsed_res, parse_read_clock) = quorix_query::moment::track_clock_read(|| {
         match quorix_query::sltr::scoped(crate::ltr_sltr::resolver_for(engine, sec), || {
             parse_search_request_with_limit(parsed_body, params, engine.bool_max_clause_count())
         }) {
-            Ok(parsed) => (
+            Ok(parsed) => Ok((
                 parsed,
                 missing_script.map(|id| QuorixError::ResourceNotFound {
                     resource_type: "script".to_owned(),
                     reason: format!("unable to find script [{id}] in cluster state"),
                     resource_id: id,
                 }),
-            ),
-            Err(err @ QuorixError::QueryShard { .. }) => (
+            )),
+            Err(err @ QuorixError::QueryShard { .. }) => Ok((
                 parse_search_request_with_limit(b"{}", params, engine.bool_max_clause_count())?,
                 Some(err),
-            ),
-            Err(err) if crate::query_param_errors::raised_on_shards(&err) => (
+            )),
+            Err(err) if crate::query_param_errors::raised_on_shards(&err) => Ok((
                 parse_search_request_with_limit(b"{}", params, engine.bool_max_clause_count())?,
                 Some(crate::query_param_errors::shard_failure(err)),
-            ),
-            Err(err) => return Err(err),
-        };
+            )),
+            Err(err) => Err(err),
+        }
+    });
+    let (mut parsed, shard_parse_error) = parsed_res?;
     parsed.percolate = percolate_matches;
     // A search option that a shard refuses fails on the shards, after the indices are known.
     let options_error = match validate_search_options(&parsed, expr, params) {
@@ -3823,8 +3825,6 @@ fn run_search_as_with_filters(
     let request_cache_param_allows = params
         .get("request_cache")
         .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
-    let body_has_dynamic_token = effective_body.windows(4).any(|w| w == b"\"now")
-        || effective_body.windows(12).any(|w| w == b"random_score");
     let is_agg_or_count_only = parsed.aggs.is_some() || !parsed.omit_total;
     let request_cache_eligible = request.size == 0
         && failures.is_empty()
@@ -3838,7 +3838,17 @@ fn run_search_as_with_filters(
         && !parsed.verbose_pipeline
         && active_pipeline.is_none()
         && status.is_none()
-        && !body_has_dynamic_token
+        && !parse_read_clock
+        && request.derived.is_empty()
+        && request.query.is_request_cacheable()
+        && parsed
+            .post_filter
+            .as_ref()
+            .is_none_or(quorix_query::Query::is_request_cacheable)
+        && parsed
+            .aggs
+            .as_ref()
+            .is_none_or(quorix_agg::AggTree::is_request_cacheable)
         // The answer of a rollup search is repaired after the search; the body that the cache
         // would key on is the rewritten one, which several searches share.
         && rollup.body.is_none()

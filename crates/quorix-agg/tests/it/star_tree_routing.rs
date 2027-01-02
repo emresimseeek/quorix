@@ -372,3 +372,105 @@ fn dls_fls_and_masking_force_mandatory_fallback() {
         })
     );
 }
+
+#[test]
+fn star_tree_matches_plain_agg_over_sparse_and_scripted_specs() {
+    let base_hour: i64 = 1_700_000_000_000 / 3_600_000 * 3_600_000;
+    let statuses = ["200", "201", "404", "500"];
+    let regions = ["us-east", "eu-west", "ap-south"];
+    let sec = SecurityContext::unrestricted();
+
+    // Deterministic LCG seeded sweep over sparse timestamps (gaps of 0..6 hours) and multiple segments.
+    let mut seed: u64 = 0x5EED_0A10_2027_0001;
+    let mut next_u64 = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        seed
+    };
+
+    for trial in 0..12 {
+        let seg_count = 1 + (next_u64() % 2) as usize;
+        let mut st_segs: Vec<Arc<dyn SegmentReader>> = Vec::new();
+        let mut plain_segs: Vec<Arc<dyn SegmentReader>> = Vec::new();
+        for s in 0..seg_count {
+            let n = 4 + (next_u64() % 10) as usize;
+            let mut rows = Vec::with_capacity(n);
+            let mut hour_cursor = (next_u64() % 3) as i64;
+            for _ in 0..n {
+                hour_cursor += (next_u64() % 5) as i64;
+                rows.push(Row {
+                    status: statuses[(next_u64() as usize) % statuses.len()],
+                    region: regions[(next_u64() as usize) % regions.len()],
+                    ts_ms: base_hour + hour_cursor * 3_600_000 + ((next_u64() % 3_000_000) as i64),
+                    latency: ((next_u64() % 500) as f64) / 2.0,
+                });
+            }
+            let ulid =
+                SegmentUlid::from_bytes(((trial as u128) * 16 + s as u128 + 1).to_be_bytes());
+            st_segs.push(Arc::new(
+                QsegSegmentReader::from_qseg(build_segment(&rows, ulid, true), None, None)
+                    .expect("st seg"),
+            ));
+            plain_segs.push(Arc::new(
+                QsegSegmentReader::from_qseg(build_segment(&rows, ulid, false), None, None)
+                    .expect("plain seg"),
+            ));
+        }
+
+        // Sparse date_histogram with min_doc_count 0/1/2 and keyed false/true.
+        for &min_doc_count in &[0_u64, 1, 2] {
+            for &keyed in &[false, true] {
+                let mut dh = DateHistogramSpec::calendar("@timestamp", CalendarInterval::Hour);
+                dh.min_doc_count = min_doc_count;
+                dh.keyed = keyed;
+                let mut tree = AggTree::new();
+                tree.insert("by_hour", AggSpec::date_histogram(dh));
+                let (st_res, _) = execute_aggs_with_star_tree_stats(&tree, &st_segs, &sec, None)
+                    .expect("st date_histogram");
+                let plain_res =
+                    execute_aggs(&tree, &plain_segs, &sec, None).expect("plain date_histogram");
+                assert_eq!(
+                    st_res, plain_res,
+                    "trial {trial} min_doc_count={min_doc_count} keyed={keyed}"
+                );
+            }
+        }
+
+        // Terms with script must NOT skip script execution via star tree.
+        let mut scripted_terms = TermsAggSpec::new("status");
+        scripted_terms.script = Some(quorix_query::ScriptSpec::painless(
+            "doc['status'].value + '_s'",
+        ));
+        let mut tree = AggTree::new();
+        tree.insert("scripted_status", AggSpec::terms(scripted_terms));
+        let (st_res, st_stats) =
+            execute_aggs_with_star_tree_stats(&tree, &st_segs, &sec, None).expect("st scripted");
+        let plain_res = execute_aggs(&tree, &plain_segs, &sec, None).expect("plain scripted");
+        assert_eq!(
+            st_stats.star_tree_segments_used, 0,
+            "scripted terms must fall back"
+        );
+        assert_eq!(st_res, plain_res, "trial {trial} scripted terms");
+
+        // Terms with shard_min_doc_count must match plain execution (fallback).
+        let mut shard_min_terms = TermsAggSpec::new("region");
+        shard_min_terms.shard_min_doc_count = Some(3);
+        let mut tree = AggTree::new();
+        tree.insert("region_smc", AggSpec::terms(shard_min_terms));
+        let (st_res, st_stats) =
+            execute_aggs_with_star_tree_stats(&tree, &st_segs, &sec, None).expect("st smc");
+        let plain_res = execute_aggs(&tree, &plain_segs, &sec, None).expect("plain smc");
+        assert_eq!(st_stats.star_tree_segments_used, 0);
+        assert_eq!(st_res, plain_res, "trial {trial} shard_min_doc_count");
+
+        // Spec with `meta` must preserve meta / match plain execution (fallback).
+        let mut meta_spec = AggSpec::metric(MetricAggSpec::Sum(FieldMetricSpec::new("latency")));
+        meta_spec.meta = Some(serde_json::json!({"owner": "test"}));
+        let mut tree = AggTree::new();
+        tree.insert("sum_meta", meta_spec);
+        let (st_res, st_stats) =
+            execute_aggs_with_star_tree_stats(&tree, &st_segs, &sec, None).expect("st meta");
+        let plain_res = execute_aggs(&tree, &plain_segs, &sec, None).expect("plain meta");
+        assert_eq!(st_stats.star_tree_segments_used, 0);
+        assert_eq!(st_res, plain_res, "trial {trial} meta");
+    }
+}

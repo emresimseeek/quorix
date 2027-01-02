@@ -96,6 +96,125 @@ impl AggTree {
         self.aggs.is_empty()
     }
 
+    /// Returns `true` only when every aggregation in this tree is known not to depend on
+    /// wall-clock time, randomness, scripts, or uncacheable sub-queries.
+    #[must_use]
+    pub fn is_request_cacheable(&self) -> bool {
+        fn bound_cacheable(b: &DateBound) -> bool {
+            match b {
+                DateBound::Unbounded | DateBound::EpochMillis(_) => true,
+                DateBound::Expression(s) => !quorix_query::dsl::ast::contains_now_token(s),
+            }
+        }
+        fn bounds_cacheable(b: &Option<Bounds<DateBound>>) -> bool {
+            b.as_ref()
+                .is_none_or(|b| bound_cacheable(&b.min) && bound_cacheable(&b.max))
+        }
+        for spec in self.aggs.values() {
+            if spec.value_sources.iter().any(|v| v.script.is_some()) {
+                return false;
+            }
+            if !spec.sub_aggs.is_request_cacheable() {
+                return false;
+            }
+            let ok = match &spec.kind {
+                AggKind::Metric(m) => match m {
+                    MetricAggSpec::Avg(f)
+                    | MetricAggSpec::Sum(f)
+                    | MetricAggSpec::Min(f)
+                    | MetricAggSpec::Max(f)
+                    | MetricAggSpec::ValueCount(f)
+                    | MetricAggSpec::Stats(f) => f.script.is_none(),
+                    MetricAggSpec::ExtendedStats(s) => s.field_spec.script.is_none(),
+                    MetricAggSpec::WeightedAvg(_)
+                    | MetricAggSpec::Percentiles(_)
+                    | MetricAggSpec::PercentileRanks(_)
+                    | MetricAggSpec::TopMetrics(_)
+                    | MetricAggSpec::GeoBounds(_)
+                    | MetricAggSpec::GeoCentroid(_)
+                    | MetricAggSpec::MatrixStats(_)
+                    | MetricAggSpec::MedianAbsoluteDeviation(_)
+                    | MetricAggSpec::VariableWidthHistogram(_) => true,
+                    MetricAggSpec::TopHits(s) => s.script_fields.is_none(),
+                    MetricAggSpec::Cardinality(s) => s.script.is_none(),
+                },
+                AggKind::Terms(t) => t.script.is_none(),
+                AggKind::MultiTerms(_)
+                | AggKind::RareTerms(_)
+                | AggKind::Range(_)
+                | AggKind::IpRange(_)
+                | AggKind::Composite(_)
+                | AggKind::Missing(_)
+                | AggKind::Global(_)
+                | AggKind::GeoDistance(_)
+                | AggKind::GeohashGrid(_)
+                | AggKind::GeotileGrid(_)
+                | AggKind::GeohexGrid(_)
+                | AggKind::Nested(_)
+                | AggKind::ReverseNested(_)
+                | AggKind::Children(_)
+                | AggKind::Parent(_) => true,
+                AggKind::Histogram(h) => h.script.is_none(),
+                AggKind::Pipeline(p) => match p {
+                    PipelineAggSpec::AvgBucket(_)
+                    | PipelineAggSpec::SumBucket(_)
+                    | PipelineAggSpec::MinBucket(_)
+                    | PipelineAggSpec::MaxBucket(_)
+                    | PipelineAggSpec::StatsBucket(_)
+                    | PipelineAggSpec::ExtendedStatsBucket(_)
+                    | PipelineAggSpec::PercentilesBucket(_)
+                    | PipelineAggSpec::BucketSort(_)
+                    | PipelineAggSpec::CumulativeSum(_)
+                    | PipelineAggSpec::Derivative(_)
+                    | PipelineAggSpec::SerialDiff(_) => true,
+                    PipelineAggSpec::MovingFn(m) => m.custom_script.is_none(),
+                    PipelineAggSpec::BucketScript(_) | PipelineAggSpec::BucketSelector(_) => false,
+                },
+                AggKind::SignificantTerms(s) => s
+                    .background_filter
+                    .as_ref()
+                    .is_none_or(quorix_query::Query::is_request_cacheable),
+                AggKind::SignificantText(s) => s
+                    .background_filter
+                    .as_ref()
+                    .is_none_or(quorix_query::Query::is_request_cacheable),
+                AggKind::AdjacencyMatrix(s) => s
+                    .filters
+                    .values()
+                    .all(quorix_query::Query::is_request_cacheable),
+                AggKind::DateHistogram(dh) => {
+                    bounds_cacheable(&dh.extended_bounds)
+                        && bounds_cacheable(&dh.hard_bounds)
+                        && dh.missing.as_ref().is_none_or(bound_cacheable)
+                }
+                AggKind::AutoDateHistogram(dh) => dh.missing.as_ref().is_none_or(bound_cacheable),
+                AggKind::DateRange(dr) => {
+                    dr.missing.as_ref().is_none_or(bound_cacheable)
+                        && dr.ranges.iter().all(|r| {
+                            r.from.as_ref().is_none_or(bound_cacheable)
+                                && r.to.as_ref().is_none_or(bound_cacheable)
+                        })
+                }
+                AggKind::Filter(f) => f.filter.is_request_cacheable(),
+                AggKind::Filters(f) => match &f.filters {
+                    FiltersInput::Keyed(m) => {
+                        m.values().all(quorix_query::Query::is_request_cacheable)
+                    }
+                    FiltersInput::Anonymous(v) => {
+                        v.iter().all(quorix_query::Query::is_request_cacheable)
+                    }
+                },
+                AggKind::Sampler(_)
+                | AggKind::DiversifiedSampler(_)
+                | AggKind::ScriptedMetric(_) => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Returns the number of top-level aggregations in this tree.
     #[must_use]
     pub fn len(&self) -> usize {

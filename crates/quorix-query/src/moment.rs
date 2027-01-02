@@ -8,12 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 thread_local! {
     static FIXED: Cell<Option<i64>> = const { Cell::new(None) };
+    static CLOCK_READ: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Milliseconds since the epoch: the moment of the search that runs on this thread, else the
 /// clock.
 #[must_use]
 pub fn now_millis() -> i64 {
+    CLOCK_READ.with(|cell| cell.set(true));
     fixed().unwrap_or_else(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -21,6 +23,25 @@ pub fn now_millis() -> i64 {
             .and_then(|since| i64::try_from(since.as_millis()).ok())
             .unwrap_or(0)
     })
+}
+
+/// Runs `f` and reports whether `now_millis` was called on this thread during `f`.
+pub fn track_clock_read<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CLOCK_READ.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = CLOCK_READ.with(|cell| cell.replace(false));
+    let restore = Restore(prev);
+    let out = f();
+    let read = CLOCK_READ.with(Cell::get);
+    drop(restore);
+    if read {
+        CLOCK_READ.with(|cell| cell.set(true));
+    }
+    (out, read)
 }
 
 /// The moment set by [`at`] on this thread.
