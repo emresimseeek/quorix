@@ -3,8 +3,7 @@
 use quorix_common::{FieldMapping, FieldType, QuorixError, QuorixResult};
 use quorix_query::{BoolQuery, ConstantScoreQuery, ExistsQuery, Query};
 
-use crate::fetch_fields::simple_match;
-use crate::field_rules::VisibleMapping;
+use crate::field_rules::{VisibleMapping, simple_match};
 
 /// Metadata fields every document has.
 const ALWAYS: [&str; 4] = ["_id", "_index", "_version", "_seq_no"];

@@ -13,10 +13,9 @@ use serde_json::Value;
 use crate::engine::SingleNodeEngine;
 use crate::server::HttpRequestContext;
 
-/// Action of a search, needed for every index a search reads.
-pub(crate) const SEARCH: &str = "indices:data/read/search";
-/// Action of a document read, needed for lookups into another index.
-pub(crate) const GET: &str = "indices:data/read/get";
+pub(crate) use crate::engine::{
+    ACCESS_SEARCH as SEARCH, check_access_expression as check_expression,
+};
 const BULK_SHARD: &str = "indices:data/write/bulk[s]";
 const INDEX: &str = "indices:data/write/index";
 const DELETE: &str = "indices:data/write/delete";
@@ -794,25 +793,6 @@ pub(crate) fn authorize_search_target(
     Ok(Some(allowed.join(",")))
 }
 
-/// Fails with `403` unless the user has all `actions` on every index of `expression`.
-pub(crate) fn check_expression(
-    engine: &SingleNodeEngine,
-    sec: &SecurityContext,
-    expression: &str,
-    actions: &[&str],
-) -> QuorixResult<()> {
-    if sec.access.is_none() {
-        return Ok(());
-    }
-    for names in engine.access_targets(Some(expression))? {
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        for action in actions {
-            sec.check_index(action, &names)?;
-        }
-    }
-    Ok(())
-}
-
 /// Permission check of one `_bulk` item.
 pub(crate) fn check_bulk_item(
     engine: &SingleNodeEngine,
@@ -837,6 +817,20 @@ pub(crate) fn check_bulk_item(
         engine.check_no_index_rules(sec, index, "Update")?;
     }
     Ok(())
+}
+
+/// Default [`crate::engine_hooks::BulkAccessHook`] delegating to [`check_bulk_item`].
+pub(crate) struct DefaultBulkAccessHook;
+
+impl crate::engine_hooks::BulkAccessHook for DefaultBulkAccessHook {
+    fn check_bulk_index(
+        &self,
+        engine: &SingleNodeEngine,
+        sec: &SecurityContext,
+        index: &str,
+    ) -> QuorixResult<()> {
+        check_bulk_item(engine, sec, index, crate::sax::BulkOp::Index)
+    }
 }
 
 impl SingleNodeEngine {

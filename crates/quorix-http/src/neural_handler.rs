@@ -10,18 +10,14 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use hyper::body::Bytes;
-use hyper::{Response, StatusCode};
-use quorix_common::{QuorixError, QuorixResult};
-use quorix_query::{NeuralRewriteStats, Query};
-
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
 use crate::json_out::{write_json_str, write_key, write_u64};
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
+use hyper::body::Bytes;
+use hyper::{Response, StatusCode};
+use quorix_common::{QuorixError, QuorixResult};
+use std::collections::BTreeSet;
 
 type Resp = Response<FullBytesBody>;
 
@@ -37,200 +33,7 @@ pub const ALL_NEURAL_STATS: &[&str] = &[
     "multimodal_embedding_requests",
 ];
 
-/// Atomic node-level counters backing `GET /_plugins/_neural/stats`.
-#[derive(Debug, Default)]
-pub struct NeuralStats {
-    /// Number of searches containing at least one `neural` query clause.
-    pub neural_query_requests: AtomicU64,
-    /// Number of searches containing at least one `neural_sparse` query clause.
-    pub neural_sparse_query_requests: AtomicU64,
-    /// Number of searches containing at least one `hybrid` query clause.
-    pub hybrid_query_requests: AtomicU64,
-    /// Number of `normalization-processor` executions in search pipelines.
-    pub normalization_processor_executions: AtomicU64,
-    /// Number of `score-ranker-processor` executions in search pipelines.
-    pub score_ranker_processor_executions: AtomicU64,
-    /// Number of text-only embedding invocations emitted by `neural` rewrites.
-    pub text_embedding_requests: AtomicU64,
-    /// Number of image-only embedding invocations emitted by `neural` rewrites.
-    pub image_embedding_requests: AtomicU64,
-    /// Number of multimodal embedding invocations emitted by `neural` rewrites.
-    pub multimodal_embedding_requests: AtomicU64,
-}
-
-/// Consistent point-in-time snapshot of [`NeuralStats`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NeuralStatsSnapshot {
-    /// Number of searches containing at least one `neural` query clause.
-    pub neural_query_requests: u64,
-    /// Number of searches containing at least one `neural_sparse` query clause.
-    pub neural_sparse_query_requests: u64,
-    /// Number of searches containing at least one `hybrid` query clause.
-    pub hybrid_query_requests: u64,
-    /// Number of `normalization-processor` executions in search pipelines.
-    pub normalization_processor_executions: u64,
-    /// Number of `score-ranker-processor` executions in search pipelines.
-    pub score_ranker_processor_executions: u64,
-    /// Number of text-only embedding invocations emitted by `neural` rewrites.
-    pub text_embedding_requests: u64,
-    /// Number of image-only embedding invocations emitted by `neural` rewrites.
-    pub image_embedding_requests: u64,
-    /// Number of multimodal embedding invocations emitted by `neural` rewrites.
-    pub multimodal_embedding_requests: u64,
-}
-
-impl NeuralStats {
-    /// Returns a relaxed snapshot of all counters.
-    #[must_use]
-    pub fn snapshot(&self) -> NeuralStatsSnapshot {
-        NeuralStatsSnapshot {
-            neural_query_requests: self.neural_query_requests.load(Ordering::Relaxed),
-            neural_sparse_query_requests: self.neural_sparse_query_requests.load(Ordering::Relaxed),
-            hybrid_query_requests: self.hybrid_query_requests.load(Ordering::Relaxed),
-            normalization_processor_executions: self
-                .normalization_processor_executions
-                .load(Ordering::Relaxed),
-            score_ranker_processor_executions: self
-                .score_ranker_processor_executions
-                .load(Ordering::Relaxed),
-            text_embedding_requests: self.text_embedding_requests.load(Ordering::Relaxed),
-            image_embedding_requests: self.image_embedding_requests.load(Ordering::Relaxed),
-            multimodal_embedding_requests: self
-                .multimodal_embedding_requests
-                .load(Ordering::Relaxed),
-        }
-    }
-
-    /// Records embedding call counts from a [`NeuralRewriteStats`] pass.
-    pub fn record_rewrite(&self, stats: NeuralRewriteStats) {
-        if stats.text_embeddings > 0 {
-            self.text_embedding_requests
-                .fetch_add(stats.text_embeddings as u64, Ordering::Relaxed);
-        }
-        if stats.image_embeddings > 0 {
-            self.image_embedding_requests
-                .fetch_add(stats.image_embeddings as u64, Ordering::Relaxed);
-        }
-        if stats.multimodal_embeddings > 0 {
-            self.multimodal_embedding_requests
-                .fetch_add(stats.multimodal_embeddings as u64, Ordering::Relaxed);
-        }
-    }
-
-    /// Scans `query` and increments `neural_query_requests`, `neural_sparse_query_requests`,
-    /// and `hybrid_query_requests` when the corresponding query nodes are present.
-    pub fn record_query_presence(&self, query: &Query) {
-        let mut flags = NeuralQueryFlags::default();
-        collect_query_flags(query, &mut flags);
-        if flags.has_neural {
-            self.neural_query_requests.fetch_add(1, Ordering::Relaxed);
-        }
-        if flags.has_neural_sparse {
-            self.neural_sparse_query_requests
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        if flags.has_hybrid {
-            self.hybrid_query_requests.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// Increments `normalization_processor_executions`.
-    pub fn record_normalization_processor(&self) {
-        self.normalization_processor_executions
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Increments `score_ranker_processor_executions`.
-    pub fn record_score_ranker_processor(&self) {
-        self.score_ranker_processor_executions
-            .fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-impl NeuralStatsSnapshot {
-    fn value_for(&self, stat: &str) -> Option<u64> {
-        match stat {
-            "neural_query_requests" => Some(self.neural_query_requests),
-            "neural_sparse_query_requests" => Some(self.neural_sparse_query_requests),
-            "hybrid_query_requests" => Some(self.hybrid_query_requests),
-            "normalization_processor_executions" => Some(self.normalization_processor_executions),
-            "score_ranker_processor_executions" => Some(self.score_ranker_processor_executions),
-            "text_embedding_requests" => Some(self.text_embedding_requests),
-            "image_embedding_requests" => Some(self.image_embedding_requests),
-            "multimodal_embedding_requests" => Some(self.multimodal_embedding_requests),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Default)]
-struct NeuralQueryFlags {
-    has_neural: bool,
-    has_neural_sparse: bool,
-    has_hybrid: bool,
-}
-
-fn collect_query_flags(query: &Query, flags: &mut NeuralQueryFlags) {
-    match query {
-        Query::Neural(q) => {
-            flags.has_neural = true;
-            if let Some(f) = q.filter.as_deref() {
-                collect_query_flags(f, flags);
-            }
-        }
-        Query::NeuralSparse(_) => {
-            flags.has_neural_sparse = true;
-        }
-        Query::Hybrid(q) => {
-            flags.has_hybrid = true;
-            for sub in &q.queries {
-                collect_query_flags(sub, flags);
-            }
-            if let Some(f) = q.filter.as_deref() {
-                collect_query_flags(f, flags);
-            }
-        }
-        Query::Bool(b) => {
-            for c in b
-                .must
-                .iter()
-                .chain(&b.filter)
-                .chain(&b.should)
-                .chain(&b.must_not)
-            {
-                collect_query_flags(c, flags);
-            }
-        }
-        Query::ConstantScore(cs) => collect_query_flags(&cs.filter, flags),
-        Query::Boosting(b) => {
-            collect_query_flags(&b.positive, flags);
-            collect_query_flags(&b.negative, flags);
-        }
-        Query::DisMax(dm) => {
-            for c in &dm.queries {
-                collect_query_flags(c, flags);
-            }
-        }
-        Query::FunctionScore(fs) => {
-            collect_query_flags(&fs.query, flags);
-            for func in &fs.functions {
-                if let Some(ref f) = func.filter {
-                    collect_query_flags(f, flags);
-                }
-            }
-        }
-        Query::Pinned(p) => collect_query_flags(&p.organic, flags),
-        Query::Nested(n) => collect_query_flags(&n.query, flags),
-        Query::HasChild(hc) => collect_query_flags(&hc.query, flags),
-        Query::HasParent(hp) => collect_query_flags(&hp.query, flags),
-        Query::Knn(k) => {
-            if let Some(f) = k.filter.as_deref() {
-                collect_query_flags(f, flags);
-            }
-        }
-        _ => {}
-    }
-}
+pub use crate::engine_state::{NeuralStats, NeuralStatsSnapshot};
 
 /// Dispatches all 4 `_plugins/_neural` OpenAPI routes (`neural.stats.0..=3`).
 ///

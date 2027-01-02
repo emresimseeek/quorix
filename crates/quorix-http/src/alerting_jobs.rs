@@ -903,6 +903,18 @@ fn json_to_def(
     }
 }
 
+/// Default [`crate::engine_state::ScheduledJobsHook`] running alerting and detector jobs.
+#[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+pub(crate) struct DefaultScheduledJobsHook;
+
+#[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+impl crate::engine_state::ScheduledJobsHook for DefaultScheduledJobsHook {
+    fn run_due(&self, engine: &Arc<SingleNodeEngine>, now_ms: u64) {
+        run_due(engine, now_ms);
+        crate::detector_jobs::run_due(engine, now_ms);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

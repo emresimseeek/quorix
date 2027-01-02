@@ -37,9 +37,15 @@ impl SingleNodeEngine {
             mapping.fields.values_mut(),
             &settings.extra,
         )?;
-        crate::ingest::extract_pipeline_settings(body, &mut settings.extra);
-        crate::search_pipeline_handler::extract_search_pipeline_settings(body, &mut settings.extra);
-        crate::knn_handler::extract_knn_index_settings(body, &mut settings.extra)?;
+        self.hooks
+            .ingest_write()
+            .extract_pipeline_settings(body, &mut settings.extra);
+        self.hooks
+            .search_pipeline()
+            .extract_settings(body, &mut settings.extra);
+        self.hooks
+            .knn_settings()
+            .extract_index_settings(body, &mut settings.extra)?;
         extract_translog_settings(body, &mut settings.extra)?;
         let registry = self.build_index_analyzer_registry(&settings.extra)?;
         self.validate_mapping_analyzers(name, &mapping, &registry)?;
@@ -158,9 +164,15 @@ impl SingleNodeEngine {
             mapping.fields.values_mut(),
             &settings.extra,
         )?;
-        crate::ingest::extract_pipeline_settings(body, &mut settings.extra);
-        crate::search_pipeline_handler::extract_search_pipeline_settings(body, &mut settings.extra);
-        crate::knn_handler::extract_knn_index_settings(body, &mut settings.extra)?;
+        self.hooks
+            .ingest_write()
+            .extract_pipeline_settings(body, &mut settings.extra);
+        self.hooks
+            .search_pipeline()
+            .extract_settings(body, &mut settings.extra);
+        self.hooks
+            .knn_settings()
+            .extract_index_settings(body, &mut settings.extra)?;
         extract_translog_settings(body, &mut settings.extra)?;
         crate::plugin_index_settings::extract_plugin_index_settings(body, &mut settings.extra);
         let registry = self.build_index_analyzer_registry(&settings.extra)?;

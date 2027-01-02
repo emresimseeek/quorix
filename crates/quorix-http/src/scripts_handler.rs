@@ -33,20 +33,7 @@ type Resp = Response<FullBytesBody>;
 /// Maximum JSON nesting depth accepted by the `_execute` parameter/document converters.
 const MAX_SCRIPT_REQUEST_DEPTH: usize = 64;
 
-/// Stored script record held by [`SingleNodeEngine`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredScriptRecord {
-    /// Stored script identifier.
-    pub id: String,
-    /// Script language (`"painless"`).
-    pub lang: String,
-    /// Painless source text.
-    pub source: String,
-    /// Optional context bound at storage time (`PUT /_scripts/{id}/{context}`).
-    pub context: Option<ScriptContext>,
-    /// Compiler options (`content_type` of a search template).
-    pub options: BTreeMap<String, String>,
-}
+pub use crate::engine_state::StoredScriptRecord;
 
 /// Dispatches all `put_script`, `get_script`, `delete_script`, and
 /// `scripts_painless_execute` routes in `OPENAPI_ROUTES`.

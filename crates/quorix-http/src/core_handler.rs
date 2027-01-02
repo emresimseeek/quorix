@@ -26,7 +26,7 @@ use quorix_common::{
 };
 use quorix_index::{ConcurrencyCheck, VersionType};
 use quorix_query::{Query, RangeBound, RangeValue, moment};
-use quorix_search::{SearchRequest, SourceFilter, SourceProjector};
+use quorix_search::{SearchRequest, SourceFilter};
 
 use crate::doc_reads::{
     ReadParams, hides_source, source_param_given, stored_field_names, stored_fields_json,
@@ -391,17 +391,7 @@ fn request_timeout(
     }
 }
 
-/// Applies the source filter of a request to a document of the engine, which holds only what the
-/// user may see.
-pub(crate) fn project(filter: &SourceFilter, source: &Bytes) -> QuorixResult<Option<Bytes>> {
-    match filter {
-        SourceFilter::All => Ok(Some(source.clone())),
-        SourceFilter::None => Ok(None),
-        SourceFilter::Filtered { .. } => {
-            SourceProjector::compile(filter, &SecurityContext::unrestricted())?.project(source)
-        }
-    }
-}
+pub(crate) use crate::engine::project;
 
 /// Copies a write of `index` goes to: the primary and one per replica. A copy that is not
 /// assigned is not a failure; it only does not count as successful.
@@ -5294,7 +5284,7 @@ fn execute_bulk_items<'a>(
                             continue;
                         };
                         let lookup = |keys: &[(String, Option<String>)]| {
-                            engine.load_semantic_existing_docs(&target_idx, keys, sec)
+                            engine.load_semantic_existing_sources(&target_idx, keys, sec)
                         };
                         let caller_scoped = engine.index_security(sec, &target_idx);
                         crate::semantic::apply_semantic_fields_subset(

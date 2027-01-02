@@ -8,17 +8,15 @@
 #![deny(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
 
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
-use quorix_cluster::{PointerInitReset, PullIngestionSink, ShardIngestionState};
-use quorix_common::{BoxFuture, QuorixError, QuorixResult};
+use quorix_cluster::{PointerInitReset, ShardIngestionState};
+use quorix_common::{QuorixError, QuorixResult};
 
-use crate::engine::{SingleNodeEngine, WriteOptions};
-use crate::json_out::write_dedup_object;
+use crate::engine::SingleNodeEngine;
 use crate::json_out::{write_bool, write_json_str, write_key, write_u64};
-use crate::sax::{ArenaValue, DocArenaPool, SourceCodecPath, parse_document_dedup};
+use crate::sax::{ArenaValue, DocArenaPool, parse_document_dedup};
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
 
 type Resp = Response<FullBytesBody>;
@@ -34,62 +32,6 @@ pub(crate) async fn dispatch_ingestion(
         "ingestion.get_state" => Some(op_state(engine, ctx)),
         _ => None,
     }
-}
-
-/// Engine-backed [`PullIngestionSink`] that canonicalizes NDJSON document payloads with the
-/// zero-DOM arena parser and indexes them through [`SingleNodeEngine`].
-#[derive(Debug)]
-pub(crate) struct EngineIngestSink {
-    engine: Weak<SingleNodeEngine>,
-}
-
-impl EngineIngestSink {
-    fn new(engine: &Arc<SingleNodeEngine>) -> Self {
-        Self {
-            engine: Arc::downgrade(engine),
-        }
-    }
-}
-
-pub(crate) fn engine_ingest_sink(engine: &Arc<SingleNodeEngine>) -> Arc<dyn PullIngestionSink> {
-    Arc::new(EngineIngestSink::new(engine))
-}
-
-impl PullIngestionSink for EngineIngestSink {
-    fn ingest_document<'a>(
-        &'a self,
-        index_name: &'a str,
-        _shard_id: u32,
-        payload: &'a [u8],
-    ) -> BoxFuture<'a, QuorixResult<()>> {
-        Box::pin(async move {
-            let engine = self.engine.upgrade().ok_or_else(|| QuorixError::Internal {
-                reason: "pull ingestion engine has been dropped".to_owned(),
-                caused_by: None,
-            })?;
-            let mut pool = DocArenaPool::new();
-            let parsed = parse_document_dedup(payload, &mut pool)?;
-            let id = extract_document_id(&parsed.root);
-            let canonical = match parsed.codec_path {
-                SourceCodecPath::RawUtf8ZeroReencode { bytes, .. } => bytes.to_vec(),
-                SourceCodecPath::ReencodeRequired { .. } => {
-                    let mut out = Vec::with_capacity(payload.len());
-                    write_dedup_object(&mut out, &parsed.root);
-                    out
-                }
-            };
-            let opts = WriteOptions::default();
-            engine.index_doc_canonical_by_name(index_name, id.as_deref(), &canonical, &opts)?;
-            Ok(())
-        })
-    }
-}
-
-fn extract_document_id(root: &crate::sax::DedupObject<'_>) -> Option<String> {
-    root.get("_id")
-        .or_else(|| root.get("id"))
-        .and_then(ArenaValue::as_str)
-        .map(str::to_owned)
 }
 
 fn required_index(ctx: &HttpRequestContext) -> QuorixResult<String> {
