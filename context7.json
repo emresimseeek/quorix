@@ -1,0 +1,52 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Quorix",
+  "description": "Search, vector, and analytics server written in Rust, compatible with the OpenSearch 3.10.1 REST API.",
+  "folders": ["guide", "deploy"],
+  "excludeFolders": [
+    "archive",
+    "archived",
+    "old",
+    "docs/old",
+    "deprecated",
+    "legacy",
+    "previous",
+    "outdated",
+    "superseded",
+    "_snaps",
+    "benchmark",
+    "benchmarks",
+    "benches",
+    "crates",
+    "scripts",
+    "docker",
+    "fuzz",
+    "spikes",
+    "proto",
+    "config"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "changelog.md",
+    "CHANGELOG.mdx",
+    "changelog.mdx",
+    "LICENSE.md",
+    "license.md",
+    "CODE_OF_CONDUCT.md",
+    "code_of_conduct.md",
+    "NEWS.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md"
+  ],
+  "rules": [
+    "Use the official OpenSearch clients (opensearch-py, @opensearch-project/opensearch, opensearch-java, opensearch-rs, opensearch-go/v4), not the Elasticsearch clients.",
+    "Always write the security choice explicitly: plugins.security.disabled=true (loopback only) or plugins.security.disabled=false with TLS certificates (http.tls.*) and QUORIX_INITIAL_ADMIN_PASSWORD. In Helm, always set security.enabled explicitly.",
+    "In Helm, do not use replicaCount: 2. Use replicaCount: 1 for a single node or 3 or more (prefer odd counts) for a cluster so voting keeps a majority.",
+    "On a single node, set number_of_replicas: 0 when creating an index if you want green cluster health. The default is 1, which reports yellow on one node.",
+    "Quorix uses its own segment format. Do not point it at OpenSearch data directories or restore OpenSearch snapshots directly; use quorix migrate snapshot-import or quorix migrate reindex.",
+    "Do not expect JVM plugins, Security Analytics (/_plugins/_security_analytics/*), or pull-based Kafka ingestion (index.ingestion_source.*) to work. JVM plugins do not load, and those two features return HTTP 501.",
+    "ML models run over remote connectors only. On-node model execution, training, tools, and agents under /_plugins/_ml are refused.",
+    "For knn_vector compression, use compression_level (1x to 32x). method.parameters.encoder (sq, pq, binary) is rejected with HTTP 400.",
+    "Do not copy a running node's data directory as a backup. Use the _snapshot API with a shared path.repo directory."
+  ]
+}
