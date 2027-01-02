@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SQL and PPL scan pushdown now follows OpenSearch 3.10.1 semantics: `CAST` and `TRY_CAST` are no longer stripped,
+  multi-valued fields (`=`, `!=`, `NOT`, `IN`, `NOT IN`, ranges) and `text` fields are pushed as `Exact` so DataFusion
+  does not re-filter against a single element or raw text, `=`/`!=`/`IN`/`NOT IN` on `text` fields with a `.keyword`
+  subfield target `<field>.keyword`, SQL `!=` excludes null/missing/empty values, exact row-count statistics are disabled
+  whenever a `LIMIT` is pushed into a scan, `SUM(...) OVER (...)` is no longer rewritten to
+  `COALESCE(SUM(...), 0) OVER (...)`, and SQL `match`, `match_phrase`, and `match_phrase_prefix` now match tokenized
+  words and phrases instead of unescaped `LIKE` substrings
+  ([#402](https://github.com/emresimseeek/quorix/issues/402)).
+- Painless String.lastIndexOf(int codePoint, int fromIndex) now searches backward up to `fromIndex` in UTF-16 code
+  units instead of searching forward from `fromIndex`
+  ([#403](https://github.com/emresimseeek/quorix/issues/403)).
+- bucket_sort now preserves the requested bucket order for keyed `range`, `date_range`, `ip_range`, `filters`, and
+  `geo_distance` aggregations instead of re-sorting the result keys alphabetically
+  ([#404](https://github.com/emresimseeek/quorix/issues/404)).
 - `_bulk?refresh=true` omitted `"forced_refresh": true` on `noop` `update` items, whereas OpenSearch 3.10.1 includes it
   ([#400](https://github.com/emresimseeek/quorix/issues/400)).
 - Documents dropped by an ingest pipeline returned `_version: 0`, `_seq_no: -1`, and `_primary_term: 0` on single-document

@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int32Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
 use datafusion::common::{DataFusionError, Result as DfResult};
+use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::prelude::SessionContext;
 use quorix_common::SecurityContext;
 use quorix_index::SegmentReader;
@@ -36,8 +37,10 @@ impl QuorixSqlExecutor {
     /// Creates a new [`QuorixSqlExecutor`] backed by a fresh DataFusion [`SessionContext`].
     #[must_use]
     pub fn new() -> Self {
+        let ctx = SessionContext::new();
+        register_full_text_udfs(&ctx);
         Self {
-            ctx: SessionContext::new(),
+            ctx,
             dotted_fields: Mutex::new(BTreeSet::new()),
             field_types: Mutex::new(BTreeMap::new()),
             known_tables: Mutex::new(BTreeSet::new()),
@@ -1664,7 +1667,8 @@ fn rewrite_sql_functions(sql: &str) -> String {
                 && let Some(close) = find_matching_paren(bytes, j)
             {
                 let inner = &sql[j + 1..close];
-                if let Some(rewritten) = rewrite_function_call(&lower, inner) {
+                let skip_sum_over = lower == "sum" && is_followed_by_over(bytes, close + 1);
+                if !skip_sum_over && let Some(rewritten) = rewrite_function_call(&lower, inner) {
                     out.extend_from_slice(rewritten.as_bytes());
                     i = close + 1;
                     continue;
@@ -1725,23 +1729,113 @@ fn rewrite_function_call(name: &str, inner: &str) -> Option<String> {
             let field = args[0].trim();
             let raw = args[1].trim();
             let query = unquote_sql_string(raw)?;
-            let terms: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
-            if terms.is_empty() {
-                return Some("FALSE".to_owned());
-            }
-            let preds: Vec<String> = terms
-                .iter()
-                .map(|term| {
-                    let lower_term = term.to_ascii_lowercase().replace('\'', "''");
-                    format!("lower(CAST({field} AS VARCHAR)) LIKE '%{lower_term}%'")
-                })
-                .collect();
-            let joiner = if name == "match" { " OR " } else { " AND " };
-            Some(format!("({})", preds.join(joiner)))
+            let escaped = query.replace('\'', "''");
+            let udf_name = match name {
+                "match" => "quorix_match",
+                "match_phrase" => "quorix_match_phrase",
+                _ => "quorix_match_phrase_prefix",
+            };
+            Some(format!("{udf_name}(CAST({field} AS VARCHAR), '{escaped}')"))
         }
         "sum" if args.len() == 1 => Some(format!("COALESCE(SUM({}), 0)", args[0].trim())),
         _ => None,
     }
+}
+
+fn is_followed_by_over(bytes: &[u8], start: usize) -> bool {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let end = i + 4;
+    if end > bytes.len() {
+        return false;
+    }
+    bytes[i..end].eq_ignore_ascii_case(b"over")
+        && (end == bytes.len() || !is_ident_cont(bytes[end]))
+}
+
+#[derive(Clone, Copy)]
+enum SqlFullTextMode {
+    Match,
+    MatchPhrase,
+    MatchPhrasePrefix,
+}
+
+fn tokenize_alnum_lower(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn eval_sql_full_text(text: &str, query_tokens: &[String], mode: SqlFullTextMode) -> bool {
+    if query_tokens.is_empty() {
+        return false;
+    }
+    let doc_tokens = tokenize_alnum_lower(text);
+    match mode {
+        SqlFullTextMode::Match => query_tokens
+            .iter()
+            .any(|qt| doc_tokens.iter().any(|dt| dt == qt)),
+        SqlFullTextMode::MatchPhrase => doc_tokens
+            .windows(query_tokens.len())
+            .any(|window| window == query_tokens),
+        SqlFullTextMode::MatchPhrasePrefix => {
+            if doc_tokens.len() < query_tokens.len() {
+                return false;
+            }
+            let prefix_len = query_tokens.len() - 1;
+            let last_q = &query_tokens[prefix_len];
+            doc_tokens.windows(query_tokens.len()).any(|window| {
+                window[..prefix_len] == query_tokens[..prefix_len]
+                    && window[prefix_len].starts_with(last_q.as_str())
+            })
+        }
+    }
+}
+
+fn make_full_text_udf(name: &str, mode: SqlFullTextMode) -> datafusion::logical_expr::ScalarUDF {
+    let func = Arc::new(move |args: &[ColumnarValue]| -> DfResult<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(args)?;
+        let texts = arrays[0]
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| DataFusionError::Internal("expected Utf8 text argument".to_owned()))?;
+        let queries = arrays[1]
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| DataFusionError::Internal("expected Utf8 query argument".to_owned()))?;
+        let mut out = Vec::with_capacity(texts.len());
+        for i in 0..texts.len() {
+            if texts.is_null(i) || queries.is_null(i) {
+                out.push(Some(false));
+            } else {
+                let q_tokens = tokenize_alnum_lower(queries.value(i));
+                out.push(Some(eval_sql_full_text(texts.value(i), &q_tokens, mode)));
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(out))))
+    });
+    create_udf(
+        name,
+        vec![DataType::Utf8, DataType::Utf8],
+        DataType::Boolean,
+        Volatility::Immutable,
+        func,
+    )
+}
+
+fn register_full_text_udfs(ctx: &SessionContext) {
+    ctx.register_udf(make_full_text_udf("quorix_match", SqlFullTextMode::Match));
+    ctx.register_udf(make_full_text_udf(
+        "quorix_match_phrase",
+        SqlFullTextMode::MatchPhrase,
+    ));
+    ctx.register_udf(make_full_text_udf(
+        "quorix_match_phrase_prefix",
+        SqlFullTextMode::MatchPhrasePrefix,
+    ));
 }
 
 fn unquote_sql_string(raw: &str) -> Option<String> {
@@ -2113,5 +2207,29 @@ mod group_order_tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(counts.values().to_vec(), vec![2, 4, 3, 1]);
+    }
+
+    #[test]
+    fn rewrite_sql_functions_preserves_window_sum_over() {
+        assert_eq!(
+            rewrite_sql_functions("SELECT SUM(x) OVER (PARTITION BY y) FROM t"),
+            "SELECT SUM(x) OVER (PARTITION BY y) FROM t"
+        );
+        assert_eq!(
+            rewrite_sql_functions("SELECT sum(x)   over (ORDER BY y) FROM t"),
+            "SELECT sum(x)   over (ORDER BY y) FROM t"
+        );
+        assert_eq!(
+            rewrite_sql_functions("SELECT SUM(x) FROM t"),
+            "SELECT COALESCE(SUM(x), 0) FROM t"
+        );
+        assert_eq!(
+            rewrite_sql_functions("SELECT SUM(x) AS overall_sum FROM t"),
+            "SELECT COALESCE(SUM(x), 0) AS overall_sum FROM t"
+        );
+        assert_eq!(
+            rewrite_sql_functions("SELECT * FROM t WHERE match_phrase(msg, '100% done')"),
+            "SELECT * FROM t WHERE quorix_match_phrase(CAST(msg AS VARCHAR), '100% done')"
+        );
     }
 }

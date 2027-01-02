@@ -855,6 +855,120 @@ fn histogram_derivative_numeric_unit_normalization() {
 }
 
 #[test]
+fn bucket_sort_preserves_order_on_keyed_bucket_aggs() {
+    let seg = build_segment(
+        9,
+        vec![
+            Some(5.0),
+            Some(15.0),
+            Some(15.0),
+            Some(15.0),
+            Some(50.0),
+            Some(50.0),
+        ],
+        vec![
+            Some(BASE_DAY_MS),
+            Some(BASE_DAY_MS + DAY_MS),
+            Some(BASE_DAY_MS + DAY_MS),
+            Some(BASE_DAY_MS + DAY_MS),
+            Some(BASE_DAY_MS + 2 * DAY_MS),
+            Some(BASE_DAY_MS + 2 * DAY_MS),
+        ],
+        vec![
+            Some("a"),
+            Some("b"),
+            Some("b"),
+            Some("b"),
+            Some("c"),
+            Some("c"),
+        ],
+    );
+
+    // Keys intentionally reverse/scramble alphabetical order vs `_count desc`:
+    // "mid" (3 docs), "zeta" (2 docs), "alpha" (1 doc).
+    let json = r#"{
+        "r": {
+            "range": {
+                "field": "sales",
+                "keyed": true,
+                "ranges": [
+                    { "key": "alpha", "to": 10.0 },
+                    { "key": "mid", "from": 10.0, "to": 30.0 },
+                    { "key": "zeta", "from": 30.0 }
+                ]
+            },
+            "aggs": {
+                "bs": { "bucket_sort": { "sort": [{ "_count": "desc" }] } }
+            }
+        },
+        "dr": {
+            "date_range": {
+                "field": "ts",
+                "keyed": true,
+                "ranges": [
+                    { "key": "alpha", "to": "2024-01-02T00:00:00Z" },
+                    { "key": "mid", "from": "2024-01-02T00:00:00Z", "to": "2024-01-03T00:00:00Z" },
+                    { "key": "zeta", "from": "2024-01-03T00:00:00Z" }
+                ]
+            },
+            "aggs": {
+                "bs": { "bucket_sort": { "sort": [{ "_count": "desc" }] } }
+            }
+        },
+        "f": {
+            "filters": {
+                "filters": {
+                    "alpha": { "range": { "sales": { "lt": 10.0 } } },
+                    "mid": { "range": { "sales": { "gte": 10.0, "lt": 30.0 } } },
+                    "zeta": { "range": { "sales": { "gte": 30.0 } } }
+                }
+            },
+            "aggs": {
+                "bs": { "bucket_sort": { "sort": [{ "_count": "desc" }] } }
+            }
+        }
+    }"#;
+
+    let tree = parse_aggs(json).expect("parse keyed bucket_sort aggs");
+    let res =
+        execute_aggs(&tree, &[seg], &SecurityContext::unrestricted(), None).expect("exec aggs");
+
+    let expected = vec!["mid", "zeta", "alpha"];
+    match &res["r"] {
+        AggResult::Range(quorix_agg::RangeResult::Keyed { buckets }) => {
+            let keys: Vec<&str> = buckets.keys().map(String::as_str).collect();
+            assert_eq!(keys, expected);
+        }
+        other => panic!("unexpected r: {other:?}"),
+    }
+    match &res["dr"] {
+        AggResult::DateRange(quorix_agg::DateRangeResult::Keyed { buckets }) => {
+            let keys: Vec<&str> = buckets.keys().map(String::as_str).collect();
+            assert_eq!(keys, expected);
+        }
+        other => panic!("unexpected dr: {other:?}"),
+    }
+    match &res["f"] {
+        AggResult::Filters(quorix_agg::FiltersResult::Keyed { buckets }) => {
+            let keys: Vec<&str> = buckets.keys().map(String::as_str).collect();
+            assert_eq!(keys, expected);
+        }
+        other => panic!("unexpected f: {other:?}"),
+    }
+
+    let wire = format_aggregations_json(&res).expect("serialize aggregations");
+    let r_start = wire.find("\"r\":").expect("r in json");
+    let r_json = &wire[r_start..];
+    let mid_pos = r_json.find("\"mid\"").expect("mid in json");
+    let zeta_pos = r_json.find("\"zeta\"").expect("zeta in json");
+    let alpha_pos = r_json.find("\"alpha\"").expect("alpha in json");
+    assert!(
+        mid_pos < zeta_pos && zeta_pos < alpha_pos,
+        "r_json={r_json}"
+    );
+}
+
+#[test]
 fn derivative_with_unit_emits_null_normalized_value_on_gap_bucket() {
     let jan = BASE_DAY_MS;
     let feb = jan + 31 * 86_400_000;

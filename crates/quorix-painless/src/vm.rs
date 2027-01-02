@@ -4587,19 +4587,25 @@ impl<'a, 'i> Executor<'a, 'i> {
                         if args.len() == 2 {
                             let needle = self.to_i32(arg_at(args, 0)?)?;
                             let from = self.to_i32(arg_at(args, 1)?)?;
-                            Ok(RegValue::I32(utf16_index_of_code_point(
-                                &text,
-                                needle,
-                                from.max(0) as usize,
-                            ) as i32))
+                            let found = if last {
+                                if from < 0 {
+                                    -1
+                                } else {
+                                    utf16_last_index_of_code_point(
+                                        &text,
+                                        needle,
+                                        Some(from as usize),
+                                    ) as i32
+                                }
+                            } else {
+                                utf16_index_of_code_point(&text, needle, from.max(0) as usize)
+                                    as i32
+                            };
+                            Ok(RegValue::I32(found))
                         } else {
                             let needle = self.to_i32(arg_at(args, 0)?)?;
                             let found = if last {
-                                text.char_indices()
-                                    .filter(|(_, ch)| *ch as u32 == needle as u32)
-                                    .map(|(byte, _)| s.utf8_byte_to_utf16_offset(byte))
-                                    .next_back()
-                                    .map_or(-1, |v| v as i32)
+                                utf16_last_index_of_code_point(&text, needle, None) as i32
                             } else {
                                 utf16_index_of_code_point(&text, needle, 0) as i32
                             };
@@ -7463,6 +7469,26 @@ fn utf16_index_of_code_point(text: &str, needle: i32, from_utf16: usize) -> i64 
         offset += ch.len_utf16();
     }
     -1
+}
+
+fn utf16_last_index_of_code_point(text: &str, needle: i32, max_utf16: Option<usize>) -> i64 {
+    let Some(needle) = u32::try_from(needle).ok().and_then(char::from_u32) else {
+        return -1;
+    };
+    let mut offset = 0_usize;
+    let mut found = -1_i64;
+    for ch in text.chars() {
+        if let Some(limit) = max_utf16
+            && offset > limit
+        {
+            break;
+        }
+        if ch == needle {
+            found = i64::try_from(offset).unwrap_or(i64::MAX);
+        }
+        offset += ch.len_utf16();
+    }
+    found
 }
 
 mod time_methods {

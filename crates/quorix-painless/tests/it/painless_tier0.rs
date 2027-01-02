@@ -265,6 +265,23 @@ fn strings_use_utf16_semantics_and_stdlib() {
     assert_eq!(int("return 'abc'.charAt(1);"), 98);
     assert_eq!(int("return 'hello'.indexOf('ll');"), 2);
     assert_eq!(int("return 'hello'.lastIndexOf('l');"), 3);
+    // Dynamic `def` receiver reaches the 2-arg code-point path in `Executor::invoke_string_method`.
+    assert_eq!(int("def s = 'ababa'; return s.lastIndexOf(97, 3);"), 2);
+    assert_eq!(int("def s = 'ababa'; return s.lastIndexOf(97, 4);"), 4);
+    assert_eq!(int("def s = 'ababa'; return s.lastIndexOf(97, 1);"), 0);
+    assert_eq!(int("def s = 'abc'; return s.lastIndexOf(97, 2);"), 0);
+    assert_eq!(int("def s = 'abc'; return s.lastIndexOf(97, -1);"), -1);
+    assert_eq!(int("def s = 'abc'; return s.lastIndexOf(97, 100);"), 0);
+    assert_eq!(
+        int("def s = 'a😀b😀c'; return s.lastIndexOf(0x1F600, 4);"),
+        4
+    );
+    assert_eq!(
+        int("def s = 'a😀b😀c'; return s.lastIndexOf(0x1F600, 3);"),
+        1
+    );
+    assert_eq!(int("def s = 'ababa'; return s.lastIndexOf(-5, 3);"), -1);
+    assert_eq!(int("def s = 'ababa'; return s.indexOf(97, 1);"), 2);
     assert!(bool_result("return 'hello'.contains('ell');"));
     assert!(bool_result("return 'hello'.startsWith('he');"));
     assert!(bool_result("return 'hello'.endsWith('lo');"));

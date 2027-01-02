@@ -154,7 +154,7 @@ pub fn execute_range_agg(
     }
 
     if spec.keyed {
-        let mut map = BTreeMap::new();
+        let mut map = indexmap::IndexMap::new();
         for (k, b) in out {
             map.insert(k, b);
         }
@@ -328,7 +328,7 @@ pub fn execute_date_range_agg(
     }
 
     if spec.keyed {
-        let mut map = BTreeMap::new();
+        let mut map = indexmap::IndexMap::new();
         for (k, b) in out {
             map.insert(k, b);
         }
@@ -620,7 +620,7 @@ pub fn execute_ip_range_agg(
     }
 
     if spec.keyed {
-        let mut map = BTreeMap::new();
+        let mut map = indexmap::IndexMap::new();
         for (_, _, k, b) in out {
             map.insert(k, b);
         }

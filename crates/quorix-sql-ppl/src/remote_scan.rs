@@ -1314,6 +1314,7 @@ fn query_to_value(query: &Query) -> Option<Value> {
             field.insert(range.field.clone(), Value::Object(spec));
             Some(json!({ "range": field }))
         }
+        Query::Exists(ex) => Some(json!({ "exists": { "field": ex.field } })),
         Query::Bool(b) => bool_query_to_value(b),
         Query::MatchAll(_) => Some(json!({ "match_all": {} })),
         _ => None,

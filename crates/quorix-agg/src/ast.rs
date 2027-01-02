@@ -3320,7 +3320,7 @@ pub enum RangeResult {
     /// Keyed object map of buckets (`keyed: true`).
     Keyed {
         /// Map from range key to bucket payload.
-        buckets: BTreeMap<String, RangeBucket>,
+        buckets: IndexMap<String, RangeBucket>,
     },
 }
 
@@ -3361,7 +3361,7 @@ pub enum DateRangeResult {
     /// Keyed object map of buckets (`keyed: true`).
     Keyed {
         /// Map from range key to bucket payload.
-        buckets: BTreeMap<String, DateRangeBucket>,
+        buckets: IndexMap<String, DateRangeBucket>,
     },
 }
 
@@ -3396,7 +3396,7 @@ pub enum IpRangeResult {
     /// Keyed object map of buckets (`keyed: true`).
     Keyed {
         /// Map from range key to bucket payload.
-        buckets: BTreeMap<String, IpRangeBucket>,
+        buckets: IndexMap<String, IpRangeBucket>,
     },
 }
 
@@ -4152,7 +4152,7 @@ pub enum FiltersResult {
     /// Keyed map response (`{ "buckets": { "name": { "doc_count": ... } } }`).
     Keyed {
         /// Map of filter name to bucket result.
-        buckets: BTreeMap<String, SingleBucketResult>,
+        buckets: IndexMap<String, SingleBucketResult>,
     },
     /// Anonymous array response (`{ "buckets": [ { "doc_count": ... } ] }`).
     Anonymous {
@@ -4273,7 +4273,7 @@ pub enum GeoDistanceResult {
     /// Keyed object response (`keyed: true`).
     Keyed {
         /// Map of bucket key to ring bucket.
-        buckets: BTreeMap<String, GeoDistanceBucket>,
+        buckets: IndexMap<String, GeoDistanceBucket>,
     },
 }
 
