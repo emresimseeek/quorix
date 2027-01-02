@@ -9,6 +9,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use quorix_common::{OsRng, QuorixError, QuorixResult, QuorixRng, Tenant};
+use quorix_search::SortValue;
+use serde::{Deserialize, Serialize};
 
 /// Registered k-NN model metadata returned by `_plugins/_knn/models/*` endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -856,4 +858,144 @@ fn take_expired<T>(held: &mut hashbrown::HashMap<u128, Held<T>>, now: Instant) -
 pub trait ScheduledJobsHook: Send + Sync {
     /// Executes all scheduled jobs due at `now_ms`.
     fn run_due(&self, engine: &std::sync::Arc<crate::engine::SingleNodeEngine>, now_ms: u64);
+}
+
+/// Fields and terms whose statistics must be aggregated across nodes for `dfs_query_then_fetch`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DfsNeeds {
+    /// Field names whose collection statistics are needed.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// `(field, raw_term_bytes)` pairs whose document/term frequencies are needed.
+    #[serde(default)]
+    pub terms: Vec<(String, Vec<u8>)>,
+}
+
+/// A sort value with every bit kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WireValue {
+    /// Score, as bits.
+    S(u32),
+    /// Document number.
+    D(u32),
+    /// Cross-shard document ordinal (`_shard_doc`).
+    SD(i64),
+    /// Signed integer.
+    I(i64),
+    /// Unsigned integer.
+    U(u64),
+    /// Float, as bits.
+    F(u64),
+    /// Boolean.
+    B(bool),
+    /// Keyword.
+    K(String),
+    /// No value.
+    M,
+}
+
+impl From<&SortValue> for WireValue {
+    fn from(value: &SortValue) -> Self {
+        match value {
+            SortValue::Score(v) => Self::S(v.to_bits()),
+            SortValue::Doc(v) => Self::D(*v),
+            SortValue::ShardDoc(v) => Self::SD(*v),
+            SortValue::I64(v) => Self::I(*v),
+            SortValue::U64(v) => Self::U(*v),
+            SortValue::F64(v) => Self::F(v.to_bits()),
+            SortValue::Bool(v) => Self::B(*v),
+            SortValue::Keyword(v) => Self::K(v.clone()),
+            SortValue::Missing => Self::M,
+        }
+    }
+}
+
+impl From<WireValue> for SortValue {
+    fn from(value: WireValue) -> Self {
+        match value {
+            WireValue::S(v) => Self::Score(f32::from_bits(v)),
+            WireValue::D(v) => Self::Doc(v),
+            WireValue::SD(v) => Self::ShardDoc(v),
+            WireValue::I(v) => Self::I64(v),
+            WireValue::U(v) => Self::U64(v),
+            WireValue::F(v) => Self::F64(f64::from_bits(v)),
+            WireValue::B(v) => Self::Bool(v),
+            WireValue::K(v) => Self::Keyword(v),
+            WireValue::M => Self::Missing,
+        }
+    }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// One hit of the query step.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WireHit {
+    /// Index of the hit.
+    pub index: String,
+    /// Physical shard unit of the hit (omitted when `0` for whole indices).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub shard: u32,
+    /// Score, as bits.
+    pub score: u32,
+    /// Sort values.
+    pub sort: Vec<WireValue>,
+    /// Group of a collapsed search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Vec<u8>>,
+}
+
+/// Suggestions produced by one node during a query step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestStepReply {
+    /// Suggestions keyed by suggester name.
+    pub suggest: std::collections::BTreeMap<String, Vec<quorix_search::SuggestResultEntry>>,
+    /// Phrase suggester cutoffs keyed by suggester name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cutoffs: std::collections::BTreeMap<String, f64>,
+    /// Pre-projected `_source` JSON objects for completion hits, keyed by `index\0id`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sources: std::collections::BTreeMap<String, String>,
+}
+
+/// Raw hit from one sub-query of a `hybrid` search, returned before global normalization and
+/// fusion on the coordinating node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridSubHit {
+    /// Index name of the hit.
+    pub index: String,
+    /// Physical shard unit of the hit (omitted when `0` for whole indices).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub shard: u32,
+    /// Raw sub-query score, as `f64` bits.
+    pub score: u64,
+    /// Slot in the data node's held candidates list (deduplication key within the node).
+    pub candidate: u32,
+    /// Sort values aligned with the request sort (populated once per candidate when sorting).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort: Vec<WireValue>,
+    /// Collapse group key bytes (populated once per candidate when collapsing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Vec<u8>>,
+}
+
+/// Error returned while fetching primary shard stats across the cluster.
+#[derive(Debug)]
+pub enum PrimaryStatsError {
+    /// At least one expected primary shard is missing or not yet opened.
+    MissingPrimary(QuorixError),
+    /// Another transport, timeout, or stats failure occurred.
+    Other(QuorixError),
+}
+
+impl PrimaryStatsError {
+    /// Extracts the underlying [`QuorixError`].
+    #[must_use]
+    pub fn into_error(self) -> QuorixError {
+        match self {
+            Self::MissingPrimary(err) | Self::Other(err) => err,
+        }
+    }
 }

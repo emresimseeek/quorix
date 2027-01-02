@@ -200,7 +200,7 @@ fn missing_slash(line: &[u8]) -> Option<usize> {
 
 /// A connection whose request targets all start with a slash.
 #[derive(Debug)]
-pub(crate) struct SlashTarget<S> {
+pub struct SlashTarget<S> {
     inner: S,
     framer: Framer,
     ready: Vec<u8>,
@@ -208,7 +208,7 @@ pub(crate) struct SlashTarget<S> {
 }
 
 impl<S> SlashTarget<S> {
-    pub(crate) fn new(inner: S) -> Self {
+    pub fn new(inner: S) -> Self {
         Self {
             inner,
             framer: Framer::new(),

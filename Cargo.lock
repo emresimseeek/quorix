@@ -4595,6 +4595,7 @@ dependencies = [
  "quorix-common",
  "quorix-http-cat",
  "quorix-http-codec",
+ "quorix-http-proto",
  "quorix-http-router",
  "quorix-index",
  "quorix-plugins",
@@ -4632,6 +4633,21 @@ dependencies = [
  "quorix-common",
  "serde_json",
  "sonic-rs",
+]
+
+[[package]]
+name = "quorix-http-proto"
+version = "1.3.0"
+dependencies = [
+ "flate2",
+ "hyper",
+ "quorix-common",
+ "quorix-http-codec",
+ "quorix-http-router",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zstd 0.14.5",
 ]
 
 [[package]]

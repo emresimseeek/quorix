@@ -17,7 +17,9 @@ use quorix_common::{
 };
 
 use crate::compression::append_vary_header;
-use crate::server::{FullBytesBody, error_response, payload_too_large_response};
+use crate::wire::{
+    FullBytesBody, basic_error_response as error_response, payload_too_large_response,
+};
 
 /// Canonical header echoed verbatim on both success and error responses.
 pub const X_OPAQUE_ID_HEADER: &str = "x-opaque-id";
@@ -32,7 +34,7 @@ pub const DEFAULT_CORS_ALLOW_HEADERS: &str =
 /// Default CORS preflight cache lifetime in seconds (20 days).
 pub const DEFAULT_CORS_MAX_AGE_SECS: u64 = 1_728_000;
 
-pub use crate::content_type::SupportedContentType;
+pub use quorix_http_codec::SupportedContentType;
 
 /// Percent-decodes an `application/x-www-form-urlencoded` query key or value
 /// (`+` -> `' '`, `%XX` -> raw byte, strict UTF-8 validation).

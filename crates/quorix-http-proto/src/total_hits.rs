@@ -6,13 +6,13 @@ const OPEN_SORTED: &[u8] = b"\"total\":{\"relation\":\"";
 const MIDDLE: &[u8] = b",\"relation\":\"";
 
 /// Whether the request path belongs to a search endpoint that renders `hits.total`.
-pub(crate) fn path_renders_hits(path: &str) -> bool {
+pub fn path_renders_hits(path: &str) -> bool {
     path.contains("/_search") || path.contains("/_msearch")
 }
 
 /// Replaces every total-hits object in a compact JSON body with its plain count. A `hits`
 /// object that has no total (`track_total_hits: false`) gets `-1`.
-pub(crate) fn rewrite_total_hits(body: &[u8]) -> Option<Vec<u8>> {
+pub fn rewrite_total_hits(body: &[u8]) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = Vec::with_capacity(body.len());
     let mut pos = 0;
     let mut changed = false;

@@ -552,17 +552,20 @@ pub(crate) fn data_stats(engine: &SingleNodeEngine, index: &str) -> Option<DataS
 
 /// Distinguishes a missing primary shard (which can resolve once a newer cluster state arrives)
 /// from other failures when gathering rollover statistics.
-#[derive(Debug)]
-pub(crate) enum PrimaryStatsError {
-    MissingPrimary(QuorixError),
-    Other(QuorixError),
-}
+pub(crate) use crate::engine_state::PrimaryStatsError;
 
-impl PrimaryStatsError {
-    pub(crate) fn into_error(self) -> QuorixError {
-        match self {
-            Self::MissingPrimary(err) | Self::Other(err) => err,
-        }
+/// Default [`crate::engine_hooks::PrimaryStatsHook`] delegating to cluster shard stats.
+pub(crate) struct DefaultPrimaryStatsHook;
+
+impl crate::engine_hooks::PrimaryStatsHook for DefaultPrimaryStatsHook {
+    fn primary_shard_stats_with_timeout(
+        &self,
+        engine: &SingleNodeEngine,
+        index: &str,
+        expected_shards: u32,
+        timeout: Duration,
+    ) -> Result<(u64, u64, u64), PrimaryStatsError> {
+        primary_shard_stats_with_timeout(engine, index, expected_shards, timeout)
     }
 }
 

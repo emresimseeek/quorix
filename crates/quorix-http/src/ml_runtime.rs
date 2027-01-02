@@ -24,7 +24,7 @@ use quorix_search::NeuralInferenceProvider;
 use serde_json::{Value, json};
 
 use crate::engine::ClusterSettings;
-use crate::ml_handler::MlHttpState;
+use crate::ml_state::MlHttpState;
 
 /// Default maximum outbound response bytes when `plugins.ml_commons.max_json_size` is unset.
 pub const DEFAULT_ML_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
