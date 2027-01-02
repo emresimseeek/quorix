@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Clustered `_reindex` now forwards `dest.require_alias` through both the local structured bulk path and the remote
+  NDJSON bulk action header instead of dropping it
+  ([#356](https://github.com/emresimseeek/quorix/issues/356)).
+- Batch ingest pipeline execution no longer feeds documents that failed an earlier stage into `final_pipeline`, skips
+  downstream neural processors on documents terminated by `pipeline.on_failure`, routes neural and `if`-condition errors
+  through `ignore_failure` / `on_failure` / `pipeline.on_failure` like single-document execution, and scopes fatal batch
+  neural errors to participating documents
+  ([#355](https://github.com/emresimseeek/quorix/issues/355)).
 - `top_hits` sorting on an unmapped field returned `200` on an empty index instead of `400 search_phase_execution_exception`
   (`No mapping found for [...] in order to sort on`). It is now validated against the index mapping even with zero segments
   ([#352](https://github.com/emresimseeek/quorix/issues/352)).

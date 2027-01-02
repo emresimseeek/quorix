@@ -29,7 +29,8 @@ pub use hash::{md5, murmur3_bytes, sha1, sha256, sha512, to_hex};
 pub use processors::{
     MAX_PIPELINE_DEPTH, PipelineDef, PipelineLookup, ProcessorConfig, ProcessorTraceEntry,
     SUPPORTED_PROCESSORS, execute_pipeline, execute_pipeline_batch_with_neural,
-    execute_pipeline_traced, execute_pipeline_with_neural, is_supported_processor,
+    execute_pipeline_batch_with_neural_into, execute_pipeline_traced, execute_pipeline_with_neural,
+    is_supported_processor,
 };
 
 /// Result of running a pipeline over a single document in `_simulate`.
@@ -216,17 +217,26 @@ impl PipelineExecutor {
                     })?;
             let def = PipelineDef::parse(&pipeline.id, pipeline.definition_json.as_bytes())?;
             let at = std::time::Instant::now();
-            let stage = execute_pipeline_batch_with_neural(&def, docs, &lookup, neural, 0);
-            let failed = stage
-                .as_ref()
-                .map_or(docs.len(), |e| e.iter().filter(|x| x.is_some()).count());
+            let before_failed = errors.iter().filter(|x| x.is_some()).count();
+            let stage = execute_pipeline_batch_with_neural_into(
+                &def,
+                docs,
+                &mut errors,
+                &lookup,
+                neural,
+                0,
+            );
+            let failed = if stage.is_ok() {
+                errors
+                    .iter()
+                    .filter(|x| x.is_some())
+                    .count()
+                    .saturating_sub(before_failed)
+            } else {
+                docs.len().saturating_sub(before_failed)
+            };
             count_pipeline(&pipeline.id, docs.len(), failed, at);
-            let stage_errs = stage?;
-            for (slot, err) in errors.iter_mut().zip(stage_errs) {
-                if slot.is_none() {
-                    *slot = err;
-                }
-            }
+            stage?;
         }
         Ok(errors)
     }
