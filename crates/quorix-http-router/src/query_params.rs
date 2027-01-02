@@ -44,7 +44,7 @@ fn is_param_active(param: &str, allowed: &[&str], extra: &BTreeMap<String, Strin
 /// Allocates nothing when all parameters are known and does no lookup when `extra` is empty.
 /// Routes outside the generated table or marked `UNCHECKED` (plugin and Quorix-only routes)
 /// are skipped.
-pub(crate) fn validate(
+pub fn validate(
     route_id: u16,
     path: &str,
     param_names: &[&str],
@@ -79,10 +79,7 @@ pub(crate) fn validate(
 }
 
 /// Validates query parameters against `/{index}/_search`.
-pub(crate) fn check_search_params(
-    path: &str,
-    extra: &BTreeMap<String, String>,
-) -> QuorixResult<()> {
+pub fn check_search_params(path: &str, extra: &BTreeMap<String, String>) -> QuorixResult<()> {
     static ROUTE: LazyLock<Option<u16>> = LazyLock::new(|| {
         OPENAPI_ROUTES
             .iter()

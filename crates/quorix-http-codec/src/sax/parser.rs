@@ -133,7 +133,7 @@ pub(crate) fn line_col_at(input: &[u8], offset: usize) -> (u32, u32) {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn parsing_error(input: &[u8], offset: usize, reason: impl Into<String>) -> QuorixError {
+pub fn parsing_error(input: &[u8], offset: usize, reason: impl Into<String>) -> QuorixError {
     let (line, col) = line_col_at(input, offset);
     QuorixError::Parsing {
         reason: format!("{XCONTENT_PARSE_PREFIX}{}", reason.into()),
@@ -145,7 +145,7 @@ pub(crate) fn parsing_error(input: &[u8], offset: usize, reason: impl Into<Strin
 
 #[cold]
 #[inline(never)]
-pub(crate) fn sonic_parsing_error(input: &[u8], err: &sonic_rs::Error) -> QuorixError {
+pub fn sonic_parsing_error(input: &[u8], err: &sonic_rs::Error) -> QuorixError {
     let (line, col) = line_col_at(input, err.offset());
     QuorixError::Parsing {
         reason: format!("{XCONTENT_PARSE_PREFIX}{err}"),
@@ -156,10 +156,7 @@ pub(crate) fn sonic_parsing_error(input: &[u8], err: &sonic_rs::Error) -> Quorix
 }
 
 #[inline]
-pub(crate) fn validate_whole_buffer_utf8(
-    parser: &Parser<Read<'_>>,
-    payload: &[u8],
-) -> QuorixResult<()> {
+pub fn validate_whole_buffer_utf8(parser: &Parser<Read<'_>>, payload: &[u8]) -> QuorixResult<()> {
     if let Err(err) = parser.read.check_utf8_final() {
         let invalid_pos = parser.read.next_invalid_utf8().min(payload.len());
         return Err(parsing_error(
@@ -192,7 +189,7 @@ pub(crate) fn skip_hspace(read: &mut Read<'_>) {
 }
 
 #[inline(always)]
-pub(crate) fn next_ws<const ALLOW_NEWLINES: bool>(parser: &mut Parser<Read<'_>>) -> Option<u8> {
+pub fn next_ws<const ALLOW_NEWLINES: bool>(parser: &mut Parser<Read<'_>>) -> Option<u8> {
     if ALLOW_NEWLINES {
         parser.skip_space()
     } else {
@@ -206,7 +203,7 @@ pub(crate) fn next_ws<const ALLOW_NEWLINES: bool>(parser: &mut Parser<Read<'_>>)
 }
 
 #[inline(always)]
-pub(crate) fn consume_colon<const ALLOW_NEWLINES: bool>(
+pub fn consume_colon<const ALLOW_NEWLINES: bool>(
     parser: &mut Parser<Read<'_>>,
     payload: &[u8],
 ) -> QuorixResult<()> {

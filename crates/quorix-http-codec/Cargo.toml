@@ -1,0 +1,23 @@
+[package]
+name = "quorix-http-codec"
+description = "Zero-DOM sonic-rs SAX parser, filter_path, JSON writers, and XContent codecs (CBOR/Smile/YAML)."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+quorix-common.workspace = true
+bumpalo = { workspace = true, features = ["collections"] }
+ciborium.workspace = true
+hashbrown.workspace = true
+hyper = { workspace = true, default-features = false }
+serde_json.workspace = true
+sonic-rs.workspace = true
+
+[lints]
+workspace = true

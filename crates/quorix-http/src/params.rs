@@ -32,40 +32,7 @@ pub const DEFAULT_CORS_ALLOW_HEADERS: &str =
 /// Default CORS preflight cache lifetime in seconds (20 days).
 pub const DEFAULT_CORS_MAX_AGE_SECS: u64 = 1_728_000;
 
-/// Supported request payload media types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SupportedContentType {
-    /// `application/json`
-    Json,
-    /// `application/x-ndjson` or `application/ndjson`
-    Ndjson,
-    /// `application/cbor`
-    Cbor,
-    /// `application/smile`
-    Smile,
-    /// `application/yaml` / `application/x-yaml` / `text/yaml`
-    Yaml,
-}
-
-impl SupportedContentType {
-    /// Canonical media type string for this variant.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Json => "application/json",
-            Self::Ndjson => "application/x-ndjson",
-            Self::Cbor => "application/cbor",
-            Self::Smile => "application/smile",
-            Self::Yaml => "application/yaml",
-        }
-    }
-}
-
-impl fmt::Display for SupportedContentType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use crate::content_type::SupportedContentType;
 
 /// Percent-decodes an `application/x-www-form-urlencoded` query key or value
 /// (`+` -> `' '`, `%XX` -> raw byte, strict UTF-8 validation).

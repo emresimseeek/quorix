@@ -329,11 +329,6 @@ pub(crate) fn can_cache_filter(sec: &SecurityContext) -> bool {
     !sec.has_dls() && !sec.has_fls() && !sec.has_masking()
 }
 
-/// Returns `true` when `sec` allows a metadata column name (used by `_cat`).
-pub(crate) fn is_allowed_cat_column(sec: &SecurityContext, name: &str) -> bool {
-    sec.is_unrestricted() || sec.is_field_allowed(name)
-}
-
 /// Returns `true` when a metadata field is visible for a context without an `AccessPolicy`.
 pub(crate) fn is_metadata_field_hidden(sec: &SecurityContext, field: &str) -> bool {
     sec.access.is_none() && !sec.is_field_allowed(field)

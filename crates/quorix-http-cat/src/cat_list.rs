@@ -14,9 +14,9 @@ use hyper::HeaderMap;
 use hyper::header::{ACCEPT, HeaderValue};
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 
-use crate::json_out::{write_json_str, write_key};
-use crate::xcontent::base64::encode_base64;
-use crate::xcontent::{XContentType, encode_from_json, parse_accept_header};
+use quorix_http_codec::json_out::{write_json_str, write_key};
+use quorix_http_codec::xcontent::base64::encode_base64;
+use quorix_http_codec::xcontent::{XContentType, encode_from_json, parse_accept_header};
 
 /// Default `max_results` page size for paginated `_list/*` endpoints.
 pub const DEFAULT_LIST_MAX_RESULTS: usize = 1_000;
@@ -521,7 +521,7 @@ pub fn matches_any_pattern(name: &str, filter: Option<&str>) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 fn has_index_restriction(sec: &SecurityContext) -> bool {
-    !crate::field_rules::is_unrestricted(sec)
+    !sec.is_unrestricted()
         || sec.principal.attributes.contains_key("allowed_indices")
         || sec.principal.attributes.contains_key("denied_indices")
 }
@@ -552,7 +552,7 @@ pub fn is_index_allowed(sec: &SecurityContext, index_name: &str) -> bool {
             .filter(|p| !p.is_empty())
             .any(|p| glob_match(p, index_name));
     }
-    if crate::field_rules::is_unrestricted(sec) {
+    if sec.is_unrestricted() {
         return true;
     }
     !sec.principal.username.is_empty()
@@ -774,8 +774,8 @@ fn resolve_columns(
             }
         }
     }
-    if !crate::field_rules::is_unrestricted(sec) {
-        shown.retain(|s| crate::field_rules::is_allowed_cat_column(sec, columns[s.idx].name));
+    if !sec.is_unrestricted() {
+        shown.retain(|s| sec.is_unrestricted() || sec.is_field_allowed(columns[s.idx].name));
     }
     shown
 }

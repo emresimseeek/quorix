@@ -1,0 +1,17 @@
+[package]
+name = "quorix-http-router"
+description = "Priority static OpenAPI DFA router and query-parameter allowlist tables."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+quorix-common.workspace = true
+
+[lints]
+workspace = true

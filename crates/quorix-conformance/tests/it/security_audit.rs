@@ -37,7 +37,16 @@ fn workspace_unsafe_audit_has_zero_violations() {
         report.undocumented_unsafe_locations.len(),
     );
 
-    assert_eq!(report.crate_count, 19, "expected all 19 workspace crates");
+    let members = std::fs::read_dir(root.join("crates"))
+        .expect("crates/ must be readable")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().join("Cargo.toml").is_file())
+        .count();
+    assert!(members > 0, "crates/ holds no crate");
+    assert_eq!(
+        report.crate_count, members,
+        "the audit must read every crate of the workspace"
+    );
     assert!(
         report.unauthorized_allow_modules.is_empty(),
         "unauthorized #![allow(unsafe_code)] modules found: {:?}",

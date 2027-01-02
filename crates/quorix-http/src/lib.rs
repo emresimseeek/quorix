@@ -46,8 +46,9 @@ pub fn authorize_search_target(
 }
 pub mod by_query;
 mod cat_cluster;
-mod cat_columns;
-pub mod cat_list;
+#[cfg(test)]
+pub(crate) use quorix_http_cat::cat_columns;
+pub use quorix_http_cat::cat_list;
 pub mod cat_list_handler;
 mod cat_stats;
 pub mod cluster_alloc_handler;
@@ -61,6 +62,7 @@ pub mod cluster_settings;
 mod cluster_stats;
 mod cluster_view;
 pub mod compression;
+pub use quorix_http_codec::content_type;
 pub mod convert_shards;
 pub mod core_extra_handler;
 pub mod core_handler;
@@ -89,7 +91,7 @@ mod fetch_fields;
 mod field_defaults;
 mod field_query_checks;
 pub(crate) mod field_rules;
-pub mod filter_path;
+pub use quorix_http_codec::filter_path;
 mod flat_object_aggs;
 pub mod handshake;
 mod highlight_hits;
@@ -147,8 +149,7 @@ mod plugin_index_settings;
 pub mod pprof_handler;
 mod profile;
 mod query_param_errors;
-mod query_params;
-mod query_params_table;
+pub(crate) use quorix_http_router::query_params;
 mod range_strict;
 pub mod rank_eval;
 pub mod recovery;
@@ -169,9 +170,9 @@ mod rollup_search;
     any(feature = "all-plugins", feature = "plugin-rollups")
 ))]
 mod rollup_time;
-pub mod router;
+pub use quorix_http_router::router;
 mod routing_ops;
-pub mod sax;
+pub use quorix_http_codec::sax;
 pub mod script_context_api;
 pub mod scripts_handler;
 pub mod search_dsl;
@@ -217,7 +218,7 @@ pub(crate) mod transform_runner;
 mod user_scope;
 mod validate_query;
 mod voting_exclusions;
-pub mod xcontent;
+pub use quorix_http_codec::xcontent;
 
 pub use admin_handler::{
     AdminHttpHandler, CORE_IMPLEMENTED_GROUPS, EXTENDED_IMPLEMENTED_GROUPS, UnifiedHttpHandler,

@@ -27,7 +27,7 @@ multiple_unsafe_ops_per_block = "deny"
 unused_workspace_dependencies = "allow"
 
 [workspace.dependencies]
-# Internal Quorix workspace crates (19-crate acyclic DAG)
+# Internal Quorix workspace crates (22-crate acyclic DAG)
 quorix-common = { path = "crates/quorix-common" }
 quorix-storage = { path = "crates/quorix-storage" }
 quorix-analysis = { path = "crates/quorix-analysis" }
@@ -44,6 +44,9 @@ quorix-security = { path = "crates/quorix-security" }
 quorix-sql-ppl = { path = "crates/quorix-sql-ppl" }
 quorix-ml = { path = "crates/quorix-ml" }
 quorix-plugins = { path = "crates/quorix-plugins" }
+quorix-http-router = { path = "crates/quorix-http-router" }
+quorix-http-codec = { path = "crates/quorix-http-codec" }
+quorix-http-cat = { path = "crates/quorix-http-cat" }
 quorix-http = { path = "crates/quorix-http" }
 quorix-cli = { path = "crates/quorix-cli" }
 quorix-conformance = { path = "crates/quorix-conformance" }
