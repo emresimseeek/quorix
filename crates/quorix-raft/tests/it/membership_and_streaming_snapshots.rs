@@ -682,3 +682,258 @@ async fn bootstrap_discovery_initializes_once_and_refuses_double_bootstrap() {
         "unexpected error: {double_err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_header_and_index_mapping_snapshot_restart_and_replicate() {
+    use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
+    use quorix_raft::snapshot_stream::MAX_SINGLE_FRAME_BYTES;
+
+    let cluster_uuid = uuid_from_u64(0xF4_51A9);
+    let cluster_name = "large-snap-test";
+    let five_mib = 5 * 1024 * 1024;
+    let big_value = "a".repeat(five_mib);
+
+    // 1. 5 MiB header (via cluster state `custom` map): build, open existing snapshot, restart,
+    //    and replicate to a follower state machine.
+    let dir_hdr = PathBuf::from("/f4-header");
+    let storage_hdr = Arc::new(SimStorageIo::new());
+    storage_hdr
+        .create_dir_all(&dir_hdr)
+        .expect("create_dir_all");
+    let mut leader_hdr = QuorixRaftStateMachine::open_with_cluster(
+        Arc::clone(&storage_hdr),
+        dir_hdr.clone(),
+        cluster_uuid,
+        cluster_name,
+    )
+    .await
+    .expect("open leader hdr");
+
+    let mut hdr_state = make_cluster_state(cluster_uuid, cluster_name, 1);
+    hdr_state
+        .custom
+        .insert("large_policy".to_owned(), big_value.clone());
+    let hdr_log = LogId::new(CommittedLeaderIdOf::<QuorixRaftTypeConfig>::new(1, 1), 10);
+    let (hdr_bytes, _) = SnapshotChunkSender::from_parts(
+        "f4-hdr-old".to_owned(),
+        Some(hdr_log),
+        &StoredMembershipOf::<QuorixRaftTypeConfig>::default(),
+        &BTreeMap::new(),
+        10,
+        Some(&hdr_state),
+        SnapshotStreamConfig::default(),
+    )
+    .expect("sender for 5 MiB header")
+    .encode_all_framed()
+    .expect("encode 5 MiB header");
+    assert!(hdr_bytes.len() > five_mib);
+
+    // Persist directly to simulate an old 1.3.0 data directory whose header exceeded 2 MiB.
+    storage_hdr
+        .create_dir_all(&dir_hdr)
+        .expect("create_dir_all");
+    write_sim_file(
+        storage_hdr.as_ref(),
+        &dir_hdr.join(SNAPSHOT_FILENAME),
+        &hdr_bytes,
+    )
+    .await;
+    let mut reopened_hdr = QuorixRaftStateMachine::open_with_cluster(
+        Arc::clone(&storage_hdr),
+        dir_hdr.clone(),
+        cluster_uuid,
+        cluster_name,
+    )
+    .await
+    .expect("reopen old 5 MiB header snapshot");
+    assert_eq!(
+        reopened_hdr
+            .current_state()
+            .custom
+            .get("large_policy")
+            .map(|s| s.as_str()),
+        Some(big_value.as_str())
+    );
+    // Rebuild (exercises decode-before-replace) and replicate to a follower.
+    let built_hdr = reopened_hdr
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .expect("build 5 MiB header snapshot");
+    let follower_hdr_storage = Arc::new(SimStorageIo::new());
+    let follower_hdr_dir = PathBuf::from("/f4-hdr-follower");
+    follower_hdr_storage
+        .create_dir_all(&follower_hdr_dir)
+        .expect("create_dir_all");
+    let mut follower_hdr = QuorixRaftStateMachine::open_with_cluster(
+        follower_hdr_storage,
+        follower_hdr_dir,
+        cluster_uuid,
+        cluster_name,
+    )
+    .await
+    .expect("open follower hdr");
+    follower_hdr
+        .install_snapshot(&built_hdr.meta, built_hdr.snapshot)
+        .await
+        .expect("follower installs 5 MiB header snapshot");
+    assert_eq!(
+        follower_hdr
+            .current_state()
+            .custom
+            .get("large_policy")
+            .map(|s| s.as_str()),
+        Some(big_value.as_str())
+    );
+    let _ = &mut leader_hdr;
+
+    // 2. Single index with a 5 MiB mapping: build, restart, and replicate to a follower.
+    let mut idx_state = make_cluster_state(cluster_uuid, cluster_name, 1);
+    let big_meta_json = format!(r#"{{"pad":"{}"}}"#, "m".repeat(five_mib));
+    idx_state.indices[0].mapping = IndexMapping {
+        meta_json: Some(big_meta_json.clone()),
+        ..IndexMapping::default()
+    };
+    let idx_log = LogId::new(CommittedLeaderIdOf::<QuorixRaftTypeConfig>::new(1, 1), 11);
+    let (idx_bytes, _) = SnapshotChunkSender::from_parts(
+        "f4-idx".to_owned(),
+        Some(idx_log),
+        &StoredMembershipOf::<QuorixRaftTypeConfig>::default(),
+        &BTreeMap::new(),
+        11,
+        Some(&idx_state),
+        SnapshotStreamConfig::default(),
+    )
+    .expect("sender for 5 MiB index")
+    .encode_all_framed()
+    .expect("encode 5 MiB index");
+    assert!(idx_bytes.len() > five_mib);
+
+    let dir_idx = PathBuf::from("/f4-index");
+    let storage_idx = Arc::new(SimStorageIo::new());
+    storage_idx
+        .create_dir_all(&dir_idx)
+        .expect("create_dir_all");
+    let mut leader_idx = QuorixRaftStateMachine::open_with_cluster(
+        Arc::clone(&storage_idx),
+        dir_idx.clone(),
+        cluster_uuid,
+        cluster_name,
+    )
+    .await
+    .expect("open leader idx");
+    leader_idx
+        .install_snapshot(
+            &openraft::storage::SnapshotMeta {
+                last_log_id: Some(idx_log),
+                last_membership: StoredMembershipOf::<QuorixRaftTypeConfig>::default(),
+            },
+            io::Cursor::new(idx_bytes),
+        )
+        .await
+        .expect("install 5 MiB index snapshot");
+    let built_idx = leader_idx
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .expect("build 5 MiB index snapshot");
+    let reopened_idx = QuorixRaftStateMachine::open_with_cluster(
+        Arc::clone(&storage_idx),
+        dir_idx,
+        cluster_uuid,
+        cluster_name,
+    )
+    .await
+    .expect("reopen 5 MiB index snapshot");
+    assert_eq!(
+        reopened_idx
+            .current_state()
+            .indices
+            .values()
+            .next()
+            .and_then(|m| m.mapping.meta_json.as_deref()),
+        Some(big_meta_json.as_str())
+    );
+    let follower_idx_storage = Arc::new(SimStorageIo::new());
+    let follower_idx_dir = PathBuf::from("/f4-idx-follower");
+    follower_idx_storage
+        .create_dir_all(&follower_idx_dir)
+        .expect("create_dir_all");
+    let mut follower_idx = QuorixRaftStateMachine::open_with_cluster(
+        follower_idx_storage,
+        follower_idx_dir,
+        cluster_uuid,
+        cluster_name,
+    )
+    .await
+    .expect("open follower idx");
+    follower_idx
+        .install_snapshot(&built_idx.meta, built_idx.snapshot)
+        .await
+        .expect("follower installs 5 MiB index snapshot");
+    assert_eq!(
+        follower_idx
+            .current_state()
+            .indices
+            .values()
+            .next()
+            .and_then(|m| m.mapping.meta_json.as_deref()),
+        Some(big_meta_json.as_str())
+    );
+
+    // 3. Untrusted header.total_indices = u64::MAX must not OOM or abort.
+    let fake_header = quorix_raft::SnapshotHeaderChunk {
+        snapshot_id: "bogus".to_owned(),
+        last_log_id: b"null".to_vec(),
+        effective_membership: serde_json::to_vec(
+            &StoredMembershipOf::<QuorixRaftTypeConfig>::default(),
+        )
+        .unwrap(),
+        total_indices: u64::MAX,
+        total_chunks: 0,
+        sm_version: 0,
+        kv_data: serde_json::to_vec(&BTreeMap::<String, Vec<u8>>::new()).unwrap(),
+        has_cluster_state: false,
+        cluster_uuid: Vec::new(),
+        cluster_name: String::new(),
+        state_version: 0,
+        cluster_version: 0,
+        security_epoch: 0,
+        component_templates: Vec::new(),
+        index_templates: Vec::new(),
+        legacy_templates: Vec::new(),
+        aliases: Vec::new(),
+        data_streams: Vec::new(),
+        ingest_pipelines: Vec::new(),
+        custom: Vec::new(),
+        nodes: Vec::new(),
+        data_order: Vec::new(),
+        placement_version: 0,
+    };
+    let mut recv = SnapshotChunkReceiver::new(SnapshotStreamConfig::default()).expect("receiver");
+    recv.push_chunk(SnapshotChunk::Header(Box::new(fake_header)))
+        .expect("header accepted without huge preallocation");
+    let err = recv.finish().expect_err("truncated stream must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    // 4. Writer rejects a header above MAX_SINGLE_FRAME_BYTES with the same limit as the reader.
+    let mut too_big_state = make_cluster_state(cluster_uuid, cluster_name, 0);
+    too_big_state
+        .custom
+        .insert("huge".to_owned(), "x".repeat(MAX_SINGLE_FRAME_BYTES));
+    let err = SnapshotChunkSender::from_parts(
+        "too-big".to_owned(),
+        None,
+        &StoredMembershipOf::<QuorixRaftTypeConfig>::default(),
+        &BTreeMap::new(),
+        1,
+        Some(&too_big_state),
+        SnapshotStreamConfig::default(),
+    )
+    .expect("sender")
+    .next_chunk()
+    .expect_err("oversized header must be rejected on write");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}

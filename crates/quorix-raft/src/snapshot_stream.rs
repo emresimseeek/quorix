@@ -46,10 +46,42 @@ fn is_stream_magic(bytes: &[u8]) -> bool {
 pub const CHUNK_FRAME_HEADER_LEN: usize = 8;
 /// Default maximum number of index metadata records packed into a single [`SnapshotIndexChunk`].
 pub const DEFAULT_INDICES_PER_CHUNK: usize = 256;
-/// Default upper bound (in bytes) for a single encoded snapshot chunk (2 MiB, well under 32 MiB).
+/// Default upper bound (in bytes) for batching multiple indices into one snapshot chunk
+/// (2 MiB, keeping small states byte-for-byte identical to 1.3.0).
 pub const DEFAULT_MAX_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-/// Hard ceiling for peak chunk frame size accepted by [`SnapshotChunkReceiver`] (32 MiB).
+/// Hard ceiling for a single snapshot chunk payload (32 MiB). Half of Raft `MAX_RPC_BYTES`
+/// (64 MiB) and transport `MAX_FRAME_PAYLOAD_LEN` (64 MiB), giving 16x room above the 2 MiB
+/// multi-index batch target while leaving headroom for framing overhead. Raft ships snapshots in
+/// 1 MiB wire pieces up to `MAX_SNAPSHOT_BYTES` (1 GiB).
 pub const HARD_MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+/// Headroom allowed above the chunk payload limit for protobuf tags, field headers, and the
+/// 8-byte `QSC*` frame prefix.
+pub const CHUNK_FRAME_OVERHEAD_BYTES: usize = 128 * 1024;
+/// Maximum encoded byte length of any single snapshot frame (`Header`, single `Index`, or
+/// `Trailer`), enforced identically on the writing and reading sides.
+pub const MAX_SINGLE_FRAME_BYTES: usize = HARD_MAX_CHUNK_BYTES + CHUNK_FRAME_OVERHEAD_BYTES;
+
+fn header_frame_len(header: &SnapshotHeaderChunk) -> usize {
+    let inner_len = header.encoded_len();
+    // Field 1 (`kind` = 1..=3) encodes as 2 bytes; field 2 (`payload`) is tag + varint len + body.
+    CHUNK_FRAME_HEADER_LEN + 2 + 1 + prost::length_delimiter_len(inner_len) + inner_len
+}
+
+fn index_frame_len(chunk: &SnapshotIndexChunk) -> usize {
+    let inner_len = chunk.encoded_len();
+    CHUNK_FRAME_HEADER_LEN + 2 + 1 + prost::length_delimiter_len(inner_len) + inner_len
+}
+
+fn chunk_frame_len(chunk: &SnapshotChunk) -> usize {
+    match chunk {
+        SnapshotChunk::Header(h) => header_frame_len(h),
+        SnapshotChunk::Index(i) => index_frame_len(i),
+        SnapshotChunk::Trailer(t) => {
+            let inner_len = t.encoded_len();
+            CHUNK_FRAME_HEADER_LEN + 2 + 1 + prost::length_delimiter_len(inner_len) + inner_len
+        }
+    }
+}
 
 /// Configuration governing streaming chunk sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,13 +275,29 @@ impl SnapshotChunk {
 
     fn encode_frame_as(&self, magic: [u8; 4]) -> io::Result<Vec<u8>> {
         let payload = self.encode_proto();
+        let frame_len = CHUNK_FRAME_HEADER_LEN
+            .checked_add(payload.len())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "snapshot chunk frame length overflow",
+                )
+            })?;
+        if frame_len > MAX_SINGLE_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "snapshot chunk frame ({frame_len}B) exceeds limit ({MAX_SINGLE_FRAME_BYTES}B)"
+                ),
+            ));
+        }
         let len = u32::try_from(payload.len()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("snapshot chunk frame too large: {} bytes", payload.len()),
             )
         })?;
-        let mut frame = Vec::with_capacity(CHUNK_FRAME_HEADER_LEN + payload.len());
+        let mut frame = Vec::with_capacity(frame_len);
         frame.extend_from_slice(&magic);
         frame.extend_from_slice(&len.to_le_bytes());
         frame.extend_from_slice(&payload);
@@ -526,8 +574,20 @@ impl SnapshotChunkSender {
     /// Produces the next [`SnapshotChunk`] in order (`Header`, `Index`*, `Trailer`).
     pub fn next_chunk(&mut self) -> io::Result<Option<SnapshotChunk>> {
         if let Some(header) = self.header.take() {
-            hash_header_into(&mut self.hasher, &header);
-            return Ok(Some(SnapshotChunk::Header(Box::new(header))));
+            let chunk = SnapshotChunk::Header(Box::new(header));
+            let frame_len = chunk_frame_len(&chunk);
+            if frame_len > MAX_SINGLE_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "snapshot header frame ({frame_len}B) exceeds limit ({MAX_SINGLE_FRAME_BYTES}B)"
+                    ),
+                ));
+            }
+            if let SnapshotChunk::Header(ref h) = chunk {
+                hash_header_into(&mut self.hasher, h);
+            }
+            return Ok(Some(chunk));
         }
 
         if self.cursor < self.pending_indices.len() {
@@ -549,15 +609,28 @@ impl SnapshotChunkSender {
                 if !entries.is_empty() && approx_bytes + added > self.config.max_chunk_bytes {
                     break;
                 }
-                if added > self.config.max_chunk_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "single index metadata entry ({}B) exceeds max_chunk_bytes ({}B)",
-                            encoded_index.len(),
-                            self.config.max_chunk_bytes
-                        ),
-                    ));
+                if entries.is_empty() {
+                    let probe = SnapshotChunk::Index(SnapshotIndexChunk {
+                        chunk_index,
+                        indices: vec![encoded_index],
+                        chunk_xxh3_64: 0,
+                    });
+                    let single_frame_len = chunk_frame_len(&probe);
+                    if single_frame_len > MAX_SINGLE_FRAME_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "single index metadata frame ({single_frame_len}B) exceeds limit ({MAX_SINGLE_FRAME_BYTES}B)"
+                            ),
+                        ));
+                    }
+                    let SnapshotChunk::Index(mut single) = probe else {
+                        unreachable!()
+                    };
+                    entries.push(single.indices.pop().expect("single index entry"));
+                    approx_bytes += added;
+                    self.cursor += 1;
+                    continue;
                 }
                 approx_bytes += added;
                 entries.push(encoded_index);
@@ -658,6 +731,15 @@ impl SnapshotChunkReceiver {
                 "snapshot chunk frame magic mismatch (expected QSC1)",
             ));
         }
+        if frame_bytes.len() > MAX_SINGLE_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "snapshot chunk frame ({}B) exceeds limit ({MAX_SINGLE_FRAME_BYTES}B)",
+                    frame_bytes.len()
+                ),
+            ));
+        }
         let payload_len = u32::from_le_bytes([
             frame_bytes[4],
             frame_bytes[5],
@@ -699,8 +781,16 @@ impl SnapshotChunkReceiver {
                         "duplicate SnapshotHeaderChunk in snapshot stream",
                     ));
                 }
-                let expected = usize::try_from(header.total_indices).unwrap_or(0);
-                self.indices.reserve(expected);
+                let frame_len = header_frame_len(&header);
+                if frame_len > MAX_SINGLE_FRAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "snapshot header frame ({frame_len}B) exceeds limit ({MAX_SINGLE_FRAME_BYTES}B)"
+                        ),
+                    ));
+                }
+                // Never preallocate from header.total_indices before verifying the trailer.
                 hash_header_into(&mut self.hasher, &header);
                 self.header = Some(*header);
                 Ok(())
@@ -731,13 +821,19 @@ impl SnapshotChunkReceiver {
                         ),
                     ));
                 }
-                let encoded_len = idx_chunk.encoded_len();
-                if encoded_len > self.config.max_chunk_bytes + 64 * 1024 {
+                let frame_len = index_frame_len(&idx_chunk);
+                let max_index_frame_len = if idx_chunk.indices.len() > 1 {
+                    self.config
+                        .max_chunk_bytes
+                        .saturating_add(CHUNK_FRAME_OVERHEAD_BYTES)
+                } else {
+                    MAX_SINGLE_FRAME_BYTES
+                };
+                if frame_len > max_index_frame_len {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "snapshot index chunk exceeds max byte budget ({encoded_len} > {})",
-                            self.config.max_chunk_bytes
+                            "snapshot index chunk frame ({frame_len}B) exceeds limit ({max_index_frame_len}B)"
                         ),
                     ));
                 }
@@ -914,7 +1010,7 @@ impl SnapshotChunkReceiver {
     ) -> io::Result<(DecodedSnapshot, SnapshotStreamStats)> {
         let mut receiver = Self::new(config)?;
         let mut offset = 0usize;
-        let max_frame_len = config.max_chunk_bytes.saturating_add(128 * 1024);
+        let max_frame_len = MAX_SINGLE_FRAME_BYTES;
 
         while offset < bytes.len() {
             if bytes.len() - offset < CHUNK_FRAME_HEADER_LEN {

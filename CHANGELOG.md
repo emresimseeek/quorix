@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A node with more than 2 MiB of cluster metadata outside the indices (templates, aliases, pipelines, security, plugin
+  state) wrote a Raft snapshot that it could not read again, so it did not open after a restart. One index with more than
+  2 MiB of metadata stopped the node when it wrote a snapshot. Both may now have 32 MiB, every snapshot is read back once
+  before the log is shortened, and a snapshot that 1.3.0 wrote and refused opens
+  ([#336](https://github.com/emresimseeek/quorix/issues/336)).
 - Multi-term queries (`prefix`, `wildcard`, `fuzzy`, `regexp`) and `query_string` wildcard highlighting now normalize
   terms with the field's analyzer filters (including Turkish casing and `asciifolding`) instead of raw lowercasing,
   and `regexp` no longer forces `case_insensitive: true` when not requested
