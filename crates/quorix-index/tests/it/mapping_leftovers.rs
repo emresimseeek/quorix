@@ -103,7 +103,7 @@ fn percolator_rejects_unmapped_fields_unless_setting_enabled() {
 
     // Replay / replicated write skips percolator validation even when the setting is off.
     MappingEngine::new()
-        .with_validate_percolator(false)
+        .with_strict_validation(false)
         .prepare_document_with_settings("perc", &mapping, &default_settings, 0, doc)
         .expect("replayed record with unmapped percolator field must open");
 

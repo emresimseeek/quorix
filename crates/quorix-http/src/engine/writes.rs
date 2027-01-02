@@ -936,7 +936,10 @@ impl SingleNodeEngine {
             routing,
             create_only,
             concurrency,
-            WriteMode::Primary { persist_wal: true },
+            WriteMode::Primary {
+                persist_wal: true,
+                lenient: false,
+            },
         )
     }
 
@@ -1035,7 +1038,10 @@ impl SingleNodeEngine {
                     routing,
                     create_only,
                     concurrency,
-                    WriteMode::Primary { persist_wal },
+                    WriteMode::Primary {
+                        persist_wal,
+                        lenient: resize_copy_target.is_some(),
+                    },
                 )
                 .inspect_err(|err| note_index_failure(shard, err))?
             {
@@ -1131,10 +1137,10 @@ impl SingleNodeEngine {
             extracted_nested_children.len(),
             &state.metadata.settings,
         )?;
-        let validate_percolator = matches!(mode, WriteMode::Primary { .. });
+        let strict_validation = matches!(mode, WriteMode::Primary { lenient: false, .. });
         let parent_input = parent_canonical_owned.as_deref().unwrap_or(canonical);
         let prepared = MappingEngine::new()
-            .with_validate_percolator(validate_percolator)
+            .with_strict_validation(strict_validation)
             .prepare_document_with_scratch_and_settings(
                 &shard.name,
                 &state.metadata.mapping,
@@ -1161,7 +1167,7 @@ impl SingleNodeEngine {
                 part.own.as_deref().unwrap_or(&part.source),
             );
             let child_prep = MappingEngine::new()
-                .with_validate_percolator(validate_percolator)
+                .with_strict_validation(strict_validation)
                 .prepare_document_with_scratch_and_settings(
                     &shard.name,
                     discovered
@@ -1341,7 +1347,9 @@ impl SingleNodeEngine {
                     pool.apply_replicated_document_with_nested_children(&doc, &nested_slices, stamp)
                 }
             }
-            WriteMode::Primary { persist_wal: true } if self.persistence.is_some() => {
+            WriteMode::Primary {
+                persist_wal: true, ..
+            } if self.persistence.is_some() => {
                 if nested_slices.is_empty() {
                     pool.index_document_with_pre_wal(&doc, wal_record)
                 } else {

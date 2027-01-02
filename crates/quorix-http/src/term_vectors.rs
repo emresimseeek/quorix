@@ -374,7 +374,7 @@ impl TvDoc<'_> {
             let (root, _) = crate::nested_split::split_nested_document(&source, self.mapping);
             let root = root.unwrap_or(source);
             let prepared = MappingEngine::new()
-                .with_validate_percolator(false)
+                .with_strict_validation(false)
                 .prepare_document_with_settings(
                     &self.meta.name,
                     self.mapping,

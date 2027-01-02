@@ -1538,6 +1538,9 @@ pub struct IndexMapping {
     /// Whether `dynamic_templates` was explicitly set (so `[]` is rendered back).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_templates_explicit: bool,
+    /// Whether `dynamic` was explicitly set (so `"true"` is rendered back).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic_explicit: bool,
     /// Whether `_source` is kept (`_source.enabled`); `false` hides it from reads.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub source_enabled: bool,
@@ -1576,6 +1579,7 @@ impl IndexMapping {
             numeric_detection: false,
             dynamic_templates: Vec::new(),
             dynamic_templates_explicit: false,
+            dynamic_explicit: false,
             source_enabled: true,
             source_includes: Vec::new(),
             source_excludes: Vec::new(),
@@ -2170,6 +2174,9 @@ pub struct MappingRootUpdate {
     /// Whether `dynamic_templates` was explicitly set by this update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_templates_explicit: Option<bool>,
+    /// Whether `dynamic` was explicitly set by this update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_explicit: Option<bool>,
     /// New `_source.includes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_includes: Option<Vec<String>>,
@@ -2209,6 +2216,9 @@ impl MappingRootUpdate {
             || self
                 .dynamic_templates_explicit
                 .is_some_and(|v| v != mapping.dynamic_templates_explicit)
+            || self
+                .dynamic_explicit
+                .is_some_and(|v| v != mapping.dynamic_explicit)
             || self
                 .source_includes
                 .as_ref()
@@ -4055,6 +4065,9 @@ impl ClusterState {
                 dynamic_templates_explicit: root
                     .and_then(|r| r.dynamic_templates_explicit)
                     .unwrap_or(existing_meta.mapping.dynamic_templates_explicit),
+                dynamic_explicit: root
+                    .and_then(|r| r.dynamic_explicit)
+                    .unwrap_or(existing_meta.mapping.dynamic_explicit),
                 source_enabled: existing_meta.mapping.source_enabled,
                 source_includes: root
                     .and_then(|r| r.source_includes.clone())

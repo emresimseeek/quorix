@@ -541,6 +541,7 @@ pub(crate) fn apply_mapping_groups(
                 numeric_detection: existing_meta.mapping.numeric_detection,
                 dynamic_templates: existing_meta.mapping.dynamic_templates.clone(),
                 dynamic_templates_explicit: existing_meta.mapping.dynamic_templates_explicit,
+                dynamic_explicit: existing_meta.mapping.dynamic_explicit,
                 source_enabled: existing_meta.mapping.source_enabled,
                 source_includes: existing_meta.mapping.source_includes.clone(),
                 source_excludes: existing_meta.mapping.source_excludes.clone(),

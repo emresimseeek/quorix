@@ -20,6 +20,9 @@ pub enum CtxOp {
     /// Persist the (possibly mutated) document (`ctx.op = "index"` or omitted).
     #[default]
     Index,
+    /// Create the document only if it does not already exist (`ctx.op = "create"`).
+    /// On an existing document in `_update`, OpenSearch 3.10.1 treats this as a `noop`.
+    Create,
     /// Skip WAL write and version bump (`ctx.op = "noop"`).
     Noop,
     /// Tombstone/delete the document (`ctx.op = "delete"`).
@@ -30,7 +33,8 @@ impl CtxOp {
     /// Parses a `ctx.op` string value matching OpenSearch 3.10.1 semantics.
     pub fn parse(raw: &str) -> QuorixResult<Self> {
         match raw {
-            "index" | "create" => Ok(Self::Index),
+            "index" => Ok(Self::Index),
+            "create" => Ok(Self::Create),
             "noop" | "none" => Ok(Self::Noop),
             "delete" => Ok(Self::Delete),
             other => Err(QuorixError::IllegalArgument {
@@ -240,7 +244,7 @@ impl CompiledSourceMutator {
                 mutated: false,
                 updated_source: None,
             }),
-            CtxOp::Index => {
+            op @ (CtxOp::Index | CtxOp::Create) => {
                 let after_dv = self
                     .arena
                     .map_get(ctx_handle, &k_source)
@@ -250,13 +254,13 @@ impl CompiledSourceMutator {
                 write_def_value_json(after_dv, &self.arena, &mut after_json);
                 if after_json == before_json {
                     Ok(SourceMutationOutcome {
-                        op: CtxOp::Index,
+                        op,
                         mutated: false,
                         updated_source: None,
                     })
                 } else {
                     Ok(SourceMutationOutcome {
-                        op: CtxOp::Index,
+                        op,
                         mutated: true,
                         updated_source: Some(after_json),
                     })

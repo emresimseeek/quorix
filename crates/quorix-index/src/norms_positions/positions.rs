@@ -98,16 +98,10 @@ pub fn decode_positions_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>
         });
     }
     let decoded =
-        zstd::bulk::decompress(&bytes[POSITIONS_ZSTD_HEADER_LEN..], raw_len).map_err(|_| {
-            PositionsError::CorruptStream {
+        crate::sidecar::decompress_zstd_exact(&bytes[POSITIONS_ZSTD_HEADER_LEN..], raw_len)
+            .map_err(|_| PositionsError::CorruptStream {
                 reason: "QPOZ Zstd decompression failed",
-            }
-        })?;
-    if decoded.len() != raw_len {
-        return Err(PositionsError::CorruptStream {
-            reason: "QPOZ decompressed length mismatch",
-        });
-    }
+            })?;
     Ok(std::borrow::Cow::Owned(decoded))
 }
 

@@ -9,6 +9,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `_bulk?refresh=true` omitted `"forced_refresh": true` on `noop` `update` items, whereas OpenSearch 3.10.1 includes it
+  ([#400](https://github.com/emresimseeek/quorix/issues/400)).
+- Documents dropped by an ingest pipeline returned `_version: 0`, `_seq_no: -1`, and `_primary_term: 0` on single-document
+  writes and `_bulk`. They now return `_version: -3`, `result: "noop"`, zero shards, and omit `_seq_no` and
+  `_primary_term`, matching OpenSearch 3.10.1
+  ([#399](https://github.com/emresimseeek/quorix/issues/399)).
+- `_reindex` returned `parsing_exception` without `caused_by` for unknown fields in `dest`. It now returns
+  `x_content_parse_exception` with `caused_by` (`[dest] unknown field [...]`), matching OpenSearch 3.10.1
+  ([#398](https://github.com/emresimseeek/quorix/issues/398)).
+- `composite` aggregations accepted `null` values in `after` when `missing_bucket` was `false`. They now return `400
+  illegal_argument_exception` (`Invalid value for [after.<name>], expected comparable, got [null]`), matching OpenSearch
+  3.10.1
+  ([#397](https://github.com/emresimseeek/quorix/issues/397)).
+- Scripted updates that set `ctx.op = 'create'` on an existing document overwrote the document and bumped `_version`
+  instead of returning `200` `result: "noop"` with `_version` unchanged as OpenSearch 3.10.1 does
+  ([#396](https://github.com/emresimseeek/quorix/issues/396)).
+- Unknown fields in `_update` bodies returned `parsing_exception` instead of `x_content_parse_exception`, `_bulk`
+  validated item versions before parsing `update` bodies, and unknown fields in `_mget` items returned
+  `parsing_exception` instead of `parse_exception`. Error types and validation order now match OpenSearch 3.10.1
+  ([#395](https://github.com/emresimseeek/quorix/issues/395)).
+- `GET /{index}/_mapping` omitted `"dynamic": "true"` when explicitly set (both at index creation and on `PUT
+  /_mapping`) and emitted `"format": "strict_date_optional_time||epoch_millis"` on `date` fields. Explicit `"dynamic":
+  true` is now echoed back and the default `date` format is omitted, matching OpenSearch 3.10.1
+  ([#394](https://github.com/emresimseeek/quorix/issues/394)).
+- `copy_to` skipped target-type validation and dynamic mapping rules for unmapped targets. Mapped targets now coerce
+  and validate values in all dynamic modes, and unmapped targets follow `dynamic` and `dynamic_templates` (registering
+  under `true`, skipping under `false`, and returning `400 strict_dynamic_mapping_exception` under `strict`). WAL
+  replay, peer recovery, replica apply, and `_split`/`_shrink`/`_clone` resize copies skip failing `copy_to` targets so
+  records acknowledged by older releases stay readable
+  ([#393](https://github.com/emresimseeek/quorix/issues/393)).
+- Searching a sparse integer or date field with a range filter on that field, an additional exact filter, and sorting on
+  the same field could drop the additional filter and return documents that did not match it when the filter's match
+  count happened to equal the number of documents that have the sort field
+  ([#375](https://github.com/emresimseeek/quorix/issues/375)).
+- Paginating with `search_after` on a field using a numeric, date, or boolean `unmapped_type` could repeat the first
+  page indefinitely under `missing: "_last"` or drop all remaining pages under `missing: "_first"`
+  ([#376](https://github.com/emresimseeek/quorix/issues/376)).
+- `geo_polygon` and `geo_shape` queries with polygon holes excluded points lying on the closing edge of a hole while
+  including points on all other hole edges
+  ([#377](https://github.com/emresimseeek/quorix/issues/377)).
+- Reading corrupted Zstd-compressed segment sections (`QDV2`, `QNRZ`, `QSF2`, `QPOZ`, `QTD2`) with a forged header
+  length above 64 MiB could pre-allocate up to 4 GiB and abort the node with OOM; decoding above 64 MiB now streams
+  without trusting the declared length upfront, while blocks up to 64 MiB keep the fast bulk path
+  ([#370](https://github.com/emresimseeek/quorix/issues/370)).
+- `range` and `query_string` range queries using date math (`now`, `now-10m`, `||`) on numeric fields such as `long` now
+  return `400` (`For input string: ...`) like OpenSearch (`query_string` honors `lenient: true`)
+  ([#373](https://github.com/emresimseeek/quorix/issues/373)).
+- Compaction returned a panic instead of `StorageCorruption` when a segment had `TERM_DICT_FST` without `POSTINGS`
+  ([#371](https://github.com/emresimseeek/quorix/issues/371)).
+- Background compaction now catches unwinding panics and backs off exponentially (1 s to 60 s) after repeated errors
+  instead of retrying immediately; `refresh_all` and `flush_all` now continue past per-index failures so one broken
+  shard does not skip flushing healthy indices during shutdown
+  ([#372](https://github.com/emresimseeek/quorix/issues/372)).
 - In the `star_tree` library (`quorix-index`), encoding a header whose CRC32C varint length flipped across a boundary
   (for example 4 vs 5 bytes at `2^28`) could recurse without bound; header encoding now converges iteratively with a
   bounded loop. Star trees cannot be created over REST yet, so released nodes could not reach this path
@@ -45,7 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   turned a read RPC failure to the only holder of an index into a misleading `this node holds no copy of index [...]`
   error
   ([#358](https://github.com/emresimseeek/quorix/issues/358)).
-- Clustered `_reindex` now forwards `dest.require_alias` through both the local structured bulk path and the remote
+- Clustered `_reindex` now forwards the query parameter `require_alias=true` through both the local structured bulk path and the remote
   NDJSON bulk action header instead of dropping it
   ([#356](https://github.com/emresimseeek/quorix/issues/356)).
 - Batch ingest pipeline execution no longer feeds documents that failed an earlier stage into `final_pipeline`, skips
@@ -1461,6 +1514,7 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Targets of `_split`, `_shrink` or `_clone` that 1.1.2 or older left unfinished stay blocked for reads and writes; delete them and
   run the operation again.
 - With field rules or masking, `collapse` with `inner_hits` on a masked field answers `400`.
+- `composite` pagination with `[date_histogram, terms(keyword), terms(boolean)]` returns the lexicographically next bucket after `after` instead of skipping it as OpenSearch 3.10.1 does on 1- and 2-shard indices.
 - Error texts differ in places while status and error type are the same. Some faulty requests that OpenSearch answers with
   HTTP 500 get HTTP 400.
 - Scores, distances and the text of `explain` can differ in the last digit.

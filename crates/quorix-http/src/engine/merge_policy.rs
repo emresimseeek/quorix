@@ -437,22 +437,75 @@ impl SingleNodeEngine {
         )
     }
 
+    pub(super) fn compaction_backoff_ms(failures: u32) -> u64 {
+        const BASE_MS: u64 = 1_000;
+        const MAX_MS: u64 = 60_000;
+        let shift = failures.saturating_sub(1).min(6);
+        BASE_MS.saturating_mul(1u64 << shift).min(MAX_MS)
+    }
+
+    pub(super) fn record_compaction_failure(shard: &IndexShard, panicked: bool, detail: &str) {
+        let failures = shard
+            .compaction_failures
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let pause_ms = Self::compaction_backoff_ms(failures);
+        let retry_after = monotonic_ms().saturating_add(pause_ms);
+        shard
+            .compaction_retry_after_ms
+            .store(retry_after, Ordering::Release);
+        let event = if panicked {
+            "background_compaction_panicked"
+        } else {
+            "background_compaction_failed"
+        };
+        eprintln!(
+            "level=error component=merge event={event} shard={} failures={failures} retry_in_ms={pause_ms} error={detail}",
+            shard.name
+        );
+    }
+
+    pub(super) fn clear_compaction_failure(shard: &IndexShard) {
+        if shard.compaction_failures.swap(0, Ordering::AcqRel) != 0 {
+            shard.compaction_retry_after_ms.store(0, Ordering::Release);
+        }
+    }
+
     /// Spawns a single background compaction thread for `shard` if one is not already running.
     ///
     /// Must be called **after** `shard.state` is unlocked so segment merges never stall
     /// concurrent `_bulk` or `_search` requests.
     pub(super) fn maybe_spawn_background_compaction(&self, shard: &Arc<IndexShard>) {
+        let persistence = self.persistence.clone();
+        let shard_for_work = Arc::clone(shard);
+        let _ = self.spawn_background_compaction_with(shard, move || {
+            Self::run_background_compaction(&shard_for_work, persistence.as_deref())
+        });
+    }
+
+    pub(super) fn spawn_background_compaction_with<F>(
+        &self,
+        shard: &Arc<IndexShard>,
+        work: F,
+    ) -> Option<std::thread::JoinHandle<()>>
+    where
+        F: FnOnce() -> QuorixResult<()> + Send + 'static,
+    {
         if shard.merges_stopped.load(Ordering::Acquire)
             || shard.force_merges_waiting.load(Ordering::Acquire) > 0
         {
-            return;
+            return None;
+        }
+        let retry_after = shard.compaction_retry_after_ms.load(Ordering::Acquire);
+        if retry_after != 0 && monotonic_ms() < retry_after {
+            return None;
         }
         if shard
             .compaction_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return;
+            return None;
         }
         struct CompactionGuard(Arc<IndexShard>);
         impl Drop for CompactionGuard {
@@ -465,28 +518,37 @@ impl SingleNodeEngine {
         }
 
         let shard_clone = Arc::clone(shard);
-        let persistence = self.persistence.clone();
         let thread_name = format!("quorix-compact-{}", shard.name);
         let spawned = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
                 let _guard = CompactionGuard(Arc::clone(&shard_clone));
                 let _watch = stats::MergeWatch::begin(&shard_clone);
-                if let Err(err) =
-                    Self::run_background_compaction(&shard_clone, persistence.as_deref())
-                {
-                    eprintln!(
-                        "quorix: background compaction failed for {}: {err}",
-                        shard_clone.name
-                    );
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        Self::record_compaction_failure(&shard_clone, false, &err.to_string());
+                    }
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_owned())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "non-string panic payload".to_owned());
+                        Self::record_compaction_failure(&shard_clone, true, &msg);
+                    }
                 }
             });
-        if let Err(err) = spawned {
-            shard.compaction_in_progress.store(false, Ordering::Release);
-            eprintln!(
-                "quorix: failed to spawn background compaction thread for {}: {err}",
-                shard.name
-            );
+        match spawned {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                shard.compaction_in_progress.store(false, Ordering::Release);
+                eprintln!(
+                    "quorix: failed to spawn background compaction thread for {}: {err}",
+                    shard.name
+                );
+                None
+            }
         }
     }
 
@@ -589,7 +651,8 @@ impl SingleNodeEngine {
                 NextAction::Merge(snapshot) => snapshot,
             };
             match Self::merge_snapshot_outcome(shard, persistence, snapshot, &options) {
-                Ok(MergeStep::Applied | MergeStep::BudgetRefused) => {}
+                Ok(MergeStep::Applied) => Self::clear_compaction_failure(shard),
+                Ok(MergeStep::BudgetRefused) => {}
                 Ok(MergeStep::Stopped) => break,
                 Err(QuorixError::TaskCancelled { .. }) => break,
                 Err(err) => return Err(err),
@@ -1029,5 +1092,87 @@ mod tests {
                 .as_ref(),
             br#"{"v":2}"#
         );
+    }
+
+    #[test]
+    fn compaction_failure_backs_off_exponentially_and_resets_on_apply() {
+        assert_eq!(SingleNodeEngine::compaction_backoff_ms(1), 1_000);
+        assert_eq!(SingleNodeEngine::compaction_backoff_ms(2), 2_000);
+        assert_eq!(SingleNodeEngine::compaction_backoff_ms(3), 4_000);
+        assert_eq!(SingleNodeEngine::compaction_backoff_ms(6), 32_000);
+        assert_eq!(SingleNodeEngine::compaction_backoff_ms(7), 60_000);
+        assert_eq!(SingleNodeEngine::compaction_backoff_ms(50), 60_000);
+
+        let engine = engine();
+        engine.create_index("bf", b"").expect("create");
+        let shard = engine.shard_unit("bf", 0).expect("shard");
+        SingleNodeEngine::record_compaction_failure(&shard, true, "simulated panic");
+        assert_eq!(shard.compaction_failures.load(Ordering::Acquire), 1);
+        assert!(shard.compaction_retry_after_ms.load(Ordering::Acquire) > monotonic_ms());
+
+        // While backed off, spawning must be skipped without claiming the slot.
+        engine.maybe_spawn_background_compaction(&shard);
+        assert!(!shard.compaction_in_progress.load(Ordering::Acquire));
+
+        SingleNodeEngine::clear_compaction_failure(&shard);
+        assert_eq!(shard.compaction_failures.load(Ordering::Acquire), 0);
+        assert_eq!(shard.compaction_retry_after_ms.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn compaction_panic_releases_slot_and_locks_for_next_merge() {
+        let engine = engine();
+        engine.create_index("pm", b"").expect("create");
+        // No documents yet: a merge that the refreshes start would take the slot of this one.
+        let shard = engine.shard_unit("pm", 0).expect("shard");
+        let shard_for_panic = Arc::clone(&shard);
+        let handle = engine
+            .spawn_background_compaction_with(&shard, move || {
+                // Hold the same locks a background merge acquires when panicking.
+                let _permit = BACKGROUND_MERGES.acquire(background_merge_permits());
+                let _cancel_guard = shard_for_panic
+                    .running_merge_cancel
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let _refresh_guard = shard_for_panic.lock_refresh();
+                let _state_guard = SingleNodeEngine::lock(&shard_for_panic);
+                panic!("simulated panic inside merge hold point");
+            })
+            .expect("spawned panicked compaction");
+        handle.join().expect("catch_unwind kept worker clean");
+
+        assert!(!shard.compaction_in_progress.load(Ordering::Acquire));
+        assert_eq!(shard.compaction_failures.load(Ordering::Acquire), 1);
+        assert!(shard.compaction_retry_after_ms.load(Ordering::Acquire) > monotonic_ms());
+
+        // Locks poisoned by the panic remain usable through poison recovery.
+        assert!(shard.try_lock_refresh().is_some());
+        let _state = SingleNodeEngine::lock(&shard);
+        drop(_state);
+        let _cancel = shard
+            .running_merge_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        drop(_cancel);
+        let _permit = BACKGROUND_MERGES.acquire(background_merge_permits());
+        drop(_permit);
+
+        for i in 0..40u32 {
+            engine
+                .index_doc(
+                    "pm",
+                    Some(&i.to_string()),
+                    format!(r#"{{"n":{i}}}"#).as_bytes(),
+                    &WriteOptions::default(),
+                )
+                .expect("index");
+            engine.refresh_index("pm").expect("refresh");
+        }
+
+        // Once backoff clears, a real second merge on the same shard succeeds and resets failures.
+        SingleNodeEngine::clear_compaction_failure(&shard);
+        SingleNodeEngine::run_background_compaction(&shard, None).expect("second merge succeeds");
+        assert_eq!(shard.compaction_failures.load(Ordering::Acquire), 0);
+        assert_eq!(count_hits(&engine, "pm", r#"{"match_all":{}}"#), 40);
     }
 }

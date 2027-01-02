@@ -40,10 +40,10 @@ pub use completion::{
 };
 pub use completion_index::{
     COMPLETION_CONTEXT_SEP, COMPLETION_FLAG_HAS_EARLIER, COMPLETION_FLAG_PLAIN,
-    COMPLETION_LEAF_TAG, COMPLETION_SUMMARY_FANOUT, COMPLETION_SUMMARY_MAX_LEVEL,
-    COMPLETION_TOKEN_SEP, CompletionSummaryBuilder, DecodedCompletionLeaf,
-    DecodedCompletionSummary, common_prefix_bytes, completion_leaf_order_and_weight,
-    completion_leaf_weight, completion_leaf_weight_auto, decode_completion_leaf,
+    COMPLETION_LEAF_CTX_BYTE, COMPLETION_LEAF_PLAIN_BYTE, COMPLETION_LEAF_TAG,
+    COMPLETION_SUMMARY_FANOUT, COMPLETION_SUMMARY_MAX_LEVEL, COMPLETION_TOKEN_SEP,
+    CompletionSummaryBuilder, DecodedCompletionLeaf, DecodedCompletionSummary, common_prefix_bytes,
+    completion_leaf_order_and_weight, completion_leaf_weight, decode_completion_leaf,
     decode_completion_leaf_suffix, decode_completion_summary, encode_completion_leaf,
     encode_completion_summary, encode_summary_seek_key, escape_completion_bytes,
     join_completion_tokens, next_byte_prefix, push_escaped_terminated, read_escaped_terminated,

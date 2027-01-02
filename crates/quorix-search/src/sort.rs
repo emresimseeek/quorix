@@ -1026,6 +1026,7 @@ pub(crate) fn cast_custom_missing(
             SortMissing::Custom(value) if spec.numeric_type.is_some() => {
                 mapped_field_type(segments, name, sec)
                     .or_else(|| spec.mapped_type.clone())
+                    .or_else(|| spec.unmapped_type.clone())
                     .and_then(|field_type| NumericCast::of(spec, &field_type))
                     .and_then(|cast| cast.cast_missing(value))
             }
@@ -1072,8 +1073,9 @@ pub fn normalize_search_after_missing_sentinels(
         let SortField::Field(name) = &spec.field else {
             continue;
         };
-        let Some(field_type) =
-            mapped_field_type(segments, name, sec).or_else(|| spec.mapped_type.clone())
+        let Some(field_type) = mapped_field_type(segments, name, sec)
+            .or_else(|| spec.mapped_type.clone())
+            .or_else(|| spec.unmapped_type.clone())
         else {
             continue;
         };

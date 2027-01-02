@@ -33,7 +33,7 @@ pub(crate) fn unknown_update_field(field: &str) -> QuorixError {
         }
     }
     QuorixError::Parsing {
-        reason,
+        reason: format!("{}{reason}", crate::sax::parser::XCONTENT_PARSE_PREFIX),
         line: None,
         col: None,
         caused_by: None,
@@ -205,9 +205,18 @@ mod tests {
         for (field, expected) in [
             (
                 "dac",
-                "[UpdateRequest] unknown field [dac] did you mean [doc]?",
+                format!(
+                    "{}[UpdateRequest] unknown field [dac] did you mean [doc]?",
+                    crate::sax::parser::XCONTENT_PARSE_PREFIX
+                ),
             ),
-            ("zzzzzzzz", "[UpdateRequest] unknown field [zzzzzzzz]"),
+            (
+                "zzzzzzzz",
+                format!(
+                    "{}[UpdateRequest] unknown field [zzzzzzzz]",
+                    crate::sax::parser::XCONTENT_PARSE_PREFIX
+                ),
+            ),
         ] {
             let QuorixError::Parsing { reason, .. } = unknown_update_field(field) else {
                 panic!("parsing error expected");

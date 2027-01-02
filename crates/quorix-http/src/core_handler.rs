@@ -450,8 +450,16 @@ fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome, total_copies: 
     out.push(b',');
     write_key(out, "_id");
     write_json_str(out, &outcome.id);
+    let is_dropped = outcome.result == WriteResult::Noop
+        && outcome.version == 0
+        && outcome.seq_no < 0
+        && outcome.primary_term == 0;
     out.extend_from_slice(b",\"_version\":");
-    write_u64(out, outcome.version);
+    if is_dropped {
+        out.extend_from_slice(b"-3");
+    } else {
+        write_u64(out, outcome.version);
+    }
     out.extend_from_slice(b",\"result\":\"");
     out.extend_from_slice(outcome.result.as_str().as_bytes());
     out.extend_from_slice(b"\",");
@@ -466,13 +474,15 @@ fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome, total_copies: 
             total_copies,
         );
     }
-    if outcome.forced_refresh {
-        out.extend_from_slice(b",\"forced_refresh\":true");
+    if !is_dropped {
+        if outcome.forced_refresh {
+            out.extend_from_slice(b",\"forced_refresh\":true");
+        }
+        out.extend_from_slice(b",\"_seq_no\":");
+        crate::json_out::write_i64(out, outcome.seq_no);
+        out.extend_from_slice(b",\"_primary_term\":");
+        write_u64(out, outcome.primary_term);
     }
-    out.extend_from_slice(b",\"_seq_no\":");
-    crate::json_out::write_i64(out, outcome.seq_no);
-    out.extend_from_slice(b",\"_primary_term\":");
-    write_u64(out, outcome.primary_term);
     out.push(b'}');
 }
 
@@ -5117,10 +5127,10 @@ fn execute_bulk_items<'a>(
             item.id.as_deref(),
         )
     }))?;
-    let concurrencies = validate_bulk_versions(items)?;
-    // Validate `update` item bodies and conditional-update rules ahead of execution, matching
-    // OpenSearch 3.10.1 (`BulkRequest.validate`), so a malformed update or `if_seq_no` + upsert
-    // rejects the whole bulk request before any item is written.
+    // Parse `update` item bodies before `BulkRequest.validate`, matching OpenSearch 3.10.1,
+    // so an unknown field in an update body returns `x_content_parse_exception` even if another
+    // item fails request validation (e.g., invalid versioning on `create`).
+    let mut parsed_updates = Vec::new();
     for item in items.iter() {
         if item.parse_error.is_some() || item.op != BulkOp::Update {
             continue;
@@ -5135,7 +5145,11 @@ fn execute_bulk_items<'a>(
         condition.apply(&mut opts);
         req.retry_on_conflict = item.retry_on_conflict.unwrap_or(0);
         req.retry_on_conflict_given = item.retry_on_conflict.is_some();
-        crate::doc_checks::validate_conditional_update(&req, &opts)?;
+        parsed_updates.push((req, opts));
+    }
+    let concurrencies = validate_bulk_versions(items)?;
+    for (req, opts) in &parsed_updates {
+        crate::doc_checks::validate_conditional_update(req, opts)?;
     }
     for item in items.iter() {
         if item.parse_error.is_none()
@@ -6075,6 +6089,10 @@ fn execute_bulk_items<'a>(
                     }
                 }
                 if emit_json {
+                    let is_dropped = o.result == WriteResult::Noop
+                        && o.version == 0
+                        && o.seq_no < 0
+                        && o.primary_term == 0;
                     results.push(b'{');
                     write_key(&mut results, "_index");
                     write_json_str(&mut results, &o.index);
@@ -6082,23 +6100,36 @@ fn execute_bulk_items<'a>(
                     write_key(&mut results, "_id");
                     write_json_str(&mut results, &o.id);
                     results.extend_from_slice(b",\"_version\":");
-                    write_u64(&mut results, o.version);
+                    if is_dropped {
+                        results.extend_from_slice(b"-3");
+                    } else {
+                        write_u64(&mut results, o.version);
+                    }
                     results.extend_from_slice(b",\"result\":\"");
                     results.extend_from_slice(o.result.as_str().as_bytes());
                     results.extend_from_slice(b"\",");
                     // Match OpenSearch 3.10.1: noop updates in `_bulk` carry the copies of the
-                    // shard request rather than zeros.
-                    let shards_at = Some(results.len());
-                    results.extend_from_slice(b",\"_seq_no\":");
-                    crate::json_out::write_i64(&mut results, o.seq_no);
-                    results.extend_from_slice(b",\"_primary_term\":");
-                    write_u64(&mut results, o.primary_term);
-                    if refresh == RefreshPolicy::Immediate
-                        && (status < 400 || o.result == WriteResult::NotFound)
-                        && o.result != WriteResult::Noop
-                    {
-                        results.extend_from_slice(b",\"forced_refresh\":true");
-                    }
+                    // shard request and `forced_refresh: true` when `?refresh=true`, while
+                    // ingest-dropped items report `_version: -3` with zero shards and omit
+                    // `_seq_no`/`_primary_term`.
+                    let shards_at = if is_dropped {
+                        results.extend_from_slice(
+                            b"\"_shards\":{\"total\":0,\"successful\":0,\"failed\":0}",
+                        );
+                        None
+                    } else {
+                        let pos = results.len();
+                        results.extend_from_slice(b",\"_seq_no\":");
+                        crate::json_out::write_i64(&mut results, o.seq_no);
+                        results.extend_from_slice(b",\"_primary_term\":");
+                        write_u64(&mut results, o.primary_term);
+                        if refresh == RefreshPolicy::Immediate
+                            && (status < 400 || o.result == WriteResult::NotFound)
+                        {
+                            results.extend_from_slice(b",\"forced_refresh\":true");
+                        }
+                        Some(pos)
+                    };
                     results.extend_from_slice(b",\"status\":");
                     write_u64(&mut results, u64::from(status));
                     if let Some(get) = &update_get {

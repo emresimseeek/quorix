@@ -29,16 +29,27 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    /// Refreshes every index.
+    /// Refreshes every index, continuing past per-index failures and returning the first error.
     pub fn refresh_all(&self) -> QuorixResult<()> {
+        let mut first_err = None;
         for name in self.list_index_names() {
             match self.refresh_index(&name) {
                 Ok(()) | Err(QuorixError::IndexNotFound { .. }) => {}
                 Err(err) if crate::indices_ops::is_closed_error(&err) => {}
-                Err(err) => return Err(err),
+                Err(err) => {
+                    eprintln!(
+                        "level=error component=refresh event=refresh_all_index_failed index={name} error={err}"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Refreshes a single physical shard unit identified by `key`.
@@ -92,16 +103,28 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    /// Flushes every live index (used during graceful `SIGTERM` / `SIGINT` shutdown).
+    /// Flushes every live index (used during graceful `SIGTERM` / `SIGINT` shutdown), continuing
+    /// past per-index failures so one broken shard does not prevent healthy shards from flushing.
     pub fn flush_all(&self) -> QuorixResult<()> {
+        let mut first_err = None;
         for name in self.list_index_names() {
             match self.flush_index(&name) {
                 Ok(()) | Err(QuorixError::IndexNotFound { .. }) => {}
                 Err(err) if crate::indices_ops::is_closed_error(&err) => {}
-                Err(err) => return Err(err),
+                Err(err) => {
+                    eprintln!(
+                        "level=error component=flush event=flush_all_index_failed index={name} error={err}"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Samples write and merge activity across all local shards. Cheap enough for a periodic

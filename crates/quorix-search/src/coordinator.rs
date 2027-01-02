@@ -4616,6 +4616,14 @@ fn eval_adaptive_sorted_range_filter<'a>(
     }
 
     let shortcut_max_doc = bkd_sort.point_count_shortcut();
+    let seg_max_doc = if shortcut_max_doc.is_some() {
+        let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
+            "quorix-search::adaptive_sorted_range",
+        );
+        Some(u64::from(segment.doc_count_internal(&priv_token)))
+    } else {
+        None
+    };
     let range_est = if shortcut_max_doc.is_some() {
         let sort_bkd_q = sortable_bounds_to_bkd_query(bkd_sort.key_kind(), walk_lo, walk_hi);
         let cnt = bkd_sort.count_range(&sort_bkd_q)?;
@@ -4634,7 +4642,7 @@ fn eval_adaptive_sorted_range_filter<'a>(
     let mut rarest_idx: Option<usize> = None;
     let mut min_f_est: u64 = u64::MAX;
     let mut p_others: f64 = 1.0;
-    if let Some(max_doc) = shortcut_max_doc {
+    if let Some(max_doc) = seg_max_doc {
         let denom = max_doc.max(1) as f64;
         let mut kept = Vec::with_capacity(extra_filters.len());
         for f in extra_filters {
@@ -4646,8 +4654,8 @@ fn eval_adaptive_sorted_range_filter<'a>(
                         max_score: None,
                     }));
                 }
-                // Under `AllLive` + single-valued BKD, a filter matching every doc is a no-op;
-                // dropping it allows `exact_total_override` to answer from whole BKD cells.
+                // Under `AllLive`, compare against the segment's total document count (not
+                // `point_count`, which omits docs lacking the sort field) before dropping a filter.
                 if cnt == max_doc {
                     continue;
                 }

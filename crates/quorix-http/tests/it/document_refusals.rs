@@ -401,3 +401,74 @@ async fn a_filtered_alias_has_its_own_cached_answers() {
     }
     node.0.shutdown().await;
 }
+
+#[tokio::test]
+async fn update_unknown_field_and_mget_unknown_field_error_types() {
+    let node = Client::start().await;
+    node.send(Method::PUT, "/et/_doc/1?refresh=true", json!({"a": 1}))
+        .await;
+
+    // Single _update with an unknown field returns x_content_parse_exception.
+    let (kind, _, error) = node
+        .refused(
+            400,
+            Method::POST,
+            "/et/_update/1",
+            json!({"retry_on_conflict": 1}),
+        )
+        .await;
+    assert_eq!(kind, "x_content_parse_exception");
+    assert_eq!(error["root_cause"][0]["type"], "x_content_parse_exception");
+
+    // _bulk with an unknown update field and an invalid create version returns
+    // x_content_parse_exception (parse precedes request validation).
+    let bulk_body = concat!(
+        r#"{"create":{"_index":"et","_id":"c1","version":1,"version_type":"external"}}"#,
+        "\n",
+        r#"{"a":1}"#,
+        "\n",
+        r#"{"update":{"_index":"et","_id":"1"}}"#,
+        "\n",
+        r#"{"unknown_key":1}"#,
+        "\n",
+    );
+    let (st, body) = node.0.call("POST", "/_bulk", bulk_body).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "x_content_parse_exception");
+    assert_eq!(
+        body["error"]["root_cause"][0]["type"],
+        "x_content_parse_exception"
+    );
+
+    // _mget with an unknown item field returns parse_exception.
+    let (kind, _, error) = node
+        .refused(
+            400,
+            Method::POST,
+            "/et/_mget",
+            json!({"docs": [{"_id": "1", "_routing": "r1"}]}),
+        )
+        .await;
+    assert_eq!(kind, "parse_exception");
+    assert_eq!(error["root_cause"][0]["type"], "parse_exception");
+
+    // _reindex with an unknown dest field returns x_content_parse_exception with caused_by.
+    let (kind, reason, error) = node
+        .refused(
+            400,
+            Method::POST,
+            "/_reindex",
+            json!({"source": {"index": "et"}, "dest": {"index": "et2", "require_alias": true}}),
+        )
+        .await;
+    assert_eq!(kind, "x_content_parse_exception");
+    assert_eq!(reason, "[reindex] failed to parse field [dest]");
+    assert_eq!(error["root_cause"][0]["type"], "x_content_parse_exception");
+    assert_eq!(error["caused_by"]["type"], "x_content_parse_exception");
+    assert_eq!(
+        error["caused_by"]["reason"],
+        "[dest] unknown field [require_alias]"
+    );
+
+    node.0.shutdown().await;
+}
