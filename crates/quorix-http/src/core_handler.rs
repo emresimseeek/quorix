@@ -306,11 +306,19 @@ fn write_options(
         }
     };
     // `-3` is the "any version" marker that the Java client can send.
+    let version_neg: Option<i64> = match params.get("version").map(String::as_str) {
+        Some("-3") => None,
+        Some(raw) => raw.parse::<i64>().ok().filter(|&v| v < 0),
+        None => None,
+    };
     let version: Option<u64> = match params.get("version").map(String::as_str) {
         Some("-3") => None,
+        Some(_) if version_neg.is_some() => None,
         _ => param_num(params, "version")?,
     };
     let version_type = params.get("version_type").cloned();
+    let if_seq_no: Option<i64> = param_num(params, "if_seq_no")?;
+    let if_primary_term: Option<u64> = param_num(params, "if_primary_term")?;
     if create_only {
         let invalid = |msg: &str| QuorixError::ActionRequestValidation {
             reason: format!("Validation Failed: 1: {msg};"),
@@ -320,11 +328,34 @@ fn write_options(
                 "create operations only support internal versioning. use index instead",
             ));
         }
-        if version.is_some() {
+        if version.is_some() || version_neg.is_some() {
             return Err(invalid(
                 "create operations do not support explicit versions. use index instead",
             ));
         }
+        if if_seq_no.is_some_and(|s| s != -2) || if_primary_term.is_some_and(|t| t != 0) {
+            return Err(invalid(
+                "create operations do not support compare and set. use index instead",
+            ));
+        }
+    }
+    if let Some(neg) = version_neg {
+        let label = match version_type.as_deref() {
+            Some("external_gte") => "EXTERNAL_GTE",
+            Some("external" | "external_gt") => "EXTERNAL",
+            _ => {
+                return Err(QuorixError::ActionRequestValidation {
+                    reason: format!(
+                        "Validation Failed: 1: illegal version value [{neg}] for version type [INTERNAL];"
+                    ),
+                });
+            }
+        };
+        return Err(QuorixError::ActionRequestValidation {
+            reason: format!(
+                "Validation Failed: 1: illegal version value [{neg}] for version type [{label}];"
+            ),
+        });
     }
     if version.is_some() && matches!(version_type.as_deref(), None | Some("internal")) {
         return Err(QuorixError::ActionRequestValidation {
@@ -333,8 +364,8 @@ fn write_options(
     }
     Ok(WriteOptions {
         create_only,
-        if_seq_no: param_num(params, "if_seq_no")?,
-        if_primary_term: param_num(params, "if_primary_term")?,
+        if_seq_no: if_seq_no.filter(|&s| s != -2),
+        if_primary_term: if_primary_term.filter(|&t| t != 0),
         version,
         version_type,
         refresh: RefreshPolicy::parse(params.get("refresh").map(String::as_str))?,
@@ -4426,6 +4457,7 @@ pub(crate) struct OwnedBulkItem<'a> {
     pub(crate) if_seq_no: Option<i64>,
     pub(crate) if_primary_term: Option<u64>,
     pub(crate) version: Option<u64>,
+    pub(crate) version_negative: Option<i64>,
     pub(crate) version_type: Option<std::borrow::Cow<'a, str>>,
     pub(crate) retry_on_conflict: Option<u32>,
     pub(crate) pipeline: Option<std::borrow::Cow<'a, str>>,
@@ -4550,7 +4582,10 @@ fn validate_bulk_versions(items: &[OwnedBulkItem<'_>]) -> QuorixResult<Vec<Concu
             continue;
         }
         if item.op == BulkOp::Update {
-            if item.version.is_some() || item.version_type.is_some() {
+            if item.version.is_some()
+                || item.version_negative.is_some()
+                || item.version_type.is_some()
+            {
                 return Err(QuorixError::IllegalArgument {
                     reason: "Update requests do not support versioning. Please use `if_seq_no` and `if_primary_term` instead".to_owned(),
                 });
@@ -4568,18 +4603,47 @@ fn validate_bulk_versions(items: &[OwnedBulkItem<'_>]) -> QuorixResult<Vec<Concu
                 continue;
             }
         };
+        let eff_seq = item.if_seq_no.filter(|&s| s != -2);
+        let eff_term = item.if_primary_term.filter(|&t| t != 0);
         if item.op == BulkOp::Create {
             if version_type != VersionType::Internal {
                 errors.push(
                     "create operations only support internal versioning. use index instead"
                         .to_owned(),
                 );
-            } else if item.version.is_some() {
+            } else if item.version.is_some() || item.version_negative.is_some() {
                 errors.push(
                     "create operations do not support explicit versions. use index instead"
                         .to_owned(),
                 );
             }
+            if eff_seq.is_some() || eff_term.is_some() {
+                errors.push(
+                    "create operations do not support compare and set. use index instead"
+                        .to_owned(),
+                );
+            }
+            concurrencies.push(ConcurrencyCheck::None);
+            continue;
+        }
+        if (eff_seq.is_some() || eff_term.is_some())
+            && (item.version.is_some()
+                || item.version_negative.is_some()
+                || version_type != VersionType::Internal)
+        {
+            errors.push("compare and write operations can not use versioning".to_owned());
+            concurrencies.push(ConcurrencyCheck::None);
+            continue;
+        }
+        if let Some(neg) = item.version_negative {
+            let label = match version_type {
+                VersionType::ExternalGte => "EXTERNAL_GTE",
+                VersionType::External => "EXTERNAL",
+                VersionType::Internal => "INTERNAL",
+            };
+            errors.push(format!(
+                "illegal version value [{neg}] for version type [{label}]"
+            ));
             concurrencies.push(ConcurrencyCheck::None);
             continue;
         }
@@ -4600,13 +4664,19 @@ fn validate_bulk_versions(items: &[OwnedBulkItem<'_>]) -> QuorixResult<Vec<Concu
             concurrencies.push(ConcurrencyCheck::None);
             continue;
         }
-        let check = match (item.if_seq_no, item.if_primary_term) {
+        let check = match (eff_seq, eff_term) {
             (Some(seq), Some(term)) => ConcurrencyCheck::IfSeqNoAndTerm {
                 if_seq_no: seq,
                 if_primary_term: term,
             },
-            (Some(_), None) | (None, Some(_)) => {
+            (Some(_), None) => {
                 errors.push("ifSeqNo is set, but primary term is [0]".to_owned());
+                ConcurrencyCheck::None
+            }
+            (None, Some(term)) => {
+                errors.push(format!(
+                    "ifSeqNo is unassigned, but primary term is [{term}]"
+                ));
                 ConcurrencyCheck::None
             }
             (None, None) => match item.version {
@@ -4889,6 +4959,7 @@ fn execute_bulk(
             if_seq_no: meta.if_seq_no,
             if_primary_term: meta.if_primary_term,
             version: meta.version,
+            version_negative: meta.version_negative,
             version_type: meta.version_type.clone(),
             retry_on_conflict: meta.retry_on_conflict,
             pipeline: meta.pipeline.clone(),
@@ -5053,6 +5124,25 @@ fn execute_bulk_items<'a>(
         )
     }))?;
     let concurrencies = validate_bulk_versions(items)?;
+    // Validate `update` item bodies and conditional-update rules ahead of execution, matching
+    // OpenSearch 3.10.1 (`BulkRequest.validate`), so a malformed update or `if_seq_no` + upsert
+    // rejects the whole bulk request before any item is written.
+    for item in items.iter() {
+        if item.parse_error.is_some() || item.op != BulkOp::Update {
+            continue;
+        }
+        let src = item.source.get(payload);
+        let (mut req, _filter, condition) = parse_update_body(src, false)?;
+        let mut opts = WriteOptions {
+            if_seq_no: item.if_seq_no.filter(|&s| s != -2),
+            if_primary_term: item.if_primary_term.filter(|&t| t != 0),
+            ..Default::default()
+        };
+        condition.apply(&mut opts);
+        req.retry_on_conflict = item.retry_on_conflict.unwrap_or(0);
+        req.retry_on_conflict_given = item.retry_on_conflict.is_some();
+        crate::doc_checks::validate_conditional_update(&req, &opts)?;
+    }
     for item in items.iter() {
         if item.parse_error.is_none()
             && let Some(idx) = item.index.as_deref().or(default_index)
@@ -5515,8 +5605,8 @@ fn execute_bulk_items<'a>(
                     auto_id: auto_ids.get(idx).copied().flatten(),
                     generated_id: generated_ids.contains(&idx),
                     create_only: item.op == BulkOp::Create,
-                    if_seq_no: item.if_seq_no,
-                    if_primary_term: item.if_primary_term,
+                    if_seq_no: item.if_seq_no.filter(|&s| s != -2),
+                    if_primary_term: item.if_primary_term.filter(|&t| t != 0),
                     version: item.version,
                     version_type: item.version_type.as_deref().map(str::to_owned),
                     concurrency: concurrencies[idx],
@@ -5761,8 +5851,8 @@ fn execute_bulk_items<'a>(
                                 eff_err_index = Some(eff_index.clone());
                                 let opts = WriteOptions {
                                     create_only: item.op == BulkOp::Create,
-                                    if_seq_no: item.if_seq_no,
-                                    if_primary_term: item.if_primary_term,
+                                    if_seq_no: item.if_seq_no.filter(|&s| s != -2),
+                                    if_primary_term: item.if_primary_term.filter(|&t| t != 0),
                                     version: item.version,
                                     version_type: item.version_type.as_deref().map(str::to_owned),
                                     refresh: RefreshPolicy::None,
@@ -5847,17 +5937,20 @@ fn execute_bulk_items<'a>(
                         } else {
                             let opts = WriteOptions {
                                 create_only: item.op == BulkOp::Create,
-                                if_seq_no: item.if_seq_no,
-                                if_primary_term: item.if_primary_term,
+                                if_seq_no: item.if_seq_no.filter(|&s| s != -2),
+                                if_primary_term: item.if_primary_term.filter(|&t| t != 0),
                                 version: item.version,
                                 version_type: item.version_type.as_deref().map(str::to_owned),
                                 refresh: RefreshPolicy::None,
                                 routing: item.routing.as_deref().map(str::to_owned),
-                                pipeline: item
-                                    .pipeline
-                                    .as_deref()
-                                    .map(str::to_owned)
-                                    .or_else(|| default_pipeline.map(str::to_owned)),
+                                pipeline: if item.op == BulkOp::Update {
+                                    None
+                                } else {
+                                    item.pipeline
+                                        .as_deref()
+                                        .map(str::to_owned)
+                                        .or_else(|| default_pipeline.map(str::to_owned))
+                                },
                                 pipeline_done,
                                 resize_copy_target,
                                 generated_id: generated_ids.contains(&i),
@@ -5895,6 +5988,9 @@ fn execute_bulk_items<'a>(
                                     Some(id) => parse_update_body(source, false).and_then(
                                         |(mut req, body_filter, condition)| {
                                             let mut opts = opts.clone();
+                                            opts.if_seq_no = opts.if_seq_no.filter(|&s| s != -2);
+                                            opts.if_primary_term =
+                                                opts.if_primary_term.filter(|&t| t != 0);
                                             condition.apply(&mut opts);
                                             req.retry_on_conflict =
                                                 item.retry_on_conflict.unwrap_or(0);
@@ -7029,6 +7125,7 @@ mod shard_answer_tests {
                 if_seq_no: None,
                 if_primary_term: None,
                 version: None,
+                version_negative: None,
                 version_type: None,
                 retry_on_conflict: None,
                 pipeline: None,
@@ -7045,6 +7142,7 @@ mod shard_answer_tests {
                 if_seq_no: None,
                 if_primary_term: None,
                 version: None,
+                version_negative: None,
                 version_type: None,
                 retry_on_conflict: None,
                 pipeline: None,

@@ -21,7 +21,7 @@ use quorix_common::{
 use quorix_http::ingest::{IngestDoc, PipelineDef, execute_pipeline};
 use quorix_http::{
     CoreHttpHandler, FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle,
-    SingleNodeEngine,
+    SingleNodeEngine, UnifiedHttpHandler,
 };
 use quorix_search::{
     ByQueryExecutionResult, ByQueryIndexBackend, ByQueryScanBatch, ByQueryService,
@@ -413,4 +413,451 @@ fn ingest_pipeline_script_processor_mutates_and_keeps_op_as_a_field() {
         encoded,
         serde_json::json!({"score": 1, "drop": true, "op": "delete"})
     );
+}
+
+async fn send_raw(
+    node: &Node,
+    method: Method,
+    path: &str,
+    content_type: &str,
+    payload: &str,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(node.addr).await.expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(CONTENT_TYPE, content_type)
+        .body(FullBytesBody::new(Bytes::from(payload.to_owned())))
+        .expect("req");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let bytes = read_body(resp.into_body()).await;
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+async fn start_full_node() -> Node {
+    let config = HttpServerConfig::default()
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_header_read_timeout(Duration::from_secs(5));
+    let info = config.handshake.clone();
+    let server = QuorixHttpServer::bind(config, breakers())
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let engine = SingleNodeEngine::new().expect("engine");
+    let handler = Arc::new(UnifiedHttpHandler::new(engine, info));
+    let handle = server.start(handler);
+    Node {
+        addr,
+        handle: Some(handle),
+    }
+}
+
+#[tokio::test]
+async fn bulk_update_keeps_stored_routing_while_single_update_replaces_it() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/rt",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, body) = send_raw(
+        &node,
+        Method::POST,
+        "/rt/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"index\":{\"_id\":\"u1\",\"routing\":\"r1\"}}\n{\"a\":1}\n\
+         {\"update\":{\"_id\":\"u1\",\"routing\":\"r2\"}}\n{\"doc\":{\"a\":2}}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["errors"], json!(false));
+
+    let (st, doc) = send(&node, Method::GET, "/rt/_doc/u1?routing=r1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(doc["_routing"], json!("r1"));
+    assert_eq!(doc["_source"], json!({"a": 2}));
+
+    // Single `_update` on the same shard replaces `_routing` as OpenSearch 3.10.1 does.
+    let (st, _) = send(
+        &node,
+        Method::POST,
+        "/rt/_update/u1?routing=r2&refresh=true",
+        Some(json!({"doc": {"a": 3}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, doc) = send(&node, Method::GET, "/rt/_doc/u1?routing=r1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(doc["_routing"], json!("r2"));
+    assert_eq!(doc["_source"], json!({"a": 3}));
+
+    // On a multi-shard index, a `_bulk` update keeps the stored routing and a subsequent
+    // GET/DELETE with the old routing still targets that shard and succeeds.
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/rt_multi",
+        Some(json!({"settings": {"number_of_shards": 3, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r1_shard = quorix_common::calculate_shard_id("r1", 3, 1).expect("shard");
+    let mut same_shard = None;
+    for i in 0..32 {
+        let cand = format!("alt{i}");
+        if quorix_common::calculate_shard_id(&cand, 3, 1).expect("shard") == r1_shard {
+            same_shard = Some(cand);
+            break;
+        }
+    }
+    let alt = same_shard.expect("same shard routing pair");
+    let (st, body) = send_raw(
+        &node,
+        Method::POST,
+        "/rt_multi/_bulk?refresh=true",
+        "application/x-ndjson",
+        &format!(
+            "{{\"index\":{{\"_id\":\"m1\",\"routing\":\"r1\"}}}}\n{{\"a\":1}}\n\
+             {{\"update\":{{\"_id\":\"m1\",\"routing\":\"{alt}\"}}}}\n{{\"doc\":{{\"a\":2}}}}\n"
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["errors"], json!(false));
+    let (st, doc) = send(&node, Method::GET, "/rt_multi/_doc/m1?routing=r1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(doc["_routing"], json!("r1"));
+    assert_eq!(doc["_source"], json!({"a": 2}));
+    let (st, del) = send(&node, Method::DELETE, "/rt_multi/_doc/m1?routing=r1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del["result"], json!("deleted"));
+}
+
+#[tokio::test]
+async fn settings_pipeline_updates_apply_immediately_and_through_alias() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/_ingest/pipeline/dp",
+        Some(json!({"processors": [{"set": {"field": "dp", "value": "v1"}}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/_ingest/pipeline/fp",
+        Some(json!({"processors": [{"set": {"field": "fp", "value": "f1"}}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/ps",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &node,
+        Method::POST,
+        "/_aliases",
+        Some(json!({"actions": [{"add": {"index": "ps", "alias": "ps_al"}}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/ps/_settings",
+        Some(json!({"index.default_pipeline": "dp", "index.final_pipeline": "fp"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // First write immediately after `_settings` must run both pipelines.
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/ps/_doc/d1?refresh=true",
+        Some(json!({"a": 1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (_, doc) = send(&node, Method::GET, "/ps/_doc/d1", None).await;
+    assert_eq!(doc["_source"], json!({"a": 1, "dp": "v1", "fp": "f1"}));
+
+    // Bulk write through alias must also resolve both pipelines.
+    let (st, body) = send_raw(
+        &node,
+        Method::POST,
+        "/ps_al/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"index\":{\"_id\":\"d2\"}}\n{\"a\":2}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["errors"], json!(false));
+    let (_, doc) = send(&node, Method::GET, "/ps/_doc/d2", None).await;
+    assert_eq!(doc["_source"], json!({"a": 2, "dp": "v1", "fp": "f1"}));
+}
+
+#[tokio::test]
+async fn scripted_upsert_passes_create_op() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/su",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let script = "if (ctx.op == 'create') { ctx._source.created = true; } else { ctx._source.updated = true; }";
+    let (st, _) = send(
+        &node,
+        Method::POST,
+        "/su/_update/d1?refresh=true",
+        Some(json!({
+            "script": {"source": script},
+            "upsert": {"a": 1},
+            "scripted_upsert": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (_, doc) = send(&node, Method::GET, "/su/_doc/d1", None).await;
+    assert_eq!(doc["_source"], json!({"a": 1, "created": true}));
+}
+
+#[tokio::test]
+async fn bulk_update_runs_default_pipeline_on_doc_as_upsert() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/_ingest/pipeline/dp_drop",
+        Some(json!({"processors": [{"drop": {"if": "ctx.n != null && ctx.n < 0"}}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/bu",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0, "default_pipeline": "dp_drop"}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, body) = send_raw(
+        &node,
+        Method::POST,
+        "/bu/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"update\":{\"_id\":\"d1\"}}\n{\"doc\":{\"n\":10},\"doc_as_upsert\":true}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["items"][0]["update"]["status"], json!(201));
+
+    // Existing doc updated via `_bulk` `doc_as_upsert: true` runs `default_pipeline` and is dropped.
+    let (st, _) = send_raw(
+        &node,
+        Method::POST,
+        "/bu/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"update\":{\"_id\":\"d1\"}}\n{\"doc\":{\"n\":-5},\"doc_as_upsert\":true}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, doc) = send(&node, Method::GET, "/bu/_doc/d1", None).await;
+    assert_eq!(doc["_source"], json!({"n": 10}));
+
+    // Plain `_bulk` `update` (without `doc_as_upsert`) does not run `default_pipeline`.
+    let (st, _) = send_raw(
+        &node,
+        Method::POST,
+        "/bu/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"update\":{\"_id\":\"d1\"}}\n{\"doc\":{\"n\":-5}}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, doc) = send(&node, Method::GET, "/bu/_doc/d1", None).await;
+    assert_eq!(doc["_source"], json!({"n": -5}));
+}
+
+#[tokio::test]
+async fn script_updates_ignore_detect_noop() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/sn",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/sn/_doc/d1?refresh=true",
+        Some(json!({"a": 1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Unchanged scripted update must still index and bump `_version`.
+    let (st, res) = send(
+        &node,
+        Method::POST,
+        "/sn/_update/d1?refresh=true",
+        Some(json!({"script": {"source": "ctx._source.a = 1;"}, "detect_noop": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["result"], json!("updated"));
+    assert_eq!(res["_version"], json!(2));
+
+    // Explicit `ctx.op = 'none'` remains a noop.
+    let (st, res) = send(
+        &node,
+        Method::POST,
+        "/sn/_update/d1?refresh=true",
+        Some(json!({"script": {"source": "ctx.op = 'none';"}, "detect_noop": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["result"], json!("noop"));
+    assert_eq!(res["_version"], json!(2));
+}
+
+#[tokio::test]
+async fn bulk_update_ignores_item_pipeline() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/bp",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Per-item `pipeline` on `_bulk` `update` is ignored; following `create` conflicts (409).
+    let (st, body) = send_raw(
+        &node,
+        Method::POST,
+        "/bp/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"update\":{\"_id\":\"d1\",\"pipeline\":\"missing-pipe\"}}\n{\"doc\":{\"n\":10},\"doc_as_upsert\":true}\n\
+         {\"create\":{\"_id\":\"d1\"}}\n{\"n\":20}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["items"][0]["update"]["status"], json!(201));
+    assert_eq!(body["items"][1]["create"]["status"], json!(409));
+    let (_, doc) = send(&node, Method::GET, "/bp/_doc/d1", None).await;
+    assert_eq!(doc["_source"], json!({"n": 10}));
+}
+
+#[tokio::test]
+async fn bulk_and_single_validation_reject_invalid_versions_seq_no_and_update_bodies() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/bv2",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Whole `_bulk` is refused (400) and `ok1` must not be written.
+    for payload in [
+        "{\"index\":{\"_id\":\"ok1\"}}\n{\"a\":1}\n{\"update\":{\"_id\":\"u1\",\"if_seq_no\":0,\"if_primary_term\":1}}\n{\"doc\":{\"a\":1},\"doc_as_upsert\":true}\n",
+        "{\"index\":{\"_id\":\"ok1\"}}\n{\"a\":1}\n{\"update\":{\"_id\":\"u2\",\"if_seq_no\":0,\"if_primary_term\":1}}\n{\"script\":{\"source\":\"ctx._source.a=1\"},\"upsert\":{\"a\":1}}\n",
+        "{\"index\":{\"_id\":\"ok1\"}}\n{\"a\":1}\n{\"update\":{\"_id\":\"u3\",\"if_seq_no\":0,\"if_primary_term\":1,\"retry_on_conflict\":2}}\n{\"doc\":{\"a\":1}}\n",
+        "{\"index\":{\"_id\":\"ok1\"}}\n{\"a\":1}\n{\"update\":{\"_id\":\"u4\",\"if_seq_no\":0,\"if_primary_term\":1}}\n{\"doc\":123}\n",
+        "{\"index\":{\"_id\":\"ok1\"}}\n{\"a\":1}\n{\"create\":{\"_id\":\"c1\",\"if_seq_no\":0,\"if_primary_term\":1}}\n{\"a\":1}\n",
+        "{\"index\":{\"_id\":\"ok1\"}}\n{\"a\":1}\n{\"index\":{\"_id\":\"v1\",\"version\":-4,\"version_type\":\"external\"}}\n{\"a\":1}\n",
+        "{\"index\":{\"_id\":\"ok1\"}}\n{\"a\":1}\n{\"delete\":{\"_id\":\"v2\",\"version\":-1,\"version_type\":\"external_gte\"}}\n",
+        "{\"index\":{\"_id\":\"ok1\"}}\n{\"a\":1}\n{\"index\":{\"_id\":\"v3\",\"if_primary_term\":1}}\n{\"a\":1}\n",
+        "{\"index\":{\"_id\":\"ok1\"}}\n{\"a\":1}\n{\"index\":{\"_id\":\"v4\",\"if_seq_no\":0,\"if_primary_term\":1,\"version\":2,\"version_type\":\"external\"}}\n{\"a\":1}\n",
+    ] {
+        let (st, body) = send_raw(
+            &node,
+            Method::POST,
+            "/bv2/_bulk?refresh=true",
+            "application/x-ndjson",
+            payload,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "payload: {payload} body: {body}"
+        );
+    }
+    let (st, _) = send(&node, Method::GET, "/bv2/_doc/ok1", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Single-document create + if_seq_no and negative external versions are rejected.
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/bv2/_create/sc1?if_seq_no=0&if_primary_term=1",
+        Some(json!({"a": 1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/bv2/_doc/sv1?version=-4&version_type=external",
+        Some(json!({"a": 1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = send(
+        &node,
+        Method::DELETE,
+        "/bv2/_doc/sv1?version=-4&version_type=external",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Valid edge cases: `version: 0` with `external`/`external_gte` and `if_seq_no: -2, if_primary_term: 0`.
+    let (st, body) = send_raw(
+        &node,
+        Method::POST,
+        "/bv2/_bulk?refresh=true",
+        "application/x-ndjson",
+        "{\"index\":{\"_id\":\"z1\",\"version\":0,\"version_type\":\"external\"}}\n{\"a\":1}\n\
+         {\"index\":{\"_id\":\"z2\",\"version\":0,\"version_type\":\"external_gte\"}}\n{\"a\":2}\n\
+         {\"create\":{\"_id\":\"z3\",\"if_seq_no\":-2,\"if_primary_term\":0}}\n{\"a\":3}\n",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body: {body}");
+    assert_eq!(body["errors"], json!(false));
+    assert_eq!(body["items"][0]["index"]["_version"], json!(0));
+    assert_eq!(body["items"][1]["index"]["_version"], json!(0));
+    assert_eq!(body["items"][2]["create"]["status"], json!(201));
 }

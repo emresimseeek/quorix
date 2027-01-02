@@ -121,6 +121,16 @@ impl CompiledSourceMutator {
         &mut self,
         input: &SourceMutationInput<'_>,
     ) -> QuorixResult<SourceMutationOutcome> {
+        self.apply_with_op(input, "index")
+    }
+
+    /// Executes the script against `input` with an explicit initial `ctx.op` (e.g. `"create"`
+    /// for `scripted_upsert` creating a missing document).
+    pub fn apply_with_op(
+        &mut self,
+        input: &SourceMutationInput<'_>,
+        initial_op: &str,
+    ) -> QuorixResult<SourceMutationOutcome> {
         self.arena.reset();
 
         // Hydrate params map.
@@ -170,7 +180,7 @@ impl CompiledSourceMutator {
             .map_err(map_script_err)?;
 
         let k_op = self.arena.alloc_str("op").map_err(map_script_err)?;
-        let v_op = self.arena.alloc_str("index").map_err(map_script_err)?;
+        let v_op = self.arena.alloc_str(initial_op).map_err(map_script_err)?;
         self.arena
             .map_insert(ctx_handle, k_op, v_op)
             .map_err(map_script_err)?;

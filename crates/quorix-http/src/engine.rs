@@ -5476,7 +5476,6 @@ pub struct SingleNodeEngine {
     pub(crate) remote_store_restore: RwLock<Option<Arc<dyn RemoteStoreRestoreCoordinator>>>,
     pub(crate) pull_ingestion: RwLock<BTreeMap<String, Arc<quorix_cluster::PullIngestionIndex>>>,
     pub(crate) pull_ingestion_storage: Arc<SimStorageIo>,
-    pub(crate) flood_stage_blocked_indices: RwLock<std::collections::BTreeSet<String>>,
     pub(crate) security_freshness_guard:
         RwLock<Option<Arc<quorix_security::CoordinatorFreshnessGuard>>>,
     pub(crate) security_config_store: Arc<quorix_security::SecurityConfigStore>,
@@ -5991,54 +5990,6 @@ impl SingleNodeEngine {
         self.ml_runtime.set_runtime_handle(handle);
     }
 
-    /// Returns `true` when `index` currently carries an auto-applied flood-stage block.
-    #[must_use]
-    pub fn is_flood_stage_blocked(&self, index: &str) -> bool {
-        let guard = self
-            .flood_stage_blocked_indices
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.contains(index)
-    }
-
-    /// Applies or clears an auto-applied flood-stage `index.blocks.read_only_allow_delete` block.
-    ///
-    /// When `blocked` is `true`, writes fail with HTTP `429 cluster_block_exception`.
-    pub fn set_flood_stage_block(&self, index: &str, blocked: bool) -> QuorixResult<()> {
-        let units = self.shard_units(index)?;
-        for shard in units {
-            let mut guard = Self::lock(&shard);
-            if blocked {
-                Arc::make_mut(&mut guard.metadata).settings.extra.insert(
-                    "index.blocks.read_only_allow_delete".to_owned(),
-                    "true".to_owned(),
-                );
-                shard.metadata_snapshot.store(Arc::clone(&guard.metadata));
-            } else if self
-                .flood_stage_blocked_indices
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(index)
-            {
-                Arc::make_mut(&mut guard.metadata)
-                    .settings
-                    .extra
-                    .remove("index.blocks.read_only_allow_delete");
-                shard.metadata_snapshot.store(Arc::clone(&guard.metadata));
-            }
-        }
-        let mut set = self
-            .flood_stage_blocked_indices
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if blocked {
-            set.insert(index.to_owned());
-        } else {
-            set.remove(index);
-        }
-        Ok(())
-    }
-
     pub(crate) fn check_write_allowed(&self, meta: &IndexMetadata) -> QuorixResult<()> {
         self.check_write_allowed_for_opts(meta, None)
     }
@@ -6048,22 +5999,8 @@ impl SingleNodeEngine {
         meta: &IndexMetadata,
         resize_copy_target: Option<IndexUuid>,
     ) -> QuorixResult<()> {
-        self.check_write_blocks(meta, resize_copy_target)?;
+        crate::indices_ops::check_write_allowed_with_resize(meta, resize_copy_target)?;
         self.check_primaries_for_write(meta)
-    }
-
-    /// The blocks of the index that refuse a write; a primary that is not allocated is not one.
-    fn check_write_blocks(
-        &self,
-        meta: &IndexMetadata,
-        resize_copy_target: Option<IndexUuid>,
-    ) -> QuorixResult<()> {
-        if self.is_flood_stage_blocked(&meta.name)
-            && crate::indices_ops::has_index_block(meta, "read_only_allow_delete")
-        {
-            return Err(crate::indices_ops::flood_stage_block_error(&meta.name));
-        }
-        crate::indices_ops::check_write_allowed_with_resize(meta, resize_copy_target)
     }
 
     /// Creates an engine with default thread pools sized to available cores.
@@ -6250,7 +6187,6 @@ impl SingleNodeEngine {
             remote_store_restore: RwLock::new(None),
             pull_ingestion: RwLock::new(BTreeMap::new()),
             pull_ingestion_storage: Arc::new(SimStorageIo::new()),
-            flood_stage_blocked_indices: RwLock::new(std::collections::BTreeSet::new()),
             security_freshness_guard: RwLock::new(None),
             security_config_store: Arc::new(quorix_security::SecurityConfigStore::new()),
             http_security: RwLock::new(None),
@@ -6478,6 +6414,17 @@ impl SingleNodeEngine {
         let target_idx = state
             .data_stream(index)
             .and_then(|ds| ds.current_write_index())
+            .or_else(|| {
+                if state.index_by_name(index).is_some() {
+                    return None;
+                }
+                let bindings = state.alias(index)?;
+                state.write_index_for_alias(index).or_else(|| {
+                    (bindings.len() == 1)
+                        .then(|| bindings.keys().next().map(String::as_str))
+                        .flatten()
+                })
+            })
             .unwrap_or(index);
         let Ok(meta) = self.index_metadata_from_state(target_idx) else {
             let from_template = resolve_template(&state, index)
@@ -13660,7 +13607,12 @@ impl SingleNodeEngine {
             WriteTarget::Index { name } => {
                 let (default_pipeline, final_pipeline) = {
                     let shard = self.shard_to_write(name)?;
-                    let guard = Self::lock(&shard);
+                    let mut guard = Self::lock(&shard);
+                    if let Some(latest) = state_snapshot.index_by_uuid(&shard.uuid)
+                        && !Arc::ptr_eq(&guard.metadata, latest)
+                    {
+                        self.sync_metadata(&shard, &mut guard)?;
+                    }
                     self.check_write_allowed_for_opts(&guard.metadata, opts.resize_copy_target)?;
                     (
                         guard
@@ -13914,7 +13866,12 @@ impl SingleNodeEngine {
                 }
                 let shard = self.shard_to_write(backing_index)?;
                 let (default_pipeline, final_pipeline) = {
-                    let guard = Self::lock(&shard);
+                    let mut guard = Self::lock(&shard);
+                    if let Some(latest) = current_state.index_by_uuid(&shard.uuid)
+                        && !Arc::ptr_eq(&guard.metadata, latest)
+                    {
+                        self.sync_metadata(&shard, &mut guard)?;
+                    }
                     (
                         guard
                             .metadata
@@ -14975,11 +14932,17 @@ impl SingleNodeEngine {
                     opts.routing.as_deref(),
                 )
         });
-        // An update keeps the routing of the document unless the request names one.
-        let update_routing = opts
-            .routing
-            .clone()
-            .or_else(|| existing.as_ref().and_then(|d| d.routing.clone()));
+        // OpenSearch keeps the stored `_routing` of an existing document on `_bulk` updates,
+        // while single `_update` replaces it when the request specifies a routing on the same shard.
+        let update_routing = if request.via_bulk {
+            existing
+                .as_ref()
+                .map_or_else(|| opts.routing.clone(), |d| d.routing.clone())
+        } else {
+            opts.routing
+                .clone()
+                .or_else(|| existing.as_ref().and_then(|d| d.routing.clone()))
+        };
         let (outcome, snapshot_source): (WriteOutcome, Vec<u8>) = match existing {
             None => {
                 let upsert_source: Vec<u8> = if request.scripted_upsert
@@ -15010,12 +14973,15 @@ impl SingleNodeEngine {
                     let now_millis = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
-                    let mutation = mutator.apply(&quorix_query::SourceMutationInput {
-                        source_json: &seed,
-                        id,
-                        index: &shard.name,
-                        now_millis,
-                    })?;
+                    let mutation = mutator.apply_with_op(
+                        &quorix_query::SourceMutationInput {
+                            source_json: &seed,
+                            id,
+                            index: &shard.name,
+                            now_millis,
+                        },
+                        "create",
+                    )?;
                     match mutation.op {
                         quorix_query::CtxOp::Noop | quorix_query::CtxOp::Delete => {
                             let noop_out = WriteOutcome {
@@ -15178,58 +15144,39 @@ impl SingleNodeEngine {
                             (out, current.source.to_vec())
                         }
                         quorix_query::CtxOp::Index => {
-                            if !mutation.mutated && request.detect_noop {
-                                let vmap = shard.pool.live_version_map();
-                                let entry = vmap.get_or_published(id);
-                                (
-                                    WriteOutcome {
-                                        index: shard.name.clone(),
-                                        shard: shard.key.shard,
-                                        id: id.to_owned(),
-                                        version: current.version,
-                                        result: WriteResult::Noop,
-                                        seq_no: entry.map_or(current.seq_no, |e| e.seq_no.as_i64()),
-                                        primary_term: current.primary_term,
-                                        forced_refresh: false,
-                                        shards: ShardAck::single(),
-                                    },
-                                    current.source.to_vec(),
-                                )
-                            } else {
-                                let updated = mutation
-                                    .updated_source
-                                    .unwrap_or_else(|| current.source.to_vec());
-                                let updated = match &pipes {
-                                    Some(p) if !request.via_bulk => {
-                                        match self.run_update_pipelines(
-                                            p,
-                                            &shard.name,
-                                            id,
-                                            update_routing.clone(),
-                                            &updated,
-                                        )? {
-                                            Some(piped) => piped,
-                                            None => {
-                                                return Ok((
-                                                    dropped_update_outcome(&shard.name, id),
-                                                    None,
-                                                ));
-                                            }
+                            let updated = mutation
+                                .updated_source
+                                .unwrap_or_else(|| current.source.to_vec());
+                            let updated = match &pipes {
+                                Some(p) if !request.via_bulk => {
+                                    match self.run_update_pipelines(
+                                        p,
+                                        &shard.name,
+                                        id,
+                                        update_routing.clone(),
+                                        &updated,
+                                    )? {
+                                        Some(piped) => piped,
+                                        None => {
+                                            return Ok((
+                                                dropped_update_outcome(&shard.name, id),
+                                                None,
+                                            ));
                                         }
                                     }
-                                    _ => updated,
-                                };
-                                let out = self.write_locked(
-                                    &shard,
-                                    state,
-                                    Some(id),
-                                    &updated,
-                                    update_routing.as_deref(),
-                                    false,
-                                    guard_check,
-                                )?;
-                                (out, updated)
-                            }
+                                }
+                                _ => updated,
+                            };
+                            let out = self.write_locked(
+                                &shard,
+                                state,
+                                Some(id),
+                                &updated,
+                                update_routing.as_deref(),
+                                false,
+                                guard_check,
+                            )?;
+                            (out, updated)
                         }
                     }
                 } else {
@@ -15238,11 +15185,28 @@ impl SingleNodeEngine {
                             reason: "Validation Failed: 1: script or doc is missing;".to_owned(),
                         });
                     };
+                    // OpenSearch runs the index's default/final pipelines on the patch of a
+                    // `_bulk` `update` with `doc_as_upsert: true` even when the document exists.
+                    let patch_bytes = match &pipes {
+                        Some(p) if request.via_bulk && request.doc_as_upsert => {
+                            match self.run_update_pipelines(
+                                p,
+                                &shard.name,
+                                id,
+                                update_routing.clone(),
+                                patch,
+                            )? {
+                                Some(piped) => std::borrow::Cow::Owned(piped),
+                                None => return Ok((dropped_update_outcome(&shard.name, id), None)),
+                            }
+                        }
+                        _ => std::borrow::Cow::Borrowed(patch.as_ref()),
+                    };
                     let mut patch_pool = DocArenaPool::new();
-                    let patch_doc = parse_document_dedup(patch, &mut patch_pool)?;
+                    let patch_doc = parse_document_dedup(&patch_bytes, &mut patch_pool)?;
                     let mut base_pool = DocArenaPool::new();
                     let base_doc = parse_document_dedup(&current.source, &mut base_pool)?;
-                    let mut merged = Vec::with_capacity(current.source.len() + patch.len());
+                    let mut merged = Vec::with_capacity(current.source.len() + patch_bytes.len());
                     merge_objects(&mut merged, &base_doc.root, &patch_doc.root);
                     let mut base_canonical = Vec::with_capacity(current.source.len());
                     crate::json_out::write_dedup_object(&mut base_canonical, &base_doc.root);
@@ -15390,10 +15354,15 @@ impl SingleNodeEngine {
                                 opts.routing.as_deref(),
                             )
                     });
-                let update_routing = opts
-                    .routing
-                    .clone()
-                    .or_else(|| existing.as_ref().and_then(|d| d.routing.clone()));
+                let update_routing = if request.via_bulk {
+                    existing
+                        .as_ref()
+                        .map_or_else(|| opts.routing.clone(), |d| d.routing.clone())
+                } else {
+                    opts.routing
+                        .clone()
+                        .or_else(|| existing.as_ref().and_then(|d| d.routing.clone()))
+                };
                 (Arc::clone(&guard.metadata), existing, update_routing)
             };
 
@@ -15445,12 +15414,15 @@ impl SingleNodeEngine {
                         let now_millis = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
-                        let mutation = mutator.apply(&quorix_query::SourceMutationInput {
-                            source_json: &raw_seed,
-                            id,
-                            index: &shard.name,
-                            now_millis,
-                        })?;
+                        let mutation = mutator.apply_with_op(
+                            &quorix_query::SourceMutationInput {
+                                source_json: &raw_seed,
+                                id,
+                                index: &shard.name,
+                                now_millis,
+                            },
+                            "create",
+                        )?;
                         match mutation.op {
                             quorix_query::CtxOp::Noop | quorix_query::CtxOp::Delete => {
                                 let noop_out = WriteOutcome {
@@ -15617,32 +15589,6 @@ impl SingleNodeEngine {
                                 ));
                             }
                             quorix_query::CtxOp::Index => {
-                                if !mutation.mutated && request.detect_noop {
-                                    shard.stats.noop_update.fetch_add(1, Ordering::Relaxed);
-                                    let outcome = WriteOutcome {
-                                        index: shard.name.clone(),
-                                        shard: shard.key.shard,
-                                        id: id.to_owned(),
-                                        version: current.version,
-                                        result: WriteResult::Noop,
-                                        seq_no: current.seq_no,
-                                        primary_term: current.primary_term,
-                                        forced_refresh: false,
-                                        shards: ShardAck::single(),
-                                    };
-                                    return Ok((
-                                        outcome,
-                                        Some(DocSnapshot {
-                                            index: shard.name.clone(),
-                                            id: id.to_owned(),
-                                            version: current.version,
-                                            seq_no: current.seq_no,
-                                            primary_term: current.primary_term,
-                                            source: current.source,
-                                            routing: update_routing,
-                                        }),
-                                    ));
-                                }
                                 let updated = mutation
                                     .updated_source
                                     .unwrap_or_else(|| current.source.to_vec());
@@ -25521,20 +25467,31 @@ mod tests {
     }
 
     #[test]
-    fn set_flood_stage_block_updates_metadata_snapshot_for_bulk_fast_path() {
+    fn a_read_only_allow_delete_block_refuses_the_bulk_fast_path_until_it_is_removed() {
         let engine = SingleNodeEngine::new().expect("engine");
         engine.create_index("flood-bulk", b"{}").expect("create");
-        engine
-            .set_flood_stage_block("flood-bulk", true)
-            .expect("block");
+        let set_block = |value: Option<&str>| {
+            let extra = BTreeMap::from([(
+                "index.blocks.read_only_allow_delete".to_owned(),
+                value.map(str::to_owned),
+            )]);
+            engine
+                .update_settings(
+                    "flood-bulk",
+                    IndexSettingsUpdate {
+                        extra,
+                        ..Default::default()
+                    },
+                )
+                .expect("update the block");
+        };
+        set_block(Some("true"));
         let err = match engine.prepare_bulk_targets("flood-bulk") {
             Ok(_) => panic!("blocked index must reject prepare_bulk_targets"),
             Err(err) => err,
         };
         assert!(matches!(err, QuorixError::ClusterBlock { .. }), "{err:?}");
-        engine
-            .set_flood_stage_block("flood-bulk", false)
-            .expect("unblock");
+        set_block(None);
         assert!(
             engine
                 .prepare_bulk_targets("flood-bulk")

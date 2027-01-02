@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `_bulk` and single-document write validation accepted `create` with `if_seq_no`/`if_primary_term`, negative `version`
+  values with `external`/`external_gte` (silently dropped during NDJSON parsing), combined `if_seq_no` with `version`,
+  and `_bulk` `update` items with invalid bodies or `if_seq_no` + `upsert`/`doc_as_upsert`/`retry_on_conflict`. These
+  requests are now rejected with HTTP `400` before any item is executed, while `version: 0` and
+  `if_seq_no: -2, if_primary_term: 0` remain accepted
+  ([#309](https://github.com/emresimseeek/quorix/issues/309)).
+- `_bulk` `update` forwarded per-item `pipeline` metadata and failed when that pipeline did not exist, instead of
+  ignoring it as OpenSearch 3.10.1 does
+  ([#310](https://github.com/emresimseeek/quorix/issues/310)).
+- Scripted `_update` and `_bulk` `update` skipped indexing when the script left `ctx._source` unchanged under
+  `detect_noop: true`. `detect_noop` now applies to `doc` updates only; scripted updates index unless the script sets
+  `ctx.op = "none"` or `"noop"`
+  ([#311](https://github.com/emresimseeek/quorix/issues/311)).
+- In a `_bulk` `update` with `doc_as_upsert: true`, an existing document skipped the index's `default_pipeline` and
+  `final_pipeline`, so a `drop` processor did not leave the document unchanged. The patch now passes through the index
+  pipelines before merging, matching OpenSearch 3.10.1
+  ([#312](https://github.com/emresimseeek/quorix/issues/312)).
+- With `scripted_upsert: true`, `_update` and `_bulk` `update` passed `ctx.op == "index"` instead of `"create"` when
+  creating a missing document. They now pass `"create"`, matching OpenSearch 3.10.1
+  ([#313](https://github.com/emresimseeek/quorix/issues/313)).
+- Setting `index.default_pipeline` or `index.final_pipeline` through `PUT /{index}/_settings` did not apply to the next
+  write because the settings handler dropped the `index.` prefix, the shard read cached metadata before syncing it, and
+  resolving pipelines through a write alias missed the target index's settings. Both now apply immediately, including
+  through aliases and after a restart
+  ([#314](https://github.com/emresimseeek/quorix/issues/314)).
+- A `_bulk` `update` with a `routing` parameter different from an existing document's stored routing overwrote `_routing`
+  when both values landed on the same shard. `_bulk` updates now keep the document's stored routing, matching OpenSearch
+  3.10.1
+  ([#315](https://github.com/emresimseeek/quorix/issues/315)).
 - The term suggester with `prefix_length` 0, and the candidate search of the phrase suggester, compared the word with
   every term of the field. They now skip the parts of the term dictionary that cannot hold a suggestion
   ([#302](https://github.com/emresimseeek/quorix/issues/302)).
@@ -1274,7 +1303,10 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
   and dropping the shard as OpenSearch 3.10.1 does.
 - The `/_opensearch_dashboards/*` endpoints for system indices of the OpenSearch Dashboards module do not exist.
 - Smaller things: `HEAD` answers have no `Content-Length`; `refresh=wait_for` refreshes at once; `_tasks` lists no child tasks
-  and `_nodes/usage` no counters; some faulty requests are accepted or answered with another status or error type.
+  and `_nodes/usage` no counters; within one `_bulk` request, `_seq_no` order across different `_id`s can differ from
+  request order (operations sharing an `_id` always keep their request order); by-query operations with `max_docs` may
+  select a different subset of documents than OpenSearch 3.10.1; some faulty requests are accepted or answered with
+  another status or error type.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.3.0...HEAD
 [1.3.0]: https://github.com/emresimseeek/quorix/compare/v1.2.1...v1.3.0

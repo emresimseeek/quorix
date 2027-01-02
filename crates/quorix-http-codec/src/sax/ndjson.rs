@@ -81,6 +81,8 @@ pub struct BulkActionMeta<'a> {
     pub if_primary_term: Option<u64>,
     /// Optional explicit document `version`.
     pub version: Option<u64>,
+    /// Negative `version` parsed from metadata so validation rejects it with the exact value.
+    pub version_negative: Option<i64>,
     /// Optional `version_type` (`internal`, `external`, `external_gte`).
     pub version_type: Option<Cow<'a, str>>,
     /// Optional `retry_on_conflict` count (`update` actions).
@@ -597,6 +599,7 @@ fn parse_action_with_parser<'de>(
     let mut if_seq_no: Option<i64> = None;
     let mut if_primary_term: Option<u64> = None;
     let mut version: Option<u64> = None;
+    let mut version_negative: Option<i64> = None;
     let mut version_type: Option<Cow<'de, str>> = None;
     let mut retry_on_conflict: Option<u32> = None;
     let mut pipeline: Option<Cow<'de, str>> = None;
@@ -731,7 +734,16 @@ fn parse_action_with_parser<'de>(
                         match key_slot {
                             4 => if_seq_no = raw.parse::<i64>().ok(),
                             5 => if_primary_term = raw.parse::<u64>().ok(),
-                            6 => version = raw.parse::<u64>().ok(),
+                            6 => match raw.parse::<u64>() {
+                                Ok(v) => {
+                                    version = Some(v);
+                                    version_negative = None;
+                                }
+                                Err(_) => {
+                                    version = None;
+                                    version_negative = raw.parse::<i64>().ok().filter(|&v| v < 0);
+                                }
+                            },
                             7 => version_type = Some(Cow::Borrowed(raw)),
                             10 => require_alias = Some(raw == "true"),
                             11 => op_type_create = raw == "create",
@@ -823,6 +835,7 @@ fn parse_action_with_parser<'de>(
             if_seq_no,
             if_primary_term,
             version,
+            version_negative,
             version_type,
             retry_on_conflict,
             pipeline,
