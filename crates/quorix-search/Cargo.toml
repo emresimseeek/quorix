@@ -26,7 +26,7 @@ sonic-rs.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync"] }
 
 [dev-dependencies]
-quorix-common = { workspace = true, features = ["test-support"] }
+quorix-test-tls.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]

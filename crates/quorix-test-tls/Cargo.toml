@@ -1,0 +1,18 @@
+[package]
+name = "quorix-test-tls"
+description = "Test certificate authority and loopback blocking TLS server for dev-dependencies."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12"] }
+
+[lints]
+workspace = true

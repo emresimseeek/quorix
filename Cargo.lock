@@ -4542,7 +4542,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "jiff",
  "pulp",
- "rcgen",
+ "quorix-test-tls",
  "regex",
  "rustls",
  "rustls-native-certs",
@@ -4602,6 +4602,7 @@ dependencies = [
  "quorix-query",
  "quorix-search",
  "quorix-security",
+ "quorix-test-tls",
  "rcgen",
  "regex",
  "rustls",
@@ -4695,6 +4696,7 @@ dependencies = [
  "ort",
  "quorix-common",
  "quorix-search",
+ "quorix-test-tls",
  "quorix-vector",
  "regex",
  "ring",
@@ -4737,6 +4739,7 @@ dependencies = [
  "quorix-security",
  "quorix-sql-ppl",
  "quorix-storage",
+ "quorix-test-tls",
  "regex",
  "serde_json",
  "tokio",
@@ -4795,6 +4798,7 @@ dependencies = [
  "quorix-index",
  "quorix-painless",
  "quorix-query",
+ "quorix-test-tls",
  "quorix-vector",
  "regex",
  "serde",
@@ -4868,6 +4872,14 @@ dependencies = [
  "tokio-rustls",
  "trait-variant",
  "xxhash-rust",
+]
+
+[[package]]
+name = "quorix-test-tls"
+version = "1.3.0"
+dependencies = [
+ "rcgen",
+ "rustls",
 ]
 
 [[package]]

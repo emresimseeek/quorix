@@ -17,7 +17,6 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use quorix_common::QuorixError;
-use quorix_common::outbound_tls::test_support::{TestPki, TestTlsServer};
 use quorix_common::outbound_tls::{OutboundTls, VerificationMode};
 use quorix_ml::{
     ActionType, AeadAlgorithm, Connector, ConnectorClientConfig, ConnectorConfig,
@@ -25,6 +24,7 @@ use quorix_ml::{
     RemoteClientConfig, RemoteConnectorClient, RetryBackoffPolicy, RetrySchedule, SsrfPolicy,
     blueprints, compute_retry_backoff,
 };
+use quorix_test_tls::{TestPki, TestTlsServer};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;

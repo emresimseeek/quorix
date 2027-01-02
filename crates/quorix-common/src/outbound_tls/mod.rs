@@ -6,8 +6,6 @@
 //! on by default. Only the modes OpenSearch has for `reindex.ssl.verification_mode` loosen it.
 
 pub mod settings;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support;
 
 use std::io::{self, Read};
 use std::net::TcpStream;
@@ -537,8 +535,8 @@ mod tls_tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use super::test_support::{TestPki, TestTlsServer};
     use super::*;
+    use quorix_test_tls::{TestPki, TestTlsServer};
 
     fn get(tls: &OutboundTls, server: &TestTlsServer, host: &str) -> io::Result<String> {
         let tcp = TcpStream::connect(server.addr)?;

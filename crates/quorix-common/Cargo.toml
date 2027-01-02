@@ -17,7 +17,6 @@ crossbeam-queue.workspace = true
 hashbrown.workspace = true
 jiff.workspace = true
 pulp.workspace = true
-rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
 regex.workspace = true
 rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
@@ -28,13 +27,11 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [features]
-# Certificate authority and TLS server for tests of the crates that use the outgoing client.
-test-support = ["dep:rcgen"]
 # Lets a test see and fail every sync of the server; off in every build that ships.
 fault-points = []
 
 [dev-dependencies]
-rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+quorix-test-tls.workspace = true
 
 [lints]
 workspace = true

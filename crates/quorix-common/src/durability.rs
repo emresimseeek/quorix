@@ -1,8 +1,9 @@
 //! The calls that make written data survive a loss of power.
 //!
-//! Every file and directory sync of the server goes through here, so that a test build (feature
-//! `fault-points`) can see what is durable and fail a sync. Without the feature each function is
-//! the plain call and the interception is a constant `None`, which the compiler removes.
+//! Every file and directory sync of the server goes through here, so that dev/test builds
+//! (`debug_assertions`) or builds with feature `fault-points` can see what is durable and fail a
+//! sync. In release builds without `fault-points`, each function is the plain call and the
+//! interception is a constant `None`, which the compiler removes.
 
 use std::fs::File;
 use std::io;
@@ -27,7 +28,7 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     intercept_dir(dir).unwrap_or_else(|| File::open(dir)?.sync_all())
 }
 
-#[cfg(not(feature = "fault-points"))]
+#[cfg(not(any(debug_assertions, feature = "fault-points")))]
 mod hooks {
     use super::{AsFd, Path, io};
 
@@ -58,7 +59,7 @@ mod hooks {
     }
 }
 
-#[cfg(feature = "fault-points")]
+#[cfg(any(debug_assertions, feature = "fault-points"))]
 mod hooks {
     use std::fs::File;
     use std::sync::{Arc, PoisonError, RwLock};

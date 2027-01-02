@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use quorix_common::outbound_tls::test_support::{TestPki, TestTlsServer};
 use quorix_common::outbound_tls::{OutboundTls, VerificationMode};
 use quorix_ml::blueprints;
 use quorix_ml::{
@@ -13,6 +12,7 @@ use quorix_ml::{
     MockKmsProvider, NodeRoleSet, RemoteClientConfig, RemoteConnectorClient, SsrfPolicy,
     extract_embeddings,
 };
+use quorix_test_tls::{TestPki, TestTlsServer};
 use serde_json::json;
 
 const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"data\":[{\"embedding\":[0.5,0.25]}]}";
