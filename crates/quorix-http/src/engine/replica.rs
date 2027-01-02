@@ -45,6 +45,7 @@ fn seq_of(seq_no: u64) -> QuorixResult<SeqNo> {
 struct ReplicaItem {
     op: ReplicatedOp,
     prepared: Option<PreparedDocument<'static>>,
+    companion_terms: Vec<(FieldId, String, String)>,
 }
 
 /// What applying one operation did.
@@ -1393,11 +1394,13 @@ impl SingleNodeEngine {
             )
         };
         let sequential = mapping_has_join_or_nested_fields(&mapping);
+        let completion_analyzers =
+            mapping_has_completion_fields(&mapping).then(|| self.analyzers_for_index(&shard.name));
         let engine = MappingEngine::new().with_validate_percolator(false);
         let mut scratch = MappingScratch::new();
         let mut items = Vec::with_capacity(ops.len());
         for op in ops {
-            let prepared = match &op.kind {
+            let (prepared, companion_terms) = match &op.kind {
                 OpKind::Index { source, .. } if !sequential => {
                     let prepared = engine
                         .prepare_document_with_scratch_and_settings(
@@ -1414,11 +1417,26 @@ impl SingleNodeEngine {
                     {
                         return Err(mapping_missing_error(&shard.name));
                     }
-                    Some(prepared.into_owned())
+                    let mut companion_terms = Vec::new();
+                    if let Some(analyzers) = completion_analyzers.as_deref() {
+                        for (name, val) in
+                            build_completion_companion_terms(&prepared, &mapping, analyzers)?
+                        {
+                            let fid = registry
+                                .get(&name)
+                                .ok_or_else(|| mapping_missing_error(&shard.name))?;
+                            companion_terms.push((fid, name, val));
+                        }
+                    }
+                    (Some(prepared.into_owned()), companion_terms)
                 }
-                _ => None,
+                _ => (None, Vec::new()),
             };
-            items.push(ReplicaItem { op, prepared });
+            items.push(ReplicaItem {
+                op,
+                prepared,
+                companion_terms,
+            });
         }
         Ok((items, sequential))
     }
@@ -1922,7 +1940,11 @@ fn apply_replica_chunk(
     let vmap = shard.pool.live_version_map();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let ReplicaItem { op, prepared } = item;
+        let ReplicaItem {
+            op,
+            prepared,
+            companion_terms,
+        } = item;
         let seq_no = seq_of(op.seq_no)?;
         let term = PrimaryTerm::new(op.primary_term.max(1));
         let stamp = ReplicatedStamp {
@@ -1934,6 +1956,9 @@ fn apply_replica_chunk(
                 let prepared = prepared.ok_or_else(|| mapping_missing_error(&shard.name))?;
                 let mut fields = resolve_dwpt_fields_snapshot(registry, &prepared)
                     .ok_or_else(|| mapping_missing_error(&shard.name))?;
+                for (fid, name, val) in &companion_terms {
+                    fields.push((*fid, name.as_str(), DwptFieldValue::Keyword(val.as_str())));
+                }
                 if let Some(routing) = routing.as_deref() {
                     let fid = registry
                         .get(crate::join_field::ROUTING_FIELD)

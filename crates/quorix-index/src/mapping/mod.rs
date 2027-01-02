@@ -8,6 +8,7 @@
 
 pub mod codecs;
 pub mod completion;
+pub mod completion_index;
 pub mod derived;
 pub mod engine;
 pub mod geo_point;
@@ -36,6 +37,17 @@ pub use completion::{
     completion_preserve_separators, completion_term_input, decode_completion_term,
     encode_completion_term, geohash_bounds, geohash_center, geohash_encode,
     geohash_levels_for_meters, geohash_neighbors, parse_distance_meters, parse_lat_lon,
+};
+pub use completion_index::{
+    COMPLETION_CONTEXT_SEP, COMPLETION_FLAG_HAS_EARLIER, COMPLETION_FLAG_PLAIN,
+    COMPLETION_LEAF_TAG, COMPLETION_SUMMARY_FANOUT, COMPLETION_SUMMARY_MAX_LEVEL,
+    COMPLETION_TOKEN_SEP, CompletionSummaryBuilder, DecodedCompletionLeaf,
+    DecodedCompletionSummary, common_prefix_bytes, completion_leaf_order_and_weight,
+    completion_leaf_weight, completion_leaf_weight_auto, decode_completion_leaf,
+    decode_completion_leaf_suffix, decode_completion_summary, encode_completion_leaf,
+    encode_completion_summary, encode_summary_seek_key, escape_completion_bytes,
+    join_completion_tokens, next_byte_prefix, push_escaped_terminated, read_escaped_terminated,
+    split_escaped_terminated, unescape_completion_bytes,
 };
 
 pub use date_pattern::{
@@ -87,9 +99,9 @@ pub use semantic::{
     semantic_sparse_config_json,
 };
 pub use text_params::{
-    FAST_PHRASE_SUFFIX, FIELD_META_PARAMS, FieldParams, FreqFilter, INDEX_PREFIX_SUFFIX,
-    IndexOptionsLevel, PrefixConfig, SimilarityKind, SimilaritySpec, field_params, has_positions,
-    is_hidden_text_subfield, resolve_field_similarities, text_field_options,
-    validate_similarity_settings,
+    FAST_PHRASE_SUFFIX, FIELD_META_PARAMS, FieldParams, FreqFilter, INDEX_COMPLETION_SUFFIX,
+    INDEX_PREFIX_SUFFIX, IndexOptionsLevel, PrefixConfig, SimilarityKind, SimilaritySpec,
+    field_params, has_positions, is_hidden_text_subfield, resolve_field_similarities,
+    text_field_options, validate_similarity_settings,
 };
 pub use value_error::with_document_id;

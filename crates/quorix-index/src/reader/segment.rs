@@ -102,6 +102,20 @@ pub trait SegmentReader: Send + Sync {
     /// if absent or denied by FLS.
     fn term_dict(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedTermDict<'_>>;
 
+    /// Returns the raw term dictionary and scoped postings of the hidden completion companion
+    /// field for `parent_field`, checking FLS/masking on `parent_field`.
+    ///
+    /// The raw term dictionary is returned so summary terms remain visible even when their
+    /// anchor document is deleted or excluded by DLS; callers must read doc IDs only through the
+    /// returned [`ScopedPostings`].
+    fn completion_companion(
+        &self,
+        _parent_field: &str,
+        _sec: &SecurityContext,
+    ) -> Option<(FieldTermDictReader<'_>, ScopedPostings<'_>)> {
+        None
+    }
+
     /// Returns a strictly scoped view over `field_id` in Section 2 (`POSTINGS`), or `None` if
     /// absent or denied by FLS.
     fn postings(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedPostings<'_>>;
@@ -2265,6 +2279,44 @@ impl SegmentReader for QsegSegmentReader {
         ))
     }
 
+    fn completion_companion(
+        &self,
+        parent_field: &str,
+        sec: &SecurityContext,
+    ) -> Option<(FieldTermDictReader<'_>, ScopedPostings<'_>)> {
+        if parent_field.ends_with(crate::mapping::INDEX_COMPLETION_SUFFIX)
+            || !sec.can_access_field_unmasked(parent_field)
+        {
+            return None;
+        }
+        let companion_name = format!("{parent_field}{}", crate::mapping::INDEX_COMPLETION_SUFFIX);
+        let &fid = self.inner.field_id_by_name.get(&companion_name)?;
+        if !self
+            .inner
+            .qseg
+            .footer()
+            .valid_completion_companions
+            .contains(&fid.as_u32())
+        {
+            return None;
+        }
+        if !self.inner.has_postings {
+            return None;
+        }
+        let &entry = self.inner.term_dict_entries.get(&fid.as_u32())?;
+        let section_bytes = self.inner.qseg.section_bytes(SectionKind::TermDictFst)?;
+        let field_reader = FieldTermDictReader::from_entry_with_caches(
+            section_bytes,
+            entry,
+            self.inner.cache_id,
+            self.inner.term_dict_caches.get(),
+        )
+        .ok()?;
+        let postings = PostingsSectionReader::from_qseg(&self.inner.qseg).ok()?;
+        let live_docs = self.effective_live_docs(sec);
+        Some((field_reader, ScopedPostings::new(fid, postings, live_docs)))
+    }
+
     fn postings(&self, field_id: FieldId, sec: &SecurityContext) -> Option<ScopedPostings<'_>> {
         if !self.is_field_id_allowed(field_id, sec) || !self.inner.has_postings {
             return None;
@@ -2477,10 +2529,19 @@ impl SegmentReader for QsegSegmentReader {
         }
         let &idx = self.inner.field_info_by_id.get(&field_id.as_u32())?;
         let entry = self.inner.field_infos.as_ref()?.fields.get(idx)?;
+        if entry
+            .name
+            .ends_with(crate::mapping::INDEX_COMPLETION_SUFFIX)
+        {
+            return None;
+        }
         Self::is_entry_allowed(entry, sec).then_some(entry)
     }
 
     fn field_id_by_name(&self, field_name: &str, sec: &SecurityContext) -> Option<FieldId> {
+        if field_name.ends_with(crate::mapping::INDEX_COMPLETION_SUFFIX) {
+            return None;
+        }
         if !sec.is_field_allowed(field_name) {
             return None;
         }

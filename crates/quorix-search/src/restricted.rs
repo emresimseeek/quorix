@@ -277,6 +277,18 @@ impl SegmentReader for RestrictedSegment {
         self.segment.postings(field_id, &self.rules)
     }
 
+    fn completion_companion(
+        &self,
+        parent_field: &str,
+        _: &SecurityContext,
+    ) -> Option<(quorix_index::FieldTermDictReader<'_>, ScopedPostings<'_>)> {
+        if self.is_masked_name(parent_field) || !self.rules.can_access_field_unmasked(parent_field)
+        {
+            return None;
+        }
+        self.segment.completion_companion(parent_field, &self.rules)
+    }
+
     fn positions_offsets(
         &self,
         field_id: FieldId,

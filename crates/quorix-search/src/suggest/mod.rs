@@ -4,6 +4,7 @@
 //! parsing (`sonic_rs::from_slice` / `serde::Deserialize` directly into typed structs).
 
 pub mod completion;
+mod completion_fast;
 pub mod completion_lookup;
 mod noisy_channel;
 pub mod phrase;

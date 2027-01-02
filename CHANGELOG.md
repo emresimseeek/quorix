@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The completion suggester decoded, analyzed and scanned every stored input of the field on each request. It now writes
+  a hidden companion field (`<field>._index_completion`) ordered by the analyzed form and weight, with a max-weight
+  summary tree so broad prefixes and fuzzy lookups skip most terms without holding a per-segment index on the heap.
+  Older segments without the companion keep working through the previous scan
+  ([#303](https://github.com/emresimseeek/quorix/issues/303)).
+
 - `_bulk` and single-document write validation accepted `create` with `if_seq_no`/`if_primary_term`, negative `version`
   values with `external`/`external_gte` (silently dropped during NDJSON parsing), combined `if_seq_no` with `version`,
   and `_bulk` `update` items with invalid bodies or `if_seq_no` + `upsert`/`doc_as_upsert`/`retry_on_conflict`. These

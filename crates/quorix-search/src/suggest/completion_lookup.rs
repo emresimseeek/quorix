@@ -27,7 +27,7 @@ const CONTEXT_SEPARATOR: u8 = 0x1D;
 /// Label that stands for a separator between the tokens of an analyzed input.
 const SEP_LABEL: u8 = 0x1F;
 /// Upper bound of the inputs one lookup keeps in memory.
-const MAX_CANDIDATES: usize = 1_000_000;
+pub(super) const MAX_CANDIDATES: usize = 1_000_000;
 
 /// Mapping facts of a completion field the lookup needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +90,7 @@ pub struct LookupHit {
 }
 
 /// How a lookup text is matched against the analyzed inputs.
-enum Matcher {
+pub(super) enum Matcher {
     Prefix {
         query: Vec<u8>,
     },
@@ -108,7 +108,7 @@ enum Matcher {
 
 impl Matcher {
     /// Length in bytes of the shortest prefix of `key` the query accepts, and the boost of it.
-    fn accept(&self, key: &[u8]) -> Option<(usize, f32)> {
+    pub(super) fn accept(&self, key: &[u8]) -> Option<(usize, f32)> {
         match self {
             Self::Prefix { query } => key.starts_with(query).then_some((query.len(), 0.0)),
             Self::Fuzzy {
@@ -168,12 +168,12 @@ impl Matcher {
     }
 }
 
-fn unit_char(unit: u32) -> char {
+pub(super) fn unit_char(unit: u32) -> char {
     char::from_u32(unit).unwrap_or('\u{fffd}')
 }
 
 /// Number of leading units of `reference` equal to the first bytes of `path`.
-fn common_prefix(reference: &[u32], path: &[u8]) -> f32 {
+pub(super) fn common_prefix(reference: &[u32], path: &[u8]) -> f32 {
     reference
         .iter()
         .zip(path)
@@ -194,7 +194,7 @@ fn query_units(query: &[u8], unicode_aware: bool) -> Vec<u32> {
 }
 
 /// Splits the query at `non_fuzzy` units into the byte length of the exact head and the rest.
-fn split_units(
+pub(super) fn split_units(
     query: &[u8],
     units: &[u32],
     non_fuzzy: usize,
@@ -213,7 +213,7 @@ fn split_units(
 }
 
 /// Units of `bytes` with the byte offset at which each one ends.
-fn key_units(bytes: &[u8], unicode_aware: bool) -> Vec<(usize, u32)> {
+pub(super) fn key_units(bytes: &[u8], unicode_aware: bool) -> Vec<(usize, u32)> {
     if unicode_aware {
         match std::str::from_utf8(bytes) {
             Ok(text) => text
@@ -236,15 +236,15 @@ fn key_units(bytes: &[u8], unicode_aware: bool) -> Vec<(usize, u32)> {
 }
 
 /// One context of the request: a typed value that matches exactly or as a prefix.
-struct QueryContext {
-    typed: Vec<u8>,
-    boost: f32,
-    exact: bool,
+pub(super) struct QueryContext {
+    pub(super) typed: Vec<u8>,
+    pub(super) boost: f32,
+    pub(super) exact: bool,
 }
 
 /// Request contexts, resolved against the mapping.
-struct ContextQuery {
-    contexts: Vec<QueryContext>,
+pub(super) struct ContextQuery {
+    pub(super) contexts: Vec<QueryContext>,
     lengths: Vec<usize>,
 }
 
@@ -256,7 +256,11 @@ impl ContextQuery {
         Self { contexts, lengths }
     }
 
-    fn accepts(&self, typed: &[u8]) -> bool {
+    pub(super) fn has_prefix_clause(&self) -> bool {
+        self.contexts.iter().any(|c| !c.exact)
+    }
+
+    pub(super) fn accepts(&self, typed: &[u8]) -> bool {
         self.contexts.iter().any(|c| {
             if c.exact {
                 typed == c.typed.as_slice()
@@ -266,8 +270,58 @@ impl ContextQuery {
         })
     }
 
+    /// Maximum boost any matching clause could assign to `(ctx_idx, ctx_val)` regardless of the
+    /// analyzed key suffix.
+    pub(super) fn max_boost_for_context(&self, ctx_idx: u8, ctx_val: &[u8]) -> f32 {
+        let mut typed = Vec::with_capacity(1 + ctx_val.len());
+        typed.push(ctx_idx);
+        typed.extend_from_slice(ctx_val);
+        let mut best = 0.0_f32;
+        for c in &self.contexts {
+            let matches = if c.exact {
+                typed == c.typed
+            } else {
+                typed.starts_with(&c.typed) || c.typed.starts_with(&typed)
+            };
+            if matches && c.boost > best {
+                best = c.boost;
+            }
+        }
+        best
+    }
+
+    /// Maximum boost of any query context whose `(ctx_idx, value)` range overlaps
+    /// `[(s_idx, s_val), (e_idx, e_val)]`, or `None` when no clause overlaps.
+    pub(super) fn max_boost_in_range(
+        &self,
+        s_idx: u8,
+        s_val: &[u8],
+        e_idx: u8,
+        e_val: &[u8],
+    ) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for c in &self.contexts {
+            let c_idx = c.typed[0];
+            let c_val = &c.typed[1..];
+            if c_idx < s_idx || c_idx > e_idx {
+                continue;
+            }
+            let overlaps = if c.exact {
+                (c_idx > s_idx || c_val >= s_val) && (c_idx < e_idx || c_val <= e_val)
+            } else {
+                let lo_ok = c_idx > s_idx || s_val <= c_val || s_val.starts_with(c_val);
+                let hi_ok = c_idx < e_idx || e_val >= c_val;
+                lo_ok && hi_ok
+            };
+            if overlaps {
+                best = Some(best.map_or(c.boost, |b| b.max(c.boost)));
+            }
+        }
+        best
+    }
+
     /// Boost of the longest request context that is a byte prefix of `path`.
-    fn boost(&self, path: &[u8]) -> f32 {
+    pub(super) fn boost(&self, path: &[u8]) -> f32 {
         for &length in &self.lengths {
             if length > path.len() {
                 continue;
@@ -654,7 +708,7 @@ struct Path<'a> {
 
 /// The order in which Lucene's suggest builder stores the entries of one term: it walks a
 /// `java.util.PriorityQueue` (a binary min-heap on the inverted weight) in array order.
-fn heap_array_order(weights: &[u32]) -> Vec<usize> {
+pub(super) fn heap_array_order(weights: &[u32]) -> Vec<usize> {
     let mut heap: Vec<usize> = Vec::with_capacity(weights.len());
     for entry in 0..weights.len() {
         let mut k = heap.len();
@@ -678,7 +732,7 @@ fn heap_array_order(weights: &[u32]) -> Vec<usize> {
 }
 
 /// `weight * boost`, where a zero on either side defers to the other one.
-fn path_score(weight: f32, boost: f32) -> f32 {
+pub(super) fn path_score(weight: f32, boost: f32) -> f32 {
     if boost == 0.0 {
         weight
     } else if weight == 0.0 {
@@ -693,16 +747,16 @@ fn utf16_cmp(a: &str, b: &str) -> Ordering {
 }
 
 /// Entry of the queue of the collector.
-struct Kept {
-    score: f32,
-    text: String,
-    segment: usize,
-    doc: u32,
+pub(super) struct Kept {
+    pub(super) score: f32,
+    pub(super) text: String,
+    pub(super) segment: usize,
+    pub(super) doc: u32,
 }
 
 impl Kept {
     /// Whether `self` ranks below `other`.
-    fn below(&self, other: &Self) -> bool {
+    pub(super) fn below(&self, other: &Self) -> bool {
         match self.score.partial_cmp(&other.score) {
             Some(Ordering::Equal) | None => match utf16_cmp(&self.text, &other.text) {
                 Ordering::Equal => (self.segment, self.doc) > (other.segment, other.doc),
@@ -712,7 +766,7 @@ impl Kept {
         }
     }
 
-    fn rank(&self, other: &Self) -> Ordering {
+    pub(super) fn rank(&self, other: &Self) -> Ordering {
         if self.below(other) {
             Ordering::Greater
         } else if other.below(self) {
@@ -861,6 +915,9 @@ fn fuzzy_matcher(query: Vec<u8>, fuzzy: &CompletionFuzzy) -> Matcher {
 }
 
 /// Runs the lookup of one index and returns its options, best first.
+///
+/// Uses the hidden `<field>._index_completion` companion summary tree for segments that have it,
+/// and falls back per segment to the exhaustive scan for older segments without a companion.
 #[allow(clippy::too_many_arguments)]
 pub fn lookup_index(
     spec: &CompletionSuggestSpec,
@@ -870,6 +927,37 @@ pub fn lookup_index(
     members: &[usize],
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
+) -> QuorixResult<Vec<LookupHit>> {
+    lookup_index_inner(spec, info, params, segments, members, analyzers, sec, true)
+}
+
+/// Runs the exhaustive term-dictionary lookup (analyzing every stored input per request).
+///
+/// Kept as the fallback for segments without a companion field and as the reference oracle for
+/// parity tests.
+#[allow(clippy::too_many_arguments)]
+pub fn lookup_index_exhaustive(
+    spec: &CompletionSuggestSpec,
+    info: &CompletionFieldInfo,
+    params: &CompletionLookupParams<'_>,
+    segments: &[Arc<dyn SegmentReader>],
+    members: &[usize],
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<LookupHit>> {
+    lookup_index_inner(spec, info, params, segments, members, analyzers, sec, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_index_inner(
+    spec: &CompletionSuggestSpec,
+    info: &CompletionFieldInfo,
+    params: &CompletionLookupParams<'_>,
+    segments: &[Arc<dyn SegmentReader>],
+    members: &[usize],
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+    use_companion: bool,
 ) -> QuorixResult<Vec<LookupHit>> {
     if !sec.can_access_field_unmasked(&spec.field) {
         return Err(QuorixError::Forbidden {
@@ -895,172 +983,67 @@ pub fn lookup_index(
         return Ok(Vec::new());
     };
 
-    let lives: Vec<_> = members
-        .iter()
-        .map(|&s| segments[s].effective_live_docs(sec))
-        .collect();
-    let mut candidates: Vec<Candidate> = Vec::new();
-    for (member, &segment) in members.iter().enumerate() {
-        let seg = &segments[segment];
-        let Some(field_id) = seg.field_id_by_name(&spec.field, sec) else {
-            continue;
-        };
-        let (Some(dict), Some(postings)) =
-            (seg.term_dict(field_id, sec), seg.postings(field_id, sec))
-        else {
-            continue;
-        };
-        let mut iter = dict.iter_all();
-        while let Some((term_bytes, meta)) = iter.next_ref()? {
-            let Ok(term) = std::str::from_utf8(term_bytes) else {
-                continue;
-            };
-            let decoded = decode_completion_term(term);
-            let mut chosen = None;
-            for key in analyzed_keys(
-                analyzers,
-                &info.analyzer,
-                decoded.input,
-                info.preserve_separators,
-                info.preserve_position_increments,
-            )? {
-                if key.is_empty() {
-                    continue;
-                }
-                if let Some(found) = matcher.accept(&key) {
-                    chosen = Some((key, found));
-                    break;
-                }
-            }
-            let Some((key, (accepted, inner_boost))) = chosen else {
-                continue;
-            };
-            let contexts: Vec<(usize, String)> = decoded
-                .contexts
-                .iter()
-                .filter_map(|(name, value)| {
-                    info.contexts
-                        .iter()
-                        .position(|d| d.name == *name)
-                        .map(|i| (i, (*value).to_owned()))
-                })
-                .collect();
-            let mut cursor =
-                postings
-                    .open_cursor_from_term_meta(&meta)
-                    .map_err(|e| QuorixError::Internal {
-                        reason: format!(
-                            "failed to open completion postings for [{}]: {e}",
-                            spec.field
-                        ),
-                        caused_by: None,
-                    })?;
-            loop {
-                let doc = cursor.next_doc();
-                if doc == NO_MORE_DOCS {
-                    break;
-                }
-                let live = lives[member].is_live(doc);
-                if candidates.len() >= MAX_CANDIDATES {
-                    return Err(illegal(format!(
-                        "completion on [{}] matches more than [{MAX_CANDIDATES}] inputs, use a longer prefix",
-                        spec.field
-                    )));
-                }
-                candidates.push(Candidate {
-                    surface: decoded.input.to_owned(),
-                    key: key.clone(),
-                    weight: decoded.weight,
-                    contexts: contexts.clone(),
-                    segment,
-                    doc,
-                    accepted,
-                    inner_boost,
-                    live,
-                });
-            }
-        }
-    }
-
     // Without an explicit `shard_size` a shard collects at least five.
     let num = spec.shard_size.unwrap_or(spec.size.max(5)).max(1);
-    let mut queue: Vec<Kept> = Vec::with_capacity(num + 1);
-    let mut pending: Vec<Kept> = Vec::new();
-    let mut seen_docs: HashMap<(usize, u32), Vec<(usize, String)>> = HashMap::new();
+    let mut collector = super::completion_fast::CollectorState {
+        num,
+        skip_duplicates: spec.skip_duplicates,
+        queue: Vec::with_capacity(num + 1),
+        pending: Vec::new(),
+        seen_docs: HashMap::new(),
+        total_candidates: 0,
+    };
+
     // Every segment is a leaf of the collector: a leaf stops at the first document that cannot
     // enter the full queue, the next leaf starts again.
-    for leaf in candidates.chunk_by(|a, b| a.segment == b.segment) {
-        let mut paths = leaf_paths(leaf, context_query.as_ref());
-        paths.0.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| a.order.cmp(&b.order))
-                .then_with(|| a.rank.cmp(&b.rank))
-                .then_with(|| a.candidate.doc.cmp(&b.candidate.doc))
-        });
-        let top_n = num.saturating_mul(paths.1.max(1));
-        let mut seen_surfaces: HashSet<&str> = HashSet::new();
-        let mut accepted = 0;
-        for path in &paths.0 {
-            if accepted >= top_n {
-                break;
-            }
-            let surface = path.candidate.surface.as_str();
-            if spec.skip_duplicates && !seen_surfaces.insert(surface) {
-                continue;
-            }
-            accepted += 1;
-            let doc = (path.candidate.segment, path.candidate.doc);
-            let is_new = !seen_docs.contains_key(&doc);
-            let contexts = seen_docs.entry(doc).or_default();
-            if let Some((index, value)) = path.context {
-                contexts.push((index, value.to_owned()));
-            }
-            if !is_new {
-                continue;
-            }
-            let kept = Kept {
-                score: path.score,
-                text: surface.to_owned(),
-                segment: doc.0,
-                doc: doc.1,
-            };
-            if queue.len() < num {
-                queue.push(kept);
-                continue;
-            }
-            let worst = queue
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.rank(b.1))
-                .map_or(0, |(i, _)| i);
-            if kept.below(&queue[worst]) {
-                break;
-            }
-            queue[worst] = kept;
+    for &segment in members {
+        let seg = &segments[segment];
+        if use_companion
+            && let Some((comp_dict, comp_postings)) = seg.completion_companion(&spec.field, sec)
+        {
+            super::completion_fast::lookup_segment_companion(
+                segment,
+                &comp_dict,
+                &comp_postings,
+                spec,
+                context_query.as_ref(),
+                &matcher,
+                &mut collector,
+            )?;
+            continue;
         }
-        if spec.skip_duplicates {
-            pending.append(&mut queue);
-        }
+        let leaf = collect_exhaustive_segment(
+            segment,
+            seg.as_ref(),
+            spec,
+            info,
+            &matcher,
+            analyzers,
+            sec,
+            &mut collector.total_candidates,
+        )?;
+        collect_leaf_candidates(&leaf, context_query.as_ref(), &mut collector);
     }
+
     let ranked: Vec<Kept> = if spec.skip_duplicates {
-        pending.sort_by(Kept::rank);
+        collector.pending.sort_by(Kept::rank);
         let mut seen: HashSet<String> = HashSet::new();
-        pending
+        collector
+            .pending
             .into_iter()
             .filter(|kept| seen.insert(kept.text.clone()))
             .take(num)
             .collect()
     } else {
-        queue.sort_by(Kept::rank);
-        queue
+        collector.queue.sort_by(Kept::rank);
+        collector.queue
     };
     Ok(ranked
         .into_iter()
         .take(spec.size)
         .map(|kept| {
-            let seen = seen_docs
+            let seen = collector
+                .seen_docs
                 .get(&(kept.segment, kept.doc))
                 .map_or(&[][..], Vec::as_slice);
             LookupHit {
@@ -1072,6 +1055,161 @@ pub fn lookup_index(
             }
         })
         .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_exhaustive_segment(
+    segment: usize,
+    seg: &dyn SegmentReader,
+    spec: &CompletionSuggestSpec,
+    info: &CompletionFieldInfo,
+    matcher: &Matcher,
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+    total_candidates: &mut usize,
+) -> QuorixResult<Vec<Candidate>> {
+    let mut candidates = Vec::new();
+    let Some(field_id) = seg.field_id_by_name(&spec.field, sec) else {
+        return Ok(candidates);
+    };
+    let (Some(dict), Some(postings)) = (seg.term_dict(field_id, sec), seg.postings(field_id, sec))
+    else {
+        return Ok(candidates);
+    };
+    let lives = seg.effective_live_docs(sec);
+    let mut iter = dict.iter_all();
+    while let Some((term_bytes, meta)) = iter.next_ref()? {
+        let Ok(term) = std::str::from_utf8(term_bytes) else {
+            continue;
+        };
+        let decoded = decode_completion_term(term);
+        let mut chosen = None;
+        for key in analyzed_keys(
+            analyzers,
+            &info.analyzer,
+            decoded.input,
+            info.preserve_separators,
+            info.preserve_position_increments,
+        )? {
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(found) = matcher.accept(&key) {
+                chosen = Some((key, found));
+                break;
+            }
+        }
+        let Some((key, (accepted, inner_boost))) = chosen else {
+            continue;
+        };
+        let contexts: Vec<(usize, String)> = decoded
+            .contexts
+            .iter()
+            .filter_map(|(name, value)| {
+                info.contexts
+                    .iter()
+                    .position(|d| d.name == *name)
+                    .map(|i| (i, (*value).to_owned()))
+            })
+            .collect();
+        let mut cursor =
+            postings
+                .open_cursor_from_term_meta(&meta)
+                .map_err(|e| QuorixError::Internal {
+                    reason: format!(
+                        "failed to open completion postings for [{}]: {e}",
+                        spec.field
+                    ),
+                    caused_by: None,
+                })?;
+        loop {
+            let doc = cursor.next_doc();
+            if doc == NO_MORE_DOCS {
+                break;
+            }
+            let live = lives.is_live(doc);
+            if *total_candidates >= MAX_CANDIDATES {
+                return Err(illegal(format!(
+                    "completion on [{}] matches more than [{MAX_CANDIDATES}] inputs, use a longer prefix",
+                    spec.field
+                )));
+            }
+            *total_candidates += 1;
+            candidates.push(Candidate {
+                surface: decoded.input.to_owned(),
+                key: key.clone(),
+                weight: decoded.weight,
+                contexts: contexts.clone(),
+                segment,
+                doc,
+                accepted,
+                inner_boost,
+                live,
+            });
+        }
+    }
+    Ok(candidates)
+}
+
+fn collect_leaf_candidates(
+    leaf: &[Candidate],
+    context_query: Option<&ContextQuery>,
+    collector: &mut super::completion_fast::CollectorState,
+) {
+    let mut paths = leaf_paths(leaf, context_query);
+    paths.0.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.order.cmp(&b.order))
+            .then_with(|| a.rank.cmp(&b.rank))
+            .then_with(|| a.candidate.doc.cmp(&b.candidate.doc))
+    });
+    let top_n = collector.num.saturating_mul(paths.1.max(1));
+    let mut seen_surfaces: HashSet<&str> = HashSet::new();
+    let mut accepted = 0;
+    for path in &paths.0 {
+        if accepted >= top_n {
+            break;
+        }
+        let surface = path.candidate.surface.as_str();
+        if collector.skip_duplicates && !seen_surfaces.insert(surface) {
+            continue;
+        }
+        accepted += 1;
+        let doc = (path.candidate.segment, path.candidate.doc);
+        let is_new = !collector.seen_docs.contains_key(&doc);
+        let contexts = collector.seen_docs.entry(doc).or_default();
+        if let Some((index, value)) = path.context {
+            contexts.push((index, value.to_owned()));
+        }
+        if !is_new {
+            continue;
+        }
+        let kept = Kept {
+            score: path.score,
+            text: surface.to_owned(),
+            segment: doc.0,
+            doc: doc.1,
+        };
+        if collector.queue.len() < collector.num {
+            collector.queue.push(kept);
+            continue;
+        }
+        let worst = collector
+            .queue
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.rank(b.1))
+            .map_or(0, |(i, _)| i);
+        if kept.below(&collector.queue[worst]) {
+            break;
+        }
+        collector.queue[worst] = kept;
+    }
+    if collector.skip_duplicates {
+        collector.pending.append(&mut collector.queue);
+    }
 }
 
 /// The paths of the candidates of one segment, and the number of distinct accepted prefixes.

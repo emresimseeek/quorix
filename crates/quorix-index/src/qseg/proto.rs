@@ -209,6 +209,11 @@ pub struct SegmentFooterProto {
     /// Total document count mirroring [`crate::qseg::SegmentHeader::doc_count`].
     #[prost(uint32, tag = "6")]
     pub doc_count: u32,
+    /// Numeric field IDs whose hidden `<field>._index_completion` companion field is complete
+    /// and carries a rebuilt summary tree. Older versions ignore unknown Protobuf tags on decode
+    /// and drop them when merging, so any segment merged by an older release loses this marker.
+    #[prost(uint32, repeated, tag = "7")]
+    pub valid_completion_companions: Vec<u32>,
 }
 
 impl SegmentFooterProto {
@@ -336,6 +341,7 @@ mod tests {
             }],
             segment_ulid: vec![0x11; 16],
             doc_count: 100,
+            valid_completion_companions: vec![7],
         };
 
         let encoded = footer.encode_payload();

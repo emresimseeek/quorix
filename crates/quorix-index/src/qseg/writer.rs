@@ -230,6 +230,14 @@ struct BundleMeta {
     section_count: u16,
 }
 
+#[derive(Debug, Default)]
+struct QsegFooterFields {
+    index_sort_spec: Vec<IndexSortField>,
+    field_stats: Vec<FieldBm25Stats>,
+    min_max_stats: Vec<FieldMinMaxStats>,
+    valid_completion_companions: Vec<u32>,
+}
+
 /// Builder that emits 4KB-aligned immutable `.qseg` v1.2 segment bundles.
 #[derive(Debug)]
 pub struct QsegWriter {
@@ -239,9 +247,7 @@ pub struct QsegWriter {
     sections: Vec<(SectionKind, SectionPayload)>,
     direct_prefix: Option<DirectPrefix>,
     seen_sections: [bool; SectionKind::COUNT],
-    index_sort_spec: Vec<IndexSortField>,
-    field_stats: Vec<FieldBm25Stats>,
-    min_max_stats: Vec<FieldMinMaxStats>,
+    footer_fields: Box<QsegFooterFields>,
 }
 
 impl QsegWriter {
@@ -257,9 +263,7 @@ impl QsegWriter {
             sections: Vec::new(),
             direct_prefix: None,
             seen_sections: [false; SectionKind::COUNT],
-            index_sort_spec: Vec::new(),
-            field_stats: Vec::new(),
-            min_max_stats: Vec::new(),
+            footer_fields: Box::default(),
         })
     }
 
@@ -397,7 +401,20 @@ impl QsegWriter {
             self.seen_sections[kind as usize] = true;
             self.sections.push((kind, payload));
         }
+        for fid in other.footer_fields.valid_completion_companions {
+            self.add_valid_completion_companion(fid);
+        }
         Ok(self)
+    }
+
+    /// Marks `field_id` as a complete, maintained `<field>._index_completion` companion field in
+    /// the segment footer.
+    pub fn add_valid_completion_companion(&mut self, field_id: u32) -> &mut Self {
+        let list = &mut self.footer_fields.valid_completion_companions;
+        if !list.contains(&field_id) {
+            list.push(field_id);
+        }
+        self
     }
 
     /// Encodes and appends Section 0 ([`SectionKind::FieldInfos`]).
@@ -413,37 +430,37 @@ impl QsegWriter {
 
     /// Replaces the footer `index_sort_spec`.
     pub fn set_index_sort_spec(&mut self, spec: Vec<IndexSortField>) -> &mut Self {
-        self.index_sort_spec = spec;
+        self.footer_fields.index_sort_spec = spec;
         self
     }
 
     /// Appends an entry to the footer `index_sort_spec`.
     pub fn add_index_sort_field(&mut self, field: IndexSortField) -> &mut Self {
-        self.index_sort_spec.push(field);
+        self.footer_fields.index_sort_spec.push(field);
         self
     }
 
     /// Replaces the footer BM25 `field_stats`.
     pub fn set_field_stats(&mut self, stats: Vec<FieldBm25Stats>) -> &mut Self {
-        self.field_stats = stats;
+        self.footer_fields.field_stats = stats;
         self
     }
 
     /// Appends a field entry to the footer BM25 `field_stats`.
     pub fn add_field_stats(&mut self, stat: FieldBm25Stats) -> &mut Self {
-        self.field_stats.push(stat);
+        self.footer_fields.field_stats.push(stat);
         self
     }
 
     /// Replaces the footer `min_max_stats`.
     pub fn set_min_max_stats(&mut self, stats: Vec<FieldMinMaxStats>) -> &mut Self {
-        self.min_max_stats = stats;
+        self.footer_fields.min_max_stats = stats;
         self
     }
 
     /// Appends a field entry to the footer `min_max_stats`.
     pub fn add_min_max_stats(&mut self, stat: FieldMinMaxStats) -> &mut Self {
-        self.min_max_stats.push(stat);
+        self.footer_fields.min_max_stats.push(stat);
         self
     }
 
@@ -1036,11 +1053,12 @@ impl QsegWriter {
         let align = QSEG_SECTION_ALIGN as u64;
         let footer = SegmentFooterProto {
             sections: section_entries,
-            index_sort_spec: self.index_sort_spec.clone(),
-            field_stats: self.field_stats.clone(),
-            min_max_stats: self.min_max_stats.clone(),
+            index_sort_spec: self.footer_fields.index_sort_spec.clone(),
+            field_stats: self.footer_fields.field_stats.clone(),
+            min_max_stats: self.footer_fields.min_max_stats.clone(),
             segment_ulid: self.segment_ulid.to_bytes().to_vec(),
             doc_count: self.doc_count,
+            valid_completion_companions: self.footer_fields.valid_completion_companions.clone(),
         };
         let footer_bytes = footer.encode_payload();
         if footer_bytes.len() > MAX_QSEG_FOOTER_LEN as usize {
