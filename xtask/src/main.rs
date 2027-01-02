@@ -1,4 +1,4 @@
-//! Pure-Rust workspace automation and 22-crate acyclic DAG verification (`cargo xtask`).
+//! Pure-Rust workspace automation and 23-crate acyclic DAG verification (`cargo xtask`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 mod chaos;
 mod release_pipeline;
 
-/// Allowed internal dependency edges for all 22 Quorix production/conformance crates.
+/// Allowed internal dependency edges for all 23 Quorix production/conformance crates.
 ///
 /// Key architectural invariant: `quorix-agg -> quorix-query` is strictly one-way,
 /// and `quorix-search` coordinates above both.
@@ -112,8 +112,13 @@ const ALLOWED_DAG: &[(&str, &[&str])] = &[
     ("quorix-http-codec", &["quorix-common"]),
     ("quorix-http-cat", &["quorix-common", "quorix-http-codec"]),
     (
+        "quorix-http-proto",
+        &["quorix-common", "quorix-http-router", "quorix-http-codec"],
+    ),
+    (
         "quorix-http",
         &[
+            "quorix-http-proto",
             "quorix-http-cat",
             "quorix-http-codec",
             "quorix-http-router",
@@ -253,7 +258,8 @@ fn main() -> ExitCode {
 
 /// Hard per-crate `src/` `.rs` line ceilings (ratchet down after each split step; never raised).
 const LINE_CEILINGS: &[(&str, usize)] = &[
-    ("quorix-http", 187_000),
+    ("quorix-http", 183_000),
+    ("quorix-http-proto", 4_500),
     ("quorix-index", 130_000),
     ("quorix-query", 89_000),
     ("quorix-cli", 75_000),
@@ -854,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_22_crate_dag_passes() {
+    fn canonical_23_crate_dag_passes() {
         let res = validate_workspace_dag(&canonical_graph());
         assert!(res.is_ok(), "unexpected error: {res:?}");
     }

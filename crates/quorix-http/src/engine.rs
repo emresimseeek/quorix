@@ -1293,14 +1293,14 @@ pub(crate) struct QueryStepRun {
     pub(crate) context: QueryContext,
     /// The hits for the fetch step, aligned with `hits`.
     pub(crate) candidates: Vec<Candidate>,
-    pub(crate) hits: Vec<crate::remote_search::WireHit>,
+    pub(crate) hits: Vec<crate::engine_state::WireHit>,
     pub(crate) total_hits: TotalHits,
     pub(crate) max_score: Option<f32>,
     pub(crate) timed_out: bool,
     /// For a scroll, what the page after each candidate continues from.
     pub(crate) positions: Vec<Vec<quorix_search::SortValue>>,
     /// Per-sub-query hit lists for a `hybrid` query, fused on the coordinating node.
-    pub(crate) hybrid_subqueries: Option<Vec<Vec<crate::remote_search::HybridSubHit>>>,
+    pub(crate) hybrid_subqueries: Option<Vec<Vec<crate::engine_state::HybridSubHit>>>,
 }
 
 /// Result of [`SingleNodeEngine::count`].
@@ -6006,7 +6006,7 @@ pub struct SingleNodeEngine {
     pub(crate) security_config_store: Arc<quorix_security::SecurityConfigStore>,
     http_security: RwLock<Option<Arc<crate::security_gate::HttpSecurityState>>>,
     breakers: RwLock<CircuitBreakerRegistry>,
-    pub(crate) ml_state: Arc<crate::ml_handler::MlHttpState>,
+    pub(crate) ml_state: Arc<crate::ml_state::MlHttpState>,
     pub(crate) ml_runtime: Arc<crate::ml_runtime::MlRuntime>,
     pub(crate) sql_ppl_service: Arc<quorix_plugins::quorix_sql_ppl::SqlPplService>,
     pub(crate) plugin_registry: Arc<quorix_plugins::PluginRegistry>,
@@ -6024,7 +6024,7 @@ pub struct SingleNodeEngine {
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     job_hooks: Arc<crate::alerting_jobs::JobHooks>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
-    scheduled_jobs_hook: std::sync::OnceLock<Arc<dyn crate::engine_state::ScheduledJobsHook>>,
+    scheduled_jobs_hook: Arc<dyn crate::engine_state::ScheduledJobsHook>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
     pub(crate) ltr_engine: Arc<quorix_plugins::LtrEngine>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
@@ -6480,7 +6480,7 @@ impl SingleNodeEngine {
 
     /// Returns the shared ML Commons state store backing `/_plugins/_ml/*`.
     #[must_use]
-    pub const fn ml_state(&self) -> &Arc<crate::ml_handler::MlHttpState> {
+    pub const fn ml_state(&self) -> &Arc<crate::ml_state::MlHttpState> {
         &self.ml_state
     }
 
@@ -6720,7 +6720,7 @@ impl SingleNodeEngine {
             security_config_store: Arc::new(quorix_security::SecurityConfigStore::new()),
             http_security: RwLock::new(None),
             breakers: RwLock::new(initial_breakers),
-            ml_state: Arc::new(crate::ml_handler::MlHttpState::new()),
+            ml_state: Arc::new(crate::ml_state::MlHttpState::new()),
             ml_runtime: {
                 let runtime = crate::ml_runtime::MlRuntime::new();
                 runtime.set_max_sync_waiters(crate::ml_runtime::default_sync_waiters_for_pools(
@@ -6746,7 +6746,7 @@ impl SingleNodeEngine {
             #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
             job_hooks: Arc::clone(&job_hooks),
             #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
-            scheduled_jobs_hook: std::sync::OnceLock::new(),
+            scheduled_jobs_hook: Arc::new(crate::alerting_jobs::DefaultScheduledJobsHook),
             #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
             ltr_engine,
             #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
@@ -6792,21 +6792,10 @@ impl SingleNodeEngine {
         {
             ism_backend.bind(&engine);
             job_hooks.bind(&engine);
-            engine
-                .bind_scheduled_jobs_hook(Arc::new(crate::alerting_jobs::DefaultScheduledJobsHook));
         }
-        engine.verify_required_hooks()?;
         engine.coordinator.set_breakers(engine.breaker_registry());
         engine.load_durable_state()?;
-        engine.bind_local_node_hook(Arc::new(crate::by_query::DefaultLocalNodeHook));
-        engine.bind_bulk_access_hook(Arc::new(crate::access::DefaultBulkAccessHook));
-        engine.bind_search_pipeline_settings_hook(Arc::new(
-            crate::search_pipeline_handler::DefaultSearchPipelineSettingsHook,
-        ));
-        engine.bind_knn_settings_hook(Arc::new(crate::knn_handler::DefaultKnnSettingsHook));
-        engine.bind_semantic_hook(Arc::new(crate::semantic::DefaultSemanticHook));
-        engine.bind_ingest_write_hook(Arc::new(crate::ingest_update::DefaultIngestWriteHook));
-        engine.hooks.verify_all()?;
+        crate::engine_wire::wire_default_hooks(&engine)?;
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
         Ok(engine)
     }
@@ -6830,33 +6819,11 @@ impl SingleNodeEngine {
         &self.job_hooks
     }
 
-    /// Binds the scheduled jobs hook once at node startup.
-    #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
-    pub fn bind_scheduled_jobs_hook(&self, hook: Arc<dyn crate::engine_state::ScheduledJobsHook>) {
-        let _ = self.scheduled_jobs_hook.set(hook);
-    }
-
-    /// Fails node startup if any required upward hook was not bound.
-    pub fn verify_required_hooks(&self) -> QuorixResult<()> {
-        #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
-        if self.scheduled_jobs_hook.get().is_none() {
-            return Err(QuorixError::Internal {
-                reason: "required ScheduledJobsHook was not bound at engine startup".to_owned(),
-                caused_by: None,
-            });
-        }
-        Ok(())
-    }
-
     /// Runs the monitors, workflows and anomaly detectors that are due at `now_ms`, and returns
     /// when the round is done. Does nothing on a node that is not the leader or has no jobs.
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     pub fn run_scheduled_jobs(self: &Arc<Self>, now_ms: u64) {
-        let hook = self
-            .scheduled_jobs_hook
-            .get()
-            .expect("ScheduledJobsHook must be bound when the node starts");
-        hook.run_due(self, now_ms);
+        self.scheduled_jobs_hook.run_due(self, now_ms);
     }
 
     /// Returns the live ISM engine wired to this node's index/alias state.
@@ -7179,6 +7146,16 @@ impl SingleNodeEngine {
     /// Binds the ingest pipeline and semantic write hook once at node startup.
     pub fn bind_ingest_write_hook(&self, hook: Arc<dyn crate::engine_hooks::IngestWriteHook>) {
         self.hooks.set_ingest_write(hook);
+    }
+
+    /// Installs the primary shard stats hook used for rollover checks.
+    pub fn bind_primary_stats_hook(&self, hook: Arc<dyn crate::engine_hooks::PrimaryStatsHook>) {
+        self.hooks.set_primary_stats(hook);
+    }
+
+    /// Verifies that all required upward hooks were bound at node startup.
+    pub fn verify_engine_hooks(&self) -> QuorixResult<()> {
+        self.hooks.verify_all()
     }
 
     /// Connects the engine to its cluster. Called once at start, before the node serves requests.
@@ -9045,8 +9022,10 @@ impl SingleNodeEngine {
             match self.collect_rollover_stats_once(&state, index_name, age_ms, deadline) {
                 Ok(stats) => return Ok(stats),
                 Err(err) => {
-                    let is_missing_primary =
-                        matches!(err, crate::job_access::PrimaryStatsError::MissingPrimary(_));
+                    let is_missing_primary = matches!(
+                        err,
+                        crate::engine_state::PrimaryStatsError::MissingPrimary(_)
+                    );
                     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                         return Err(err.into_error());
                     };
@@ -9078,7 +9057,7 @@ impl SingleNodeEngine {
         index_name: &str,
         age_ms: u64,
         deadline: Instant,
-    ) -> Result<RolloverIndexStats, crate::job_access::PrimaryStatsError> {
+    ) -> Result<RolloverIndexStats, crate::engine_state::PrimaryStatsError> {
         let mut expected_split_units = None;
         if self.cluster().is_clustered()
             && let Some(meta) = state.index_by_name(index_name)
@@ -9087,7 +9066,7 @@ impl SingleNodeEngine {
                 .unit_allocations()
                 .find(|(_, alloc)| alloc.primary.is_none())
             {
-                return Err(crate::job_access::PrimaryStatsError::MissingPrimary(
+                return Err(crate::engine_state::PrimaryStatsError::MissingPrimary(
                     QuorixError::ServiceUnavailable {
                         reason: format!(
                             "rollover stats for [{index_name}] are incomplete: missing primary shard [{shard}]"
@@ -9104,7 +9083,7 @@ impl SingleNodeEngine {
                     .checked_duration_since(Instant::now())
                     .filter(|d| !d.is_zero())
                     .ok_or_else(|| {
-                        crate::job_access::PrimaryStatsError::Other(
+                        crate::engine_state::PrimaryStatsError::Other(
                             QuorixError::ServiceUnavailable {
                                 reason: format!(
                                     "rollover stats for [{index_name}] timed out before reading primary shard stats"
@@ -9117,13 +9096,15 @@ impl SingleNodeEngine {
                 } else {
                     meta.settings.number_of_shards
                 };
-                let (docs, size_bytes, max_primary_shard_size_bytes) =
-                    crate::job_access::primary_shard_stats_with_timeout(
-                        self,
-                        index_name,
-                        expected_shards,
-                        remaining,
-                    )?;
+                let (docs, size_bytes, max_primary_shard_size_bytes) = self
+                    .hooks
+                    .primary_stats()
+                    .primary_shard_stats_with_timeout(
+                    self,
+                    index_name,
+                    expected_shards,
+                    remaining,
+                )?;
                 return Ok(RolloverIndexStats {
                     age_ms,
                     docs,
@@ -9139,15 +9120,15 @@ impl SingleNodeEngine {
                 && index_known_in_state
                 && matches!(err, QuorixError::IndexNotFound { .. })
             {
-                crate::job_access::PrimaryStatsError::MissingPrimary(err)
+                crate::engine_state::PrimaryStatsError::MissingPrimary(err)
             } else {
-                crate::job_access::PrimaryStatsError::Other(err)
+                crate::engine_state::PrimaryStatsError::Other(err)
             }
         })?;
         if let Some(expected) = expected_split_units
             && units.len() != expected as usize
         {
-            return Err(crate::job_access::PrimaryStatsError::MissingPrimary(
+            return Err(crate::engine_state::PrimaryStatsError::MissingPrimary(
                 QuorixError::ServiceUnavailable {
                     reason: format!(
                         "rollover stats for [{index_name}] are incomplete: expected {expected} local primary shard(s), found {}",
@@ -18296,7 +18277,7 @@ impl SingleNodeEngine {
         request: &SearchRequest,
         post_filter: Option<&Query>,
         sec: &SecurityContext,
-    ) -> QuorixResult<(quorix_query::GlobalDfsStats, crate::remote_search::DfsNeeds)> {
+    ) -> QuorixResult<(quorix_query::GlobalDfsStats, crate::engine_state::DfsNeeds)> {
         let mut request = request.clone();
         let mut scope = Arc::new(scope.clone());
         if !request.derived.is_empty() {
@@ -18361,7 +18342,7 @@ impl SingleNodeEngine {
         )?;
         Ok((
             stats,
-            crate::remote_search::DfsNeeds {
+            crate::engine_state::DfsNeeds {
                 fields: field_list,
                 terms: term_list,
             },
@@ -18373,7 +18354,7 @@ impl SingleNodeEngine {
     pub(crate) fn dfs_fill_step(
         &self,
         scope: &SearchScope,
-        needs: &crate::remote_search::DfsNeeds,
+        needs: &crate::engine_state::DfsNeeds,
         sec: &SecurityContext,
     ) -> QuorixResult<quorix_query::GlobalDfsStats> {
         let seg_refs: Vec<&dyn SegmentReader> =
@@ -18478,7 +18459,7 @@ impl SingleNodeEngine {
                             } else {
                                 (Vec::new(), None)
                             };
-                            crate::remote_search::HybridSubHit {
+                            crate::engine_state::HybridSubHit {
                                 index: scope
                                     .indices
                                     .get(scope.group_target(h.group as usize))
@@ -18555,7 +18536,7 @@ impl SingleNodeEngine {
                 )?),
                 None => None,
             };
-            hits.push(crate::remote_search::WireHit {
+            hits.push(crate::engine_state::WireHit {
                 index: scope
                     .indices
                     .get(scope.group_target(group))
@@ -19611,7 +19592,7 @@ impl SingleNodeEngine {
         source: &quorix_search::SourceFilter,
         sec: &SecurityContext,
     ) -> QuorixResult<(
-        crate::remote_search::SuggestStepReply,
+        crate::engine_state::SuggestStepReply,
         Vec<ShardSearchFailure>,
     )> {
         let labels: Vec<String> = (0..scope.snapshot.segments.len())
@@ -19798,7 +19779,7 @@ impl SingleNodeEngine {
             }
         }
         Ok((
-            crate::remote_search::SuggestStepReply {
+            crate::engine_state::SuggestStepReply {
                 suggest: response.suggest,
                 cutoffs: response.phrase_cutoffs,
                 sources,

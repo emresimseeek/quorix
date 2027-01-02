@@ -22,9 +22,9 @@ This guide describes Quorix's project goals, toolchain policy, workspace layout,
 
 ---
 
-## 22-Crate Acyclic Workspace Layout
+## 23-Crate Acyclic Workspace Layout
 
-All 22 production and conformance crates live in a flat layout under `crates/quorix-*`, orchestrated by a pure-Rust `xtask/` crate (`.cargo/config.toml` alias `cargo xtask`).
+All 23 production and conformance crates live in a flat layout under `crates/quorix-*`, orchestrated by a pure-Rust `xtask/` crate (`.cargo/config.toml` alias `cargo xtask`).
 
 Supporting top-level directories:
 - `proto/` — Shared Protobuf definitions (RPC, OpenRaft, `.qseg`/`.qmeta` metadata).
@@ -67,6 +67,7 @@ The `quorix` server forms its cluster with `quorix-transport` and `quorix-raft`,
 - `quorix-http-router` — Priority Static OpenAPI DFA router and query-parameter allowlist tables.
 - `quorix-http-codec` — Zero-DOM `sonic-rs` SAX streaming, `filter_path`, allocation-light JSON writers, and `XContent` (`JSON`/`CBOR`/`Smile`/`YAML`) codecs.
 - `quorix-http-cat` — OpenSearch `_cat` column registries, table formatting, sorting, and `SecurityContext` row/column filtering.
+- `quorix-http-proto` — HTTP wire types, response builders, compression, query-parameter parsing, OTLP tracing, and host/request-phase telemetry.
 - `quorix-http` — Raw `hyper` 1.x HTTP/1.1 + HTTP/2 server, engine, handlers, and `PluginRouter` dispatch.
 - `quorix-cli` — Unified `quorix` server & migration CLI binary.
 - `quorix-conformance` — Fast Rust YAML test runner, Docker OpenSearch 3.10.1 differential golden diff, 2-tier DST & chaos harness.
@@ -75,7 +76,7 @@ The `quorix` server forms its cluster with `quorix-transport` and `quorix-raft`,
 
 ## Strict Dependency DAG Rules
 
-- **Zero cycles** are allowed across all 22 workspace crates.
+- **Zero cycles** are allowed across all 23 workspace crates.
 - **`quorix-agg` → `quorix-query` must remain strictly one-way.** `quorix-query` must never depend on `quorix-agg`.
 - **`quorix-search`** sits above both `quorix-query` and `quorix-agg` (plus `quorix-vector` and `quorix-painless`) to coordinate search and aggregation execution.
 - Validate the dependency DAG on every `Cargo.toml` change via:

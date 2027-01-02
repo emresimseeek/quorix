@@ -119,7 +119,7 @@ thread_local! {
 }
 
 /// Runs a search of this thread and returns the time of its phases.
-pub(crate) fn collect<T>(search: impl FnOnce() -> T) -> (T, PhaseMillis) {
+pub fn collect<T>(search: impl FnOnce() -> T) -> (T, PhaseMillis) {
     let outer = SEARCH.replace(Some([0; 6]));
     let result = search();
     let spent = SEARCH.replace(outer).unwrap_or_default();
@@ -127,7 +127,7 @@ pub(crate) fn collect<T>(search: impl FnOnce() -> T) -> (T, PhaseMillis) {
 }
 
 /// Runs `work` as a phase of the search of this thread.
-pub(crate) fn run<T>(stats: &RequestStats, phase: Phase, work: impl FnOnce() -> T) -> T {
+pub fn run<T>(stats: &RequestStats, phase: Phase, work: impl FnOnce() -> T) -> T {
     if SEARCH.get().is_none() || INSIDE.get() {
         return work();
     }
@@ -142,7 +142,7 @@ pub(crate) fn run<T>(stats: &RequestStats, phase: Phase, work: impl FnOnce() -> 
 }
 
 /// Adds time to a phase that was counted before.
-pub(crate) fn add(stats: &RequestStats, phase: Phase, time: Duration) {
+pub fn add(stats: &RequestStats, phase: Phase, time: Duration) {
     if SEARCH.get().is_none() || INSIDE.get() {
         return;
     }
@@ -160,7 +160,7 @@ fn add_here(phase: Phase, time: Duration) {
 }
 
 /// Time of the phases of this search so far.
-pub(crate) fn spent(phase: Phase) -> u64 {
+pub fn spent(phase: Phase) -> u64 {
     SEARCH.get().map_or(0, |spent| spent[phase as usize])
 }
 

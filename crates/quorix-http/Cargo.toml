@@ -38,6 +38,7 @@ quorix-plugins = { workspace = true, default-features = false }
 quorix-http-router.workspace = true
 quorix-http-codec.workspace = true
 quorix-http-cat.workspace = true
+quorix-http-proto.workspace = true
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "http1", "http2"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }

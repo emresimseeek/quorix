@@ -210,6 +210,18 @@ pub trait IngestWriteHook: Send + Sync {
     ) -> QuorixResult<UpdateIngestOutput>;
 }
 
+/// Fetches primary shard docs/store stats across cluster nodes for rollover evaluation.
+pub trait PrimaryStatsHook: Send + Sync {
+    /// Queries `(docs, total_primary_bytes, max_primary_shard_bytes)` within `timeout`.
+    fn primary_shard_stats_with_timeout(
+        &self,
+        engine: &SingleNodeEngine,
+        index: &str,
+        expected_shards: u32,
+        timeout: std::time::Duration,
+    ) -> Result<(u64, u64, u64), crate::engine_state::PrimaryStatsError>;
+}
+
 /// Once-bound upward hooks held by [`SingleNodeEngine`].
 #[derive(Default)]
 pub(crate) struct EngineHooks {
@@ -219,6 +231,7 @@ pub(crate) struct EngineHooks {
     knn_settings: OnceLock<Arc<dyn KnnSettingsHook>>,
     semantic: OnceLock<Arc<dyn SemanticHook>>,
     ingest_write: OnceLock<Arc<dyn IngestWriteHook>>,
+    primary_stats: OnceLock<Arc<dyn PrimaryStatsHook>>,
 }
 
 impl EngineHooks {
@@ -244,6 +257,10 @@ impl EngineHooks {
 
     pub(crate) fn set_ingest_write(&self, hook: Arc<dyn IngestWriteHook>) {
         let _ = self.ingest_write.set(hook);
+    }
+
+    pub(crate) fn set_primary_stats(&self, hook: Arc<dyn PrimaryStatsHook>) {
+        let _ = self.primary_stats.set(hook);
     }
 
     pub(crate) fn local_node(&self) -> &dyn LocalNodeHook {
@@ -288,6 +305,13 @@ impl EngineHooks {
             .as_ref()
     }
 
+    pub(crate) fn primary_stats(&self) -> &dyn PrimaryStatsHook {
+        self.primary_stats
+            .get()
+            .expect("PrimaryStatsHook must be bound when the node starts")
+            .as_ref()
+    }
+
     /// Returns an error if any required hook was not bound at startup.
     pub(crate) fn verify_all(&self) -> QuorixResult<()> {
         let missing = if self.local_node.get().is_none() {
@@ -302,6 +326,8 @@ impl EngineHooks {
             Some("SemanticHook")
         } else if self.ingest_write.get().is_none() {
             Some("IngestWriteHook")
+        } else if self.primary_stats.get().is_none() {
+            Some("PrimaryStatsHook")
         } else {
             None
         };

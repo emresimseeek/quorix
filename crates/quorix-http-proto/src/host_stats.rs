@@ -22,18 +22,18 @@ fn run(program: &str, args: &[&str]) -> String {
 
 /// Disk of the file system the node runs on, in bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct DiskUsage {
+pub struct DiskUsage {
     pub total: u64,
     pub available: u64,
 }
 
 impl DiskUsage {
-    pub(crate) fn used(self) -> u64 {
+    pub fn used(self) -> u64 {
         self.total.saturating_sub(self.available)
     }
 
     /// Used share in percent with two decimals, as `_cat/nodes` prints it.
-    pub(crate) fn used_percent(self) -> String {
+    pub fn used_percent(self) -> String {
         let hundredths = self
             .used()
             .saturating_mul(10_000)
@@ -44,11 +44,11 @@ impl DiskUsage {
 }
 
 /// Reads the disk the working directory lives on from `df`.
-pub(crate) fn disk_usage() -> DiskUsage {
+pub fn disk_usage() -> DiskUsage {
     parse_df(&run("df", &["-Pk", "."]))
 }
 
-pub(crate) fn parse_df(text: &str) -> DiskUsage {
+pub fn parse_df(text: &str) -> DiskUsage {
     let Some(line) = text.lines().nth(1) else {
         return DiskUsage::default();
     };
@@ -67,7 +67,7 @@ pub(crate) fn parse_df(text: &str) -> DiskUsage {
 }
 
 /// Resident memory of this process in bytes.
-pub(crate) fn process_rss() -> u64 {
+pub fn process_rss() -> u64 {
     run("ps", &["-o", "rss=", "-p", &std::process::id().to_string()])
         .trim()
         .parse::<u64>()
@@ -76,7 +76,7 @@ pub(crate) fn process_rss() -> u64 {
 }
 
 /// Physical memory of the machine in bytes.
-pub(crate) fn total_memory() -> u64 {
+pub fn total_memory() -> u64 {
     if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
         let kib = text
             .lines()
@@ -94,7 +94,7 @@ pub(crate) fn total_memory() -> u64 {
 }
 
 /// Open file descriptors of this process and the limit.
-pub(crate) fn file_descriptors() -> (u64, u64) {
+pub fn file_descriptors() -> (u64, u64) {
     let open = ["/proc/self/fd", "/dev/fd"]
         .iter()
         .find_map(|dir| std::fs::read_dir(dir).ok())
@@ -107,7 +107,7 @@ pub(crate) fn file_descriptors() -> (u64, u64) {
 }
 
 /// Load averages over one, five and fifteen minutes.
-pub(crate) fn load_average() -> (f64, f64, f64) {
+pub fn load_average() -> (f64, f64, f64) {
     let text = std::fs::read_to_string("/proc/loadavg").unwrap_or_else(|_| {
         let raw = run("sysctl", &["-n", "vm.loadavg"]);
         raw.replace(['{', '}'], "")

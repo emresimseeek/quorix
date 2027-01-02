@@ -11,10 +11,10 @@ static OPEN: AtomicU64 = AtomicU64::new(0);
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
 /// One accepted HTTP connection; counted as open until it is dropped.
-pub(crate) struct OpenConnection;
+pub struct OpenConnection;
 
 impl OpenConnection {
-    pub(crate) fn open() -> Self {
+    pub fn open() -> Self {
         OPEN.fetch_add(1, Ordering::Relaxed);
         OPENED.fetch_add(1, Ordering::Relaxed);
         Self
@@ -28,7 +28,7 @@ impl Drop for OpenConnection {
 }
 
 /// Connections that are open now and connections opened since the node started.
-pub(crate) fn http_connections() -> (u64, u64) {
+pub fn http_connections() -> (u64, u64) {
     (OPEN.load(Ordering::Relaxed), OPENED.load(Ordering::Relaxed))
 }
 
@@ -66,7 +66,7 @@ fn parse_cpu_time(text: &str) -> u64 {
 }
 
 /// CPU time the process used so far, in milliseconds.
-pub(crate) fn process_cpu_millis() -> u64 {
+pub fn process_cpu_millis() -> u64 {
     if let Ok(text) = std::fs::read_to_string("/proc/self/stat")
         && let Some(after) = text.rsplit_once(')').map(|(_, rest)| rest)
     {
@@ -118,7 +118,7 @@ static LAST: Mutex<Option<Sample>> = Mutex::new(None);
 
 /// CPU use in percent of all cores and the CPU time of the process.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CpuUsage {
+pub struct CpuUsage {
     pub process_percent: u64,
     pub process_total_ms: u64,
     pub os_percent: u64,
@@ -126,7 +126,7 @@ pub(crate) struct CpuUsage {
 
 /// Measures the CPU between this call and the one before; the first call covers the whole
 /// life of the process (`uptime_ms`).
-pub(crate) fn cpu_usage(uptime_ms: u64) -> CpuUsage {
+pub fn cpu_usage(uptime_ms: u64) -> CpuUsage {
     let process_ms = process_cpu_millis();
     let ticks = machine_cpu_ticks();
     let now = Instant::now();
@@ -178,7 +178,7 @@ pub(crate) fn cpu_usage(uptime_ms: u64) -> CpuUsage {
 }
 
 /// Memory of the machine: total and free bytes, free as the system counts it.
-pub(crate) fn machine_memory() -> (u64, u64) {
+pub fn machine_memory() -> (u64, u64) {
     if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
         let field = |name: &str| -> u64 {
             text.lines()
@@ -213,7 +213,7 @@ pub(crate) fn machine_memory() -> (u64, u64) {
 }
 
 /// Virtual memory of the process in bytes.
-pub(crate) fn process_virtual() -> u64 {
+pub fn process_virtual() -> u64 {
     run("ps", &["-o", "vsz=", "-p", &std::process::id().to_string()])
         .trim()
         .parse::<u64>()
@@ -222,7 +222,7 @@ pub(crate) fn process_virtual() -> u64 {
 }
 
 /// Threads of the process now.
-pub(crate) fn thread_count() -> u64 {
+pub fn thread_count() -> u64 {
     if let Ok(text) = std::fs::read_to_string("/proc/self/status")
         && let Some(n) = text
             .lines()
@@ -240,19 +240,19 @@ pub(crate) fn thread_count() -> u64 {
 static PEAK_THREADS: AtomicU64 = AtomicU64::new(0);
 
 /// Most threads seen at any call so far.
-pub(crate) fn peak_threads(now: u64) -> u64 {
+pub fn peak_threads(now: u64) -> u64 {
     PEAK_THREADS.fetch_max(now, Ordering::Relaxed).max(now)
 }
 
 /// CPU time of one thread, in milliseconds.
 #[derive(Debug, Clone)]
-pub(crate) struct ThreadCpu {
+pub struct ThreadCpu {
     pub name: String,
     pub millis: f64,
 }
 
 /// CPU time of every thread of the process, keyed by a name that is the same in two samples.
-pub(crate) fn thread_cpu() -> Vec<(String, ThreadCpu)> {
+pub fn thread_cpu() -> Vec<(String, ThreadCpu)> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
         for entry in entries.flatten() {
@@ -310,7 +310,7 @@ pub(crate) fn thread_cpu() -> Vec<(String, ThreadCpu)> {
 }
 
 /// Threads that used CPU between two samples, busiest first, with the milliseconds used.
-pub(crate) fn busiest_threads(
+pub fn busiest_threads(
     before: &[(String, ThreadCpu)],
     after: &[(String, ThreadCpu)],
 ) -> Vec<(String, f64)> {

@@ -17,8 +17,9 @@ use quorix_common::{
     OpenSearchErrorEnvelope, QuorixError, RootCause,
 };
 
-use crate::server::{
-    FullBytesBody, error_envelope_response, error_response, payload_too_large_response,
+use crate::wire::{
+    FullBytesBody, basic_error_response as error_response, error_envelope_response,
+    payload_too_large_response,
 };
 
 /// Stack buffer size used for incremental bounded decompression reads (`16 KiB`).

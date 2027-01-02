@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Longest time a raise of the term waits for the applies that run.
-pub(crate) const EXCLUSIVE_WAIT: Duration = Duration::from_secs(60);
+pub const EXCLUSIVE_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct PermitState {
@@ -21,25 +21,25 @@ struct PermitState {
 
 /// Shared and exclusive permits of one shard.
 #[derive(Debug, Default)]
-pub(crate) struct OperationPermits {
+pub struct OperationPermits {
     state: Mutex<PermitState>,
     changed: Condvar,
 }
 
 /// Held while operations are applied; any number may exist at once.
 #[derive(Debug)]
-pub(crate) struct SharedPermit<'a> {
+pub struct SharedPermit<'a> {
     permits: &'a OperationPermits,
 }
 
 /// Held while the term changes; nothing else holds a permit meanwhile.
 #[derive(Debug)]
-pub(crate) struct ExclusivePermit<'a> {
+pub struct ExclusivePermit<'a> {
     permits: &'a OperationPermits,
 }
 
 impl OperationPermits {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             state: Mutex::new(PermitState {
                 shared: 0,
@@ -55,7 +55,7 @@ impl OperationPermits {
     }
 
     /// Takes a shared permit, waiting while the exclusive permit is held or wanted.
-    pub(crate) fn acquire_shared(&self) -> SharedPermit<'_> {
+    pub fn acquire_shared(&self) -> SharedPermit<'_> {
         let mut state = self.lock();
         while state.exclusive || state.exclusive_waiting > 0 {
             state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
@@ -65,14 +65,14 @@ impl OperationPermits {
     }
 
     /// Whether a request for the exclusive permit waits.
-    #[cfg(test)]
-    pub(crate) fn exclusive_is_waiting(&self) -> bool {
+    #[must_use]
+    pub fn exclusive_is_waiting(&self) -> bool {
         self.lock().exclusive_waiting > 0
     }
 
     /// Takes a shared permit if that needs no wait.
     #[cfg(test)]
-    pub(crate) fn try_shared(&self) -> Option<SharedPermit<'_>> {
+    pub fn try_shared(&self) -> Option<SharedPermit<'_>> {
         let mut state = self.lock();
         if state.exclusive || state.exclusive_waiting > 0 {
             return None;
@@ -83,7 +83,7 @@ impl OperationPermits {
 
     /// Takes the exclusive permit, waiting until `limit` for the shared ones to end.
     /// `None` when they did not end in time.
-    pub(crate) fn acquire_exclusive(&self, limit: Duration) -> Option<ExclusivePermit<'_>> {
+    pub fn acquire_exclusive(&self, limit: Duration) -> Option<ExclusivePermit<'_>> {
         let deadline = Instant::now().checked_add(limit);
         let mut state = self.lock();
         state.exclusive_waiting += 1;
@@ -119,7 +119,7 @@ impl OperationPermits {
 
     /// Takes the exclusive permit if that needs no wait.
     #[cfg(test)]
-    pub(crate) fn try_exclusive(&self) -> Option<ExclusivePermit<'_>> {
+    pub fn try_exclusive(&self) -> Option<ExclusivePermit<'_>> {
         let mut state = self.lock();
         if state.exclusive || state.shared > 0 {
             return None;
