@@ -16,7 +16,7 @@ use hyper_util::rt::TokioIo;
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
     FullBytesBody, HttpServerConfig, QuorixHttpServer, SQL_PPL_QUERY_ROUTE_COUNT, ServerHandle,
-    SingleNodeEngine, UnifiedHttpHandler,
+    UnifiedHttpHandler,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -55,7 +55,7 @@ struct Node {
 
 impl Node {
     async fn start() -> Self {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let config = HttpServerConfig::default()
             .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_header_read_timeout(Duration::from_secs(5));

@@ -11,7 +11,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use quorix_common::{BoxFuture, BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
     FullBytesBody, HttpHandler, HttpRequestContext, HttpServerConfig, NodeHandshakeInfo,
-    QuorixHttpServer, ServerHandle, SingleNodeEngine, UnifiedHttpHandler, json_response,
+    QuorixHttpServer, ServerHandle, UnifiedHttpHandler, json_response,
 };
 use quorix_security::{ClientAuthMode, HotReloadCertResolver, HttpTlsConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -336,7 +336,7 @@ async fn send_and_leave_second(gate: &Gate, stream: TcpStream) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abandoned_search_leaves_the_task_list() {
     let handler = Arc::new(UnifiedHttpHandler::new(
-        SingleNodeEngine::new().expect("engine"),
+        quorix_http::new_engine().expect("engine"),
         NodeHandshakeInfo::default(),
     ));
     let server = QuorixHttpServer::bind(config(), breakers())

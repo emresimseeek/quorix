@@ -15,7 +15,7 @@ use tokio::runtime::Handle;
 use crate::by_query::SourceDoc;
 
 /// Most bytes of one answer of the remote cluster.
-pub(crate) const MAX_RESPONSE_BYTES: usize = 100 * 1024 * 1024;
+pub(crate) use crate::remote_cluster_runtime::{MAX_RESPONSE_BYTES, split_host};
 
 /// How long the remote keeps the scroll between two pages.
 const SCROLL_KEEP_ALIVE: &str = "5m";
@@ -155,43 +155,6 @@ fn extract_string(map: &mut Map<String, Value>, name: &str) -> QuorixResult<Opti
             "Expected [{name}] to be a string but was [{other}]"
         ))),
     }
-}
-
-/// `scheme://host:port/path` as `java.net.URI` reads it: the port is required.
-pub(crate) fn split_host(host: &str) -> Option<(String, String, u16, String)> {
-    if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return None;
-    }
-    let (scheme, rest) = host.split_once("://")?;
-    let mut chars = scheme.chars();
-    let first = chars.next()?;
-    if !first.is_ascii_alphabetic()
-        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return None;
-    }
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
-    let (name, port) = if authority.starts_with('[') {
-        let close = authority.find(']')?;
-        (
-            &authority[..=close],
-            authority[close + 1..].strip_prefix(':')?,
-        )
-    } else {
-        authority.rsplit_once(':')?
-    };
-    if name.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-    Some((
-        scheme.to_owned(),
-        name.to_owned(),
-        port.parse().ok()?,
-        tail[..path_end].to_owned(),
-    ))
 }
 
 /// The number a time value holds before its unit, as `TimeValue` tries to read it.

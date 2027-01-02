@@ -26,7 +26,7 @@ struct Pair {
 
 fn engine_on(store: &Arc<LocalWalMetadataStore>, id: &NodeId) -> Arc<SingleNodeEngine> {
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_local(Arc::clone(store)),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -351,7 +351,7 @@ fn settings_are_changed_from_the_state_not_from_memory() {
 fn transient_settings_do_not_survive_a_restart_of_a_lone_node() {
     let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "lone"));
     let pools = || Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let first = SingleNodeEngine::with_store_and_persistence(
+    let first = crate::engine_with_store_and_persistence(
         Arc::clone(&store),
         pools(),
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -368,7 +368,7 @@ fn transient_settings_do_not_survive_a_restart_of_a_lone_node() {
         )
         .expect("transient");
     assert_eq!(first.cluster_settings().transient.len(), 1);
-    let second = SingleNodeEngine::with_store_and_persistence(
+    let second = crate::engine_with_store_and_persistence(
         store,
         pools(),
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -990,7 +990,7 @@ fn stale_and_moved_copies_are_never_deleted_before_caught_up_or_on_history_error
         reset: Mutex::new(Vec::new()),
     });
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&gated) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -1343,7 +1343,7 @@ fn stale_state_keeps_files_until_caught_up_then_removes_moved_and_deleted_copies
         deleted: Mutex::new(Vec::new()),
     });
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&gated) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -1586,7 +1586,7 @@ fn plugin_state_follows_last_raft_entry_after_two_local_writes() {
         view: Mutex::new(raw.current_state()),
     });
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&step) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -1744,7 +1744,7 @@ fn security_config_follows_last_committed_entry_after_two_local_writes() {
         view: Mutex::new(raw.current_state()),
     });
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&step) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -1877,7 +1877,7 @@ fn custom_state_subsystems_follow_last_committed_entry_after_two_local_writes() 
         view: Mutex::new(raw.current_state()),
     });
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&step) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -2089,7 +2089,7 @@ fn equal_value_newer_state_advances_version_and_blocks_older_follow() {
         "parallel-follow",
     ));
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&raw) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -2277,7 +2277,8 @@ fn stale_transform_and_rollup_rounds_do_not_overwrite_recreated_job() {
                 call("DELETE", "/_plugins/_transform/t1", "");
                 call("PUT", "/_plugins/_transform/t1", &self.transform_body);
                 call("POST", "/_plugins/_transform/t1/_start", "");
-                let backend = self.engine.ism_backend();
+                let backend =
+                    crate::ism_live_backend::ism_backend(&self.engine).expect("ism backend");
                 let jobs = backend.jobs().expect("jobs");
                 let cp = quorix_plugins::TransformCheckpoint {
                     transform_id: "t1".to_owned(),
@@ -2290,7 +2291,8 @@ fn stale_transform_and_rollup_rounds_do_not_overwrite_recreated_job() {
                 call("DELETE", "/_plugins/_rollup/jobs/r1", "");
                 call("PUT", "/_plugins/_rollup/jobs/r1", &self.rollup_body);
                 call("POST", "/_plugins/_rollup/jobs/r1/_start", "");
-                let backend = self.engine.ism_backend();
+                let backend =
+                    crate::ism_live_backend::ism_backend(&self.engine).expect("ism backend");
                 let jobs = backend.jobs().expect("jobs");
                 let cp = quorix_plugins::RollupCheckpoint {
                     executions: 99,
@@ -2309,7 +2311,7 @@ fn stale_transform_and_rollup_rounds_do_not_overwrite_recreated_job() {
         }
     }
 
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = crate::new_engine().expect("engine");
     engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
     engine
         .create_index("src", br#"{"mappings":{"properties":{"host":{"type":"keyword"},"v":{"type":"long"},"ts":{"type":"date"}}}}"#)
@@ -2387,7 +2389,7 @@ fn stale_transform_and_rollup_rounds_do_not_overwrite_recreated_job() {
     crate::transform_runner::run_due(&engine, 10_000);
     crate::rollup_runner::run_due(&engine, 10_000);
 
-    let backend = engine.ism_backend();
+    let backend = crate::ism_live_backend::ism_backend(&engine).expect("ism backend");
     let jobs = backend.jobs().expect("jobs");
     let t1 = jobs.rollups.transform_engine().get_job("t1").expect("t1");
     let t1_cp = jobs
@@ -2494,7 +2496,7 @@ fn stale_detector_rounds_do_not_overwrite_recreated_detector() {
         }
     }
 
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = crate::new_engine().expect("engine");
     engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
     engine
         .create_index(
@@ -2514,7 +2516,11 @@ fn stale_detector_rounds_do_not_overwrite_recreated_detector() {
     }
     engine.refresh_index("metrics").expect("refresh");
 
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     let rt_done = Arc::new(AtomicBool::new(false));
     let hist_done = Arc::new(AtomicBool::new(false));
     ad.set_result_store(Arc::new(RecreateOnStore {
@@ -2673,7 +2679,7 @@ fn custom_key_write_forwards_leader_stamp_and_handles_not_leader() {
         reject: true,
     });
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -2765,7 +2771,7 @@ fn concurrent_apply_cluster_state_serializes_custom_follow_and_prunes_deleted_ke
         view: Mutex::new(raw.current_state()),
     });
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -2831,7 +2837,7 @@ fn sql_settings_are_loaded_on_restart_before_seeding_custom_state() {
         .expect("write sql settings");
 
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let restarted = SingleNodeEngine::with_engine_store_and_persistence(
+    let restarted = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_local(Arc::clone(&store)),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -2899,7 +2905,7 @@ fn uncommitted_first_sql_settings_put_restores_defaults_and_returns_503_on_timeo
         "sql-rollback",
     ));
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::new(TimeoutOnceStore { inner: raw })),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -2937,12 +2943,14 @@ fn uncommitted_first_sql_settings_put_restores_defaults_and_returns_503_on_timeo
 fn detector_result_store_uses_deterministic_doc_id() {
     use quorix_plugins::{AdResultStore, AnomalyResultRecord};
 
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = crate::new_engine().expect("engine");
     engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
     engine
         .create_index(".opendistro-anomaly-results", br#"{}"#)
         .expect("result index");
-    let store = crate::detector_jobs::IndexResultStore::new(Arc::downgrade(engine.job_hooks()));
+    let store = crate::detector_jobs::IndexResultStore::new(Arc::downgrade(
+        &crate::alerting_jobs::job_hooks(&engine).expect("job hooks"),
+    ));
     let record = AnomalyResultRecord {
         detector_id: "d1".to_owned(),
         task_id: Some("t1".to_owned()),
@@ -3029,7 +3037,7 @@ fn detector_recreated_mid_window_keeps_clean_memory_state() {
     // Hook fires during search by using a detector with a non-empty filter replaced via a
     // result store check: also verify that recreating before ingest never increments the new
     // detector's results_written or writes to result_store.
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = crate::new_engine().expect("engine");
     engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
     engine
         .create_index(
@@ -3037,7 +3045,11 @@ fn detector_recreated_mid_window_keeps_clean_memory_state() {
             br#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"cpu":{"type":"double"}}}}"#,
         )
         .expect("metrics");
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     let stored = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let _fired = AtomicBool::new(false);
     ad.set_result_store(Arc::new(CountStore {
@@ -3095,7 +3107,7 @@ fn invalid_security_document_keeps_previous_state_counts_error_and_recovers() {
         "sec-invalid",
     ));
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_local(Arc::clone(&store)),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -3350,7 +3362,7 @@ fn multi_entity_comma_values_produce_distinct_results_and_model_keys() {
     use quorix_plugins::ad::rcf::ImputationMethod;
     use quorix_plugins::{AnomalyDetector, FeatureAttribute};
 
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = crate::new_engine().expect("engine");
     engine.set_cluster(Arc::new(StandaloneCluster::new("node-a".parse().unwrap())));
     engine
         .create_index(
@@ -3361,7 +3373,11 @@ fn multi_entity_comma_values_produce_distinct_results_and_model_keys() {
     engine
         .create_index(".opendistro-anomaly-results", br#"{}"#)
         .expect("results");
-    let ad = engine.job_hooks().ad().expect("ad").clone();
+    let ad = crate::alerting_jobs::job_hooks(&engine)
+        .expect("job hooks")
+        .ad()
+        .expect("ad")
+        .clone();
     let detector = AnomalyDetector {
         detector_id: "d-comma".to_owned(),
         name: "d-comma".to_owned(),
@@ -3450,7 +3466,7 @@ fn sql_settings_removal_restores_defaults_and_io_returns_503() {
         "sql-removed",
     ));
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_local(Arc::clone(&store)),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -3533,7 +3549,7 @@ fn sql_settings_removal_restores_defaults_and_io_returns_503() {
     }
     let io_store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "sql-io"));
     let pools2 = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools2"));
-    let engine2 = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine2 = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::new(IoStore(io_store))),
         pools2,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -3605,7 +3621,7 @@ fn sql_settings_put_keeps_previous_value_until_commit_succeeds() {
         seen_during_commit: Mutex::new(None),
     });
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -3746,7 +3762,7 @@ fn job_gate_long_rollup_does_not_block_put() {
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = crate::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_local(Arc::clone(&store)),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,

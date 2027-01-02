@@ -14,9 +14,7 @@ use hyper::header::CONTENT_TYPE;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use quorix_common::{BreakerKind, BreakerLimits, CircuitBreakerRegistry};
-use quorix_http::{
-    FullBytesBody, HttpServerConfig, QuorixHttpServer, SingleNodeEngine, UnifiedHttpHandler,
-};
+use quorix_http::{FullBytesBody, HttpServerConfig, QuorixHttpServer, UnifiedHttpHandler};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
@@ -71,7 +69,7 @@ async fn search_over_request_breaker_returns_429_and_node_continues() {
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .with_header_read_timeout(Duration::from_secs(5));
     let info = config.handshake.clone();
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     // Match `quorix-cli/src/node.rs`: share the server's breaker registry with the engine.
     let server = QuorixHttpServer::bind(config, breakers.clone())
         .await

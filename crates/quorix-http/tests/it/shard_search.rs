@@ -97,7 +97,7 @@ async fn start_node_with_engine(engine: Arc<SingleNodeEngine>) -> Node {
 }
 
 async fn start_node() -> Node {
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     start_node_with_engine(engine).await
 }
 
@@ -692,7 +692,7 @@ async fn node_holding_only_unit_two_refuses_other_units_and_serves_reads() {
         state: Arc::new(state),
     }));
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = quorix_http::engine_with_engine_store_and_persistence(
         store,
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -780,7 +780,7 @@ async fn flush_wal_batch_acknowledges_durable_unit_and_fails_broken_unit() {
         "wal-partial",
     ));
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = quorix_http::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_local(store),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -964,7 +964,7 @@ async fn flush_wal_batch_overlaps_shards_waits_for_all_and_isolates_failure() {
         "wal-concurrent",
     ));
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+    let engine = quorix_http::engine_with_engine_store_and_persistence(
         EngineMetadataStore::from_local(store),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -1322,7 +1322,7 @@ async fn forwarding_headers_skip_pipelines_and_are_stripped_without_cluster() {
 
     // With cluster search steps enabled, untrusted calls still lose the headers; verified node
     // calls carrying `NODE_CALL_HEADER` skip both initial and final pipelines.
-    let clustered_engine = SingleNodeEngine::new().expect("engine");
+    let clustered_engine = quorix_http::new_engine().expect("engine");
     clustered_engine.enable_search_steps();
     let clustered = start_node_with_engine_and_secret(clustered_engine, Some("test-secret")).await;
     assert_eq!(
@@ -1702,7 +1702,7 @@ async fn parallel_bulk_isolates_failed_shard_while_siblings_succeed() {
         replicate_batches_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         replicated_shards: Mutex::new(Vec::new()),
     });
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     engine
         .set_replication_hook(Arc::clone(&hook) as Arc<dyn ReplicationHook>)
         .expect("hook");
@@ -1777,7 +1777,7 @@ async fn parallel_bulk_releases_held_permits_before_waiting_on_draining_shard() 
         replicate_batches_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         replicated_shards: Mutex::new(Vec::new()),
     });
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     engine
         .set_replication_hook(Arc::clone(&hook) as Arc<dyn ReplicationHook>)
         .expect("hook");
@@ -1826,7 +1826,7 @@ async fn parallel_bulk_releases_held_permits_before_waiting_on_draining_shard() 
 /// Stored queries and percolated documents are read by the analyzers of their fields.
 #[tokio::test]
 async fn percolate_analyzes_by_the_analyzers_of_the_fields() {
-    let node = start_node_with_engine(SingleNodeEngine::new().expect("engine")).await;
+    let node = start_node_with_engine(quorix_http::new_engine().expect("engine")).await;
     let index = r#"{
       "settings": {"number_of_replicas": 0, "analysis": {
         "analyzer": {"tags": {"type": "custom", "tokenizer": "whitespace"},
@@ -1887,7 +1887,7 @@ async fn percolate_analyzes_by_the_analyzers_of_the_fields() {
 
 #[tokio::test]
 async fn percolate_emits_document_slots_and_highlights() {
-    let node = start_node_with_engine(SingleNodeEngine::new().expect("engine")).await;
+    let node = start_node_with_engine(quorix_http::new_engine().expect("engine")).await;
     let (st, _) = node
         .send(
             "PUT",

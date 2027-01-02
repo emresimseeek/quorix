@@ -255,7 +255,7 @@ impl Node {
             "ingest-test",
         ));
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(4).expect("thread pools"));
-        let engine = SingleNodeEngine::with_store_and_persistence(
+        let engine = quorix_http::engine_with_store_and_persistence(
             store,
             pools,
             DEFAULT_INDEXING_BUFFER_BYTES,

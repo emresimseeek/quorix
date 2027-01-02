@@ -77,7 +77,7 @@ fn open_engine(meta_path: &Path, persistence: &Arc<DiskNodePersistence>) -> Arc<
             .expect("metadata store"),
     );
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    SingleNodeEngine::with_store_and_persistence(
+    quorix_http::engine_with_store_and_persistence(
         store,
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,

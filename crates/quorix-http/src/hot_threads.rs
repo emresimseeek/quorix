@@ -29,21 +29,7 @@ fn illegal(reason: String) -> QuorixError {
     QuorixError::IllegalArgument { reason }
 }
 
-/// Checks a time value that may also be `-1` (no limit).
-pub(crate) fn check_time(raw: &str) -> QuorixResult<()> {
-    if raw.trim() == "-1" {
-        return Ok(());
-    }
-    parse_time(raw).map(drop)
-}
-
-/// A time value as the request parameters of OpenSearch write it.
-pub(crate) fn parse_time(raw: &str) -> QuorixResult<Duration> {
-    crate::search_dsl::parse_timeout(raw)
-        .ok()
-        .flatten()
-        .ok_or_else(|| illegal(format!("failed to parse [{raw}]")))
-}
+pub(crate) use crate::async_search_store::{check_time, parse_time, time_text};
 
 impl Options {
     pub(crate) fn parse(params: &BTreeMap<String, String>) -> QuorixResult<Self> {
@@ -118,30 +104,6 @@ pub(crate) async fn sample(options: &Options) -> Sample {
         .await
         .unwrap_or_default();
     Sample { before, after }
-}
-
-/// A duration the way `TimeValue` prints it: the largest unit with at most one decimal.
-pub(crate) fn time_text(nanos: f64) -> String {
-    if nanos <= 0.0 {
-        return "0s".to_owned();
-    }
-    let (value, unit) = if nanos >= 86_400e9 {
-        (nanos / 86_400e9, "d")
-    } else if nanos >= 3_600e9 {
-        (nanos / 3_600e9, "h")
-    } else if nanos >= 60e9 {
-        (nanos / 60e9, "m")
-    } else if nanos >= 1e9 {
-        (nanos / 1e9, "s")
-    } else if nanos >= 1e6 {
-        (nanos / 1e6, "ms")
-    } else if nanos >= 1e3 {
-        (nanos / 1e3, "micros")
-    } else {
-        (nanos, "nanos")
-    };
-    let text = format!("{value:.1}");
-    format!("{}{unit}", text.strip_suffix(".0").unwrap_or(&text))
 }
 
 /// The text block of one node.

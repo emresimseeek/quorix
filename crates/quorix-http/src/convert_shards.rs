@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
-use quorix_common::{IndexUuid, QuorixError, QuorixResult, SPLIT_INDICES_ENABLED};
+use quorix_common::{QuorixError, QuorixResult, SPLIT_INDICES_ENABLED};
 
 use crate::engine::SingleNodeEngine;
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
@@ -47,66 +47,6 @@ use crate::server::{FullBytesBody, HttpRequestContext, json_response};
 type Resp = Response<FullBytesBody>;
 
 const CONVERT_ACTION: &str = "indices:admin/resize";
-
-impl SingleNodeEngine {
-    /// Stops background merges on unit `0` of `uuid` and detaches it from the live index table
-    /// without deleting any on-disk files or disturbing open search scopes (scroll / PIT).
-    ///
-    /// Returns the index name if unit `0` was detached, or `Ok(None)` if the index is absent.
-    /// Fails if more than one unit is already open for `uuid`.
-    pub fn detach_unit_zero(&self, uuid: IndexUuid) -> QuorixResult<Option<String>> {
-        let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
-        let found = indices
-            .iter()
-            .find(|(_, units)| units.first().is_some_and(|s| s.uuid == uuid))
-            .map(|(name, units)| (name.clone(), units.len(), units.clone()));
-        let Some((name, len, units)) = found else {
-            return Ok(None);
-        };
-        if len != 1 || units[0].key.shard != 0 {
-            return Err(QuorixError::IllegalState {
-                reason: format!(
-                    "index [{name}] already holds [{len}] open shard units; cannot detach unit 0"
-                ),
-            });
-        }
-        units[0].detach();
-        indices.remove(&name);
-        drop(indices);
-        self.index_analyzers
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&name);
-        Ok(Some(name))
-    }
-
-    /// Returns `true` when `self.indices` holds unit `unit` for `uuid`.
-    #[must_use]
-    pub fn is_unit_open(&self, uuid: IndexUuid, unit: u32) -> bool {
-        self.indices
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .any(|units| {
-                units.first().is_some_and(|s| s.uuid == uuid)
-                    && units.iter().any(|s| s.key.shard == unit)
-            })
-    }
-
-    /// Returns `true` when `self.indices` holds units `0..expected_units` for `uuid`.
-    #[must_use]
-    pub fn all_units_open(&self, uuid: IndexUuid, expected_units: u32) -> bool {
-        let indices = self.indices.read().unwrap_or_else(|p| p.into_inner());
-        indices.values().any(|units| {
-            units.first().is_some_and(|s| s.uuid == uuid)
-                && u32::try_from(units.len()).ok() == Some(expected_units)
-                && units
-                    .iter()
-                    .enumerate()
-                    .all(|(i, s)| u32::try_from(i).ok() == Some(s.key.shard))
-        })
-    }
-}
 
 /// Handles `POST /{index}/_convert_shards?wait_for_completion=true|false`.
 pub(crate) async fn op_convert_shards(

@@ -1861,7 +1861,7 @@ async fn start_rbac_and_flood_server(
     String,
 > {
     let breakers = test_breakers();
-    let engine = SingleNodeEngine::new().map_err(|e| e.to_string())?;
+    let engine = quorix_http::new_engine().map_err(|e| e.to_string())?;
     engine
         .create_index(flood_index, b"{}")
         .map_err(|e| e.to_string())?;

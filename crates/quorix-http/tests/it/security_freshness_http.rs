@@ -20,7 +20,7 @@ use quorix_common::{
 };
 use quorix_http::{
     CoreHttpHandler, FullBytesBody, HttpServerConfig, NodeHandshakeInfo,
-    QUORIX_SECURITY_EPOCH_HEADER, QuorixHttpServer, SingleNodeEngine,
+    QUORIX_SECURITY_EPOCH_HEADER, QuorixHttpServer,
 };
 use quorix_security::{CoordinatorFreshnessGuard, SecurityFreshnessConfig};
 use serde_json::Value;
@@ -123,7 +123,7 @@ async fn search_fails_closed_with_503_security_exception_when_coordinator_is_sta
         SecurityFreshnessConfig::default().with_max_staleness_ms(5_000),
     ));
 
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     engine.set_security_freshness_guard(Some(Arc::clone(&guard)));
     assert!(engine.security_freshness_guard().is_some());
 

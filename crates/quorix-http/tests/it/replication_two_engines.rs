@@ -98,8 +98,8 @@ fn pair(delivery: Delivery) -> Pair {
 }
 
 fn pair_with(mapping: &[u8], delivery: Delivery) -> Pair {
-    let primary = SingleNodeEngine::new().expect("primary engine");
-    let copy = SingleNodeEngine::new().expect("copy engine");
+    let primary = quorix_http::new_engine().expect("primary engine");
+    let copy = quorix_http::new_engine().expect("copy engine");
     let primary_uuid = primary
         .create_index("idx", mapping)
         .expect("primary index")
@@ -329,7 +329,7 @@ fn promotion_fills_holes_and_rejects_old_term() {
         .expect("cp")
         .max_seq_no;
     // A copy that missed the middle of the history: only the last operation arrives.
-    let fresh = SingleNodeEngine::new().expect("engine");
+    let fresh = quorix_http::new_engine().expect("engine");
     let uuid = fresh.create_index("idx", MAPPING).expect("index").uuid;
     let last: Vec<ReplicatedOp> = pair
         .primary
@@ -524,8 +524,8 @@ fn index_op(seq_no: u64, term: u64, version: u64, id: &str, n: u64) -> Replicate
 /// prevents term 2 from reusing seq 0..=1 and diverging permanently.
 #[test]
 fn promotion_pulls_from_own_local_and_raises_next_seq_no_above_peer() {
-    let a = SingleNodeEngine::new().expect("engine a");
-    let b = SingleNodeEngine::new().expect("engine b");
+    let a = quorix_http::new_engine().expect("engine a");
+    let b = quorix_http::new_engine().expect("engine b");
     let a_uuid = a.create_index("idx", MAPPING).expect("idx a").uuid;
     let b_uuid = b.create_index("idx", MAPPING).expect("idx b").uuid;
     let hook_a = Arc::new(TermHook(AtomicU64::new(1)));
@@ -644,7 +644,7 @@ fn async_durability_caps_local_and_global_checkpoint_at_persisted_floor() {
     ));
     let pools =
         Arc::new(quorix_common::ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_store_and_persistence(
+    let engine = quorix_http::engine_with_store_and_persistence(
         store,
         pools,
         2 * 1024 * 1024,
@@ -694,7 +694,7 @@ fn async_durability_caps_local_and_global_checkpoint_at_persisted_floor() {
 
 #[test]
 fn replica_guard_rejects_reused_seq_no_across_terms_and_exempts_resync_and_noop() {
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let uuid = engine.create_index("idx", MAPPING).expect("idx").uuid;
     let key = quorix_common::ShardKey::whole(uuid);
 

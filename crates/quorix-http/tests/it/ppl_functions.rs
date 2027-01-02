@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
-    HttpServerConfig, NodeHandshakeInfo, QuorixHttpServer, ServerHandle, SingleNodeEngine,
-    UnifiedHttpHandler,
+    HttpServerConfig, NodeHandshakeInfo, QuorixHttpServer, ServerHandle, UnifiedHttpHandler,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -36,7 +35,7 @@ impl Node {
             },
             0,
         );
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let handler = Arc::new(UnifiedHttpHandler::new(
             engine,
             NodeHandshakeInfo::default(),

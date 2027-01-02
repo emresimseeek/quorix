@@ -564,7 +564,7 @@ pub(super) fn query(
                 scroll: reply.scroll.clone().map(|id| (id, found.positions)),
                 now: message.now,
             };
-            let opened = engine.node_steps.open(
+            let opened = node_steps(engine).open(
                 ContextOwner {
                     user: &sec.principal.username,
                     tenant: &sec.tenant,
@@ -689,7 +689,7 @@ fn scroll_page(
         let user = held.sec.principal.username.clone();
         let tenant = held.sec.tenant.clone();
         let security_epoch = held.sec.security_epoch;
-        reply.context = Some(engine.node_steps.open(
+        reply.context = Some(node_steps(engine).open(
             ContextOwner {
                 user: &user,
                 tenant: &tenant,
@@ -744,7 +744,7 @@ fn fetch(
     sec: &SecurityContext,
     out: &mut Vec<u8>,
 ) -> QuorixResult<()> {
-    let held = engine.node_steps.take(
+    let held = node_steps(engine).take(
         &message.context,
         ContextOwner {
             user: &sec.principal.username,
@@ -1466,6 +1466,39 @@ fn status_refusal_plan(status: u16, kind: &str, reason: &str, now: i64) -> Plan 
 #[cfg(test)]
 fn refusal_plan(reason: String, now: i64) -> Plan {
     refusal_plan_with(illegal_refusal(reason), now)
+}
+
+type NodeStepsTable = Arc<crate::engine_state::Contexts<Box<HeldSearch>>>;
+
+static NODE_STEPS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, NodeStepsTable>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn node_steps(engine: &SingleNodeEngine) -> NodeStepsTable {
+    NODE_STEPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(engine.instance_id())
+        .or_default()
+        .clone()
+}
+
+pub(crate) fn sweep_node_steps(engine_id: u64, now: Instant) {
+    let table = NODE_STEPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&engine_id)
+        .cloned();
+    if let Some(table) = table {
+        table.sweep(now);
+    }
+}
+
+pub(crate) fn release_node_steps(engine_id: u64) {
+    NODE_STEPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&engine_id);
 }
 
 fn refusal_plan_with(error: (u16, Value), now: i64) -> Plan {

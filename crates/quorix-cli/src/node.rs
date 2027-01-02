@@ -250,7 +250,7 @@ impl QuorixNode {
             .unwrap_or(quorix_http::DEFAULT_INDEXING_BUFFER_BYTES);
         let persistence_dyn: Arc<dyn NodePersistence> =
             Arc::clone(&persistence) as Arc<dyn NodePersistence>;
-        let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        let engine = quorix_http::engine_with_engine_store_and_persistence(
             Arc::clone(&engine_store),
             Arc::clone(&pools),
             indexing_buf,
@@ -1721,7 +1721,7 @@ mod bind_tests {
         ));
         let engine_store = EngineMetadataStore::from_local(Arc::clone(&store));
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-        let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        let engine = quorix_http::engine_with_engine_store_and_persistence(
             engine_store,
             pools,
             8 * 1024 * 1024,

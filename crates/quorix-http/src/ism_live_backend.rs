@@ -741,3 +741,31 @@ pub(crate) fn compiled_registry_with_ism(
 pub(crate) fn live_ism_lock_store(clock: Arc<dyn QuorixClock>) -> Arc<InMemoryJobLockStore> {
     Arc::new(InMemoryJobLockStore::new(clock))
 }
+
+static ISM_BACKENDS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<u64, Arc<SingleNodeIsmBackend>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn set_ism_backend(engine_id: u64, backend: Arc<SingleNodeIsmBackend>) {
+    ISM_BACKENDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(engine_id, backend);
+}
+
+/// Returns the live ISM backend wired to `engine`.
+#[must_use]
+pub fn ism_backend(engine: &SingleNodeEngine) -> Option<Arc<SingleNodeIsmBackend>> {
+    ISM_BACKENDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&engine.instance_id())
+        .cloned()
+}
+
+pub(crate) fn release_ism_backend(engine_id: u64) {
+    ISM_BACKENDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&engine_id);
+}

@@ -595,111 +595,108 @@ impl<'a> Run<'a> {
     }
 }
 
-impl SingleNodeEngine {
-    /// Adds the `inner_hits` of the `nested`, `has_child` and `has_parent` queries of `query` to
-    /// the hits of `result`.
-    pub(crate) fn populate_inner_hits(
-        &self,
-        scope: &SearchScope,
-        query: &Query,
-        result: &mut EngineSearchResult,
-        sec: &SecurityContext,
-    ) -> QuorixResult<()> {
-        if !query_has_inner_hits(query) || result.response.hits.is_empty() {
-            return Ok(());
-        }
-        let analyzers = self.analyzers_for_targets(&scope.indices);
-        let max_clause_count = self.bool_max_clause_count();
-        let group_count = scope.group_count();
-        let mut by_group: std::collections::BTreeMap<usize, Vec<(usize, usize, u32)>> =
-            std::collections::BTreeMap::new();
-        for (pos, hit) in result.response.hits.iter().enumerate() {
-            let group = (0..group_count)
-                .find(|&g| scope.group_segment_range(g).contains(&hit.segment_index))
-                .unwrap_or(0);
-            by_group
-                .entry(group)
-                .or_default()
-                .push((pos, hit.segment_index, hit.doc_id));
-        }
-        for (group_idx, group) in by_group {
-            let target = scope.group_target(group_idx);
-            let (Some(index), Some(shard)) =
-                (scope.indices.get(target), scope.snapshot.shards.get(target))
-            else {
-                continue;
-            };
-            let mapping = shard.unscoped_mapping.load();
-            let resolved_query = result
-                .resolved_unit_queries
-                .get(group_idx)
-                .and_then(Option::as_ref);
-            let owned_rewritten;
-            let source_query = if let Some(rq) = resolved_query {
-                rq
-            } else {
-                let rules = scope.rules_for(target, sec);
-                let mut rewritten =
-                    rewrite_query_for_index_with_rules(query, &mapping, Some(rules))?;
-                self.rewrite_index_field(scope, target, &mut rewritten, sec)?;
-                let range = scope.group_segment_range(group_idx);
-                let readers: Vec<&dyn SegmentReader> = scope.snapshot.segments[range]
-                    .iter()
-                    .map(AsRef::as_ref)
-                    .collect();
-                let cancel = quorix_common::CancellationToken::new();
-                let breakers = self.breaker_registry();
-                if let Some(knn_resolved) = quorix_query::rewrite_knn_if_needed(
-                    &rewritten,
-                    &quorix_query::KnnRewriteContext {
-                        segments: &readers,
-                        sec,
-                        analyzers: &analyzers,
-                        cancel: &cancel,
-                        breakers: Some(&breakers),
-                        keep_explain_meta: true,
-                        index_ef_search: None,
-                    },
-                )? {
-                    rewritten = knn_resolved;
-                }
-                owned_rewritten = rewritten;
-                &owned_rewritten
-            };
-            let defs = extract_inner_hit_defs(source_query)?;
-            let run = Run {
-                engine: self,
-                scope,
-                sec,
-                analyzers: &analyzers,
-                index,
-                mapping: &mapping,
-                max_clause_count,
-                parsed: RefCell::default(),
-                prepared: RefCell::default(),
-                joined: RefCell::default(),
-                plans: RefCell::default(),
-            };
-            for (pos, segment, doc) in group {
-                let owner = Owner {
-                    id: result.response.hits[pos].id.clone(),
-                    segment,
-                    doc,
-                };
-                let groups = run.groups(&defs, &owner)?;
-                if groups.is_empty() {
-                    continue;
-                }
-                if result.hit_extras.len() <= pos {
-                    result.hit_extras.resize_with(pos + 1, || None);
-                }
-                result.hit_extras[pos]
-                    .get_or_insert_with(Map::new)
-                    .insert("inner_hits".to_owned(), Value::Object(groups));
-            }
-        }
-        Ok(())
+/// Adds the `inner_hits` of the `nested`, `has_child` and `has_parent` queries of `query` to
+/// the hits of `result`.
+pub(crate) fn populate_inner_hits(
+    engine: &SingleNodeEngine,
+    scope: &SearchScope,
+    query: &Query,
+    result: &mut EngineSearchResult,
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    if !query_has_inner_hits(query) || result.response.hits.is_empty() {
+        return Ok(());
     }
+    let analyzers = engine.analyzers_for_targets(&scope.indices);
+    let max_clause_count = engine.bool_max_clause_count();
+    let group_count = scope.group_count();
+    let mut by_group: std::collections::BTreeMap<usize, Vec<(usize, usize, u32)>> =
+        std::collections::BTreeMap::new();
+    for (pos, hit) in result.response.hits.iter().enumerate() {
+        let group = (0..group_count)
+            .find(|&g| scope.group_segment_range(g).contains(&hit.segment_index))
+            .unwrap_or(0);
+        by_group
+            .entry(group)
+            .or_default()
+            .push((pos, hit.segment_index, hit.doc_id));
+    }
+    for (group_idx, group) in by_group {
+        let target = scope.group_target(group_idx);
+        let (Some(index), Some(shard)) =
+            (scope.indices.get(target), scope.snapshot.shards.get(target))
+        else {
+            continue;
+        };
+        let mapping = shard.unscoped_mapping.load();
+        let resolved_query = result
+            .resolved_unit_queries
+            .get(group_idx)
+            .and_then(Option::as_ref);
+        let owned_rewritten;
+        let source_query = if let Some(rq) = resolved_query {
+            rq
+        } else {
+            let rules = scope.rules_for(target, sec);
+            let mut rewritten = rewrite_query_for_index_with_rules(query, &mapping, Some(rules))?;
+            engine.rewrite_index_field(scope, target, &mut rewritten, sec)?;
+            let range = scope.group_segment_range(group_idx);
+            let readers: Vec<&dyn SegmentReader> = scope.snapshot.segments[range]
+                .iter()
+                .map(AsRef::as_ref)
+                .collect();
+            let cancel = quorix_common::CancellationToken::new();
+            let breakers = engine.breaker_registry();
+            if let Some(knn_resolved) = quorix_query::rewrite_knn_if_needed(
+                &rewritten,
+                &quorix_query::KnnRewriteContext {
+                    segments: &readers,
+                    sec,
+                    analyzers: &analyzers,
+                    cancel: &cancel,
+                    breakers: Some(&breakers),
+                    keep_explain_meta: true,
+                    index_ef_search: None,
+                },
+            )? {
+                rewritten = knn_resolved;
+            }
+            owned_rewritten = rewritten;
+            &owned_rewritten
+        };
+        let defs = extract_inner_hit_defs(source_query)?;
+        let run = Run {
+            engine,
+            scope,
+            sec,
+            analyzers: &analyzers,
+            index,
+            mapping: &mapping,
+            max_clause_count,
+            parsed: RefCell::default(),
+            prepared: RefCell::default(),
+            joined: RefCell::default(),
+            plans: RefCell::default(),
+        };
+        for (pos, segment, doc) in group {
+            let owner = Owner {
+                id: result.response.hits[pos].id.clone(),
+                segment,
+                doc,
+            };
+            let groups = run.groups(&defs, &owner)?;
+            if groups.is_empty() {
+                continue;
+            }
+            if result.hit_extras.len() <= pos {
+                result.hit_extras.resize_with(pos + 1, || None);
+            }
+            result.hit_extras[pos]
+                .get_or_insert_with(Map::new)
+                .insert("inner_hits".to_owned(), Value::Object(groups));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

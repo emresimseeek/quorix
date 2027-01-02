@@ -17,7 +17,7 @@ use quorix_conformance::{
 };
 use quorix_http::{
     CorsConfig, HttpServerConfig, OPERATION_COUNT, PriorityDfaRouter, QuorixHttpServer,
-    ServerHandle, SingleNodeEngine, UnifiedHttpHandler,
+    ServerHandle, UnifiedHttpHandler,
 };
 
 struct LiveNode {
@@ -66,7 +66,7 @@ async fn start_live_node() -> LiveNode {
         .await
         .expect("bind");
     let addr = server.local_addr();
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let handler = Arc::new(UnifiedHttpHandler::new(engine, info));
     let handle = server.start(handler);
     LiveNode {

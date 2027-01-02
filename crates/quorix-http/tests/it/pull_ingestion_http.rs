@@ -169,7 +169,7 @@ async fn ingestion_pause_resume_state_and_index_not_found() {
         .await
         .expect("put ndjson");
 
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     engine
         .create_index(
             "logs",
@@ -365,7 +365,7 @@ async fn ingestion_pause_resume_state_and_index_not_found() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pause_on_index_without_registered_pollers_returns_dormant_state() {
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     engine
         .create_index(
             "dormant",

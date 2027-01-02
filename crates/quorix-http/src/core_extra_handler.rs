@@ -311,14 +311,14 @@ async fn op_clear_scroll(
                 security_epoch: sec.security_epoch,
                 node: "",
             };
-            engine.remote_scroll_contexts().take_all_authorized(
+            crate::remote_clusters::remote_scroll_contexts(engine).take_all_authorized(
                 owner,
                 allow_all,
                 std::time::Instant::now(),
                 "scroll",
             )?
         } else {
-            engine.remote_scroll_contexts().take_all()
+            crate::remote_clusters::remote_scroll_contexts(engine).take_all()
         };
         let (remote_ok, remote_freed) =
             crate::remote_clusters::close_drained_scroll_states(engine, drained).await;
@@ -600,13 +600,15 @@ async fn op_delete_all_pits(
             security_epoch: sec.security_epoch,
             node: "",
         };
-        Some(engine.remote_pit_contexts().take_all_matching_authorized(
-            owner,
-            allow_all,
-            std::time::Instant::now(),
-            "pit",
-            |st| st.local_id().is_some(),
-        )?)
+        Some(
+            crate::remote_clusters::remote_pit_contexts(engine).take_all_matching_authorized(
+                owner,
+                allow_all,
+                std::time::Instant::now(),
+                "pit",
+                |st| st.local_id().is_some(),
+            )?,
+        )
     } else {
         None
     };

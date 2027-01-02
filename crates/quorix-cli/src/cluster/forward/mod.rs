@@ -4064,7 +4064,7 @@ fn sweep_search_steps(engine: &Arc<quorix_http::SingleNodeEngine>) {
 
 impl HttpHandler for ForwardingHandler {
     fn bind_http_security(&self, state: Arc<quorix_http::security_gate::HttpSecurityState>) {
-        self.engine.set_http_security_state(Arc::clone(&state));
+        quorix_http::security_gate::set_http_security_state(&self.engine, Arc::clone(&state));
         self.inner.bind_http_security(state);
     }
 

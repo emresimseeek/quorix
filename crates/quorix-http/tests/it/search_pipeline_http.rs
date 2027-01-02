@@ -22,8 +22,7 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
-    FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, SingleNodeEngine,
-    UnifiedHttpHandler,
+    FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, UnifiedHttpHandler,
 };
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -62,7 +61,7 @@ struct Node {
 
 impl Node {
     async fn start() -> Self {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let config = HttpServerConfig::default()
             .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_header_read_timeout(Duration::from_secs(5));
@@ -610,7 +609,7 @@ async fn rerank_ext_by_field_msearch_scroll_and_pit() {
     let provider = Arc::new(RecordingRerankProvider {
         queries: std::sync::Mutex::new(Vec::new()),
     });
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     engine.set_neural_provider(provider.clone());
     let config = HttpServerConfig::default()
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -792,7 +791,7 @@ async fn rerank_ext_by_field_msearch_scroll_and_pit() {
 async fn compat_108_gate_and_107_canonicalization_for_search_pipelines() {
     use quorix_common::{ClusterNode, ClusterStateDelta, HISTORY_PLACEMENT_VERSION, NodeId};
 
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     // Simulate a rolling update with a 1.0.7 node lacking `compat_108`.
     engine
         .metadata_store()

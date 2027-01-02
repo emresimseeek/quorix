@@ -16,8 +16,7 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
-    FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, SingleNodeEngine,
-    UnifiedHttpHandler,
+    FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, UnifiedHttpHandler,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -65,7 +64,7 @@ impl Node {
             .await
             .expect("bind");
         let addr = server.local_addr();
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let handle = server.start(Arc::new(UnifiedHttpHandler::new(engine, info)));
         Self {
             addr,

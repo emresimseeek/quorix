@@ -54,7 +54,7 @@ fn breakers() -> CircuitBreakerRegistry {
 }
 
 async fn start_node() -> Node {
-    start_node_with(SingleNodeEngine::new().expect("engine")).await
+    start_node_with(quorix_http::new_engine().expect("engine")).await
 }
 
 async fn start_node_with(engine: Arc<SingleNodeEngine>) -> Node {
@@ -790,7 +790,7 @@ impl NodePersistence for LogCounter {
 #[tokio::test]
 async fn every_page_is_one_write_of_the_log() {
     let log = Arc::new(LogCounter::default());
-    let engine = SingleNodeEngine::with_store_and_persistence(
+    let engine = quorix_http::engine_with_store_and_persistence(
         Arc::new(LocalWalMetadataStore::in_memory(
             IndexUuid::from_bytes([7; 16]),
             "by-query-log",

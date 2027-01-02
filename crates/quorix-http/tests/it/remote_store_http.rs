@@ -309,7 +309,7 @@ async fn post_remotestore_restore_recovers_shards_and_stats_expose_remote_store_
     );
     coordinator.register_shard("idx1", 0, shard_uuid, replica_dir.clone(), -1);
 
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     engine
         .create_index(
             "idx1",

@@ -893,20 +893,7 @@ fn with_template(state: &ClusterState, tpl: &IndexTemplate) -> Arc<ClusterState>
     Arc::new(next)
 }
 
-/// Reports whether `default_search` and `default_search_quote` analyzers exist in `settings.extra`.
-pub(crate) fn default_search_analyzer_flags(extra: &BTreeMap<String, String>) -> (bool, bool) {
-    let Some(raw) = extra.get("__quorix_analysis") else {
-        return (false, false);
-    };
-    let Ok(analysis) = serde_json::from_str::<Value>(raw) else {
-        return (false, false);
-    };
-    let analyzers = analysis.get("analyzer").and_then(Value::as_object);
-    (
-        analyzers.is_some_and(|a| a.contains_key("default_search")),
-        analyzers.is_some_and(|a| a.contains_key("default_search_quote")),
-    )
-}
+pub(crate) use crate::indices_ops::default_search_analyzer_flags;
 
 fn default_search_flags_in_settings(raw: &str) -> (bool, bool) {
     let Ok(Value::Object(settings)) = serde_json::from_str::<Value>(raw) else {

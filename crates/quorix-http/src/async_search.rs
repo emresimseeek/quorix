@@ -5,17 +5,21 @@
 //! fit is dropped the way a response that fails to persist is.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hyper::StatusCode;
-use quorix_common::{OsRng, QuorixError, QuorixResult, QuorixRng, SecurityContext};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use serde_json::{Value, json};
-use tokio::sync::watch;
 
+#[cfg(test)]
+use crate::async_search_store::{AsyncSearchStore, State};
+use crate::async_search_store::{
+    Done, Final, NewSearch, Owner, OwnerInfo, StoreLimits, StoredView,
+};
+pub(crate) use crate::async_search_store::{TimeValue, parse_time_value};
 use crate::engine::{ClusterSettings, SingleNodeEngine};
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
-use crate::xcontent::base64::encode_base64;
 
 type Resp = hyper::Response<FullBytesBody>;
 
@@ -24,116 +28,9 @@ const SETTING_PREFIXES: [&str; 2] = [
     "opendistro.asynchronous_search.",
 ];
 const MIN_KEEP_ALIVE_MS: i64 = 60_000;
-/// Ceiling on the bytes of all stored results together.
-const STORED_BYTES_LIMIT: usize = 128 * 1024 * 1024;
-
-/// A time value as `TimeValue` of OpenSearch keeps it: a count of a unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TimeValue {
-    duration: i64,
-    unit_nanos: i128,
-}
-
-impl TimeValue {
-    pub(crate) fn millis(self) -> i64 {
-        let millis = i128::from(self.duration) * self.unit_nanos / 1_000_000;
-        i64::try_from(millis).unwrap_or(if millis < 0 { i64::MIN } else { i64::MAX })
-    }
-
-    pub(crate) fn from_millis(millis: i64) -> Self {
-        Self {
-            duration: millis,
-            unit_nanos: 1_000_000,
-        }
-    }
-
-    /// `TimeValue#toString`: the largest unit that fits, one fraction digit.
-    pub(crate) fn display(self) -> String {
-        if self.duration < 0 {
-            return self.duration.to_string();
-        }
-        let nanos = i128::from(self.duration) * self.unit_nanos;
-        if nanos == 0 {
-            return "0s".to_owned();
-        }
-        let (divisor, suffix) = if nanos >= 86_400_000_000_000 {
-            (86_400_000_000_000, "d")
-        } else if nanos >= 3_600_000_000_000 {
-            (3_600_000_000_000, "h")
-        } else if nanos >= 60_000_000_000 {
-            (60_000_000_000, "m")
-        } else if nanos >= 1_000_000_000 {
-            (1_000_000_000, "s")
-        } else if nanos >= 1_000_000 {
-            (1_000_000, "ms")
-        } else if nanos >= 1_000 {
-            (1_000, "micros")
-        } else {
-            (1, "nanos")
-        };
-        let whole = nanos / divisor;
-        let tenth = nanos % divisor * 10 / divisor;
-        if tenth == 0 {
-            format!("{whole}{suffix}")
-        } else {
-            format!("{whole}.{tenth}{suffix}")
-        }
-    }
-}
 
 fn illegal(reason: String) -> QuorixError {
     QuorixError::IllegalArgument { reason }
-}
-
-/// `TimeValue.parseTimeValue(value, setting)`.
-pub(crate) fn parse_time_value(raw: &str, setting: &str) -> QuorixResult<TimeValue> {
-    let normalized = raw.to_lowercase();
-    let normalized = normalized.trim();
-    let units: [(&str, i128, bool); 7] = [
-        ("nanos", 1, false),
-        ("micros", 1_000, false),
-        ("ms", 1_000_000, false),
-        ("s", 1_000_000_000, false),
-        ("m", 60_000_000_000, true),
-        ("h", 3_600_000_000_000, false),
-        ("d", 86_400_000_000_000, false),
-    ];
-    for (suffix, unit_nanos, case_sensitive) in units {
-        let matches = if case_sensitive {
-            raw.ends_with(suffix)
-        } else {
-            normalized.ends_with(suffix)
-        };
-        if !matches {
-            continue;
-        }
-        let number = normalized[..normalized.len() - suffix.len()].trim();
-        return match number.parse::<i64>() {
-            Ok(value) if value < -1 => Err(illegal(format!(
-                "failed to parse setting [{setting}] with value [{raw}] as a time value: negative durations are not supported"
-            ))),
-            Ok(duration) => Ok(TimeValue {
-                duration,
-                unit_nanos,
-            }),
-            Err(_) if number.parse::<f64>().is_ok() => Err(illegal(format!(
-                "failed to parse [{raw}], fractional time values are not supported"
-            ))),
-            Err(_) => Err(illegal(format!("failed to parse [{raw}]"))),
-        };
-    }
-    if normalized
-        .strip_prefix('-')
-        .is_some_and(|rest| rest.trim_start_matches('0') == "1")
-    {
-        return Ok(TimeValue::from_millis(-1));
-    }
-    if !normalized.is_empty() && normalized.bytes().all(|b| b == b'0') {
-        return Ok(TimeValue::from_millis(0));
-    }
-    Err(illegal(format!(
-        "failed to parse setting [{setting}] with value [{raw}] as a time value: unit is missing or unrecognized"
-    )))
 }
 
 /// `keep_on_completion` is read as a boxed `Boolean`, so an empty or blank value means the
@@ -209,6 +106,14 @@ impl Limits {
         }
         Ok(())
     }
+
+    fn store_limits(self) -> StoreLimits {
+        StoreLimits {
+            max_running_ms: self.max_running_ms,
+            persist_failures: self.persist_failures,
+            concurrent: self.concurrent,
+        }
+    }
 }
 
 fn setting(settings: &ClusterSettings, name: &str) -> Option<String> {
@@ -227,22 +132,6 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
-
-/// Identity and effective access captured when an async search is submitted.
-#[derive(Debug, Clone)]
-struct OwnerInfo {
-    username: String,
-    tenant: quorix_common::Tenant,
-    backend_roles: Vec<String>,
-    /// Concrete index names (or missing/remote target names) covered at submit time.
-    targets: Vec<String>,
-    /// Effective index rules for each target in `targets` at submit time.
-    rules: Vec<quorix_common::IndexRules>,
-    /// Whether the submitter's policy had any DLS/FLS/masking rules (used when `targets` is empty).
-    has_any_rules: bool,
-}
-
-type Owner = Option<OwnerInfo>;
 
 fn owner_of(engine: &SingleNodeEngine, sec: &SecurityContext, expr: Option<&str>) -> Owner {
     if sec.access.is_none() && sec.principal.username.is_empty() {
@@ -311,53 +200,6 @@ fn is_user_valid(
         })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Running,
-    Failed,
-    Persisting,
-    StoreResident,
-    Closed,
-}
-
-impl State {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Running => "RUNNING",
-            Self::Failed => "FAILED",
-            Self::Persisting => "PERSISTING",
-            Self::StoreResident => "STORE_RESIDENT",
-            Self::Closed => "CLOSED",
-        }
-    }
-}
-
-/// What a finished search left: the response body and the error as JSON.
-#[derive(Debug, Default)]
-struct Outcome {
-    response: Option<Vec<u8>>,
-    error: Option<Vec<u8>>,
-}
-
-impl Outcome {
-    fn size(&self) -> usize {
-        self.response.as_ref().map_or(0, Vec::len) + self.error.as_ref().map_or(0, Vec::len)
-    }
-
-    fn from_result(result: QuorixResult<Vec<u8>>) -> Self {
-        match result {
-            Ok(body) => Self {
-                response: Some(body),
-                error: None,
-            },
-            Err(err) => Self {
-                response: None,
-                error: Some(error_json(&err)),
-            },
-        }
-    }
-}
-
 /// The error of `OpenSearchException#generateThrowableXContent`: the failure without `root_cause`.
 fn error_json(err: &QuorixError) -> Vec<u8> {
     let mut envelope = crate::core_handler::search_failure_envelope(err)
@@ -370,388 +212,49 @@ fn error_json(err: &QuorixError) -> Vec<u8> {
     serde_json::to_vec(&body).unwrap_or_default()
 }
 
-/// The final answer of a search for those who waited for it.
-#[derive(Debug)]
-struct Final {
-    id: Option<String>,
-    state: State,
-    start_ms: i64,
-    expiration_ms: i64,
-    outcome: Arc<Outcome>,
-}
-
-impl Final {
-    fn view(&self) -> View {
-        View {
-            id: self.id.clone(),
-            state: self.state,
-            start_ms: self.start_ms,
-            expiration_ms: self.expiration_ms,
-            outcome: Some(Arc::clone(&self.outcome)),
-        }
+fn final_view(done: &Final) -> StoredView {
+    StoredView {
+        id: done.id.clone(),
+        state: done.state,
+        start_ms: done.start_ms,
+        expiration_ms: done.expiration_ms,
+        outcome: Some(Arc::clone(&done.outcome)),
     }
 }
 
-type Done = watch::Receiver<Option<Arc<Final>>>;
-
-/// A response of the API before it is written.
-#[derive(Debug)]
-pub(crate) struct View {
-    id: Option<String>,
-    state: State,
-    start_ms: i64,
-    expiration_ms: i64,
-    outcome: Option<Arc<Outcome>>,
-}
-
-impl View {
-    fn render(&self) -> Resp {
-        let mut out = Vec::with_capacity(256 + self.outcome.as_ref().map_or(0, |o| o.size()));
-        out.push(b'{');
-        if let Some(id) = &self.id {
-            out.extend_from_slice(b"\"id\":");
-            out.extend_from_slice(json_string(id).as_bytes());
-            out.push(b',');
-        }
-        out.extend_from_slice(
-            format!(
-                "\"state\":\"{}\",\"start_time_in_millis\":{},\"expiration_time_in_millis\":{}",
-                self.state.name(),
-                self.start_ms,
-                self.expiration_ms
-            )
-            .as_bytes(),
-        );
-        if let Some(outcome) = &self.outcome {
-            if let Some(response) = &outcome.response {
-                out.extend_from_slice(b",\"response\":");
-                out.extend_from_slice(response);
-            }
-            if let Some(error) = &outcome.error {
-                out.extend_from_slice(b",\"error\":");
-                out.extend_from_slice(error);
-            }
-        }
-        out.push(b'}');
-        json_response(StatusCode::OK, out)
+fn render_view(view: &StoredView) -> Resp {
+    let mut out = Vec::with_capacity(256 + view.outcome.as_ref().map_or(0, |o| o.size()));
+    out.push(b'{');
+    if let Some(id) = &view.id {
+        out.extend_from_slice(b"\"id\":");
+        out.extend_from_slice(json_string(id).as_bytes());
+        out.push(b',');
     }
+    out.extend_from_slice(
+        format!(
+            "\"state\":\"{}\",\"start_time_in_millis\":{},\"expiration_time_in_millis\":{}",
+            view.state.name(),
+            view.start_ms,
+            view.expiration_ms
+        )
+        .as_bytes(),
+    );
+    if let Some(outcome) = &view.outcome {
+        if let Some(response) = &outcome.response {
+            out.extend_from_slice(b",\"response\":");
+            out.extend_from_slice(response);
+        }
+        if let Some(error) = &outcome.error {
+            out.extend_from_slice(b",\"error\":");
+            out.extend_from_slice(error);
+        }
+    }
+    out.push(b'}');
+    json_response(StatusCode::OK, out)
 }
 
 fn json_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
-}
-
-#[derive(Debug)]
-enum Phase {
-    Running,
-    Stored(Arc<Outcome>),
-}
-
-#[derive(Debug)]
-struct Entry {
-    owner: Owner,
-    start_ms: i64,
-    expiration_ms: i64,
-    keep_on_completion: bool,
-    phase: Phase,
-    done: watch::Sender<Option<Arc<Final>>>,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct Counters {
-    submitted: u64,
-    initialized: u64,
-    running: u64,
-    persisted: u64,
-    failed: u64,
-    completed: u64,
-    rejected: u64,
-    persist_failed: u64,
-    cancelled: u64,
-}
-
-#[derive(Debug, Default)]
-struct Inner {
-    seq: u64,
-    entries: BTreeMap<String, Entry>,
-    stored_bytes: usize,
-    executing: usize,
-    counters: Counters,
-}
-
-/// The new search a caller starts.
-pub(crate) struct NewSearch {
-    owner: Owner,
-    keep_alive: TimeValue,
-    keep_on_completion: bool,
-}
-
-/// All asynchronous searches of a node.
-#[derive(Debug, Default)]
-pub(crate) struct AsyncSearchStore {
-    inner: Mutex<Inner>,
-}
-
-/// Marker error; [`answer_missing`] turns it into the `404` of the plugin.
-fn not_found(id: &str) -> QuorixError {
-    QuorixError::ResourceNotFound {
-        resource_type: "asynchronous_search".to_owned(),
-        resource_id: id.to_owned(),
-        reason: format!("Either the resource [{id}] does not exist or you do not have access"),
-    }
-}
-
-fn write_vint(out: &mut Vec<u8>, mut value: usize) {
-    while value >= 0x80 {
-        out.push((value & 0x7F) as u8 | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn write_string(out: &mut Vec<u8>, text: &str) {
-    write_vint(out, text.len());
-    out.extend_from_slice(text.as_bytes());
-}
-
-/// Id of the search in the layout of the plugin: node, task, context id and counter as strings,
-/// URL-safe base64.
-fn build_id(task: u64, context: &str) -> String {
-    let mut raw = Vec::new();
-    write_string(&mut raw, crate::by_query::node_id());
-    write_string(&mut raw, &task.to_string());
-    write_string(&mut raw, context);
-    write_string(&mut raw, &task.to_string());
-    encode_base64(&raw).replace('+', "-").replace('/', "_")
-}
-
-fn context_id() -> String {
-    let mut bytes = [0u8; 16];
-    OsRng::new().fill_bytes(&mut bytes);
-    encode_base64(&bytes)
-        .trim_end_matches('=')
-        .replace('+', "-")
-        .replace('/', "_")
-}
-
-impl AsyncSearchStore {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Registers a running search; fails when too many run.
-    fn register(&self, new: NewSearch, limits: &Limits, now: i64) -> QuorixResult<(View, Done)> {
-        let mut inner = self.lock();
-        inner.sweep(now, limits);
-        inner.counters.submitted += 1;
-        if inner.executing >= limits.concurrent {
-            inner.counters.rejected += 1;
-            return Err(QuorixError::RejectedExecution {
-                reason: format!(
-                    "Trying to create too many concurrent searches. Must be less than or equal to: [{}]. This limit can be set by changing the [plugins.asynchronous_search.node_concurrent_running_searches] settings.",
-                    limits.concurrent
-                ),
-            });
-        }
-        inner.seq += 1;
-        let id = build_id(inner.seq, &context_id());
-        let (done, receiver) = watch::channel(None);
-        let expiration_ms = now.saturating_add(new.keep_alive.millis());
-        inner.entries.insert(
-            id.clone(),
-            Entry {
-                owner: new.owner,
-                start_ms: now,
-                expiration_ms,
-                keep_on_completion: new.keep_on_completion,
-                phase: Phase::Running,
-                done,
-            },
-        );
-        inner.executing += 1;
-        inner.counters.initialized += 1;
-        inner.counters.running += 1;
-        let view = View {
-            id: Some(id),
-            state: State::Running,
-            start_ms: now,
-            expiration_ms,
-            outcome: None,
-        };
-        Ok((view, receiver))
-    }
-
-    /// Records the result of a search that stopped running.
-    fn complete(&self, id: &str, result: QuorixResult<Vec<u8>>, limits: &Limits, now: i64) {
-        let mut inner = self.lock();
-        inner.executing = inner.executing.saturating_sub(1);
-        inner.sweep(now, limits);
-        if !inner
-            .entries
-            .get(id)
-            .is_some_and(|entry| matches!(entry.phase, Phase::Running))
-        {
-            return;
-        }
-        let Some(mut entry) = inner.entries.remove(id) else {
-            return;
-        };
-        let failed = result.is_err();
-        let outcome = Arc::new(Outcome::from_result(result));
-        inner.counters.running = inner.counters.running.saturating_sub(1);
-        if failed {
-            inner.counters.failed += 1;
-        } else {
-            inner.counters.completed += 1;
-        }
-        let wants_store = entry.keep_on_completion
-            && entry.expiration_ms >= now
-            && (!failed || limits.persist_failures);
-        let state = if wants_store {
-            State::Persisting
-        } else {
-            State::Closed
-        };
-        entry.done.send_replace(Some(Arc::new(Final {
-            id: Some(id.to_owned()),
-            state,
-            start_ms: entry.start_ms,
-            expiration_ms: entry.expiration_ms,
-            outcome: Arc::clone(&outcome),
-        })));
-        if !wants_store {
-            return;
-        }
-        let size = outcome.size();
-        if inner.stored_bytes + size <= STORED_BYTES_LIMIT {
-            inner.stored_bytes += size;
-            inner.counters.persisted += 1;
-            entry.phase = Phase::Stored(outcome);
-            inner.entries.insert(id.to_owned(), entry);
-        } else {
-            inner.counters.persist_failed += 1;
-        }
-    }
-
-    /// Looks a search up for its owner and, with `keep_alive`, extends its life.
-    fn lookup(
-        &self,
-        id: &str,
-        caller: &SecurityContext,
-        keep_alive: Option<TimeValue>,
-        limits: &Limits,
-        now: i64,
-        resolve_names: impl FnMut(&str) -> Vec<String>,
-    ) -> QuorixResult<(View, Option<Done>)> {
-        let mut inner = self.lock();
-        if let Some(keep_alive) = keep_alive {
-            limits.check_keep_alive(keep_alive)?;
-        }
-        inner.sweep(now, limits);
-        let entry = inner.entries.get_mut(id).ok_or_else(|| not_found(id))?;
-        if !is_user_valid(caller, &entry.owner, resolve_names) {
-            return Err(not_found(id));
-        }
-        if let Some(keep_alive) = keep_alive {
-            entry.expiration_ms = now.saturating_add(keep_alive.millis());
-        }
-        let view = match &entry.phase {
-            Phase::Running => (
-                View {
-                    id: Some(id.to_owned()),
-                    state: State::Running,
-                    start_ms: entry.start_ms,
-                    expiration_ms: entry.expiration_ms,
-                    outcome: None,
-                },
-                Some(entry.done.subscribe()),
-            ),
-            Phase::Stored(outcome) => (
-                View {
-                    id: Some(id.to_owned()),
-                    state: State::StoreResident,
-                    start_ms: entry.start_ms,
-                    expiration_ms: entry.expiration_ms,
-                    outcome: Some(Arc::clone(outcome)),
-                },
-                None,
-            ),
-        };
-        Ok(view)
-    }
-
-    /// Deletes a search; a running one stops counting and its result is dropped.
-    fn delete(
-        &self,
-        id: &str,
-        caller: &SecurityContext,
-        limits: &Limits,
-        now: i64,
-        resolve_names: impl FnMut(&str) -> Vec<String>,
-    ) -> QuorixResult<()> {
-        let mut inner = self.lock();
-        inner.sweep(now, limits);
-        let entry = inner.entries.get(id).ok_or_else(|| not_found(id))?;
-        if !is_user_valid(caller, &entry.owner, resolve_names) {
-            return Err(not_found(id));
-        }
-        inner.remove(id, true);
-        Ok(())
-    }
-
-    fn counters(&self) -> Counters {
-        self.lock().counters
-    }
-}
-
-impl Inner {
-    /// Removes what has expired or has run for too long.
-    fn sweep(&mut self, now: i64, limits: &Limits) {
-        let gone: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| {
-                entry.expiration_ms < now
-                    || (matches!(entry.phase, Phase::Running)
-                        && entry.start_ms.saturating_add(limits.max_running_ms) < now)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in gone {
-            self.remove(&id, true);
-        }
-    }
-
-    fn remove(&mut self, id: &str, cancel: bool) {
-        let Some(entry) = self.entries.remove(id) else {
-            return;
-        };
-        match &entry.phase {
-            Phase::Running => {
-                self.counters.running = self.counters.running.saturating_sub(1);
-                if cancel {
-                    self.counters.cancelled += 1;
-                }
-                let error = json!({
-                    "type": "task_cancelled_exception",
-                    "reason": format!("Delete asynchronous search [{id}] has been triggered. Attempting to cancel in-progress search task")
-                });
-                entry.done.send_replace(Some(Arc::new(Final {
-                    id: None,
-                    state: State::Failed,
-                    start_ms: -1,
-                    expiration_ms: -1,
-                    outcome: Arc::new(Outcome {
-                        response: None,
-                        error: serde_json::to_vec(&error).ok(),
-                    }),
-                })));
-            }
-            Phase::Stored(outcome) => {
-                self.stored_bytes = self.stored_bytes.saturating_sub(outcome.size());
-            }
-        }
-    }
 }
 
 async fn wait_for_final(done: &mut Done, wait: TimeValue) -> Option<Arc<Final>> {
@@ -900,12 +403,13 @@ where
 
     let owner = owner_of(engine, &ctx.security_context, expr.as_deref());
     let (running, mut done) = engine.async_searches.register(
+        crate::by_query::node_id(),
         NewSearch {
             owner,
             keep_alive,
             keep_on_completion,
         },
-        &limits,
+        limits.store_limits(),
         now_ms(),
     )?;
     let id = running.id.clone().unwrap_or_default();
@@ -919,12 +423,12 @@ where
         let limits = Limits::read(&worker);
         worker
             .async_searches
-            .complete(&key, result, &limits, now_ms());
+            .complete(&key, result, limits.store_limits(), now_ms(), error_json);
     });
 
     Ok(match wait_for_final(&mut done, wait).await {
-        Some(finished) => finished.view().render(),
-        None => running.render(),
+        Some(finished) => render_view(&final_view(&finished)),
+        None => render_view(&running),
     })
 }
 
@@ -949,13 +453,19 @@ pub(crate) async fn get(
     let wait = optional_time(params, "wait_for_completion_timeout")?;
     let keep_alive = optional_time(params, "keep_alive")?;
     let limits = Limits::read(engine);
+    if let Some(keep_alive) = keep_alive {
+        limits.check_keep_alive(keep_alive)?;
+    }
     let (view, done) = match engine.async_searches.lookup(
         &id,
-        &ctx.security_context,
         keep_alive,
-        &limits,
+        limits.store_limits(),
         now_ms(),
-        |index| engine.access_names(index),
+        |owner| {
+            is_user_valid(&ctx.security_context, owner, |index| {
+                engine.access_names(index)
+            })
+        },
     ) {
         Ok(found) => found,
         Err(err) => return answer_missing(err),
@@ -963,9 +473,9 @@ pub(crate) async fn get(
     if let (Some(wait), Some(mut done)) = (wait, done)
         && let Some(finished) = wait_for_final(&mut done, wait).await
     {
-        return Ok(finished.view().render());
+        return Ok(render_view(&final_view(&finished)));
     }
-    Ok(view.render())
+    Ok(render_view(&view))
 }
 
 /// `DELETE /_plugins/_asynchronous_search/{id}`
@@ -975,12 +485,13 @@ pub(crate) fn delete(
 ) -> QuorixResult<Resp> {
     let id = ctx.matched.param("id").unwrap_or_default();
     let limits = Limits::read(engine);
-    if let Err(err) =
-        engine
-            .async_searches
-            .delete(id, &ctx.security_context, &limits, now_ms(), |index| {
+    if let Err(err) = engine
+        .async_searches
+        .delete(id, limits.store_limits(), now_ms(), |owner| {
+            is_user_valid(&ctx.security_context, owner, |index| {
                 engine.access_names(index)
             })
+        })
     {
         return answer_missing(err);
     }
@@ -1176,39 +687,72 @@ mod tests {
         );
         let resolve = |idx: &str| vec![idx.to_owned()];
         let (view, done) = store
-            .register(new_search(owner, true), &limits, 1_000)
+            .register(
+                "test-node",
+                new_search(owner, true),
+                limits.store_limits(),
+                1_000,
+            )
             .unwrap();
         let id = view.id.clone().unwrap();
         let (_, _second) = store
-            .register(new_search(None, false), &limits, 1_000)
+            .register(
+                "test-node",
+                new_search(None, false),
+                limits.store_limits(),
+                1_000,
+            )
             .unwrap();
         let rejected = store
-            .register(new_search(None, false), &limits, 1_000)
+            .register(
+                "test-node",
+                new_search(None, false),
+                limits.store_limits(),
+                1_000,
+            )
             .unwrap_err();
         assert!(matches!(rejected, QuorixError::RejectedExecution { .. }));
         assert_eq!(store.counters().running, 2);
 
-        store.complete(&id, Ok(b"{\"took\":1}".to_vec()), &limits, 2_000);
+        store.complete(
+            &id,
+            Ok(b"{\"took\":1}".to_vec()),
+            limits.store_limits(),
+            2_000,
+            error_json,
+        );
         let finished = done.borrow().clone().unwrap();
         assert_eq!(finished.state, State::Persisting);
 
         let (stored, _) = store
-            .lookup(&id, &alice, None, &limits, 3_000, resolve)
+            .lookup(&id, None, limits.store_limits(), 3_000, |owner| {
+                is_user_valid(&alice, owner, resolve)
+            })
             .unwrap();
         assert_eq!(stored.state, State::StoreResident);
         assert!(matches!(
-            store.lookup(&id, &stranger, None, &limits, 3_000, resolve),
+            store.lookup(&id, None, limits.store_limits(), 3_000, |owner| {
+                is_user_valid(&stranger, owner, resolve)
+            }),
             Err(QuorixError::ResourceNotFound { .. })
         ));
         assert!(
             store
-                .delete(&id, &stranger, &limits, 3_000, resolve)
+                .delete(&id, limits.store_limits(), 3_000, |owner| {
+                    is_user_valid(&stranger, owner, resolve)
+                })
                 .is_err()
         );
-        store.delete(&id, &alice, &limits, 3_000, resolve).unwrap();
+        store
+            .delete(&id, limits.store_limits(), 3_000, |owner| {
+                is_user_valid(&alice, owner, resolve)
+            })
+            .unwrap();
         assert!(
             store
-                .lookup(&id, &alice, None, &limits, 3_000, resolve)
+                .lookup(&id, None, limits.store_limits(), 3_000, |owner| {
+                    is_user_valid(&alice, owner, resolve)
+                })
                 .is_err()
         );
 
@@ -1225,15 +769,30 @@ mod tests {
         let limits = limits();
         let anon = SecurityContext::unrestricted();
         let resolve = |idx: &str| vec![idx.to_owned()];
-        let (view, _done) = store.register(new_search(None, true), &limits, 0).unwrap();
+        let (view, _done) = store
+            .register(
+                "test-node",
+                new_search(None, true),
+                limits.store_limits(),
+                0,
+            )
+            .unwrap();
         let id = view.id.unwrap();
-        store.complete(&id, Ok(vec![b'x'; 10]), &limits, 10);
-        assert_eq!(store.lock().stored_bytes, 10);
+        store.complete(
+            &id,
+            Ok(vec![b'x'; 10]),
+            limits.store_limits(),
+            10,
+            error_json,
+        );
+        assert_eq!(store.stored_bytes(), 10);
         assert!(
             store
-                .lookup(&id, &anon, None, &limits, 86_400_001, resolve)
+                .lookup(&id, None, limits.store_limits(), 86_400_001, |owner| {
+                    is_user_valid(&anon, owner, resolve)
+                })
                 .is_err()
         );
-        assert_eq!(store.lock().stored_bytes, 0);
+        assert_eq!(store.stored_bytes(), 0);
     }
 }

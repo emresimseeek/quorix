@@ -870,7 +870,7 @@ async fn handle_open_step(
             if done {
                 return Ok(ipc_response(ipc, None, true));
             }
-            let context_id = eng.sql_scan_steps.open(
+            let context_id = sql_scan_steps(&eng).open(
                 ContextOwner {
                     user: &sec.principal.username,
                     tenant: &sec.tenant,
@@ -890,7 +890,7 @@ async fn handle_open_step(
             let ipc = encode_ipc_page(&projected_schema, None)?;
             return Ok(ipc_response(ipc, None, true));
         }
-        let context_id = eng.sql_scan_steps.open(
+        let context_id = sql_scan_steps(&eng).open(
             ContextOwner {
                 user: &sec.principal.username,
                 tenant: &sec.tenant,
@@ -927,7 +927,7 @@ async fn handle_page_step(
             security_epoch: sec.security_epoch,
             node: &peer,
         };
-        let ctx = eng.sql_scan_steps.get_checked(
+        let ctx = sql_scan_steps(&eng).get_checked(
             &req.context_id,
             owner,
             eng.search_step_keep_alive(),
@@ -944,16 +944,12 @@ async fn handle_page_step(
         match result {
             Ok((ipc, done, _mem)) => {
                 if done {
-                    let _ = eng
-                        .sql_scan_steps
-                        .take(&req.context_id, owner, Instant::now());
+                    let _ = sql_scan_steps(&eng).take(&req.context_id, owner, Instant::now());
                 }
                 Ok(ipc_response(ipc, Some(&req.context_id), done))
             }
             Err(err) => {
-                let _ = eng
-                    .sql_scan_steps
-                    .take(&req.context_id, owner, Instant::now());
+                let _ = sql_scan_steps(&eng).take(&req.context_id, owner, Instant::now());
                 Err(err)
             }
         }
@@ -977,9 +973,7 @@ fn handle_close_step(
         security_epoch: sec.security_epoch,
         node: peer,
     };
-    let _ = engine
-        .sql_scan_steps
-        .take(&req.context_id, owner, Instant::now());
+    let _ = sql_scan_steps(engine).take(&req.context_id, owner, Instant::now());
     let mut resp = Response::new(FullBytesBody::from(Bytes::from_static(br#"{"ok":true}"#)));
     *resp.status_mut() = StatusCode::OK;
     if let Ok(hv) = "application/json; charset=UTF-8".parse() {
@@ -2088,6 +2082,39 @@ fn parse_remote_error(status: u16, body: &[u8]) -> QuorixError {
     }
 }
 
+static SQL_SCAN_STEPS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<u64, Arc<crate::engine_state::Contexts<SqlScanContext>>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn sql_scan_steps(
+    engine: &SingleNodeEngine,
+) -> Arc<crate::engine_state::Contexts<SqlScanContext>> {
+    SQL_SCAN_STEPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(engine.instance_id())
+        .or_default()
+        .clone()
+}
+
+pub(crate) fn sweep_sql_scan_steps(engine_id: u64, now: Instant) {
+    let table = SQL_SCAN_STEPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&engine_id)
+        .cloned();
+    if let Some(table) = table {
+        table.sweep(now);
+    }
+}
+
+pub(crate) fn release_sql_scan_steps(engine_id: u64) {
+    SQL_SCAN_STEPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&engine_id);
+}
+
 #[cfg(test)]
 mod tests {
     use quorix_common::metadata::{AliasAction, AliasDefinition};
@@ -2122,7 +2149,7 @@ mod tests {
 
     #[test]
     fn resolves_aliases_wildcards_case_rights_and_pins_only_referenced() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = crate::new_engine().expect("engine");
         let mapping = br#"{"mappings":{"properties":{"env":{"type":"keyword"}}}}"#;
         engine.create_index("logs-a", mapping).expect("logs-a");
         engine.create_index("logs-b", mapping).expect("logs-b");

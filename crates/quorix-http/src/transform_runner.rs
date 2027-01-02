@@ -29,10 +29,8 @@ const MAX_CLAUSES: usize = 1024;
 
 /// Runs the transform jobs that are due at `now_ms`.
 pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
-    let Some(router) = engine
-        .ism_backend()
-        .jobs()
-        .map(|jobs| Arc::clone(&jobs.rollups))
+    let Some(router) = crate::ism_live_backend::ism_backend(engine)
+        .and_then(|backend| backend.jobs().map(|jobs| Arc::clone(&jobs.rollups)))
     else {
         return;
     };

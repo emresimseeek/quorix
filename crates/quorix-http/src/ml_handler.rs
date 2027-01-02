@@ -298,86 +298,10 @@ fn security_context_from_headers(ctx: &HttpRequestContext) -> SecurityContext {
     )
 }
 
-fn is_ml_admin(sec: &SecurityContext) -> bool {
-    let anonymous_unrestricted = sec.principal.username.is_empty()
-        && sec.principal.roles.is_empty()
-        && crate::field_rules::is_unrestricted(sec);
-    anonymous_unrestricted
-        || sec
-            .principal
-            .roles
-            .iter()
-            .any(|r| r == "all_access" || r == "superadmin" || r == "ml_full_access")
-}
-
-fn is_group_accessible(group: &Value, sec: &SecurityContext) -> bool {
-    if is_ml_admin(sec) {
-        return true;
-    }
-    let access = group
-        .get("access")
-        .or_else(|| group.get("access_mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("public")
-        .trim()
-        .to_ascii_lowercase();
-    let owner = group.get("owner").and_then(Value::as_str).unwrap_or("");
-    match access.as_str() {
-        "public" => true,
-        "private" => !sec.principal.username.is_empty() && sec.principal.username == owner,
-        "restricted" => {
-            if !sec.principal.username.is_empty() && sec.principal.username == owner {
-                return true;
-            }
-            group
-                .get("backend_roles")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .any(|br| sec.principal.backend_roles.iter().any(|ubr| ubr == br))
-                })
-                .unwrap_or(false)
-        }
-        // Fail closed on unknown access modes.
-        _ => !sec.principal.username.is_empty() && sec.principal.username == owner,
-    }
-}
-
-fn is_connector_accessible(conn: &Value, sec: &SecurityContext) -> bool {
-    is_group_accessible(conn, sec)
-}
-
-fn is_model_accessible(state: &MlHttpState, model: &Value, sec: &SecurityContext) -> bool {
-    if is_ml_admin(sec) {
-        return true;
-    }
-    if let Some(mg_id) = model
-        .get("model_group_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        let group_ok = state
-            .model_groups
-            .read()
-            .ok()
-            .and_then(|g| g.get(mg_id).cloned())
-            .is_some_and(|group| is_group_accessible(&group, sec));
-        if !group_ok {
-            return false;
-        }
-    }
-    if let Some(cid) = model
-        .get("connector_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        && let Some(conn) = state.get_connector_raw(cid)
-        && !is_connector_accessible(&conn, sec)
-    {
-        return false;
-    }
-    true
-}
+pub(crate) use crate::ml_state::{
+    is_connector_accessible, is_group_accessible, is_ml_admin, is_model_accessible,
+    with_ml_caller_security, with_optional_ml_caller_security,
+};
 
 fn check_cluster_supports_encrypted_credentials(engine: &SingleNodeEngine) -> QuorixResult<()> {
     let state = engine.metadata_store().current_state();
@@ -398,62 +322,6 @@ fn check_cluster_supports_encrypted_credentials(engine: &SingleNodeEngine) -> Qu
 }
 
 pub(crate) use crate::engine::resolve_ml_caller_security;
-
-thread_local! {
-    static ML_CALLER_SECURITY: std::cell::RefCell<Option<SecurityContext>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-struct CallerSecurityGuard(Option<SecurityContext>);
-
-impl Drop for CallerSecurityGuard {
-    fn drop(&mut self) {
-        let prev = self.0.take();
-        let _ = ML_CALLER_SECURITY.try_with(|cell| {
-            *cell.borrow_mut() = prev;
-        });
-    }
-}
-
-/// Temporarily binds `sec` as the caller identity for synchronous ML inference checks
-/// (`neural` queries, `semantic` fields, and ingest/search processors) on the current thread.
-pub(crate) fn with_ml_caller_security<R>(sec: &SecurityContext, f: impl FnOnce() -> R) -> R {
-    let prev = ML_CALLER_SECURITY.with(|cell| cell.borrow_mut().replace(sec.clone()));
-    let _guard = CallerSecurityGuard(prev);
-    f()
-}
-
-/// Variant of [`with_ml_caller_security`] for write paths where `opts.user` is optional.
-pub(crate) fn with_optional_ml_caller_security<R>(
-    sec: Option<&SecurityContext>,
-    f: impl FnOnce() -> R,
-) -> R {
-    match sec {
-        Some(sec) => with_ml_caller_security(sec, f),
-        None => f(),
-    }
-}
-
-/// Enforces model group (and connector) access control for synchronous inference paths using the
-/// caller bound by [`with_ml_caller_security`], matching OpenSearch `TransportPredictionTaskAction`.
-pub(crate) fn check_model_access_for_inference(
-    state: &MlHttpState,
-    _model_id: &str,
-    model: &Value,
-) -> QuorixResult<()> {
-    let sec = ML_CALLER_SECURITY.with(|cell| cell.borrow().clone());
-    let Some(sec) = sec else {
-        return Ok(());
-    };
-    if is_model_accessible(state, model, &sec) {
-        Ok(())
-    } else {
-        Err(QuorixError::Forbidden {
-            reason: "User doesn't have privilege to perform this operation on this model"
-                .to_owned(),
-        })
-    }
-}
 
 fn check_model_access(
     state: &MlHttpState,

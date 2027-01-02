@@ -645,12 +645,12 @@ fn owner_for(sec: &SecurityContext) -> ContextOwner<'_> {
 }
 
 fn check_remote_scroll_limit(engine: &SingleNodeEngine) -> QuorixResult<()> {
-    engine.remote_scroll_contexts().sweep(Instant::now());
+    remote_scroll_contexts(engine).sweep(Instant::now());
     let max_open = engine.search_contexts().max_open_scroll_contexts();
     let active = engine
         .search_contexts()
         .active_scroll_count()
-        .saturating_add(engine.remote_scroll_contexts().len());
+        .saturating_add(remote_scroll_contexts(engine).len());
     if active >= max_open {
         return Err(QuorixError::RejectedExecution {
             reason: format!(
@@ -662,12 +662,12 @@ fn check_remote_scroll_limit(engine: &SingleNodeEngine) -> QuorixResult<()> {
 }
 
 fn check_remote_pit_limit(engine: &SingleNodeEngine) -> QuorixResult<()> {
-    engine.remote_pit_contexts().sweep(Instant::now());
+    remote_pit_contexts(engine).sweep(Instant::now());
     let max_open = engine.search_contexts().max_pit_contexts();
     let active = engine
         .search_contexts()
         .active_pit_count()
-        .saturating_add(engine.remote_pit_contexts().len());
+        .saturating_add(remote_pit_contexts(engine).len());
     if active >= max_open {
         return Err(QuorixError::RejectedExecution {
             reason: format!(
@@ -815,7 +815,7 @@ fn parse_total_hits_value(answers: &[Value], track: TotalHits) -> Value {
 }
 
 /// Executes page 1 of a scroll search across local and/or remote clusters, storing a bounded
-/// k-way merge buffer in `engine.remote_scroll_contexts()` when more than one cluster participates.
+/// k-way merge buffer in `remote_scroll_contexts(engine)` when more than one cluster participates.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_initial_scroll<F, Fut>(
     engine: &Arc<SingleNodeEngine>,
@@ -1049,7 +1049,7 @@ where
             }));
             let max_open = engine.search_contexts().max_open_scroll_contexts();
             let already_open = engine.search_contexts().active_scroll_count();
-            let cb = match engine.remote_scroll_contexts().open_with_limit(
+            let cb = match remote_scroll_contexts(engine).open_with_limit(
                 owner_for(sec),
                 keep_dur,
                 Instant::now(),
@@ -1238,7 +1238,7 @@ where
         .search_contexts()
         .active_scroll_count()
         .saturating_sub(usize::from(own_local_scroll));
-    let cb = match engine.remote_scroll_contexts().open_with_limit(
+    let cb = match remote_scroll_contexts(engine).open_with_limit(
         owner_for(sec),
         keep_dur,
         Instant::now(),
@@ -1447,9 +1447,8 @@ where
     let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
     let owner = owner_for(sec);
     let now = Instant::now();
-    let peek_arc = engine
-        .remote_scroll_contexts()
-        .get_checked_auth(cb, owner, None, now, "scroll")?;
+    let peek_arc =
+        remote_scroll_contexts(engine).get_checked_auth(cb, owner, None, now, "scroll")?;
     {
         let state = peek_arc.lock().await;
         let targets = remote_targets_from_streams(engine, &state.parts)?;
@@ -1457,13 +1456,9 @@ where
     }
     let state_arc = match keep_dur {
         Some(dur) => {
-            engine
-                .remote_scroll_contexts()
-                .get_checked_auth(cb, owner, Some(dur), now, "scroll")?
+            remote_scroll_contexts(engine).get_checked_auth(cb, owner, Some(dur), now, "scroll")?
         }
-        None => engine
-            .remote_scroll_contexts()
-            .take_checked_auth(cb, owner, now, "scroll")?,
+        None => remote_scroll_contexts(engine).take_checked_auth(cb, owner, now, "scroll")?,
     };
 
     let mut state = state_arc.lock().await;
@@ -1551,7 +1546,7 @@ where
             }
             Err(err) if err.is_not_found() => {
                 if keep_dur.is_some() {
-                    let _ = engine.remote_scroll_contexts().take_checked_auth(
+                    let _ = remote_scroll_contexts(engine).take_checked_auth(
                         cb,
                         owner,
                         Instant::now(),
@@ -1562,7 +1557,7 @@ where
             }
             Err(err) => {
                 if keep_dur.is_some() {
-                    let _ = engine.remote_scroll_contexts().take_checked_auth(
+                    let _ = remote_scroll_contexts(engine).take_checked_auth(
                         cb,
                         owner,
                         Instant::now(),
@@ -1740,9 +1735,7 @@ where
             if let Some(err) = fatal_err {
                 // Close all remaining open contexts and drop the buffer.
                 if keep_dur.is_some() {
-                    let _ = engine
-                        .remote_scroll_contexts()
-                        .take(cb, owner, Instant::now());
+                    let _ = remote_scroll_contexts(engine).take(cb, owner, Instant::now());
                 }
                 let remotes = state.open_remote_ids();
                 let local = state.open_local_id();
@@ -1838,84 +1831,78 @@ where
     Fut: Future<Output = (bool, u64, bool)>,
 {
     check_secure_cursor_shape(engine, cursor)?;
-    let (remotes, local_id): (Vec<(String, String)>, Option<String>) =
-        if engine.is_security_enforced() {
-            let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
-            let owner = owner_for(sec);
-            let now = Instant::now();
-            let peek_arc = match engine
-                .remote_scroll_contexts()
-                .get_checked_auth(cb, owner, None, now, "scroll")
-            {
+    let (remotes, local_id): (Vec<(String, String)>, Option<String>) = if engine
+        .is_security_enforced()
+    {
+        let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
+        let owner = owner_for(sec);
+        let now = Instant::now();
+        let peek_arc =
+            match remote_scroll_contexts(engine).get_checked_auth(cb, owner, None, now, "scroll") {
                 Ok(arc) => arc,
                 Err(QuorixError::ResourceNotFound { .. }) => return Ok((true, 0, true)),
                 Err(err) => return Err(err),
             };
-            {
-                let state = peek_arc.lock().await;
-                let (configured, missing) = resolve_targets_for_close(
-                    engine,
-                    state
-                        .parts
-                        .iter()
-                        .filter(|p| !p.is_local)
-                        .map(|p| (p.alias.clone(), p.patterns.clone())),
-                );
-                authorize_remote_targets(sec, crate::access::SEARCH, &configured)?;
-                authorize_missing_remote_targets(sec, crate::access::SEARCH, &missing)?;
-            }
-            let state_arc = match engine
-                .remote_scroll_contexts()
-                .take_checked_auth(cb, owner, now, "scroll")
-            {
-                Ok(arc) => arc,
-                Err(QuorixError::ResourceNotFound { .. }) => return Ok((true, 0, true)),
-                Err(err) => return Err(err),
-            };
-            let mut state = state_arc.lock().await;
-            let remotes = state.open_remote_ids();
-            let local = state.open_local_id();
-            for part in &mut state.parts {
-                part.scroll_id = None;
-            }
-            (remotes, local)
-        } else {
+        {
+            let state = peek_arc.lock().await;
             let (configured, missing) = resolve_targets_for_close(
                 engine,
-                cursor.r.iter().map(|rc| (rc.a.clone(), rc.i.clone())),
+                state
+                    .parts
+                    .iter()
+                    .filter(|p| !p.is_local)
+                    .map(|p| (p.alias.clone(), p.patterns.clone())),
             );
             authorize_remote_targets(sec, crate::access::SEARCH, &configured)?;
             authorize_missing_remote_targets(sec, crate::access::SEARCH, &missing)?;
+        }
+        let state_arc =
+            match remote_scroll_contexts(engine).take_checked_auth(cb, owner, now, "scroll") {
+                Ok(arc) => arc,
+                Err(QuorixError::ResourceNotFound { .. }) => return Ok((true, 0, true)),
+                Err(err) => return Err(err),
+            };
+        let mut state = state_arc.lock().await;
+        let remotes = state.open_remote_ids();
+        let local = state.open_local_id();
+        for part in &mut state.parts {
+            part.scroll_id = None;
+        }
+        (remotes, local)
+    } else {
+        let (configured, missing) = resolve_targets_for_close(
+            engine,
+            cursor.r.iter().map(|rc| (rc.a.clone(), rc.i.clone())),
+        );
+        authorize_remote_targets(sec, crate::access::SEARCH, &configured)?;
+        authorize_missing_remote_targets(sec, crate::access::SEARCH, &missing)?;
 
-            if let Some(cb) = cursor.cb.as_deref() {
-                match engine
-                    .remote_scroll_contexts()
-                    .take(cb, owner_for(sec), Instant::now())
-                {
-                    Ok(state_arc) => {
-                        let mut state = state_arc.lock().await;
-                        let remotes = state.open_remote_ids();
-                        let local = state.open_local_id();
-                        for part in &mut state.parts {
-                            part.scroll_id = None;
-                        }
-                        (remotes, local)
+        if let Some(cb) = cursor.cb.as_deref() {
+            match remote_scroll_contexts(engine).take(cb, owner_for(sec), Instant::now()) {
+                Ok(state_arc) => {
+                    let mut state = state_arc.lock().await;
+                    let remotes = state.open_remote_ids();
+                    let local = state.open_local_id();
+                    for part in &mut state.parts {
+                        part.scroll_id = None;
                     }
-                    Err(_) => {
-                        return Ok((true, 0, true));
-                    }
+                    (remotes, local)
                 }
-            } else {
-                (
-                    cursor
-                        .r
-                        .iter()
-                        .map(|r| (r.a.clone(), r.c.clone()))
-                        .collect(),
-                    cursor.lc.clone(),
-                )
+                Err(_) => {
+                    return Ok((true, 0, true));
+                }
             }
-        };
+        } else {
+            (
+                cursor
+                    .r
+                    .iter()
+                    .map(|r| (r.a.clone(), r.c.clone()))
+                    .collect(),
+                cursor.lc.clone(),
+            )
+        }
+    };
 
     let mut set = JoinSet::new();
     for (alias, sid) in remotes {
@@ -2256,7 +2243,7 @@ where
             .search_contexts()
             .active_pit_count()
             .saturating_sub(usize::from(own_local_pit));
-        let cb = match engine.remote_pit_contexts().open_with_limit(
+        let cb = match remote_pit_contexts(engine).open_with_limit(
             owner_for(sec),
             keep_dur,
             Instant::now(),
@@ -2282,7 +2269,7 @@ where
         }
         .encode();
         state.client_id.clone_from(&encoded);
-        let _ = engine.remote_pit_contexts().update_checked_auth(
+        let _ = remote_pit_contexts(engine).update_checked_auth(
             &cb,
             owner_for(sec),
             Instant::now(),
@@ -2373,7 +2360,7 @@ where
     let stored_cursor;
     let effective_cursor = if engine.is_security_enforced() {
         let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
-        let state = engine.remote_pit_contexts().get_checked_auth(
+        let state = remote_pit_contexts(engine).get_checked_auth(
             cb,
             owner_for(sec),
             None,
@@ -2421,7 +2408,7 @@ where
             Some(ka) => Some(parse_keep_alive_duration(ka)?),
             None => None,
         };
-        engine.remote_pit_contexts().update_checked_auth(
+        remote_pit_contexts(engine).update_checked_auth(
             cb,
             owner_for(sec),
             Instant::now(),
@@ -2718,9 +2705,7 @@ where
         let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
         let owner = owner_for(sec);
         let now = Instant::now();
-        let state = match engine
-            .remote_pit_contexts()
-            .get_checked_auth(cb, owner, None, now, "pit")
+        let state = match remote_pit_contexts(engine).get_checked_auth(cb, owner, None, now, "pit")
         {
             Ok(state) => state,
             Err(QuorixError::ResourceNotFound { .. }) => return Ok(false),
@@ -2732,10 +2717,7 @@ where
         );
         authorize_remote_targets(sec, "indices:data/read/point_in_time/delete", &configured)?;
         authorize_missing_remote_targets(sec, "indices:data/read/point_in_time/delete", &missing)?;
-        let taken = match engine
-            .remote_pit_contexts()
-            .take_checked_auth(cb, owner, now, "pit")
-        {
+        let taken = match remote_pit_contexts(engine).take_checked_auth(cb, owner, now, "pit") {
             Ok(state) => state,
             Err(QuorixError::ResourceNotFound { .. }) => return Ok(false),
             Err(err) => return Err(err),
@@ -3356,6 +3338,84 @@ where
 #[must_use]
 pub fn decode_cross_pit_for_access(engine: &SingleNodeEngine, pit_id: &str) -> Option<CrossId> {
     decode_remote_cursor(engine, pit_id).filter(CrossId::has_remote)
+}
+
+type RemoteScrollTable =
+    Arc<crate::engine_state::Contexts<Arc<tokio::sync::Mutex<RemoteScrollState>>>>;
+type RemotePitTable = Arc<crate::engine_state::Contexts<RemotePitState>>;
+
+static REMOTE_SCROLL_CONTEXTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, RemoteScrollTable>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static REMOTE_PIT_CONTEXTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, RemotePitTable>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Returns the coordinator-held multi-cluster scroll context table for `engine`.
+pub(crate) fn remote_scroll_contexts(engine: &SingleNodeEngine) -> RemoteScrollTable {
+    REMOTE_SCROLL_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(engine.instance_id())
+        .or_default()
+        .clone()
+}
+
+/// Returns the coordinator-held remote PIT owner record table for `engine`.
+pub(crate) fn remote_pit_contexts(engine: &SingleNodeEngine) -> RemotePitTable {
+    REMOTE_PIT_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(engine.instance_id())
+        .or_default()
+        .clone()
+}
+
+pub(crate) fn sweep_remote_contexts(engine_id: u64, now: Instant) {
+    let scroll = REMOTE_SCROLL_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&engine_id)
+        .cloned();
+    if let Some(table) = scroll {
+        table.sweep(now);
+    }
+    let pit = REMOTE_PIT_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&engine_id)
+        .cloned();
+    if let Some(table) = pit {
+        table.sweep(now);
+    }
+}
+
+pub(crate) fn scroll_context_count(engine_id: u64) -> usize {
+    REMOTE_SCROLL_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&engine_id)
+        .map_or(0, |t| t.len())
+}
+
+pub(crate) fn pit_context_count(engine_id: u64) -> usize {
+    REMOTE_PIT_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&engine_id)
+        .map_or(0, |t| t.len())
+}
+
+pub(crate) fn release_remote_contexts(engine_id: u64) {
+    REMOTE_SCROLL_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&engine_id);
+    REMOTE_PIT_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&engine_id);
 }
 
 #[cfg(test)]

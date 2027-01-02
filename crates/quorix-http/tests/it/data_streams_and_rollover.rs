@@ -90,7 +90,7 @@ impl Node {
     }
 
     async fn start() -> Self {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         Self::start_with_engine(engine).await
     }
 
@@ -407,7 +407,7 @@ async fn alias_rollover_swaps_write_index() {
 
 #[tokio::test]
 async fn concurrent_bulk_and_rollover_drops_zero_docs() {
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let node = Node::start_with_engine(Arc::clone(&engine)).await;
     install_ds_template(&node, "stress-*", "stress-tpl").await;
     let create = node

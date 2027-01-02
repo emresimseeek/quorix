@@ -776,7 +776,10 @@ async fn a_manager_change_during_snapshot_creates_only_one_snapshot() {
 
     // Start the snapshot on leader `a`, pause right after the repository wrote it, then kill `a`.
     let eng_a = Arc::clone(s.cluster.node("a").engine().expect("engine a"));
-    let sm_a = eng_a.ism_backend().sm_engine().expect("sm engine");
+    let sm_a = quorix_http::ism_live_backend::ism_backend(&eng_a)
+        .expect("ism backend")
+        .sm_engine()
+        .expect("sm engine");
     let addr_a = super::cluster_support::addr(s.cluster.node("a"));
     let (written_tx, written_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);

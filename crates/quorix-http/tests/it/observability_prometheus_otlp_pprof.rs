@@ -8,8 +8,7 @@ use std::time::Duration;
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry};
 use quorix_http::{
     HttpMetrics, HttpServerConfig, NodeHandshakeInfo, ObservabilitySecurityPolicy, OtlpTracer,
-    PROMETHEUS_CONTENT_TYPE, QuorixHttpServer, SingleNodeEngine, UnifiedHttpHandler,
-    W3C_TRACE_TLV_LEN, W3cTraceTlv,
+    PROMETHEUS_CONTENT_TYPE, QuorixHttpServer, UnifiedHttpHandler, W3C_TRACE_TLV_LEN, W3cTraceTlv,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -85,7 +84,7 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 
 #[tokio::test]
 async fn prometheus_metrics_exports_live_families_and_openmetrics() {
-    let engine = Arc::new(SingleNodeEngine::new().expect("engine"));
+    let engine = Arc::new(quorix_http::new_engine().expect("engine"));
     let handshake = NodeHandshakeInfo::default()
         .with_cluster_name("test-cluster")
         .with_node_name("test-node-1");
@@ -294,7 +293,7 @@ async fn otlp_exporter_propagates_traceparent_and_matches_25byte_tlv() {
     // 3. Start Quorix HTTP server with OTLP exporter enabled.
     let endpoint = format!("http://{collector_addr}/v1/traces");
     let tracer = Arc::new(OtlpTracer::start(&endpoint, "quorix-test").expect("start tracer"));
-    let engine = Arc::new(SingleNodeEngine::new().expect("engine"));
+    let engine = Arc::new(quorix_http::new_engine().expect("engine"));
     let handshake = NodeHandshakeInfo::default();
     let handler = Arc::new(UnifiedHttpHandler::new(
         Arc::clone(&engine),
@@ -371,7 +370,7 @@ async fn otlp_exporter_propagates_traceparent_and_matches_25byte_tlv() {
 
 #[tokio::test]
 async fn pprof_and_metrics_rbac_plus_live_svg_flamegraph_under_load() {
-    let engine = Arc::new(SingleNodeEngine::new().expect("engine"));
+    let engine = Arc::new(quorix_http::new_engine().expect("engine"));
     let handshake = NodeHandshakeInfo::default();
     let handler = Arc::new(UnifiedHttpHandler::new(
         Arc::clone(&engine),

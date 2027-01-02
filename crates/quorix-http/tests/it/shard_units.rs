@@ -60,7 +60,7 @@ async fn start_node() -> Node {
         .await
         .expect("bind");
     let addr = server.local_addr();
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let handler = Arc::new(UnifiedHttpHandler::new(Arc::clone(&engine), info));
     let handle = server.start(handler);
     Node {

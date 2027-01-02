@@ -5845,7 +5845,7 @@ mod tests {
         key: ShardKey,
     ) -> Arc<quorix_http::SingleNodeEngine> {
         let rec = persistence.recover_index(index_name, key).expect("recover");
-        let engine = quorix_http::SingleNodeEngine::with_store_and_persistence(
+        let engine = quorix_http::engine_with_store_and_persistence(
             Arc::clone(store),
             Arc::clone(pools),
             8 * 1024 * 1024,
@@ -5914,7 +5914,7 @@ mod tests {
         let pools = Arc::new(
             quorix_common::ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"),
         );
-        let engine = quorix_http::SingleNodeEngine::with_store_and_persistence(
+        let engine = quorix_http::engine_with_store_and_persistence(
             Arc::clone(&store),
             Arc::clone(&pools),
             8 * 1024 * 1024,
@@ -6071,7 +6071,7 @@ mod tests {
         let pools = Arc::new(
             quorix_common::ThreadPoolRegistry::with_default_for_cores(2).expect("thread pools"),
         );
-        let engine = quorix_http::SingleNodeEngine::with_store_and_persistence(
+        let engine = quorix_http::engine_with_store_and_persistence(
             Arc::clone(&store),
             Arc::clone(&pools),
             8 * 1024 * 1024,

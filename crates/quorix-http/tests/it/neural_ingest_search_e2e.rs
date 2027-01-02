@@ -61,7 +61,7 @@ struct Node {
 
 impl Node {
     async fn start() -> Self {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let info = NodeHandshakeInfo::default();
         let handler = Arc::new(UnifiedHttpHandler::new(Arc::clone(&engine), info));
         let cfg = HttpServerConfig::default()

@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn shard_engine_ops_accept_unit_above_zero() {
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         engine.enable_multi_shard_for_test("port2");
         engine
             .create_index(
@@ -684,7 +684,7 @@ mod tests {
             }
         }
 
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         let store = LocalWalMetadataStore::in_memory(IndexUuid::from_bytes([0x01; 16]), "c");
         let node_a = NodeId::new("a").expect("node");
         let node_b = NodeId::new("b").expect("node");
@@ -912,7 +912,7 @@ mod tests {
             .expect("allocate stale primary");
 
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-        let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        let engine = quorix_http::engine_with_engine_store_and_persistence(
             EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
             pools,
             DEFAULT_INDEXING_BUFFER_BYTES,
@@ -1111,7 +1111,7 @@ mod tests {
 
         let make_engine = |persistence: &Arc<DiskNodePersistence>| {
             let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-            let engine = SingleNodeEngine::with_engine_store_and_persistence(
+            let engine = quorix_http::engine_with_engine_store_and_persistence(
                 EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
                 pools,
                 DEFAULT_INDEXING_BUFFER_BYTES,

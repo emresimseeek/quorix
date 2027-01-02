@@ -215,7 +215,7 @@ fn start(tag: &str) -> (Arc<SingleNodeEngine>, Arc<FileStorePersistence>) {
         "file-store-test",
     ));
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(4).expect("thread pools"));
-    let engine = SingleNodeEngine::with_store_and_persistence(
+    let engine = quorix_http::engine_with_store_and_persistence(
         store,
         pools,
         64 * 1024 * 1024,

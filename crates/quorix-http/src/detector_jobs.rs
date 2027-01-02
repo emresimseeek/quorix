@@ -98,7 +98,10 @@ mod enabled {
     /// Runs due detectors, result retention purge, and checkpoint TTL cleanup.
     pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
         use crate::alerting_jobs::{is_leader, run_bounded};
-        let hooks = engine.job_hooks();
+        let Some(hooks) = crate::alerting_jobs::job_hooks(engine) else {
+            return;
+        };
+        let hooks = &hooks;
         let Some(ad) = hooks.ad() else {
             return;
         };
@@ -162,7 +165,7 @@ mod enabled {
 
     /// Best-effort bounded checkpoint flush before shutdown index flush.
     pub fn flush_checkpoints_for_shutdown(engine: &Arc<SingleNodeEngine>, deadline: Instant) {
-        if let Some(ad) = engine.job_hooks().ad() {
+        if let Some(ad) = crate::alerting_jobs::job_hooks(engine).and_then(|h| h.ad().cloned()) {
             ad.flush_checkpoints(None, MAX_REPLAY_PAGES, deadline);
         }
     }
@@ -194,10 +197,8 @@ mod enabled {
 
     /// Deletes checkpoints older than `max(checkpoint_ttl (7d), 3 * slowest detector interval)`.
     pub fn cleanup_old_checkpoints(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
-        let slowest_ms = engine
-            .job_hooks()
-            .ad()
-            .map(|ad| ad.max_detection_interval_ms())
+        let slowest_ms = crate::alerting_jobs::job_hooks(engine)
+            .and_then(|h| h.ad().map(|ad| ad.max_detection_interval_ms()))
             .unwrap_or(0);
         let ttl_ms = CHECKPOINT_TTL_MS.max(slowest_ms.saturating_mul(3));
         delete_older_than(
@@ -263,9 +264,10 @@ mod enabled {
         if records.is_empty() {
             return None;
         }
-        let store = ad
-            .result_store()
-            .unwrap_or_else(|| Arc::new(IndexResultStore::new(Arc::downgrade(engine.job_hooks()))));
+        let store = ad.result_store().unwrap_or_else(|| {
+            let hooks = crate::alerting_jobs::job_hooks(engine).expect("job hooks");
+            Arc::new(IndexResultStore::new(Arc::downgrade(&hooks)))
+        });
         let mut last_err = String::new();
         for attempt in 0..MAX_WRITE_RETRIES {
             match store.store_batch(records) {
@@ -431,7 +433,7 @@ mod enabled {
             return false;
         };
         if write_ok
-            && let Some(ad) = engine.job_hooks().ad()
+            && let Some(ad) = crate::alerting_jobs::job_hooks(engine).and_then(|h| h.ad().cloned())
             && let Some(store) = ad.checkpoint_store()
         {
             let items = ad.collect_due_checkpoints(

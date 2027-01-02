@@ -118,7 +118,7 @@ impl GenServer {
             },
             0,
         );
-        let engine = SingleNodeEngine::new().expect("engine");
+        let engine = quorix_http::new_engine().expect("engine");
         engine.set_neural_provider(Arc::new(StubNeural));
         let store = Arc::clone(engine.security_config_store());
         store

@@ -9,7 +9,7 @@ use quorix_common::{
     ClusterStateDelta, IndexSettingsUpdate, IndexUuid, LocalWalMetadataStore, MetadataStore,
     ThreadPoolRegistry,
 };
-use quorix_http::{DEFAULT_INDEXING_BUFFER_BYTES, SingleNodeEngine};
+use quorix_http::DEFAULT_INDEXING_BUFFER_BYTES;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -295,7 +295,7 @@ async fn reopen_index_with_bad_stored_setting_succeeds() {
             LocalWalMetadataStore::open(&wal, cluster_uuid, "setting-values").expect("open wal"),
         );
         let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-        let engine = SingleNodeEngine::with_store_and_persistence(
+        let engine = quorix_http::engine_with_store_and_persistence(
             Arc::clone(&store),
             pools,
             DEFAULT_INDEXING_BUFFER_BYTES,
@@ -335,7 +335,7 @@ async fn reopen_index_with_bad_stored_setting_succeeds() {
         LocalWalMetadataStore::open(&wal, cluster_uuid, "setting-values").expect("reopen wal"),
     );
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let reopened = SingleNodeEngine::with_store_and_persistence(
+    let reopened = quorix_http::engine_with_store_and_persistence(
         Arc::clone(&reopened_store),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,
@@ -469,7 +469,7 @@ async fn upgraded_102_indices_templates_and_clone_keep_working() {
         .expect("seed legacy template");
 
     let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
-    let engine = SingleNodeEngine::with_store_and_persistence(
+    let engine = quorix_http::engine_with_store_and_persistence(
         Arc::clone(&store),
         pools,
         DEFAULT_INDEXING_BUFFER_BYTES,

@@ -19,9 +19,7 @@ use quorix_common::{
     MaskingAlgorithm, Principal, SecurityContext, SegmentUlid, Tenant,
 };
 use quorix_conformance::{ConformanceHttpClient, HttpRequest};
-use quorix_http::{
-    HttpMethod, SECURITY_API_OPERATIONS, SECURITY_API_ROUTE_COUNT, SingleNodeEngine,
-};
+use quorix_http::{HttpMethod, SECURITY_API_OPERATIONS, SECURITY_API_ROUTE_COUNT};
 use quorix_index::{
     BkdFieldBuilder, BkdKeyKind, BkdRangeQuery, BkdSectionWriter, DEFAULT_STAR_TREE_NAME,
     DlsBitsetProvider, DocValuesSectionWriter, FieldBm25Stats, FieldInfoEntry, FieldInfosProto,
@@ -1272,7 +1270,7 @@ async fn story_28_security_epoch_and_sync_audit_events(client: &ConformanceHttpC
     );
 
     // In-process store verifies synchronous audit event append + epoch bump per mutation.
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let store = engine.security_config_store();
     assert_eq!(store.current_security_epoch(), 0);
     let outcome = store
@@ -1366,7 +1364,7 @@ async fn story_29_rbac_multi_role_dls_or_union_and_user_name_bypass(
     );
 
     // In-process evaluator verifies multi-role DLS OR-union and cache bypass semantics.
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let store = engine.security_config_store();
     for (name, clause) in [
         ("dls_team_a", r#"{"term":{"team":"a"}}"#),

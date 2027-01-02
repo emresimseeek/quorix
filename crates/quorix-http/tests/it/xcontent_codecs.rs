@@ -20,8 +20,8 @@ use quorix_http::xcontent::smile::{
 };
 use quorix_http::xcontent::yaml::{YAML_MAX_ALIAS_EXPANSIONS, decode_yaml_to_json};
 use quorix_http::{
-    CoreHttpHandler, FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle,
-    SingleNodeEngine, XContentType, decode_to_json, encode_from_json, fuzz_smile_decoder,
+    CoreHttpHandler, FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, XContentType,
+    decode_to_json, encode_from_json, fuzz_smile_decoder,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -91,7 +91,7 @@ async fn start_node() -> Node {
         .await
         .expect("bind");
     let addr = server.local_addr();
-    let engine = SingleNodeEngine::new().expect("engine");
+    let engine = quorix_http::new_engine().expect("engine");
     let handler = Arc::new(CoreHttpHandler::new(Arc::clone(&engine), info));
     let handle = server.start(handler);
     Node {
