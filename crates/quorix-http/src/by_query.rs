@@ -1128,10 +1128,16 @@ fn check_reindex_fields(
         .find(|key| !REINDEX_DEST_KEYS.contains(&key.as_str()))
     {
         return Err(QuorixError::Parsing {
-            reason: format!("[dest] unknown field [{key}]"),
+            reason: format!(
+                "{}[reindex] failed to parse field [dest]",
+                crate::sax::parser::XCONTENT_PARSE_PREFIX
+            ),
             line: None,
             col: None,
-            caused_by: None,
+            caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                "x_content_parse_exception",
+                format!("[dest] unknown field [{key}]"),
+            ))),
         });
     }
     Ok(())
@@ -2620,7 +2626,7 @@ impl Writer<'_> {
                             return Ok(());
                         }
                         CtxOp::Delete => delete = true,
-                        CtxOp::Index => source = mutation.source,
+                        CtxOp::Index | CtxOp::Create => source = mutation.source,
                     }
                 }
                 batch.requests += 1;
@@ -2697,7 +2703,7 @@ impl Writer<'_> {
                             return Ok(());
                         }
                         CtxOp::Delete => delete = true,
-                        CtxOp::Index => source = mutation.source,
+                        CtxOp::Index | CtxOp::Create => source = mutation.source,
                     }
                 }
                 batch.requests += 1;
@@ -2892,7 +2898,7 @@ impl Writer<'_> {
                     return Ok(false);
                 }
                 CtxOp::Delete => delete = true,
-                CtxOp::Index => source = mutation.source,
+                CtxOp::Index | CtxOp::Create => source = mutation.source,
             }
         }
         if count_request {
@@ -2975,7 +2981,7 @@ impl Writer<'_> {
                     return Ok(false);
                 }
                 CtxOp::Delete => delete = true,
-                CtxOp::Index => source = mutation.source,
+                CtxOp::Index | CtxOp::Create => source = mutation.source,
             }
         }
         if count_request {

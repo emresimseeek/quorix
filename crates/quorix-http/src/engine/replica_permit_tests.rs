@@ -995,3 +995,155 @@ fn untracked_recovery_budget_caps_node_and_releases_on_checkpoint_close_and_dele
     engine.delete_index("u2").expect("delete u2");
     assert_eq!(engine.untracked_retained_budget.used_bytes(), 0);
 }
+
+#[test]
+fn finish_recovery_accepts_legacy_copy_to_records_under_strict_and_bad_target() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let uuid = engine
+        .create_index(
+            "legacy_ct",
+            br#"{
+                "mappings": {
+                    "dynamic": "strict",
+                    "properties": {
+                        "kw_num": { "type": "keyword", "copy_to": "num_dst" },
+                        "num_dst": { "type": "long" },
+                        "src": { "type": "keyword", "copy_to": "unmapped_dst" }
+                    }
+                }
+            }"#,
+        )
+        .expect("index")
+        .uuid;
+
+    // Live primary writes still enforce target-type coercion and strict dynamic mapping.
+    assert!(matches!(
+        engine.index_doc(
+            "legacy_ct",
+            Some("bad_live"),
+            br#"{"kw_num":"not_a_number"}"#,
+            &WriteOptions::default(),
+        ),
+        Err(QuorixError::MapperParsing { .. })
+    ));
+    assert!(matches!(
+        engine.index_doc(
+            "legacy_ct",
+            Some("strict_live"),
+            br#"{"src":"hello"}"#,
+            &WriteOptions::default(),
+        ),
+        Err(QuorixError::StrictDynamicMapping { .. })
+    ));
+
+    // Records acknowledged by an older release replay cleanly on startup recovery.
+    let legacy_ops = vec![
+        ReplicatedOp {
+            seq_no: 0,
+            primary_term: 1,
+            version: 1,
+            id: "old_bad".to_owned(),
+            kind: OpKind::Index {
+                source: Bytes::from_static(br#"{"kw_num":"not_a_number"}"#),
+                routing: None,
+            },
+        },
+        ReplicatedOp {
+            seq_no: 1,
+            primary_term: 1,
+            version: 1,
+            id: "old_strict".to_owned(),
+            kind: OpKind::Index {
+                source: Bytes::from_static(br#"{"src":"hello"}"#),
+                routing: None,
+            },
+        },
+    ];
+    engine
+        .finish_unit_recovery("legacy_ct", 0, -1, 1, None, legacy_ops, false)
+        .expect("recover legacy copy_to records");
+    for id in ["old_bad", "old_strict"] {
+        assert!(
+            engine
+                .get_doc("legacy_ct", id, true, false)
+                .expect("get recovered doc")
+                .is_some(),
+            "recovered document {id} missing"
+        );
+    }
+
+    // Replica apply uses the same lenient path and does not leave the replica blocked.
+    engine
+        .apply_replicated_ops(
+            &uuid,
+            1,
+            vec![ReplicatedOp {
+                seq_no: 2,
+                primary_term: 1,
+                version: 1,
+                id: "rep_bad".to_owned(),
+                kind: OpKind::Index {
+                    source: Bytes::from_static(br#"{"kw_num":"still_not_a_number"}"#),
+                    routing: None,
+                },
+            }],
+            true,
+        )
+        .expect("replica apply legacy copy_to record");
+    assert!(
+        engine
+            .get_doc("legacy_ct", "rep_bad", true, false)
+            .expect("get replicated doc")
+            .is_some()
+    );
+
+    // Resize copy (`_split`/`_shrink`/`_clone` via `resize_copy_target`) also uses the lenient
+    // path so documents acknowledged before stricter `copy_to` checks can still be copied.
+    let resize_target_uuid = engine
+        .create_index(
+            "legacy_ct_copy",
+            br#"{
+                "mappings": {
+                    "dynamic": "strict",
+                    "properties": {
+                        "kw_num": { "type": "keyword", "copy_to": "num_dst" },
+                        "num_dst": { "type": "long" },
+                        "src": { "type": "keyword", "copy_to": "unmapped_dst" }
+                    }
+                }
+            }"#,
+        )
+        .expect("resize target index")
+        .uuid;
+    engine
+        .index_doc(
+            "legacy_ct_copy",
+            Some("resize_bad"),
+            br#"{"kw_num":"not_a_number"}"#,
+            &WriteOptions {
+                resize_copy_target: Some(resize_target_uuid),
+                ..WriteOptions::default()
+            },
+        )
+        .expect("resize copy bad mapped copy_to");
+    engine
+        .index_doc(
+            "legacy_ct_copy",
+            Some("resize_strict"),
+            br#"{"src":"hello"}"#,
+            &WriteOptions {
+                resize_copy_target: Some(resize_target_uuid),
+                ..WriteOptions::default()
+            },
+        )
+        .expect("resize copy strict unmapped copy_to");
+    for id in ["resize_bad", "resize_strict"] {
+        assert!(
+            engine
+                .get_doc("legacy_ct_copy", id, true, false)
+                .expect("get copied doc")
+                .is_some(),
+            "copied document {id} missing"
+        );
+    }
+}

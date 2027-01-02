@@ -35,6 +35,7 @@ Quorix answers are compared with OpenSearch 3.10.1 before each release. This pag
 ## Security, errors, and smaller differences
 
 - With field rules or masking, `collapse` with `inner_hits` on a masked field returns HTTP `400`.
+- `composite` pagination with `[date_histogram, terms(keyword), terms(boolean)]` returns the lexicographically next bucket after `after` (for example `(1459044000000, "beta", false)` after `(1459044000000, "alpha", true)`), whereas OpenSearch 3.10.1 skips that bucket on both 1- and 2-shard indices.
 - Error messages can differ in wording while HTTP status and error type match. Some invalid requests that OpenSearch answers with HTTP `500` return HTTP `400`.
 - Scores, distances, and `explain` text can differ in the last digit.
 - `HEAD` responses omit `Content-Length`, `refresh=wait_for` refreshes immediately, and `_tasks` omits child tasks.

@@ -291,7 +291,9 @@ impl SingleNodeEngine {
                             };
                             return Ok((noop_out, None));
                         }
-                        quorix_query::CtxOp::Index => mutation.updated_source.unwrap_or(seed),
+                        quorix_query::CtxOp::Index | quorix_query::CtxOp::Create => {
+                            mutation.updated_source.unwrap_or(seed)
+                        }
                     }
                 } else if let Some(upsert) = &request.upsert {
                     let source = canonical_source(&mut state.arena, upsert)?;
@@ -414,7 +416,7 @@ impl SingleNodeEngine {
                         if_primary_term: current.primary_term,
                     };
                     match mutation.op {
-                        quorix_query::CtxOp::Noop => {
+                        quorix_query::CtxOp::Noop | quorix_query::CtxOp::Create => {
                             let vmap = shard.pool.live_version_map();
                             let entry = vmap.get_or_published(id);
                             (
@@ -738,7 +740,7 @@ impl SingleNodeEngine {
                                 };
                                 return Ok((noop_out, None));
                             }
-                            quorix_query::CtxOp::Index => (
+                            quorix_query::CtxOp::Index | quorix_query::CtxOp::Create => (
                                 mutation.updated_source.unwrap_or(raw_seed),
                                 !request.via_bulk,
                             ),
@@ -797,7 +799,7 @@ impl SingleNodeEngine {
                             now_millis,
                         })?;
                         match mutation.op {
-                            quorix_query::CtxOp::Noop => {
+                            quorix_query::CtxOp::Noop | quorix_query::CtxOp::Create => {
                                 shard.stats.noop_update.fetch_add(1, Ordering::Relaxed);
                                 let outcome = WriteOutcome {
                                     index: shard.name.clone(),

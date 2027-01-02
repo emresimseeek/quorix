@@ -658,7 +658,7 @@ impl ByQueryService {
                             quorix_query::CtxOp::Delete => {
                                 effective_op = ByQueryWriteOp::Delete;
                             }
-                            quorix_query::CtxOp::Index => {
+                            quorix_query::CtxOp::Index | quorix_query::CtxOp::Create => {
                                 if let Some(updated) = mutation.updated_source {
                                     doc.source_json = String::from_utf8(updated).map_err(|e| {
                                         QuorixError::Internal {

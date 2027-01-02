@@ -68,8 +68,10 @@ pub struct DataStreamStats {
 #[derive(Clone, Copy)]
 pub(crate) enum WriteMode {
     /// A write of this node's primary. `persist_wal` appends the WAL record before the memory
-    /// changes; without it the caller queues the record for a group commit.
-    Primary { persist_wal: bool },
+    /// changes; without it the caller queues the record for a group commit. `lenient` is set for
+    /// internal resize copies (`_split`/`_shrink`/`_clone`) so documents acknowledged by an older
+    /// release stay readable instead of failing stricter validation.
+    Primary { persist_wal: bool, lenient: bool },
     /// An operation of the WAL or of another copy with exactly its sequence number and version.
     /// A copy (`replica`) never changes the mapping.
     Replicated {

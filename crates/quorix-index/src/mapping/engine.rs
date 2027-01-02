@@ -450,7 +450,10 @@ enum ParseStep {
 /// 3.10.1 default dynamic mapping behavior).
 #[derive(Debug, Clone, Copy)]
 pub struct MappingEngine {
-    validate_percolator: bool,
+    /// Strict validation is enabled for live client writes and disabled for lenient internal
+    /// re-parsing paths (WAL replay, peer recovery, replica apply, `_split`/`_shrink`/`_clone`
+    /// resize copies, and term vectors) so already-acknowledged records always stay readable.
+    strict_validation: bool,
 }
 
 impl Default for MappingEngine {
@@ -464,17 +467,20 @@ impl MappingEngine {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            validate_percolator: true,
+            strict_validation: true,
         }
     }
 
-    /// Enables or disables index-time validation of unmapped fields in stored percolator queries.
+    /// Enables or disables strict index-time validation.
     ///
-    /// Replicated writes, WAL replay, and recovery disable this check so records accepted by a
-    /// primary or written by an older version always open.
+    /// Live primary writes keep this enabled. Lenient internal re-parsing paths — replicated
+    /// writes, WAL replay, peer recovery, `_split`/`_shrink`/`_clone` resize copies, and term
+    /// vectors — disable it so records accepted by a primary or written by an older release
+    /// always open and copy cleanly (covering unmapped percolator fields, `constant_keyword`
+    /// nulls, refused scalar shapes, `geo_point`/`xy_point` parsing, and `copy_to` target checks).
     #[must_use]
-    pub const fn with_validate_percolator(mut self, validate: bool) -> Self {
-        self.validate_percolator = validate;
+    pub const fn with_strict_validation(mut self, strict: bool) -> Self {
+        self.strict_validation = strict;
         self
     }
 
@@ -686,7 +692,7 @@ impl MappingEngine {
             index_name,
             mapping,
             settings,
-            validate_percolator: self.validate_percolator,
+            strict_validation: self.strict_validation,
             raw_str,
             scratch,
             staged: BTreeMap::new(),
@@ -895,7 +901,7 @@ struct EvalContext<'m, 'r, 's> {
     index_name: &'m str,
     mapping: &'m IndexMapping,
     settings: &'m IndexSettings,
-    validate_percolator: bool,
+    strict_validation: bool,
     raw_str: &'r str,
     scratch: &'s MappingScratch,
     staged: BTreeMap<String, FieldMapping>,
@@ -1245,7 +1251,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                         if let Some(nv) = existing.null_value.as_deref() {
                             self.emit_null_value(full_path, existing, nv);
                         } else if existing.field_type == FieldType::ConstantKeyword
-                            && self.validate_percolator
+                            && self.strict_validation
                         {
                             let err = mapper_err(self.index_name, String::new());
                             return Err(self.value_failed(full_path, existing, node, err));
@@ -1333,7 +1339,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                             .get("percolator.map_unmapped_fields_as_text")
                                     })
                                     .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                                if self.validate_percolator && !map_unmapped_as_text {
+                                if self.strict_validation && !map_unmapped_as_text {
                                     let mut json = String::new();
                                     self.node_json(SaxNode::Object { head }, &mut json, 0);
                                     if let Some(name) =
@@ -1638,6 +1644,17 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         field: &FieldMapping,
         node: SaxNode,
     ) -> QuorixResult<()> {
+        let mut visited = Vec::new();
+        self.emit_for_field_inner(full_path, field, node, &mut visited)
+    }
+
+    fn emit_for_field_inner(
+        &mut self,
+        full_path: &str,
+        field: &FieldMapping,
+        node: SaxNode,
+        visited: &mut Vec<String>,
+    ) -> QuorixResult<()> {
         if field.field_type == FieldType::Completion {
             return match node {
                 SaxNode::Str(_) => {
@@ -1723,8 +1740,15 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
 
         // Propagate `copy_to` targets (cycle-safe; never alters `_source`).
         if !field.copy_to.is_empty() {
-            let mut visited = vec![full_path.to_owned()];
-            self.emit_copy_to(&field.copy_to, &val, &mut visited);
+            let pushed = !visited.iter().any(|v| v == full_path);
+            if pushed {
+                visited.push(full_path.to_owned());
+            }
+            let res = self.emit_copy_to(&field.copy_to, node, visited);
+            if pushed {
+                visited.pop();
+            }
+            res?;
         }
 
         // Emit automatic `_2gram`, `_3gram`, and `_index_prefix` sub-tokens for search_as_you_type.
@@ -1812,8 +1836,15 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     self.record_emitted(&mf_path, mf_val.clone());
                 }
                 if !mf_def.copy_to.is_empty() {
-                    let mut visited = vec![mf_path.clone()];
-                    self.emit_copy_to(&mf_def.copy_to, &mf_val, &mut visited);
+                    let pushed = !visited.iter().any(|v| v == &mf_path);
+                    if pushed {
+                        visited.push(mf_path.clone());
+                    }
+                    let res = self.emit_copy_to(&mf_def.copy_to, node, visited);
+                    if pushed {
+                        visited.pop();
+                    }
+                    res?;
                 }
             }
         }
@@ -1824,46 +1855,76 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
     fn emit_copy_to(
         &mut self,
         targets: &[String],
-        val: &MappedValue<'r>,
+        node: SaxNode,
         visited: &mut Vec<String>,
-    ) {
+    ) -> QuorixResult<()> {
         for target in targets {
             if target.is_empty() || visited.iter().any(|v| v == target) {
                 continue;
             }
             visited.push(target.clone());
-            let target_field = self.lookup_field_cow(target);
-            let next_copy = target_field
-                .as_ref()
-                .map(|f| f.copy_to.clone())
-                .unwrap_or_default();
-            if let Some(tf) = target_field {
-                if tf.indexed || tf.doc_values {
-                    let copied = match (tf.field_type, val) {
-                        (FieldType::Text, MappedValue::Keyword(s)) => MappedValue::Text(s.clone()),
-                        (FieldType::Keyword, MappedValue::Text(s)) => {
-                            MappedValue::Keyword(s.clone())
+            let target_field = self.lookup_field_cow(target).map(Cow::into_owned);
+            let res = if let Some(tf) = target_field {
+                self.emit_for_field_inner(target, &tf, node, visited)
+            } else {
+                let (parents, leaf_key) = self.split_path_for_disable_objects(target);
+                let mut cur_dynamic = self.mapping.dynamic;
+                let mut parent_path = String::new();
+                let mut disabled = false;
+                for seg in &parents {
+                    parent_path = join_path(&parent_path, seg);
+                    if let Some(pf) = self.lookup_field(&parent_path) {
+                        if pf.enabled == Some(false) {
+                            disabled = true;
+                            break;
                         }
-                        _ => val.clone(),
-                    };
-                    let within_limit = match (tf.field_type, &copied, tf.ignore_above) {
-                        (FieldType::Keyword, MappedValue::Keyword(s), Some(lim)) => {
-                            s.encode_utf16().count() <= lim as usize
+                        if let Some(d) = pf.dynamic {
+                            cur_dynamic = d;
                         }
-                        _ => true,
-                    };
-                    if within_limit {
-                        self.record_emitted(target, copied);
                     }
                 }
-            } else {
-                self.record_emitted(target, val.clone());
-            }
-            if !next_copy.is_empty() {
-                self.emit_copy_to(&next_copy, val, visited);
-            }
+                if disabled {
+                    Ok(())
+                } else {
+                    let allowed = cur_dynamic.allows_templates()
+                        && self.scalar_matches_template(leaf_key, target, node);
+                    match cur_dynamic.resolved(allowed) {
+                        DynamicMappingMode::False | DynamicMappingMode::FalseAllowTemplates => {
+                            Ok(())
+                        }
+                        DynamicMappingMode::Strict | DynamicMappingMode::StrictAllowTemplates => {
+                            let ctx_path = if parents.is_empty() {
+                                ""
+                            } else {
+                                parent_path.as_str()
+                            };
+                            Err(strict_err(
+                                self.index_name,
+                                cur_dynamic,
+                                leaf_key,
+                                ctx_of(ctx_path),
+                            ))
+                        }
+                        DynamicMappingMode::True => {
+                            let inferred = self.infer_dynamic_field(leaf_key, target, node)?;
+                            self.stage_leaf_field(target, inferred.clone())?;
+                            self.emit_for_field_inner(target, &inferred, node, visited)
+                        }
+                    }
+                }
+            };
             visited.pop();
+            if let Err(err) = res {
+                // WAL replay, peer recovery, replica apply, and resize copies run with
+                // `strict_validation == false`. A record accepted before stricter `copy_to` checks
+                // (unmapped target under `dynamic: "strict"` or value rejected by the mapped
+                // target) must not fail recovery or resize and leave the shard closed.
+                if self.strict_validation {
+                    return Err(err);
+                }
+            }
         }
+        Ok(())
     }
 
     /// Reads `node` as a value of `field`; a value that does not fit is an error that says why.
@@ -1874,7 +1935,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         node: SaxNode,
         ignored: &mut bool,
     ) -> QuorixResult<Option<MappedValue<'r>>> {
-        let result = if self.validate_percolator && self.is_refused_scalar(field.field_type, node) {
+        let result = if self.strict_validation && self.is_refused_scalar(field.field_type, node) {
             Err(mapper_err(self.index_name, String::new()))
         } else {
             self.coerce_scalar_inner(full_path, field, node, ignored)
@@ -3070,7 +3131,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         PointRules {
             ignore_z: field_ignore_z(field),
             ignore_malformed: self.ignores_malformed(field),
-            lenient: !self.validate_percolator,
+            lenient: !self.strict_validation,
         }
     }
 

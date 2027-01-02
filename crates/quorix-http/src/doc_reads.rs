@@ -360,9 +360,10 @@ fn parse_item(object: &serde_json::Map<String, Value>) -> QuorixResult<MgetItem>
             }
             "_source" => item.filter = Some(source_filter_of(value)?),
             other => {
-                return Err(parsing(format!(
-                    "failed to parse multi get request. unknown field [{other}]"
-                )));
+                return Err(QuorixError::ParseException {
+                    reason: format!("failed to parse multi get request. unknown field [{other}]"),
+                    caused_by: None,
+                });
             }
         }
     }
