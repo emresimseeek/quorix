@@ -73,7 +73,7 @@ pub const FUZZ_TARGET_NAMES: &[&str] = &[
     "fuzz_wasm_host",
 ];
 
-/// Result of scanning all 19 workspace crates for `#![allow(unsafe_code)]` and `unsafe` items.
+/// Result of scanning all workspace crates for `#![allow(unsafe_code)]` and `unsafe` items.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsafeAuditReport {
     pub crate_count: usize,
