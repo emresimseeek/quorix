@@ -47,7 +47,8 @@ fn collapse_single(q: &mut Query) {
             if b.must.len() + b.should.len() == 1
                 && b.filter.is_empty()
                 && b.must_not.is_empty()
-                && (b.should.is_empty() || required_should(b) <= 1) =>
+                && ((b.should.is_empty() && required_should(b) == 0)
+                    || (!b.should.is_empty() && required_should(b) <= 1)) =>
         {
             let c = b.must.pop().or_else(|| b.should.pop());
             (c, b.boost)
@@ -262,7 +263,10 @@ fn inline_required(b: &mut BoolQuery, filters: &mut Vec<Query>, expand: Expand<'
     for c in std::mem::take(&mut b.must) {
         match c {
             Query::Bool(inner)
-                if inner.boost == 1.0 && inner.should.is_empty() && !inner.must.is_empty() =>
+                if inner.boost == 1.0
+                    && inner.should.is_empty()
+                    && !inner.must.is_empty()
+                    && inner.effective_minimum_should_match() == 0 =>
             {
                 b.must.extend(inner.must);
                 for f in &inner.filter {

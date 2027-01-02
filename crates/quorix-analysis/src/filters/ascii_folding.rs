@@ -423,6 +423,10 @@ impl AsciiFoldingFilter {
 }
 
 impl TokenFilter for AsciiFoldingFilter {
+    fn is_multi_term_aware(&self) -> bool {
+        true
+    }
+
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         if token.text.is_ascii() {
             out.emit(token);

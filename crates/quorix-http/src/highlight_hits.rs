@@ -938,12 +938,19 @@ pub(crate) fn compute_highlights_in_scope(
                         .collect()
                 } else {
                     let limit = cf.number_of_fragments;
+                    let defer_no_match = cf.highlight_type == HighlightType::Plain
+                        && cut_texts.len() > 1
+                        && cfg.no_match_size > 0;
                     let mut all = Vec::new();
-                    for text in cut_texts {
+                    let mut value_cfg = cfg.clone();
+                    if defer_no_match {
+                        value_cfg.no_match_size = 0;
+                    }
+                    for text in &cut_texts {
                         all.extend(highlight_field_prepared(
                             &cf.name,
                             text,
-                            &cfg,
+                            &value_cfg,
                             prepared,
                             &single_ctx,
                         )?);
@@ -951,6 +958,18 @@ pub(crate) fn compute_highlights_in_scope(
                             all.truncate(limit);
                             break;
                         }
+                    }
+                    if defer_no_match
+                        && all.is_empty()
+                        && let Some(first) = cut_texts.first()
+                    {
+                        all.extend(highlight_field_prepared(
+                            &cf.name,
+                            first,
+                            &cfg,
+                            prepared,
+                            &single_ctx,
+                        )?);
                     }
                     all
                 };

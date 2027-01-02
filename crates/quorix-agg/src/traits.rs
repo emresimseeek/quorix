@@ -7,7 +7,7 @@ use quorix_common::{
 };
 use quorix_index::ColumnKind;
 use quorix_index::SegmentReader;
-use quorix_query::SelectionMask;
+use quorix_query::{AnalyzerRegistry, SelectionMask};
 
 use crate::ast::MetricResult;
 use crate::partial::PartialRun;
@@ -48,6 +48,7 @@ pub struct AggContext<'a> {
     nested_path: Option<&'a str>,
     declared: Option<&'a DeclaredFields>,
     partial: Option<&'a PartialRun>,
+    analyzers: Option<&'a AnalyzerRegistry>,
     skip_one_pass: bool,
 }
 
@@ -64,6 +65,7 @@ impl<'a> AggContext<'a> {
             nested_path: None,
             declared: None,
             partial: None,
+            analyzers: None,
             skip_one_pass: false,
         }
     }
@@ -113,8 +115,23 @@ impl<'a> AggContext<'a> {
             nested_path: path,
             declared: self.declared,
             partial: self.partial,
+            analyzers: self.analyzers,
             skip_one_pass: self.skip_one_pass,
         }
+    }
+
+    /// Uses the index's configured analyzer registry for query-bearing aggregations.
+    #[must_use]
+    pub const fn with_analyzers(self, analyzers: &'a AnalyzerRegistry) -> Self {
+        Self {
+            analyzers: Some(analyzers),
+            ..self
+        }
+    }
+
+    /// Index analyzer registry supplied by the caller, if any.
+    pub(crate) const fn analyzers(&self) -> Option<&'a AnalyzerRegistry> {
+        self.analyzers
     }
 
     /// Takes the column kinds from `fields` where no segment maps a field.

@@ -19,7 +19,7 @@ use crate::ast::{
     DateHistogramResult, DateHistogramSpec, MetricAggSpec, MetricResult, TermsAggSpec, TermsBucket,
     TermsResult,
 };
-use crate::executor::{execute_aggs_all_docs_fallback, execute_aggs_with_masks};
+use crate::executor::execute_aggs_with_masks;
 use crate::histogram::format_epoch_millis;
 use quorix_query::SelectionMask;
 
@@ -73,6 +73,20 @@ pub fn execute_aggs_with_star_tree_stats_cancel(
     breaker: Option<&CircuitBreakerRegistry>,
     cancel: Option<&quorix_common::CancellationToken>,
 ) -> QuorixResult<(BTreeMap<String, AggResult>, StarTreeExecutionStats)> {
+    execute_aggs_with_star_tree_stats_cancel_and_analyzers(
+        tree, segments, sec, breaker, cancel, None,
+    )
+}
+
+/// [`execute_aggs_with_star_tree_stats_cancel`] using an index analyzer registry on fallback.
+pub fn execute_aggs_with_star_tree_stats_cancel_and_analyzers(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
+    analyzers: Option<&quorix_query::AnalyzerRegistry>,
+) -> QuorixResult<(BTreeMap<String, AggResult>, StarTreeExecutionStats)> {
     if !segments.is_empty()
         && !tree.is_empty()
         && !sec.has_dls()
@@ -82,7 +96,9 @@ pub fn execute_aggs_with_star_tree_stats_cancel(
         return Ok((results, stats));
     }
 
-    let results = execute_aggs_all_docs_fallback(tree, segments, sec, breaker, cancel)?;
+    let results = crate::executor::execute_aggs_all_docs_fallback_with_analyzers(
+        tree, segments, sec, breaker, cancel, analyzers,
+    )?;
     let stats = StarTreeExecutionStats {
         star_tree_segments_used: 0,
         fallback_segments_used: segments.len(),

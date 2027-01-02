@@ -296,15 +296,25 @@ pub fn execute_aggs_reference(
 
 /// Internal fallback entry point executing the standard 1024-doc scan without `STAR_TREE`
 /// recursion.
-pub(crate) fn execute_aggs_all_docs_fallback(
+pub(crate) fn execute_aggs_all_docs_fallback_with_analyzers(
     tree: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     breaker: Option<&CircuitBreakerRegistry>,
     cancel: Option<&quorix_common::CancellationToken>,
+    analyzers: Option<&quorix_query::AnalyzerRegistry>,
 ) -> QuorixResult<BTreeMap<String, AggResult>> {
     let all = MatchSource::all(segments.len());
-    execute_aggs_with_matches_and_scores(tree, segments, sec, breaker, cancel, &all, |_, _| 1.0_f32)
+    execute_aggs_with_matches_and_scores_and_analyzers(
+        tree,
+        segments,
+        sec,
+        breaker,
+        cancel,
+        analyzers,
+        &all,
+        |_, _| 1.0_f32,
+    )
 }
 
 /// Executes all aggregations in `tree` over `segments` using caller-supplied per-batch
@@ -382,9 +392,40 @@ pub fn execute_aggs_with_matches_and_scores<S>(
 where
     S: Fn(usize, u32) -> f32 + Sync,
 {
+    execute_aggs_with_matches_and_scores_and_analyzers(
+        tree,
+        segments,
+        sec,
+        breaker,
+        cancel,
+        None,
+        matches,
+        score_for_doc,
+    )
+}
+
+/// [`execute_aggs_with_matches_and_scores`] using an index analyzer registry for query-bearing
+/// aggregations (`filter`, `filters`, `adjacency_matrix`, `significant_text`, `significant_terms`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_aggs_with_matches_and_scores_and_analyzers<S>(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
+    analyzers: Option<&quorix_query::AnalyzerRegistry>,
+    matches: &MatchSource,
+    score_for_doc: S,
+) -> QuorixResult<BTreeMap<String, AggResult>>
+where
+    S: Fn(usize, u32) -> f32 + Sync,
+{
     let mut ctx = AggContext::new(breaker).with_scores(&score_for_doc);
     if let Some(cancel) = cancel {
         ctx = ctx.with_cancel(cancel);
+    }
+    if let Some(analyzers) = analyzers {
+        ctx = ctx.with_analyzers(analyzers);
     }
     execute_aggs_inner(tree, segments, sec, ctx, Some(matches), matches.fill_fn())
 }
@@ -420,12 +461,46 @@ pub fn execute_aggs_per_index<S>(
 where
     S: Fn(usize, u32) -> f32 + Sync,
 {
+    execute_aggs_per_index_with_analyzers(
+        tree,
+        segments,
+        sec,
+        breaker,
+        cancel,
+        None,
+        owners,
+        index_names,
+        matches,
+        score_for_doc,
+    )
+}
+
+/// [`execute_aggs_per_index`] using an index analyzer registry for query-bearing aggregations.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_aggs_per_index_with_analyzers<S>(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
+    analyzers: Option<&quorix_query::AnalyzerRegistry>,
+    owners: &[usize],
+    index_names: &[String],
+    matches: Option<&MatchSource>,
+    score_for_doc: S,
+) -> QuorixResult<BTreeMap<String, AggResult>>
+where
+    S: Fn(usize, u32) -> f32 + Sync,
+{
     let mut ctx = AggContext::new(breaker)
         .with_scores(&score_for_doc)
         .with_owners(owners)
         .with_index_names(index_names);
     if let Some(cancel) = cancel {
         ctx = ctx.with_cancel(cancel);
+    }
+    if let Some(analyzers) = analyzers {
+        ctx = ctx.with_analyzers(analyzers);
     }
     match matches {
         Some(matches) => {

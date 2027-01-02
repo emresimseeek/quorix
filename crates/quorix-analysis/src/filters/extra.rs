@@ -26,6 +26,10 @@ fn replace_chars(token: TokenRef<'_>, out: &mut TokenEmitter<'_>, f: impl Fn(cha
 pub struct UppercaseFilter;
 
 impl TokenFilter for UppercaseFilter {
+    fn is_multi_term_aware(&self) -> bool {
+        true
+    }
+
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         replace_chars(token, out, |c| {
             let mut up = c.to_uppercase();

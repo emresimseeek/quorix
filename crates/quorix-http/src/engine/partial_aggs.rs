@@ -55,12 +55,13 @@ impl SingleNodeEngine {
             None => (owners.as_slice(), resolved.indices.as_slice()),
         };
         let (aggs, total) = if all && !resolved.has_any_filter() && request.min_score.is_none() {
-            let aggs = quorix_agg::execute_partial(
+            let aggs = quorix_agg::execute_partial_with_analyzers(
                 tree,
                 segments,
                 sec,
                 Some(&breakers),
                 Some(&prepared.cancel),
+                Some(&prepared.analyzers),
                 agg_owners,
                 agg_names,
                 None,
@@ -89,12 +90,13 @@ impl SingleNodeEngine {
                 .map(|(matches, segment)| matches.count_live(&segment.effective_live_docs(sec)))
                 .sum();
             let matches = quorix_agg::MatchSource::new(docs);
-            let aggs = quorix_agg::execute_partial(
+            let aggs = quorix_agg::execute_partial_with_analyzers(
                 tree,
                 segments,
                 sec,
                 Some(&breakers),
                 Some(&prepared.cancel),
+                Some(&prepared.analyzers),
                 agg_owners,
                 agg_names,
                 Some(&matches),

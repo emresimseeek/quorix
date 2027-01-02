@@ -184,12 +184,19 @@ pub fn execute_filter_agg<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    let analyzers = AnalyzerRegistry::with_builtins();
+    let owned_analyzers;
+    let analyzers = match ctx.analyzers() {
+        Some(reg) => reg,
+        None => {
+            owned_analyzers = AnalyzerRegistry::with_builtins();
+            &owned_analyzers
+        }
+    };
     let (per_seg, doc_count) = eval_query_per_segment(
         &spec.filter,
         segments,
         sec,
-        &analyzers,
+        analyzers,
         ctx.breaker(),
         ctx.cancel(),
         fill_mask,
@@ -219,7 +226,14 @@ pub fn execute_filters_agg<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    let analyzers = AnalyzerRegistry::with_builtins();
+    let owned_analyzers;
+    let analyzers = match ctx.analyzers() {
+        Some(reg) => reg,
+        None => {
+            owned_analyzers = AnalyzerRegistry::with_builtins();
+            &owned_analyzers
+        }
+    };
     let (keys, queries): (Vec<Option<String>>, Vec<&Query>) = match &spec.filters {
         FiltersInput::Keyed(map) => (
             map.keys().map(|k| Some(k.clone())).collect(),
@@ -241,7 +255,7 @@ where
             query,
             segments,
             sec,
-            &analyzers,
+            analyzers,
             ctx.breaker(),
             ctx.cancel(),
             fill_mask,

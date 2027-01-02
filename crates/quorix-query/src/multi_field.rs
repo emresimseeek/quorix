@@ -106,7 +106,13 @@ pub(crate) fn resolve_cross_fields_plan(
     for f in &mut fields {
         f.boost *= crate::mapping_boost::boost_of_field(&q.mapping_boosts, &f.name);
     }
-    let groups = group_fields_by_analyzer(&fields, q.analyzer.as_deref(), &[segment], sec);
+    let groups = group_fields_by_analyzer(
+        &fields,
+        q.analyzer.as_deref(),
+        &q.search_analyzers,
+        &[segment],
+        sec,
+    );
     let mut resolved_groups = Vec::with_capacity(groups.len());
 
     for (analyzer_name, group_fields) in &groups {
@@ -1050,21 +1056,22 @@ fn split_cross_fields(
     if other.is_empty() {
         return Ok(None);
     }
-    let mut queries: Vec<Query> = group_fields_by_analyzer(&text, None, segments, sec)
-        .into_iter()
-        .map(|(_, group)| {
-            Query::MultiMatch(MultiMatchQuery {
-                fields: group
-                    .iter()
-                    .map(|f| format!("{}^{}", f.name, f.boost))
-                    .collect(),
-                boost: 1.0,
-                ..q.clone()
+    let mut queries: Vec<Query> =
+        group_fields_by_analyzer(&text, None, &q.search_analyzers, segments, sec)
+            .into_iter()
+            .map(|(_, group)| {
+                Query::MultiMatch(MultiMatchQuery {
+                    fields: group
+                        .iter()
+                        .map(|f| format!("{}^{}", f.name, f.boost))
+                        .collect(),
+                    boost: 1.0,
+                    ..q.clone()
+                })
             })
-        })
-        .collect();
+            .collect();
     // A normalizer is an analyzer of its own.
-    for (_, group) in group_fields_by_analyzer(&other, None, segments, sec) {
+    for (_, group) in group_fields_by_analyzer(&other, None, &[], segments, sec) {
         let mut leaves: Vec<Query> = group
             .into_iter()
             .map(|f| {
@@ -1116,6 +1123,19 @@ fn holds_text(field: &str, segments: &[&dyn SegmentReader], sec: &SecurityContex
         })
 }
 
+fn search_analyzer_of<'a>(q: &'a MultiMatchQuery, field: &str) -> Option<&'a str> {
+    q.search_analyzers
+        .iter()
+        .find(|(name, _)| name == field)
+        .map(|(_, sa)| sa.as_str())
+}
+
+fn effective_field_analyzer(q: &MultiMatchQuery, field: &str) -> Option<String> {
+    q.analyzer
+        .clone()
+        .or_else(|| search_analyzer_of(q, field).map(str::to_owned))
+}
+
 fn rewrite_multi_match_leaves(
     q: &MultiMatchQuery,
     segments: &[&dyn SegmentReader],
@@ -1136,6 +1156,7 @@ fn rewrite_multi_match_leaves(
             let queries = fields
                 .into_iter()
                 .map(|f| {
+                    let analyzer = effective_field_analyzer(q, &f.name);
                     Query::Match(MatchQuery {
                         fuzzy: q.fuzzy.clone(),
                         lenient,
@@ -1143,7 +1164,7 @@ fn rewrite_multi_match_leaves(
                         query: q.query.clone(),
                         operator: q.operator,
                         minimum_should_match: q.minimum_should_match.clone(),
-                        analyzer: q.analyzer.clone(),
+                        analyzer,
                         zero_terms_query: q.zero_terms_query,
                         boost: f.boost,
                         auto_generate_synonyms_phrase_query: true,
@@ -1160,6 +1181,7 @@ fn rewrite_multi_match_leaves(
             let should = fields
                 .into_iter()
                 .map(|f| {
+                    let analyzer = effective_field_analyzer(q, &f.name);
                     Query::Match(MatchQuery {
                         fuzzy: q.fuzzy.clone(),
                         lenient,
@@ -1167,7 +1189,7 @@ fn rewrite_multi_match_leaves(
                         query: q.query.clone(),
                         operator: q.operator,
                         minimum_should_match: q.minimum_should_match.clone(),
-                        analyzer: q.analyzer.clone(),
+                        analyzer,
                         zero_terms_query: q.zero_terms_query,
                         boost: f.boost,
                         auto_generate_synonyms_phrase_query: true,
@@ -1192,11 +1214,12 @@ fn rewrite_multi_match_leaves(
             let queries = fields
                 .into_iter()
                 .map(|f| {
+                    let analyzer = effective_field_analyzer(q, &f.name);
                     Query::MatchPhrase(MatchPhraseQuery {
                         field: f.name,
                         query: q.query.clone(),
                         slop: q.slop,
-                        analyzer: q.analyzer.clone(),
+                        analyzer,
                         zero_terms_query: q.zero_terms_query,
                         boost: f.boost,
                     })
@@ -1212,12 +1235,13 @@ fn rewrite_multi_match_leaves(
             let queries = fields
                 .into_iter()
                 .map(|f| {
+                    let analyzer = effective_field_analyzer(q, &f.name);
                     Query::MatchPhrasePrefix(MatchPhrasePrefixQuery {
                         field: f.name,
                         query: q.query.clone(),
                         slop: q.slop,
                         max_expansions: q.max_expansions,
-                        analyzer: q.analyzer.clone(),
+                        analyzer,
                         zero_terms_query: q.zero_terms_query,
                         boost: f.boost,
                     })
@@ -1233,6 +1257,7 @@ fn rewrite_multi_match_leaves(
             let should = fields
                 .into_iter()
                 .map(|f| {
+                    let analyzer = effective_field_analyzer(q, &f.name);
                     if f.name.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) {
                         // OpenSearch runs bool_prefix on `._index_prefix` as plain BM25 term queries.
                         Query::Match(MatchQuery {
@@ -1240,7 +1265,7 @@ fn rewrite_multi_match_leaves(
                             query: q.query.clone(),
                             operator: q.operator,
                             minimum_should_match: q.minimum_should_match.clone(),
-                            analyzer: q.analyzer.clone(),
+                            analyzer,
                             zero_terms_query: ZeroTermsQuery::None,
                             fuzzy: q.fuzzy.clone(),
                             lenient,
@@ -1254,7 +1279,7 @@ fn rewrite_multi_match_leaves(
                             query: q.query.clone(),
                             operator: q.operator,
                             minimum_should_match: q.minimum_should_match.clone(),
-                            analyzer: q.analyzer.clone(),
+                            analyzer,
                             fuzzy: q.fuzzy.clone(),
                             boost: f.boost,
                             mapping_boost: 1.0,
@@ -1513,13 +1538,20 @@ pub fn collect_multi_field_stats(
 pub(crate) fn group_fields_by_analyzer(
     fields: &[ResolvedField],
     override_analyzer: Option<&str>,
+    search_analyzers: &[(String, String)],
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
 ) -> Vec<(String, Vec<ResolvedField>)> {
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<ResolvedField>> = HashMap::new();
     for f in fields {
-        let analyzer_name = resolve_field_analyzer(&f.name, override_analyzer, segments, sec);
+        let field_override = override_analyzer.or_else(|| {
+            search_analyzers
+                .iter()
+                .find(|(name, _)| name == &f.name)
+                .map(|(_, sa)| sa.as_str())
+        });
+        let analyzer_name = resolve_field_analyzer(&f.name, field_override, segments, sec);
         if let Some(list) = groups.get_mut(&analyzer_name) {
             list.push(f.clone());
         } else {
@@ -1548,7 +1580,13 @@ pub(crate) fn cross_fields_clauses(
         return None;
     }
     let fields = expand_fields(&q.fields, segments, sec).ok()?;
-    let groups = group_fields_by_analyzer(&fields, q.analyzer.as_deref(), segments, sec);
+    let groups = group_fields_by_analyzer(
+        &fields,
+        q.analyzer.as_deref(),
+        &q.search_analyzers,
+        segments,
+        sec,
+    );
     let [(analyzer, _)] = groups.as_slice() else {
         return None;
     };
@@ -1641,7 +1679,13 @@ pub fn eval_cross_fields_window(
         f.boost *= crate::mapping_boost::boost_of_field(&q.mapping_boosts, &f.name);
     }
 
-    let groups = group_fields_by_analyzer(&fields, q.analyzer.as_deref(), &[segment], sec);
+    let groups = group_fields_by_analyzer(
+        &fields,
+        q.analyzer.as_deref(),
+        &q.search_analyzers,
+        &[segment],
+        sec,
+    );
     let mut group_max_scores = ScoreBuffer::new();
     let mut group_other_scores = ScoreBuffer::new();
     let mut matched_any_group = SelectionMask::new_empty();

@@ -115,9 +115,12 @@ pub fn parse_minimum_should_match(spec: &str) -> QuorixResult<MinimumShouldMatch
 fn parse_msm_simple(token: &str, full_spec: &str) -> QuorixResult<MsmSimple> {
     if let Some(pct_str) = token.strip_suffix('%') {
         let pct = pct_str.parse::<i32>().map_err(|_| {
-            parsing_error_no_pos(format!(
-                "invalid minimum_should_match percentage [{token}] in [{full_spec}]"
-            ))
+            QuorixError::query_creation_failed(QuorixError::Typed {
+                status: 400,
+                error_type: "number_format_exception".to_owned(),
+                reason: format!("For input string: \"{pct_str}\""),
+                caused_by: None,
+            })
         })?;
         Ok(MsmSimple::Percentage(pct as f32))
     } else {
@@ -4343,6 +4346,7 @@ impl<'de> QueryParser<'de> {
             minimum_should_match,
             slop,
             analyzer,
+            search_analyzers: Vec::new(),
             zero_terms_query,
             mapping_boosts: Vec::new(),
             boost,
@@ -7970,6 +7974,29 @@ mod partial_date_range_tests {
                 );
             }
             other => panic!("expected ParseException, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fractional_msm_percentage_returns_number_format_query_shard_error() {
+        let err = parse_query_dsl(
+            r#"{"bool":{"should":[{"term":{"a":"1"}},{"term":{"a":"2"}}],"minimum_should_match":"75.5%"}}"#,
+        )
+        .expect_err("fractional percentage must fail");
+        match err {
+            QuorixError::QueryShard { reason, cause } => {
+                assert_eq!(reason, "failed to create query: For input string: \"75.5\"");
+                match cause.as_deref() {
+                    Some(QuorixError::Typed {
+                        error_type, reason, ..
+                    }) => {
+                        assert_eq!(error_type, "number_format_exception");
+                        assert_eq!(reason, "For input string: \"75.5\"");
+                    }
+                    other => panic!("expected number_format_exception cause, got {other:?}"),
+                }
+            }
+            other => panic!("expected QueryShard, got {other:?}"),
         }
     }
 }

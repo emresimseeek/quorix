@@ -611,6 +611,13 @@ pub trait TokenFilter {
         run_token_by_token_stage(self, &mut pending, src, dst);
     }
 
+    /// Returns `true` if this filter is multi-term aware (matching Lucene
+    /// `MultiTermAwareComponent`), such as `lowercase`, `uppercase`, `asciifolding`,
+    /// `icu_normalizer`, or `icu_folding`.
+    fn is_multi_term_aware(&self) -> bool {
+        false
+    }
+
     /// Returns `true` for the single-pass 1:1 Unicode simple lowercase filter (`Root`), enabling
     /// direct pipeline execution without staging buffers or virtual dispatch per token.
     fn is_root_lowercase(&self) -> bool {
@@ -838,6 +845,48 @@ impl Analyzer {
     #[must_use]
     pub fn token_filter_count(&self) -> usize {
         self.token_filters.len()
+    }
+
+    /// Returns `true` if any configured token filter is multi-term aware (used by
+    /// `normalize_term` for multi-term queries such as `prefix`, `wildcard`, `fuzzy`, `regexp`).
+    #[must_use]
+    pub fn has_multi_term_aware_filter(&self) -> bool {
+        self.token_filters.iter().any(|f| f.is_multi_term_aware())
+    }
+
+    /// Normalizes a single term string by running only the multi-term-aware token filters of this
+    /// analyzer in order (matching Lucene `Analyzer.normalize`).
+    ///
+    /// When a filter emits multiple tokens at the same position (for example `asciifolding` with
+    /// `preserve_original: true`), the first token is kept (the transformed form).
+    #[must_use]
+    pub fn normalize_term(&self, text: &str) -> String {
+        if text.is_empty() || !self.has_multi_term_aware_filter() {
+            return text.to_owned();
+        }
+        let mut buf_a = TokenBuffer::with_capacity(text.len(), 2);
+        let mut buf_b = TokenBuffer::with_capacity(text.len(), 2);
+        let u16_len = utf8_to_utf16_len(text);
+        buf_a.push_token(text, 0, u16_len, 1, 1, TokenKind::Word);
+        let mut pending = 0_u32;
+        let mut src_is_a = true;
+        for filter in &self.token_filters {
+            if !filter.is_multi_term_aware() {
+                continue;
+            }
+            if src_is_a {
+                run_filter_stage(filter.as_ref(), &mut pending, &buf_a, &mut buf_b);
+            } else {
+                run_filter_stage(filter.as_ref(), &mut pending, &buf_b, &mut buf_a);
+            }
+            src_is_a = !src_is_a;
+            pending = 0;
+        }
+        let out_buf = if src_is_a { &buf_a } else { &buf_b };
+        out_buf
+            .iter_tokens()
+            .next()
+            .map_or_else(|| text.to_owned(), |tok| tok.text.to_owned())
     }
 
     /// Returns `true` if a token filter of this analyzer can emit a token graph.
@@ -1694,6 +1743,10 @@ impl LowercaseTokenFilter {
 }
 
 impl TokenFilter for LowercaseTokenFilter {
+    fn is_multi_term_aware(&self) -> bool {
+        true
+    }
+
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         if token.text.is_ascii() {
             if !token.text.bytes().any(|b| b.is_ascii_uppercase()) {

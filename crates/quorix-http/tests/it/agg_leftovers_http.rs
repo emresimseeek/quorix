@@ -684,3 +684,73 @@ async fn multi_match_joins_fields_like_their_analyzers_and_tie_breaker_say() {
     }
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn filters_agg_uses_index_custom_analyzer() {
+    let n = node().await;
+    let body = json!({
+        "settings": {
+            "index.number_of_shards": 1,
+            "index.number_of_replicas": 0,
+            "analysis": {
+                "analyzer": {
+                    "turkish_custom": {
+                        "type": "custom",
+                        "tokenizer": "standard",
+                        "filter": ["turkish_lower"]
+                    }
+                },
+                "filter": {
+                    "turkish_lower": {
+                        "type": "lowercase",
+                        "language": "turkish"
+                    }
+                }
+            }
+        },
+        "mappings": {
+            "properties": {
+                "body": {"type": "text", "analyzer": "turkish_custom"}
+            }
+        }
+    });
+    let r = n.send("PUT", "/tr_idx", &body.to_string()).await;
+    assert_eq!(r.status, StatusCode::OK, "create: {}", r.json());
+    let r = n
+        .send(
+            "PUT",
+            "/tr_idx/_doc/1?routing=1",
+            &json!({"body": "\u{0130}stanbul"}).to_string(),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "index: {}", r.json());
+    let r = n.send("POST", "/tr_idx/_refresh", "").await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    let r = n
+        .send(
+            "POST",
+            "/tr_idx/_search",
+            &json!({
+                "query": {"match_all": {}},
+                "aggs": {
+                    "f": {
+                        "filters": {
+                            "filters": {
+                                "tr": {"match": {"body": "\u{0130}stanbul"}}
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "search: {}", r.json());
+    let out = r.json();
+    assert_eq!(
+        out["aggregations"]["f"]["buckets"]["tr"]["doc_count"], 1,
+        "{out}"
+    );
+    n.shutdown().await;
+}

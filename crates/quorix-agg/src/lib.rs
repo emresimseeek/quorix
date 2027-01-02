@@ -99,11 +99,12 @@ pub use cardinality::{
 pub use composite::execute_composite_agg;
 pub use date_formats::{check_date_formats, value_formats};
 pub use executor::{
-    execute_aggs, execute_aggs_async, execute_aggs_per_index, execute_aggs_reference,
+    execute_aggs, execute_aggs_async, execute_aggs_per_index,
+    execute_aggs_per_index_with_analyzers, execute_aggs_reference,
     execute_aggs_reference_with_masks, execute_aggs_with_masks, execute_aggs_with_masks_and_scores,
     execute_aggs_with_masks_async, execute_aggs_with_matches, execute_aggs_with_matches_and_scores,
-    execute_aggs_without_documents, format_aggregations_json, format_aggregations_json_with_meta,
-    needs_index_names,
+    execute_aggs_with_matches_and_scores_and_analyzers, execute_aggs_without_documents,
+    format_aggregations_json, format_aggregations_json_with_meta, needs_index_names,
 };
 pub use field_names::AGGREGATION_TYPES;
 pub use geo_buckets::{
@@ -131,7 +132,8 @@ pub use metrics::{
 };
 pub use parser::{MAX_AGG_DEPTH, parse_aggs, parse_aggs_bytes};
 pub use partial::{
-    PartialAggs, execute_partial, finalize, reduce, reduce_in_order, supports_partial,
+    PartialAggs, execute_partial, execute_partial_with_analyzers, finalize, reduce,
+    reduce_in_order, supports_partial,
 };
 pub use percentiles::{
     Centroid, HdrHistogram, PercentileRanksAccumulator, PercentileSketch, PercentilesAccumulator,

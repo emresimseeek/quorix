@@ -3456,7 +3456,7 @@ fn resolve_fuzzy_terms<'seg>(
         RewriteMode::TopTerms(n)
         | RewriteMode::TopTermsBoost(n)
         | RewriteMode::TopTermsBlendedFreqs(n) => n.min(q.max_expansions),
-        RewriteMode::ConstantScore => q.max_expansions,
+        RewriteMode::ConstantScore => usize::MAX,
     };
     let (expanded, fuzzy_res) = expand_fuzzy_terms_with_cancel_and_breakers(
         &dict,
@@ -15296,6 +15296,7 @@ fn query_constant_score(query: &Query) -> Option<f32> {
             if q.boost.is_finite()
                 && q.boost >= 0.0
                 && q.should.is_empty()
+                && q.effective_minimum_should_match() == 0
                 && q.must.len() <= 2 =>
         {
             if q.must.is_empty() {
@@ -17564,6 +17565,28 @@ mod duplicate_term_tests {
                     "match",
                     r#""title":{"query":"espresso machine","operator":"and","minimum_should_match":1}"#,
                 ),
+                &none,
+            ),
+            (
+                text(
+                    "match_bool_prefix",
+                    r#""title":{"query":"espresso mac","operator":"and","minimum_should_match":1}"#,
+                ),
+                &none,
+            ),
+            (
+                text(
+                    "match",
+                    r#""title":{"query":"espresso machine","operator":"and","minimum_should_match":1,"fuzziness":1}"#,
+                ),
+                &none,
+            ),
+            (
+                r#"{"bool":{"must":[{"match_bool_prefix":{"title":{"query":"espresso mac","operator":"and","minimum_should_match":1}}}]}}"#.to_owned(),
+                &none,
+            ),
+            (
+                r#"{"bool":{"must":[{"match":{"title":{"query":"espresso machine","operator":"and","minimum_should_match":1,"fuzziness":1}}}]}}"#.to_owned(),
                 &none,
             ),
             (

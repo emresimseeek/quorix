@@ -312,7 +312,15 @@ impl ExtractedQueryTerms {
                 "AND" | "OR" | "&&" | "||" | "|" => {}
                 _ if negated || !field_target => {}
                 _ if word.contains(['*', '?']) => {
-                    if let Ok(dfa) = compile_wildcard(&word.to_lowercase(), false, 10_000) {
+                    let pattern = match registry.get(analyzer) {
+                        Some(an) if an.has_multi_term_aware_filter() => {
+                            crate::text_normalize::normalize_pattern_with(word, false, |chunk| {
+                                an.normalize_term(chunk)
+                            })
+                        }
+                        _ => std::borrow::Cow::Owned(word.to_lowercase()),
+                    };
+                    if let Ok(dfa) = compile_wildcard(&pattern, false, 10_000) {
                         self.push_wildcard(dfa);
                     }
                 }
@@ -1526,4 +1534,28 @@ pub(super) fn extract_spans_multi(
     }
     spans.sort_by_key(|s| (s.start_byte, s.end_byte, s.term_id));
     spans
+}
+
+#[cfg(test)]
+mod tr_highlight_tests {
+    use std::sync::Arc;
+
+    use quorix_analysis::{Analyzer, AnalyzerRegistry, IcuLowercaseFilter, StandardTokenizer};
+
+    use super::*;
+    use crate::dsl::parse_query_dsl;
+
+    #[test]
+    fn query_string_wildcard_highlight_uses_turkish_analyzer() {
+        let mut reg = AnalyzerRegistry::with_builtins();
+        let tr = Analyzer::builder(StandardTokenizer::new())
+            .token_filter(IcuLowercaseFilter::turkish())
+            .build();
+        reg.register_analyzer("tr_custom", Arc::new(tr));
+        let q = parse_query_dsl(r#"{"query_string":{"default_field":"f","query":"İST*"}}"#)
+            .expect("parse");
+        let extracted = extract_query_terms(&q, "f", true, &reg, "tr_custom");
+        assert!(extracted.matches_free_term("istanbul"));
+        assert!(!extracted.matches_free_term("i\u{0307}stanbul"));
+    }
 }

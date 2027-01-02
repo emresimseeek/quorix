@@ -148,6 +148,10 @@ impl IcuLowercaseFilter {
 }
 
 impl TokenFilter for IcuLowercaseFilter {
+    fn is_multi_term_aware(&self) -> bool {
+        true
+    }
+
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         match self.language {
             CaseLanguage::Root => {
@@ -306,6 +310,10 @@ impl UnicodeCaseFoldFilter {
 }
 
 impl TokenFilter for UnicodeCaseFoldFilter {
+    fn is_multi_term_aware(&self) -> bool {
+        true
+    }
+
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
         if !self.turkic && token.text.is_ascii() {
             if !token.text.bytes().any(|b| b.is_ascii_uppercase()) {

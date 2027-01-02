@@ -459,6 +459,37 @@ pub fn execute_partial<S>(
 where
     S: Fn(usize, u32) -> f32 + Sync,
 {
+    execute_partial_with_analyzers(
+        tree,
+        segments,
+        sec,
+        breaker,
+        cancel,
+        None,
+        owners,
+        index_names,
+        matches,
+        score_for_doc,
+    )
+}
+
+/// [`execute_partial`] using an index analyzer registry for query-bearing aggregations.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_partial_with_analyzers<S>(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+    cancel: Option<&quorix_common::CancellationToken>,
+    analyzers: Option<&quorix_query::AnalyzerRegistry>,
+    owners: &[usize],
+    index_names: &[String],
+    matches: Option<&MatchSource>,
+    score_for_doc: S,
+) -> QuorixResult<PartialAggs>
+where
+    S: Fn(usize, u32) -> f32 + Sync,
+{
     supports_partial(tree).map_err(|reason| QuorixError::UnsupportedOperation { reason })?;
     let shard = shard_tree(&strip_pipeline_sub_aggs(tree));
     let mut indices: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -492,6 +523,9 @@ where
             .with_partial(&run);
         if let Some(cancel) = cancel {
             ctx = ctx.with_cancel(cancel);
+        }
+        if let Some(analyzers) = analyzers {
+            ctx = ctx.with_analyzers(analyzers);
         }
         if !names.is_empty() {
             ctx = ctx.with_index_names(&names);

@@ -2155,15 +2155,6 @@ pub(crate) fn apply_index_limits(
                 reason: format!("the value [{value}] of max_analyzer_offset is invalid"),
             });
         }
-        if highlight.fields.keys().any(|field| {
-            let cfg = highlight.resolve_for_field(field);
-            cfg.highlight_type == quorix_query::HighlightType::Unified
-                && cfg.boundary_scanner == quorix_query::BoundaryScanner::Chars
-        }) {
-            return Err(QuorixError::IllegalArgument {
-                reason: "Invalid boundary scanner type: chars".to_owned(),
-            });
-        }
     }
     if let Some(fields) = engine.index_default_fields(indices) {
         crate::search_limits::fill_default_fields(&mut request.query, &fields);

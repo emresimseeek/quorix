@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Multi-term queries (`prefix`, `wildcard`, `fuzzy`, `regexp`) and `query_string` wildcard highlighting now normalize
+  terms with the field's analyzer filters (including Turkish casing and `asciifolding`) instead of raw lowercasing,
+  and `regexp` no longer forces `case_insensitive: true` when not requested
+  ([#319](https://github.com/emresimseeek/quorix/issues/319)).
+- `query_string` now preserves backslash escapes inside wildcard terms (such as `a\?b*` and `a\\*`), honors
+  `tie_breaker` for `type: "bool_prefix"`, and returns `number_format_exception` for fractional
+  `minimum_should_match` percentages
+  ([#320](https://github.com/emresimseeek/quorix/issues/320),
+  [#321](https://github.com/emresimseeek/quorix/issues/321),
+  [#322](https://github.com/emresimseeek/quorix/issues/322)).
+- `fuzzy` queries with `rewrite: "constant_score"` now ignore `max_expansions` and expand all matching terms within the
+  edit distance
+  ([#323](https://github.com/emresimseeek/quorix/issues/323)).
+- `match_bool_prefix` and fuzzy `match` queries with `operator: "and"` and `minimum_should_match: 1` returned
+  matching documents instead of zero hits when query optimization flattened or collapsed a `bool` with empty `should`;
+  the unsatisfiable constraint is now preserved
+  ([#324](https://github.com/emresimseeek/quorix/issues/324)).
+- `._index_prefix` subfields skip raw `keyword` lowering so single-term `match_phrase` queries (such as `"I "`) are
+  analyzed and multi-term `match_phrase` queries fail with HTTP `400` (`type [prefix]`)
+  ([#325](https://github.com/emresimseeek/quorix/issues/325)).
+- Single-slot `match_phrase_prefix` queries now score each expanded term with its own IDF instead of summing every
+  expanded term's IDF into one total
+  ([#326](https://github.com/emresimseeek/quorix/issues/326)).
+- `multi_match` queries now honor per-field `search_analyzer` mapping settings instead of always analyzing query text
+  with the field's index analyzer
+  ([#327](https://github.com/emresimseeek/quorix/issues/327)).
+- The `unified` highlighter now validates `boundary_scanner: "chars"` only when fragments are actually generated
+  (allowing `number_of_fragments: 0` and zero-hit searches), and the `plain` highlighter with `no_match_size > 0` on
+  multi-valued fields skips fallback snippets when another value already matched
+  ([#328](https://github.com/emresimseeek/quorix/issues/328),
+  [#329](https://github.com/emresimseeek/quorix/issues/329)).
+- `filter`, `filters`, `adjacency_matrix`, and `significant_text` aggregations now use the target index's analyzer
+  registry instead of built-in analyzers only
+  ([#330](https://github.com/emresimseeek/quorix/issues/330)).
 - The completion suggester decoded, analyzed and scanned every stored input of the field on each request. It now writes
   a hidden companion field (`<field>._index_completion`) ordered by the analyzed form and weight, with a max-weight
   summary tree so broad prefixes and fuzzy lookups skip most terms without holding a per-segment index on the heap.
