@@ -153,19 +153,27 @@ impl SingleNodeEngine {
             }
             removed
         };
-        if let Some(stale) = &stale {
-            quiesce(stale);
-        }
+        // Reserve the recovery slot before dropping the node-wide mutex so concurrent
+        // `buffer_if_recovering` RPCs on other shards never wait on `quiesce(stale)`.
         recoveries.insert(
             key,
             RecoveryEntry {
-                stale,
+                stale: None,
                 batches: Vec::new(),
                 bytes: 0,
                 overflow: false,
             },
         );
         drop(recoveries);
+        if let Some(stale) = &stale {
+            quiesce(stale);
+        }
+        if let Some(stale) = stale {
+            let mut recoveries = self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = recoveries.get_mut(&key) {
+                entry.stale = Some(stale);
+            }
+        }
         Ok(RecoveryTarget::new(
             Arc::clone(self),
             metadata.name.clone(),

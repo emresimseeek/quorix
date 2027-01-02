@@ -446,6 +446,7 @@ impl quorix_http::engine::NodePersistence for AsyncFloorPersistence {
         &self,
         _index: &str,
         _key: quorix_common::ShardKey,
+        _expected_epoch: u64,
         _op: &quorix_http::engine::WalOp<'_>,
     ) -> QuorixResult<()> {
         Ok(())
@@ -460,6 +461,7 @@ impl quorix_http::engine::NodePersistence for AsyncFloorPersistence {
         &self,
         _index: &str,
         _key: quorix_common::ShardKey,
+        _expected_epoch: u64,
         _ulid: quorix_common::SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -475,6 +477,7 @@ impl quorix_http::engine::NodePersistence for AsyncFloorPersistence {
         &self,
         _index: &str,
         _key: quorix_common::ShardKey,
+        _expected_epoch: u64,
         _active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,

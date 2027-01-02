@@ -524,15 +524,24 @@ impl SingleNodeEngine {
         stored: &[(u32, String)],
     ) -> QuorixResult<IndexShard> {
         let uuid = key.uuid;
+        let persistence_epoch = match &self.persistence {
+            Some(p) => {
+                let Some(epoch) = p.shard_handle_epoch(key).filter(|&e| e > 0) else {
+                    return Err(QuorixError::IllegalState {
+                        reason: format!(
+                            "cannot build shard [{name}][{}] without an open persistence handle epoch",
+                            key.shard
+                        ),
+                    });
+                };
+                epoch
+            }
+            None => 0,
+        };
         let file_store = match &self.persistence {
-            Some(p) => p.segment_file_store(name, key)?,
+            Some(p) => p.segment_file_store(name, key, persistence_epoch)?,
             None => None,
         };
-        let persistence_epoch = self
-            .persistence
-            .as_ref()
-            .and_then(|p| p.shard_handle_epoch(key))
-            .unwrap_or(0);
         let sink = Arc::new(match file_store {
             Some(store) => SearchSegmentSink::with_file_store(store),
             None => SearchSegmentSink::with_capture(self.persistence.is_some()),

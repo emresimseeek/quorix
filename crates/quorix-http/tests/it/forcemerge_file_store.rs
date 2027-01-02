@@ -121,7 +121,13 @@ impl NodePersistence for FileStorePersistence {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         Ok(())
     }
 
@@ -129,6 +135,7 @@ impl NodePersistence for FileStorePersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -148,6 +155,7 @@ impl NodePersistence for FileStorePersistence {
         &self,
         index: &str,
         key: ShardKey,
+        _expected_epoch: u64,
     ) -> QuorixResult<Option<Arc<dyn SegmentFileStore>>> {
         let dir = self.shard_dir(index, key);
         std::fs::create_dir_all(&dir)?;
@@ -158,6 +166,7 @@ impl NodePersistence for FileStorePersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,
@@ -173,6 +182,7 @@ impl NodePersistence for FileStorePersistence {
         &self,
         index: &str,
         key: ShardKey,
+        _expected_epoch: u64,
         ulids: &[SegmentUlid],
     ) -> QuorixResult<()> {
         let dir = self.shard_dir(index, key);
@@ -190,6 +200,7 @@ impl NodePersistence for FileStorePersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _primary_term: u64,
         _records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {

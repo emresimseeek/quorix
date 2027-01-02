@@ -825,6 +825,7 @@ fn stale_and_moved_copies_are_never_deleted_before_caught_up_or_on_history_error
             &self,
             _index: &str,
             _key: ShardKey,
+            _expected_epoch: u64,
             _op: &WalOp<'_>,
         ) -> quorix_common::QuorixResult<()> {
             Ok(())
@@ -834,6 +835,7 @@ fn stale_and_moved_copies_are_never_deleted_before_caught_up_or_on_history_error
             &self,
             _index: &str,
             _key: ShardKey,
+            _expected_epoch: u64,
             _ulid: SegmentUlid,
             _doc_count: u32,
             _qseg_bytes: &[u8],
@@ -1255,6 +1257,7 @@ fn stale_state_keeps_files_until_caught_up_then_removes_moved_and_deleted_copies
             &self,
             _index: &str,
             _key: ShardKey,
+            _expected_epoch: u64,
             _op: &WalOp<'_>,
         ) -> quorix_common::QuorixResult<()> {
             Ok(())
@@ -1264,6 +1267,7 @@ fn stale_state_keeps_files_until_caught_up_then_removes_moved_and_deleted_copies
             &self,
             _index: &str,
             _key: ShardKey,
+            _expected_epoch: u64,
             _ulid: SegmentUlid,
             _doc_count: u32,
             _qseg_bytes: &[u8],

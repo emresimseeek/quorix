@@ -17,7 +17,13 @@ pub trait NodePersistence: Send + Sync {
     }
 
     /// Called synchronously before a write/delete returns OK so the WAL append is durable.
-    fn on_wal_record(&self, index: &str, key: ShardKey, op: &WalOp<'_>) -> QuorixResult<()>;
+    fn on_wal_record(
+        &self,
+        index: &str,
+        key: ShardKey,
+        expected_epoch: u64,
+        op: &WalOp<'_>,
+    ) -> QuorixResult<()>;
 
     /// Called to durably persist a batch of WAL records for a single shard in one group commit.
     ///
@@ -27,6 +33,7 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         primary_term: u64,
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -35,7 +42,7 @@ pub trait NodePersistence: Send + Sync {
             if op.primary_term == 0 {
                 op.primary_term = primary_term;
             }
-            self.on_wal_record(index, key, &op)?;
+            self.on_wal_record(index, key, expected_epoch, &op)?;
         }
         Ok(())
     }
@@ -55,6 +62,7 @@ pub trait NodePersistence: Send + Sync {
             if let Err(err) = self.on_wal_records_batch(
                 &batch.index,
                 batch.key,
+                batch.expected_epoch,
                 batch.primary_term,
                 batch.records,
             ) {
@@ -83,10 +91,11 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         primary_term: u64,
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
-        self.on_wal_records_batch(index, key, primary_term, records)
+        self.on_wal_records_batch(index, key, expected_epoch, primary_term, records)
     }
 
     /// Returns the lowest sequence number currently buffered in memory (not yet persisted to the
@@ -94,6 +103,24 @@ pub trait NodePersistence: Send + Sync {
     /// async records are pending.
     fn async_wal_floor(&self, _key: ShardKey) -> Option<i64> {
         None
+    }
+
+    /// Returns `(key, age_of_oldest_pending_batch, pending_bytes)` for every shard that has
+    /// buffered `index.translog.durability: async` records at `now`.
+    fn pending_async_wal_shards(&self, _now: Instant) -> Vec<(ShardKey, Duration, usize)> {
+        Vec::new()
+    }
+
+    /// Persists buffered `index.translog.durability: async` WAL batches for each shard in `keys`
+    /// and returns any per-shard persistence errors.
+    fn flush_async_wal(&self, _keys: &[ShardKey]) -> BTreeMap<ShardKey, QuorixError> {
+        BTreeMap::new()
+    }
+
+    /// Returns and clears unreported errors from drained `index.translog.durability: async` WAL
+    /// batches (such as another shard evicted when the queue hit its byte limit).
+    fn take_async_wal_errors(&self) -> BTreeMap<ShardKey, QuorixError> {
+        BTreeMap::new()
     }
 
     /// Called whenever a `.qseg` segment is flushed so the bundle and `commit_<gen>.qmeta`
@@ -107,6 +134,7 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         ulid: SegmentUlid,
         doc_count: u32,
         qseg_bytes: &[u8],
@@ -125,6 +153,7 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         segs: &[(SegmentUlid, u32, &[u8], u128)],
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
@@ -134,6 +163,7 @@ pub trait NodePersistence: Send + Sync {
             self.on_segment_flushed(
                 index,
                 key,
+                expected_epoch,
                 ulid,
                 doc_count,
                 qseg_bytes,
@@ -154,13 +184,22 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         segs: &[(SegmentUlid, u32, &[u8], u128)],
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
         primary_term: u64,
     ) -> QuorixResult<CommitOutcome> {
-        self.on_segments_flushed(index, key, segs, active_segments, max_seq_no, primary_term)
-            .map(|()| CommitOutcome::Committed)
+        self.on_segments_flushed(
+            index,
+            key,
+            expected_epoch,
+            segs,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )
+        .map(|()| CommitOutcome::Committed)
     }
 
     /// Re-opens a persisted `.qseg` segment as a read-only OS `mmap`-backed [`QsegReader`]
@@ -175,8 +214,8 @@ pub trait NodePersistence: Send + Sync {
     }
 
     /// Returns the store that streams flushed and merged `.qseg` bundles straight to their
-    /// durable files for `(index, key)`, or `None` when the persistence layer wants the raw
-    /// bytes through [`Self::on_segment_flushed`] instead.
+    /// durable files for `(index, key, expected_epoch)`, or `None` when the persistence layer
+    /// wants the raw bytes through [`Self::on_segment_flushed`] instead.
     ///
     /// Segments written through the store are already durable and mapped; they are committed
     /// with [`Self::on_segments_replaced`].
@@ -184,6 +223,7 @@ pub trait NodePersistence: Send + Sync {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
     ) -> QuorixResult<Option<Arc<dyn SegmentFileStore>>> {
         Ok(None)
     }
@@ -196,6 +236,7 @@ pub trait NodePersistence: Send + Sync {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,
@@ -210,12 +251,20 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
         primary_term: u64,
     ) -> QuorixResult<CommitOutcome> {
-        self.on_segments_replaced(index, key, active_segments, max_seq_no, primary_term)
-            .map(|()| CommitOutcome::Committed)
+        self.on_segments_replaced(
+            index,
+            key,
+            expected_epoch,
+            active_segments,
+            max_seq_no,
+            primary_term,
+        )
+        .map(|()| CommitOutcome::Committed)
     }
 
     /// Commits the segment set a merge produced. Unlike [`Self::on_segments_replaced`] it must
@@ -226,12 +275,14 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         primary_term: u64,
     ) -> QuorixResult<()> {
         self.on_segments_replaced(
             index,
             key,
+            expected_epoch,
             active_segments,
             NO_SEQ_NO_COVERAGE,
             primary_term,
@@ -243,10 +294,11 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         primary_term: u64,
     ) -> QuorixResult<CommitOutcome> {
-        self.on_segments_merged(index, key, active_segments, primary_term)
+        self.on_segments_merged(index, key, expected_epoch, active_segments, primary_term)
             .map(|()| CommitOutcome::Committed)
     }
 
@@ -259,6 +311,7 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         ulid: SegmentUlid,
         doc_count: u32,
         qseg_bytes: &[u8],
@@ -269,6 +322,7 @@ pub trait NodePersistence: Send + Sync {
         self.on_segment_flushed(
             index,
             key,
+            expected_epoch,
             ulid,
             doc_count,
             qseg_bytes,
@@ -285,6 +339,7 @@ pub trait NodePersistence: Send + Sync {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         ulid: SegmentUlid,
         doc_count: u32,
         qseg_bytes: &[u8],
@@ -295,6 +350,7 @@ pub trait NodePersistence: Send + Sync {
         self.on_merged_segment_flushed(
             index,
             key,
+            expected_epoch,
             ulid,
             doc_count,
             qseg_bytes,
@@ -313,88 +369,11 @@ pub trait NodePersistence: Send + Sync {
         false
     }
 
-    /// Returns the monotonic epoch of the persistence handle that backs `key`, if tracked.
+    /// Returns the monotonic epoch of the open persistence handle backing `key`, or `None` when
+    /// no handle is open. Test doubles that do not replace handles default to
+    /// [`TEST_PERSISTENCE_EPOCH`]; real disk persistence overrides this and fails closed.
     fn shard_handle_epoch(&self, _key: ShardKey) -> Option<u64> {
-        None
-    }
-
-    /// Epoch-checked [`Self::on_segments_flushed_with_outcome`].
-    #[allow(clippy::too_many_arguments)]
-    fn on_segments_flushed_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        _expected_epoch: Option<u64>,
-        segs: &[(SegmentUlid, u32, &[u8], u128)],
-        active_segments: &[(SegmentUlid, u32, u64, u128)],
-        max_seq_no: u64,
-        primary_term: u64,
-    ) -> QuorixResult<CommitOutcome> {
-        self.on_segments_flushed_with_outcome(
-            index,
-            key,
-            segs,
-            active_segments,
-            max_seq_no,
-            primary_term,
-        )
-    }
-
-    /// Epoch-checked [`Self::on_segments_replaced_with_outcome`].
-    fn on_segments_replaced_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        _expected_epoch: Option<u64>,
-        active_segments: &[(SegmentUlid, u32, u64, u128)],
-        max_seq_no: u64,
-        primary_term: u64,
-    ) -> QuorixResult<CommitOutcome> {
-        self.on_segments_replaced_with_outcome(
-            index,
-            key,
-            active_segments,
-            max_seq_no,
-            primary_term,
-        )
-    }
-
-    /// Epoch-checked [`Self::on_segments_merged_with_outcome`].
-    fn on_segments_merged_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        _expected_epoch: Option<u64>,
-        active_segments: &[(SegmentUlid, u32, u64, u128)],
-        primary_term: u64,
-    ) -> QuorixResult<CommitOutcome> {
-        self.on_segments_merged_with_outcome(index, key, active_segments, primary_term)
-    }
-
-    /// Epoch-checked [`Self::on_merged_segment_flushed_with_outcome`].
-    #[allow(clippy::too_many_arguments)]
-    fn on_merged_segment_flushed_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        _expected_epoch: Option<u64>,
-        ulid: SegmentUlid,
-        doc_count: u32,
-        qseg_bytes: &[u8],
-        file_xxh3_128: u128,
-        active_segments: &[(SegmentUlid, u32, u64, u128)],
-        primary_term: u64,
-    ) -> QuorixResult<CommitOutcome> {
-        self.on_merged_segment_flushed_with_outcome(
-            index,
-            key,
-            ulid,
-            doc_count,
-            qseg_bytes,
-            file_xxh3_128,
-            active_segments,
-            primary_term,
-        )
+        Some(TEST_PERSISTENCE_EPOCH)
     }
 
     /// Durably writes the live docs of the segments whose deletes changed since they were last
@@ -406,20 +385,10 @@ pub trait NodePersistence: Send + Sync {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _live_docs: &[Arc<LiveDocs>],
     ) -> QuorixResult<()> {
         Ok(())
-    }
-
-    /// Epoch-checked [`Self::persist_live_docs`].
-    fn persist_live_docs_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        _expected_epoch: Option<u64>,
-        live_docs: &[Arc<LiveDocs>],
-    ) -> QuorixResult<()> {
-        self.persist_live_docs(index, key, live_docs)
     }
 
     /// Pins the files of the newest commit of a shard against merge and deletion until the
@@ -520,6 +489,7 @@ pub trait NodePersistence: Send + Sync {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulids: &[SegmentUlid],
     ) -> QuorixResult<()> {
         Ok(())

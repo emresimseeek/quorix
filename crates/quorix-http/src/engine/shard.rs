@@ -272,6 +272,8 @@ pub(crate) struct IndexShard {
     pub(crate) persistence_epoch: AtomicU64,
     /// Shared across in-flight WAL appends on this instance; taken exclusively during reopen
     /// after `detached` is set to drain all old-instance appends before reopening the WAL.
+    /// When more than one shard's `wal_gate` is held at once, acquire them strictly in ascending
+    /// `ShardKey` order.
     pub(crate) wal_gate: std::sync::RwLock<()>,
     /// Primary term, global checkpoint and the operations that are kept for the other copies.
     pub(crate) repl: ShardReplication,
@@ -315,9 +317,9 @@ impl IndexShard {
     }
 
     /// Returns the persistence handle epoch captured when this shard instance was opened.
-    pub(crate) fn persistence_epoch(&self) -> Option<u64> {
-        let epoch = self.persistence_epoch.load(Ordering::Acquire);
-        (epoch != 0).then_some(epoch)
+    /// Non-zero whenever node persistence is attached; `0` only in pure in-memory engines.
+    pub(crate) fn persistence_epoch(&self) -> u64 {
+        self.persistence_epoch.load(Ordering::Acquire)
     }
 
     /// Error returned when a writer or commit observes a detached shard instance.

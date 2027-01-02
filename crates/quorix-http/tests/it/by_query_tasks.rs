@@ -739,6 +739,7 @@ impl NodePersistence for LogCounter {
         &self,
         _index: &str,
         _key: quorix_common::ShardKey,
+        _expected_epoch: u64,
         _op: &WalOp<'_>,
     ) -> QuorixResult<()> {
         self.alone.fetch_add(1, Ordering::SeqCst);
@@ -749,6 +750,7 @@ impl NodePersistence for LogCounter {
         &self,
         _index: &str,
         _key: quorix_common::ShardKey,
+        _expected_epoch: u64,
         _primary_term: u64,
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -760,6 +762,7 @@ impl NodePersistence for LogCounter {
         &self,
         _index: &str,
         _key: quorix_common::ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -775,6 +778,7 @@ impl NodePersistence for LogCounter {
         &self,
         _index: &str,
         _key: quorix_common::ShardKey,
+        _expected_epoch: u64,
         _active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,

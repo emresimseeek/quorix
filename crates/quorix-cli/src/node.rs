@@ -855,6 +855,7 @@ impl QuorixNode {
                     _ = interval.tick() => {
                         let eng = Arc::clone(&refresh_engine);
                         let res = tokio::task::spawn_blocking(move || {
+                            let _ = eng.flush_due_async_wal();
                             let refreshed = eng.refresh_due_indices();
                             (refreshed, eng.write_activity())
                         })

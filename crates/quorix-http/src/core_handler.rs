@@ -6430,6 +6430,7 @@ mod shard_answer_tests {
                 &self,
                 _index: &str,
                 key: ShardKey,
+                _expected_epoch: u64,
                 _op: &crate::engine::WalOp<'_>,
             ) -> QuorixResult<()> {
                 if key.shard == 1 {
@@ -6445,6 +6446,7 @@ mod shard_answer_tests {
                 &self,
                 _index: &str,
                 key: ShardKey,
+                _expected_epoch: u64,
                 _primary_term: u64,
                 _records: Vec<crate::engine::WalBatchEntry>,
             ) -> QuorixResult<()> {
@@ -6461,6 +6463,7 @@ mod shard_answer_tests {
                 &self,
                 _index: &str,
                 _key: ShardKey,
+                _expected_epoch: u64,
                 _ulid: SegmentUlid,
                 _doc_count: u32,
                 _qseg_bytes: &[u8],
@@ -7015,6 +7018,7 @@ mod shard_answer_tests {
                 &self,
                 _index: &str,
                 _key: ShardKey,
+                _expected_epoch: u64,
                 _op: &crate::engine::WalOp<'_>,
             ) -> QuorixResult<()> {
                 if self.0.load(Ordering::Acquire) {
@@ -7029,6 +7033,7 @@ mod shard_answer_tests {
                 &self,
                 _index: &str,
                 _key: ShardKey,
+                _expected_epoch: u64,
                 _primary_term: u64,
                 _records: Vec<crate::engine::WalBatchEntry>,
             ) -> QuorixResult<()> {
@@ -7044,6 +7049,7 @@ mod shard_answer_tests {
                 &self,
                 _index: &str,
                 _key: ShardKey,
+                _expected_epoch: u64,
                 _ulid: SegmentUlid,
                 _doc_count: u32,
                 _qseg_bytes: &[u8],

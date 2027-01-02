@@ -83,28 +83,82 @@ async fn start_node(data: &Path) -> QuorixNode {
         path_data: vec![data.to_path_buf()],
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
+        // Small indexing buffer forces DWPT auto-flushes through ShardSegmentFiles during bulk.
+        index_buffer_size: Some(quorix_common::memory::IndexBufferSetting::Bytes(
+            1024 * 1024,
+        )),
         ..NodeConfig::default()
     })
     .await
     .expect("node should start cleanly")
 }
 
-async fn wait_for_reopen(node: &QuorixNode, next_val: &mut i64, model: &mut BTreeMap<String, i64>) {
+async fn wait_for_reopen_index(
+    node: &QuorixNode,
+    index: &str,
+    next_val: &mut i64,
+    model: &mut BTreeMap<String, i64>,
+) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         let v = *next_val;
         *next_val += 1;
         let body = format!(r#"{{"v":{v}}}"#);
-        let (status, _) = send(node, "PUT", "/m/_doc/probe", &body).await;
+        let (status, _) = send(node, "PUT", &format!("/{index}/_doc/probe"), &body).await;
         if status < 300 {
             model.insert("probe".to_owned(), v);
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "shard did not reopen after injected WAL failure (last status {status})"
+            "shard [{index}] did not reopen after injected WAL failure (last status {status})"
         );
         tokio::task::yield_now().await;
+    }
+}
+
+async fn wait_for_reopen(node: &QuorixNode, next_val: &mut i64, model: &mut BTreeMap<String, i64>) {
+    wait_for_reopen_index(node, "m", next_val, model).await;
+}
+
+async fn verify_async_model(
+    node: &QuorixNode,
+    durable: &BTreeMap<String, i64>,
+    unflushed: &BTreeMap<String, Vec<Option<i64>>>,
+    refused_values: &BTreeSet<i64>,
+    keys: &[&str],
+) {
+    let (status, _) = send(node, "POST", "/ma/_refresh", "").await;
+    assert_eq!(status, 200, "async refresh should succeed after reopen");
+    for &id in keys {
+        let (status, body) = send(node, "GET", &format!("/ma/_doc/{id}"), "").await;
+        let pending = unflushed.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        if status == 404 {
+            // An absent doc is legal only if it was never durable or a delete happened after the
+            // last sync interval flush.
+            let was_durable = durable.contains_key(id);
+            let delete_unflushed = pending.iter().any(Option::is_none);
+            assert!(
+                !was_durable || delete_unflushed,
+                "durable async doc {id} (value {:?}) was lost after reopen/kill",
+                durable.get(id)
+            );
+            continue;
+        }
+        assert_eq!(status, 200, "unexpected GET /ma/_doc/{id}: {status} {body}");
+        let json: Value = serde_json::from_str(&body).expect("valid async get json");
+        let got = json["_source"]["v"].as_i64().expect("v field");
+        assert!(
+            !refused_values.contains(&got),
+            "refused async write value {got} appeared in doc {id}"
+        );
+        let matches_durable = durable.get(id).copied() == Some(got);
+        let matches_pending = pending.contains(&Some(got));
+        assert!(
+            matches_durable || matches_pending,
+            "async doc {id} has unexpected value {got} (durable={:?}, pending={pending:?})",
+            durable.get(id)
+        );
     }
 }
 
@@ -152,19 +206,34 @@ async fn shard_replace_model_preserves_acked_and_rejects_refused_ops() {
         &node,
         "PUT",
         "/m",
-        r#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"},"mappings":{"properties":{"v":{"type":"long"}}}}"#,
+        r#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"},"mappings":{"properties":{"v":{"type":"long"},"pad":{"type":"keyword","index":false}}}}"#,
     )
     .await;
     assert_eq!(status, 200, "create index: {body}");
+    let (status, body) = send(
+        &node,
+        "PUT",
+        "/ma",
+        r#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1","index.translog.durability":"async","index.translog.sync_interval":"1s"},"mappings":{"properties":{"v":{"type":"long"}}}}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "create async index: {body}");
 
     let keys = ["k0", "k1", "k2", "k3", "k4", "k5", "probe"];
     let mut rng = Rng(0x5eed_f1f2_f500_0001);
     let mut model: BTreeMap<String, i64> = BTreeMap::new();
     let mut refused_values: BTreeSet<i64> = BTreeSet::new();
+    // Async durability model: `async_durable` holds state confirmed by a completed sync_interval
+    // flush (must survive every reopen/kill). `async_unflushed` tracks ops accepted since the last
+    // flush (not yet older than sync_interval, so they may be lost on an ungraceful reopen).
+    let mut async_durable: BTreeMap<String, i64> = BTreeMap::new();
+    let mut async_latest: BTreeMap<String, i64> = BTreeMap::new();
+    let mut async_unflushed: BTreeMap<String, Vec<Option<i64>>> = BTreeMap::new();
+    let mut async_refused: BTreeSet<i64> = BTreeSet::new();
     let mut next_val = 1_i64;
 
-    for step in 0..80_u32 {
-        let choice = rng.next_u64() % 10;
+    for step in 0..100_u32 {
+        let choice = rng.next_u64() % 14;
         let id = keys[(rng.next_u64() as usize) % (keys.len() - 1)];
         match choice {
             // Single-doc write
@@ -184,16 +253,22 @@ async fn shard_replace_model_preserves_acked_and_rejects_refused_ops() {
                     refused_values.insert(v);
                 }
             }
-            // Multi-item _bulk
+            // Multi-item _bulk (includes a large padded field periodically so DWPT auto-flushes
+            // through ShardSegmentFiles alongside reopen and async durability).
             3..=4 => {
                 let mut ndjson = String::new();
                 let mut sent: Vec<(String, i64)> = Vec::new();
+                let pad = if step % 2 == 0 {
+                    "p".repeat(64 * 1024)
+                } else {
+                    String::new()
+                };
                 for _ in 0..3 {
                     let bid = keys[(rng.next_u64() as usize) % (keys.len() - 1)];
                     let v = next_val;
                     next_val += 1;
                     ndjson.push_str(&format!(
-                        "{{\"index\":{{\"_index\":\"m\",\"_id\":\"{bid}\"}}}}\n{{\"v\":{v}}}\n"
+                        "{{\"index\":{{\"_index\":\"m\",\"_id\":\"{bid}\"}}}}\n{{\"v\":{v},\"pad\":\"{pad}\"}}\n"
                     ));
                     sent.push((bid.to_owned(), v));
                 }
@@ -255,7 +330,98 @@ async fn shard_replace_model_preserves_acked_and_rejects_refused_ops() {
                 wait_for_reopen(&node, &mut next_val, &mut model).await;
                 verify_model(&node, &model, &refused_values, &keys).await;
             }
-            // Full restart
+            // Async durability single-doc write (bulk path goes through async WAL queue)
+            9 | 10 => {
+                let v = next_val;
+                next_val += 1;
+                let ndjson = format!(
+                    "{{\"index\":{{\"_index\":\"ma\",\"_id\":\"{id}\"}}}}\n{{\"v\":{v}}}\n"
+                );
+                let (status, body) = send(&node, "POST", "/_bulk", &ndjson).await;
+                let item_status = if status < 300 {
+                    serde_json::from_str::<Value>(&body)
+                        .expect("async bulk json")["items"][0]["index"]["status"]
+                        .as_u64()
+                        .unwrap_or(500)
+                } else {
+                    u64::from(status)
+                };
+                if item_status < 300 {
+                    async_latest.insert(id.to_owned(), v);
+                    async_unflushed
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push(Some(v));
+                } else {
+                    async_refused.insert(v);
+                }
+            }
+            // Async durability delete
+            11 => {
+                let ndjson = format!("{{\"delete\":{{\"_index\":\"ma\",\"_id\":\"{id}\"}}}}\n");
+                let (status, body) = send(&node, "POST", "/_bulk", &ndjson).await;
+                let item_status = if status < 300 {
+                    serde_json::from_str::<Value>(&body)
+                        .expect("async delete json")["items"][0]["delete"]["status"]
+                        .as_u64()
+                        .unwrap_or(500)
+                } else {
+                    u64::from(status)
+                };
+                if item_status < 300 || item_status == 404 {
+                    async_latest.remove(id);
+                    async_unflushed.entry(id.to_owned()).or_default().push(None);
+                }
+            }
+            // Async sync_interval flush tick (no sleep: advance injected timestamp past 1s)
+            12 => {
+                let engine = node.engine().expect("engine");
+                if step % 3 == 0 && !async_unflushed.is_empty() {
+                    // Inject WAL failure on the async flush path, then reopen /ma and verify:
+                    // flushed ops (older than sync_interval) MUST survive; only unflushed ops may
+                    // be lost, and no refused op may appear.
+                    disk.failing.store(1, Ordering::Release);
+                    let _ = engine
+                        .flush_due_async_wal_at(std::time::Instant::now() + Duration::from_secs(2));
+                    disk.failing.store(0, Ordering::Release);
+                    let mut probe_model = BTreeMap::new();
+                    wait_for_reopen_index(&node, "ma", &mut next_val, &mut probe_model).await;
+                    if let Some(&pv) = probe_model.get("probe") {
+                        async_unflushed
+                            .entry("probe".to_owned())
+                            .or_default()
+                            .push(Some(pv));
+                    }
+                    verify_async_model(
+                        &node,
+                        &async_durable,
+                        &async_unflushed,
+                        &async_refused,
+                        &keys,
+                    )
+                    .await;
+                    // Re-sync our model to the exact recovered state of /ma after the kill/reopen.
+                    async_durable.clear();
+                    async_latest.clear();
+                    async_unflushed.clear();
+                    for &k in &keys {
+                        let (st, b) = send(&node, "GET", &format!("/ma/_doc/{k}"), "").await;
+                        if st == 200 {
+                            let j: Value = serde_json::from_str(&b).expect("json");
+                            let v = j["_source"]["v"].as_i64().expect("v");
+                            async_durable.insert(k.to_owned(), v);
+                            async_latest.insert(k.to_owned(), v);
+                        }
+                    }
+                } else {
+                    engine
+                        .flush_due_async_wal_at(std::time::Instant::now() + Duration::from_secs(2))
+                        .expect("async flush");
+                    async_durable = async_latest.clone();
+                    async_unflushed.clear();
+                }
+            }
+            // Full graceful restart (shutdown_all_wals flushes pending async WAL)
             _ => {
                 disk.failing.store(0, Ordering::Release);
                 node.shutdown_gracefully(Duration::from_secs(5))
@@ -263,6 +429,16 @@ async fn shard_replace_model_preserves_acked_and_rejects_refused_ops() {
                     .expect("shutdown");
                 node = start_node(&data).await;
                 verify_model(&node, &model, &refused_values, &keys).await;
+                async_durable = async_latest.clone();
+                async_unflushed.clear();
+                verify_async_model(
+                    &node,
+                    &async_durable,
+                    &async_unflushed,
+                    &async_refused,
+                    &keys,
+                )
+                .await;
             }
         }
     }
@@ -273,6 +449,16 @@ async fn shard_replace_model_preserves_acked_and_rejects_refused_ops() {
         .expect("shutdown");
     let final_node = start_node(&data).await;
     verify_model(&final_node, &model, &refused_values, &keys).await;
+    async_durable = async_latest.clone();
+    async_unflushed.clear();
+    verify_async_model(
+        &final_node,
+        &async_durable,
+        &async_unflushed,
+        &async_refused,
+        &keys,
+    )
+    .await;
     final_node
         .shutdown_gracefully(Duration::from_secs(5))
         .await

@@ -434,7 +434,17 @@ impl SingleNodeEngine {
         outcomes: &mut Vec<BulkIndexOutcome>,
     ) {
         // Numbers that failed writes consumed become no-ops.
-        self.record_burned_seq_nos(&target.shard);
+        {
+            let _wal_guard = target
+                .shard
+                .wal_gate
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            self.record_burned_seq_nos_locked(&target.shard);
+        }
+        if let Some(p) = &self.persistence {
+            self.drain_async_wal_errors(p.as_ref());
+        }
         // Join failure safety: ensure outcomes align 1:1 with inputs.
         if outcomes.len() != inputs.len() {
             outcomes.resize_with(inputs.len(), || {
@@ -1135,7 +1145,13 @@ impl SingleNodeEngine {
             shard.stats.on_delete(Duration::ZERO, total_bytes);
         }
         if any_error {
-            self.record_burned_seq_nos(shard);
+            {
+                let _wal_guard = shard.wal_gate.read().unwrap_or_else(|e| e.into_inner());
+                self.record_burned_seq_nos_locked(shard);
+            }
+            if let Some(p) = &self.persistence {
+                self.drain_async_wal_errors(p.as_ref());
+            }
         }
         out
     }

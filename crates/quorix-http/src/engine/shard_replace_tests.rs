@@ -23,6 +23,7 @@ struct HookState {
     on_wal_release: Mutex<Option<mpsc::Receiver<()>>>,
     wal_release_tx: Mutex<Option<mpsc::Sender<()>>>,
     reopen_segments: Mutex<Vec<SegmentUlid>>,
+    pending_async_errors: Mutex<BTreeMap<ShardKey, QuorixError>>,
 }
 
 impl HookState {
@@ -41,6 +42,7 @@ impl HookState {
             on_wal_release: Mutex::new(None),
             wal_release_tx: Mutex::new(None),
             reopen_segments: Mutex::new(Vec::new()),
+            pending_async_errors: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -88,7 +90,13 @@ impl NodePersistence for HookPersistence {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         self.state.wal_calls.fetch_add(1, Ordering::AcqRel);
         let entered = self.state.on_wal_entered.lock().unwrap().take();
         let release = self.state.on_wal_release.lock().unwrap().take();
@@ -105,6 +113,7 @@ impl NodePersistence for HookPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _primary_term: u64,
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -114,10 +123,15 @@ impl NodePersistence for HookPersistence {
         Ok(())
     }
 
+    fn take_async_wal_errors(&self) -> BTreeMap<ShardKey, QuorixError> {
+        std::mem::take(&mut *self.state.pending_async_errors.lock().unwrap())
+    }
+
     fn on_segment_flushed(
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -133,6 +147,7 @@ impl NodePersistence for HookPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _segs: &[(SegmentUlid, u32, &[u8], u128)],
         _active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
@@ -505,5 +520,229 @@ fn f5_flush_partial_batch_keeps_wal_instances_and_does_not_poison_replacement() 
             .expect("retained")
             .is_empty(),
         "stale-instance rejection must not prune the replacement shard's retained ops"
+    );
+}
+
+#[test]
+fn async_wal_evicted_other_shard_is_marked_failed_while_caller_continues() {
+    struct RecordingFailHook {
+        failed: Arc<Mutex<Vec<ShardKey>>>,
+    }
+
+    impl ReplicationHook for RecordingFailHook {
+        fn begin_write(
+            &self,
+            _uuid: &IndexUuid,
+            _index: &str,
+            _wait_for_active_shards: Option<&str>,
+        ) -> QuorixResult<WritePermit> {
+            Ok(WritePermit {
+                term: 1,
+                guard: Box::new(()),
+            })
+        }
+
+        fn replicate(&self, _batch: OpBatch) -> QuorixResult<ShardAck> {
+            Ok(ShardAck::single())
+        }
+
+        fn fail_primary_shard(&self, key: ShardKey, _index: &str, _err: &QuorixError) {
+            self.failed.lock().unwrap().push(key);
+        }
+    }
+
+    let state = HookState::new();
+    let engine = test_engine(Arc::clone(&state));
+    let failed = Arc::new(Mutex::new(Vec::new()));
+    engine
+        .set_replication_hook(Arc::new(RecordingFailHook {
+            failed: Arc::clone(&failed),
+        }))
+        .expect("set replication hook");
+
+    let uuid_a = engine
+        .create_index(
+            "idx_a",
+            br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1","index.translog.durability":"async"},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("create a")
+        .uuid;
+    let uuid_b = engine
+        .create_index(
+            "idx_b",
+            br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1","index.translog.durability":"async"},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("create b")
+        .uuid;
+    let key_a = ShardKey::whole(uuid_a);
+    let key_b = ShardKey::whole(uuid_b);
+
+    // Simulate shard B failing while shard A forces eviction at the async queue byte limit:
+    // A's own write-through returns Ok, while B's error surfaces via take_async_wal_errors.
+    state.pending_async_errors.lock().unwrap().insert(
+        key_b,
+        QuorixError::ServiceUnavailable {
+            reason: "injected shard B async WAL failure".to_owned(),
+        },
+    );
+
+    let mut batch = WriteBatch::default();
+    engine
+        .index_doc_with_wal_batch(
+            "idx_a",
+            Some("a1"),
+            br#"{"n":1}"#,
+            &WriteOptions::default(),
+            &mut batch,
+        )
+        .expect("index a1");
+    let flushed = engine.flush_wal_batch(batch).expect("flush a");
+    assert!(
+        flushed.wal_errors.is_empty(),
+        "shard A must continue when evicted shard B fails: {:?}",
+        flushed.wal_errors
+    );
+    let shard_a = engine.shard_by_key(key_a).expect("shard a");
+    let shard_b = engine.shard_by_key(key_b).expect("shard b");
+    assert!(!shard_a.is_wal_failed(), "shard A must stay healthy");
+    assert!(
+        shard_b.is_wal_failed(),
+        "evicted shard B must be marked wal_failed"
+    );
+    assert_eq!(
+        *failed.lock().unwrap(),
+        vec![key_b],
+        "fail_primary_shard must be called for B only"
+    );
+}
+
+#[test]
+fn p3_f1_burned_seq_no_uses_shard_handle_epoch_and_build_rejects_missing_epoch() {
+    struct EpochRecordingPersistence {
+        epoch: AtomicU64,
+        wal_epochs: Mutex<Vec<u64>>,
+        order: Mutex<Vec<&'static str>>,
+    }
+
+    impl NodePersistence for EpochRecordingPersistence {
+        fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            self.order.lock().unwrap().push("on_index_created");
+            Ok(())
+        }
+
+        fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+            Ok(())
+        }
+
+        fn shard_handle_epoch(&self, _key: ShardKey) -> Option<u64> {
+            self.order.lock().unwrap().push("shard_handle_epoch");
+            let e = self.epoch.load(Ordering::Acquire);
+            (e != 0).then_some(e)
+        }
+
+        fn on_wal_record(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            expected_epoch: u64,
+            _op: &WalOp<'_>,
+        ) -> QuorixResult<()> {
+            self.wal_epochs.lock().unwrap().push(expected_epoch);
+            let current = self.epoch.load(Ordering::Acquire);
+            if expected_epoch != current {
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: format!("stale epoch {expected_epoch}, current {current}"),
+                });
+            }
+            Ok(())
+        }
+
+        fn on_segment_flushed(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _expected_epoch: u64,
+            _ulid: SegmentUlid,
+            _doc_count: u32,
+            _qseg_bytes: &[u8],
+            _file_xxh3_128: u128,
+            _active_segments: &[(SegmentUlid, u32, u64, u128)],
+            _max_seq_no: u64,
+            _primary_term: u64,
+        ) -> QuorixResult<()> {
+            Ok(())
+        }
+    }
+
+    let p = Arc::new(EpochRecordingPersistence {
+        epoch: AtomicU64::new(7),
+        wal_epochs: Mutex::new(Vec::new()),
+        order: Mutex::new(Vec::new()),
+    });
+    let store = Arc::new(LocalWalMetadataStore::in_memory(
+        fresh_uuid(),
+        "p3-epoch-test",
+    ));
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_store_and_persistence(
+        store,
+        pools,
+        2 * 1024 * 1024,
+        Some(Arc::clone(&p) as Arc<dyn NodePersistence>),
+    )
+    .expect("engine");
+    let uuid = engine
+        .create_index(
+            "e",
+            br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("create")
+        .uuid;
+    let key = ShardKey::whole(uuid);
+    let shard = engine.shard_by_key(key).expect("shard");
+    assert_eq!(shard.persistence_epoch(), 7);
+
+    // 1. A burned sequence number must carry the shard's exact handle epoch (7), never 0.
+    // Force a burned sequence number by failing a write after seq assignment (e.g. version conflict
+    // on a created doc is noop; insert via pre-wal failure).
+    p.epoch.store(8, Ordering::Release);
+    let err = engine
+        .index_doc("e", Some("d1"), br#"{"n":1}"#, &WriteOptions::default())
+        .expect_err("stale shard epoch must be refused");
+    assert!(matches!(err, QuorixError::ServiceUnavailable { .. }));
+    let epochs = p.wal_epochs.lock().unwrap().clone();
+    assert!(!epochs.is_empty(), "expected on_wal_record call");
+    assert!(
+        epochs.iter().all(|&e| e == 7),
+        "old shard instance must always pass its own epoch 7, got {epochs:?}"
+    );
+
+    // 2. build_shard_unit must refuse to build a shard when no open persistence epoch exists.
+    let meta = SingleNodeEngine::lock(&shard).metadata.clone();
+    p.epoch.store(0, Ordering::Release);
+    let build_err = engine
+        .build_shard_unit("e", key, meta, &[])
+        .err()
+        .expect("missing persistence epoch must fail build_shard_unit");
+    assert!(
+        matches!(build_err, QuorixError::IllegalState { .. }),
+        "expected IllegalState, got {build_err:?}"
+    );
+
+    // 3. create_local_unit must call on_index_created strictly before shard_handle_epoch.
+    p.epoch.store(9, Ordering::Release);
+    p.order.lock().unwrap().clear();
+    let mut meta2 = (*SingleNodeEngine::lock(&shard).metadata).clone();
+    meta2.uuid = fresh_uuid();
+    meta2.name = "e2".to_owned();
+    let meta2 = Arc::new(meta2);
+    engine
+        .create_local_unit(&meta2, 0)
+        .expect("create_local_unit");
+    let order = p.order.lock().unwrap().clone();
+    assert_eq!(
+        order.first().copied(),
+        Some("on_index_created"),
+        "create_local_unit must call on_index_created before reading shard_handle_epoch: {order:?}"
     );
 }

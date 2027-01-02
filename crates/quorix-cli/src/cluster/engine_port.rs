@@ -647,6 +647,7 @@ mod tests {
                 &self,
                 _index: &str,
                 _key: ShardKey,
+                _expected_epoch: u64,
                 _op: &WalOp<'_>,
             ) -> QuorixResult<()> {
                 Ok(())
@@ -655,6 +656,7 @@ mod tests {
                 &self,
                 _index: &str,
                 _key: ShardKey,
+                _expected_epoch: u64,
                 _ulid: SegmentUlid,
                 _doc_count: u32,
                 _qseg_bytes: &[u8],
@@ -1076,10 +1078,12 @@ mod tests {
         let key = ShardKey::whole(uuid);
         let p0 = make_persistence();
         p0.on_index_created("logs", key).expect("create shard");
+        let e0 = p0.shard_handle_epoch(key).expect("p0 epoch");
         for seq in 0..3u64 {
             p0.on_wal_records_batch(
                 "logs",
                 key,
+                e0,
                 1,
                 vec![quorix_http::WalBatchEntry {
                     kind: quorix_http::WalOpKind::Index,
@@ -1136,10 +1140,12 @@ mod tests {
             "history_id must be stamped durably on first open"
         );
         // Write 3 new records after recovery (d1_new, d2_new, d3_new).
+        let e1 = p1.shard_handle_epoch(key).expect("p1 epoch");
         for seq in 1..4u64 {
             p1.on_wal_records_batch(
                 "logs",
                 key,
+                e1,
                 1,
                 vec![quorix_http::WalBatchEntry {
                     kind: quorix_http::WalOpKind::Index,

@@ -916,16 +916,27 @@ impl SingleNodeEngine {
     }
 
     /// Takes the sequence numbers that failed writes consumed: they go to the WAL as no-ops
-    /// and, on a replicated index, are queued for the other copies.
+    /// and, on a replicated index, are queued for the other copies. Callers that do not hold
+    /// `shard.state` should use [`Self::record_burned_seq_nos_locked`] under `shard.wal_gate.read()`
+    /// and drain async WAL errors after releasing the guard.
     pub(super) fn record_burned_seq_nos(&self, shard: &IndexShard) {
+        self.record_burned_seq_nos_locked(shard);
+        if let Some(p) = &self.persistence {
+            self.drain_async_wal_errors(p.as_ref());
+        }
+    }
+
+    pub(super) fn record_burned_seq_nos_locked(&self, shard: &IndexShard) {
         let skip_wal = shard.is_detached() || shard.is_wal_failed();
+        let epoch = shard.persistence_epoch();
         for seq in shard.pool.take_burned_seq_nos() {
             let op =
                 ReplicatedOp::no_op(u64::try_from(seq.as_i64()).unwrap_or(0), shard.repl.term());
             if !skip_wal && let Some(p) = &self.persistence {
                 // The record of the failed write may be in the log already; the no-op that
-                // follows it wins at replay. A log that cannot take it fails the next write.
-                let _ = p.on_wal_record(&shard.name, shard.key, &wal_entry(&op).as_op());
+                // follows it wins at replay. Passing the shard's handle epoch refuses any write
+                // after the shard was replaced or deleted.
+                let _ = p.on_wal_record(&shard.name, shard.key, epoch, &wal_entry(&op).as_op());
             }
             if self.replication_hook.get().is_some() {
                 shard.repl.lock_retained().insert(op.clone());
@@ -1176,10 +1187,11 @@ impl SingleNodeEngine {
             return Ok(());
         }
         let records: Vec<WalBatchEntry> = ops.iter().map(wal_entry).collect();
+        let epoch = shard.persistence_epoch();
         if shard.translog_async.load(Ordering::Relaxed) {
-            p.on_wal_records_batch_async(&shard.name, shard.key, term, records)
+            p.on_wal_records_batch_async(&shard.name, shard.key, epoch, term, records)
         } else {
-            p.on_wal_records_batch(&shard.name, shard.key, term, records)
+            p.on_wal_records_batch(&shard.name, shard.key, epoch, term, records)
         }
     }
 
@@ -1319,7 +1331,13 @@ impl SingleNodeEngine {
                     ),
                 });
             }
-            self.append_wal_ops(&shard, term, &wal_ops)?;
+            if let Err(err) = self.append_wal_ops(&shard, term, &wal_ops) {
+                drop(_wal_guard);
+                if let Some(p) = &self.persistence {
+                    self.drain_async_wal_errors(p.as_ref());
+                }
+                return Err(err);
+            }
             // The operations are in the log now, so a restart applies them even when this call
             // fails halfway; a copy that is promoted later must hand them out in either case.
             if self.replication_hook.get().is_some() {
@@ -1332,6 +1350,10 @@ impl SingleNodeEngine {
                 self.apply_items_in_order(&shard, items)?;
             } else {
                 self.apply_replica_items(&shard, items)?;
+            }
+            drop(_wal_guard);
+            if let Some(p) = &self.persistence {
+                self.drain_async_wal_errors(p.as_ref());
             }
         }
         if refresh {
