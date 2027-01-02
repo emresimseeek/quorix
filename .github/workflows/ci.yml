@@ -79,7 +79,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Verify 23-crate acyclic DAG
+      - name: Verify 24-crate acyclic DAG
         run: cargo xtask check-dag
 
       # The simulator's hooks into the syncs exist only with a feature that no product build turns on.

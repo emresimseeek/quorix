@@ -10,9 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use quorix_common::SystemClock;
-use quorix_common::outbound_tls::test_support::{
-    ServerConnection, ServerIdentity, StreamOwned, TestPki, TestTlsServer,
-};
 use quorix_common::outbound_tls::{OutboundTls, VerificationMode};
 use quorix_ml::{AeadAlgorithm, MockKmsProvider};
 use quorix_plugins::notifications::parse_json;
@@ -20,6 +17,7 @@ use quorix_plugins::{
     DeliveryOutcome, DispatcherConfig, NotificationConfigStore, NotificationDispatcher,
     NotificationMessage, NotificationsSsrfPolicy,
 };
+use quorix_test_tls::{ServerConnection, ServerIdentity, StreamOwned, TestPki, TestTlsServer};
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 

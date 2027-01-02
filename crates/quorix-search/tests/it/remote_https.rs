@@ -3,12 +3,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use quorix_common::outbound_tls::test_support::{TestPki, TestTlsServer};
 use quorix_common::outbound_tls::{OutboundTls, VerificationMode};
 use quorix_search::{
     HttpRemoteReindexClient, RemoteReindexClient, RemoteScrollPage, RemoteSourceConfig,
     RemoteWhitelist,
 };
+use quorix_test_tls::{TestPki, TestTlsServer};
 
 const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"_scroll_id\":\"sc-1\",\"hits\":{\"total\":{\"value\":1,\"relation\":\"eq\"},\"hits\":[{\"_index\":\"src\",\"_id\":\"1\",\"_source\":{\"msg\":\"one\"}}]}}";
 

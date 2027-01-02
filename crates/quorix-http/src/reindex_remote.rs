@@ -772,8 +772,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_https_remote_is_read_when_its_authority_is_trusted() {
-        use quorix_common::outbound_tls::test_support::{TestPki, TestTlsServer};
         use quorix_common::outbound_tls::{OutboundSettings, OutboundTlsConfig, install_settings};
+        use quorix_test_tls::{TestPki, TestTlsServer};
 
         const ANSWER: &[u8] =
             b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"version\":{\"number\":\"3.10.1\"}}";

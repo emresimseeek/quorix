@@ -1,4 +1,4 @@
-//! Pure-Rust workspace automation and 23-crate acyclic DAG verification (`cargo xtask`).
+//! Pure-Rust workspace automation and 24-crate acyclic DAG verification (`cargo xtask`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -11,12 +11,13 @@ use serde::{Deserialize, Serialize};
 mod chaos;
 mod release_pipeline;
 
-/// Allowed internal dependency edges for all 23 Quorix production/conformance crates.
+/// Allowed internal dependency edges for all 24 Quorix workspace crates (23 production/conformance plus dev-only `quorix-test-tls`).
 ///
 /// Key architectural invariant: `quorix-agg -> quorix-query` is strictly one-way,
 /// and `quorix-search` coordinates above both.
 const ALLOWED_DAG: &[(&str, &[&str])] = &[
-    ("quorix-common", &[]),
+    ("quorix-test-tls", &[]),
+    ("quorix-common", &["quorix-test-tls"]),
     ("quorix-storage", &["quorix-common"]),
     ("quorix-analysis", &["quorix-common"]),
     ("quorix-painless", &["quorix-common"]),
@@ -62,6 +63,7 @@ const ALLOWED_DAG: &[(&str, &[&str])] = &[
         "quorix-search",
         &[
             "quorix-common",
+            "quorix-test-tls",
             "quorix-index",
             "quorix-query",
             "quorix-agg",
@@ -92,12 +94,18 @@ const ALLOWED_DAG: &[(&str, &[&str])] = &[
     ),
     (
         "quorix-ml",
-        &["quorix-common", "quorix-vector", "quorix-search"],
+        &[
+            "quorix-common",
+            "quorix-test-tls",
+            "quorix-vector",
+            "quorix-search",
+        ],
     ),
     (
         "quorix-plugins",
         &[
             "quorix-common",
+            "quorix-test-tls",
             "quorix-storage",
             "quorix-index",
             "quorix-search",
@@ -123,6 +131,7 @@ const ALLOWED_DAG: &[(&str, &[&str])] = &[
             "quorix-http-codec",
             "quorix-http-router",
             "quorix-common",
+            "quorix-test-tls",
             "quorix-analysis",
             "quorix-index",
             "quorix-query",
@@ -281,6 +290,7 @@ const LINE_CEILINGS: &[(&str, usize)] = &[
     ("quorix-raft", 11_000),
     ("quorix-http-codec", 7_000),
     ("quorix-http-cat", 5_000),
+    ("quorix-test-tls", 300),
 ];
 
 fn count_rs_lines(dir: &Path) -> Result<usize, String> {
@@ -922,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_23_crate_dag_passes() {
+    fn canonical_24_crate_dag_passes() {
         let res = validate_workspace_dag(&canonical_graph());
         assert!(res.is_ok(), "unexpected error: {res:?}");
     }
