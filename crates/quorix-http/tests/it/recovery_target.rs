@@ -47,7 +47,13 @@ impl NodePersistence for Double {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         Ok(())
     }
 
@@ -56,6 +62,7 @@ impl NodePersistence for Double {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],

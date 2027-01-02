@@ -262,7 +262,7 @@ const LINE_CEILINGS: &[(&str, usize)] = &[
     ("quorix-http-proto", 4_500),
     ("quorix-index", 130_000),
     ("quorix-query", 89_000),
-    ("quorix-cli", 75_000),
+    ("quorix-cli", 76_000),
     ("quorix-plugins", 68_000),
     ("quorix-painless", 65_000),
     ("quorix-agg", 55_000),

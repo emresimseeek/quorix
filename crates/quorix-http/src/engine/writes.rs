@@ -1319,6 +1319,7 @@ impl SingleNodeEngine {
             let appended = p.on_wal_record(
                 &shard.name,
                 shard.key,
+                shard.persistence_epoch(),
                 &WalOp {
                     seq_no: u64::try_from(seq_no.as_i64().max(0)).unwrap_or(0),
                     primary_term: term.as_u64(),
@@ -1364,6 +1365,9 @@ impl SingleNodeEngine {
             Err(err) => {
                 self.record_burned_seq_nos(shard);
                 if log_failed.load(Ordering::Acquire) {
+                    if let Some(p) = &self.persistence {
+                        self.drain_async_wal_errors(p.as_ref());
+                    }
                     self.close_log_of_failed_write(shard, &err);
                 }
                 return Err(err);
@@ -1646,6 +1650,7 @@ impl SingleNodeEngine {
                     let appended = p.on_wal_record(
                         &shard.name,
                         shard.key,
+                        shard.persistence_epoch(),
                         &WalOp {
                             seq_no: u64::try_from(seq_no.as_i64().max(0)).unwrap_or(0),
                             primary_term: term.as_u64(),
@@ -1667,6 +1672,9 @@ impl SingleNodeEngine {
             Err(err) => {
                 self.record_burned_seq_nos(shard);
                 if log_failed.load(Ordering::Acquire) {
+                    if let Some(p) = &self.persistence {
+                        self.drain_async_wal_errors(p.as_ref());
+                    }
                     self.close_log_of_failed_write(shard, &err);
                 }
                 return Err(err);

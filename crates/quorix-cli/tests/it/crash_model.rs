@@ -263,9 +263,10 @@ impl NodeDisk {
             )
             .expect("finish unit recovery");
         // Verify production on_disk path is active for live shards.
+        let epoch = persistence.shard_handle_epoch(key).expect("open epoch");
         assert!(
             persistence
-                .segment_file_store(INDEX_NAME, key)
+                .segment_file_store(INDEX_NAME, key, epoch)
                 .expect("file store check")
                 .is_some(),
             "crash_model must exercise the production on_disk=true path"
@@ -546,9 +547,10 @@ async fn single_copy_disk_persistence_crash_model() {
         .expect("create index")
         .uuid;
     let mut key = ShardKey::whole(uuid);
+    let epoch = persistence.shard_handle_epoch(key).expect("open epoch");
     assert!(
         persistence
-            .segment_file_store(INDEX_NAME, key)
+            .segment_file_store(INDEX_NAME, key, epoch)
             .expect("file store")
             .is_some(),
         "seed={seed:#x}: single copy must run on_disk=true"
@@ -697,6 +699,7 @@ async fn single_copy_disk_persistence_crash_model() {
 struct StagedDelBatch {
     index: String,
     key: ShardKey,
+    expected_epoch: u64,
     live_docs: Vec<Arc<quorix_index::LiveDocs>>,
 }
 
@@ -747,8 +750,12 @@ impl FaultingDiskPersistence {
             std::mem::take(&mut st.staged)
         };
         for batch in batches {
-            self.inner
-                .persist_live_docs(&batch.index, batch.key, &batch.live_docs)?;
+            self.inner.persist_live_docs(
+                &batch.index,
+                batch.key,
+                batch.expected_epoch,
+                &batch.live_docs,
+            )?;
         }
         Ok(())
     }
@@ -805,20 +812,22 @@ impl NodePersistence for FaultingDiskPersistence {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         op: &quorix_http::WalOp<'_>,
     ) -> QuorixResult<()> {
-        self.inner.on_wal_record(index, key, op)
+        self.inner.on_wal_record(index, key, expected_epoch, op)
     }
 
     fn on_wal_records_batch(
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         primary_term: u64,
         records: Vec<quorix_http::WalBatchEntry>,
     ) -> QuorixResult<()> {
         self.inner
-            .on_wal_records_batch(index, key, primary_term, records)
+            .on_wal_records_batch(index, key, expected_epoch, primary_term, records)
     }
 
     fn on_wal_records_batches(
@@ -843,6 +852,7 @@ impl NodePersistence for FaultingDiskPersistence {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         ulid: quorix_common::SegmentUlid,
         doc_count: u32,
         qseg_bytes: &[u8],
@@ -854,6 +864,7 @@ impl NodePersistence for FaultingDiskPersistence {
         self.on_segments_flushed_with_outcome(
             index,
             key,
+            expected_epoch,
             &[(ulid, doc_count, qseg_bytes, file_xxh3_128)],
             active_segments,
             max_seq_no,
@@ -866,6 +877,7 @@ impl NodePersistence for FaultingDiskPersistence {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         segs: &[(quorix_common::SegmentUlid, u32, &[u8], u128)],
         active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
@@ -876,6 +888,7 @@ impl NodePersistence for FaultingDiskPersistence {
         let outcome = self.inner.on_segments_flushed_with_outcome(
             index,
             key,
+            expected_epoch,
             segs,
             active_segments,
             max_seq_no,
@@ -897,14 +910,16 @@ impl NodePersistence for FaultingDiskPersistence {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
     ) -> QuorixResult<Option<Arc<dyn quorix_http::SegmentFileStore>>> {
-        self.inner.segment_file_store(index, key)
+        self.inner.segment_file_store(index, key, expected_epoch)
     }
 
     fn on_segments_replaced_with_outcome(
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
         primary_term: u64,
@@ -914,6 +929,7 @@ impl NodePersistence for FaultingDiskPersistence {
         let outcome = self.inner.on_segments_replaced_with_outcome(
             index,
             key,
+            expected_epoch,
             active_segments,
             max_seq_no,
             primary_term,
@@ -925,6 +941,7 @@ impl NodePersistence for FaultingDiskPersistence {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
         primary_term: u64,
     ) -> QuorixResult<quorix_http::CommitOutcome> {
@@ -933,6 +950,7 @@ impl NodePersistence for FaultingDiskPersistence {
         let outcome = self.inner.on_segments_merged_with_outcome(
             index,
             key,
+            expected_epoch,
             active_segments,
             primary_term,
         )?;
@@ -943,6 +961,7 @@ impl NodePersistence for FaultingDiskPersistence {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         ulid: quorix_common::SegmentUlid,
         doc_count: u32,
         qseg_bytes: &[u8],
@@ -955,6 +974,7 @@ impl NodePersistence for FaultingDiskPersistence {
         let outcome = self.inner.on_merged_segment_flushed_with_outcome(
             index,
             key,
+            expected_epoch,
             ulid,
             doc_count,
             qseg_bytes,
@@ -973,8 +993,17 @@ impl NodePersistence for FaultingDiskPersistence {
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         live_docs: &[Arc<quorix_index::LiveDocs>],
     ) -> QuorixResult<()> {
+        if self.inner.shard_handle_epoch(key) != Some(expected_epoch) {
+            return Err(quorix_common::QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "shard [{index}][{}] persistence handle changed before staging live docs",
+                    key.shard
+                ),
+            });
+        }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.enabled && st.rng.next(6) == 0 {
             st.del_faults += 1;
@@ -986,6 +1015,7 @@ impl NodePersistence for FaultingDiskPersistence {
         st.staged.push(StagedDelBatch {
             index: index.to_owned(),
             key,
+            expected_epoch,
             live_docs: live_docs.to_vec(),
         });
         Ok(())
@@ -995,127 +1025,15 @@ impl NodePersistence for FaultingDiskPersistence {
         self.inner.shard_handle_epoch(key)
     }
 
-    fn on_segments_flushed_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        expected_epoch: Option<u64>,
-        segs: &[(quorix_common::SegmentUlid, u32, &[u8], u128)],
-        active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
-        max_seq_no: u64,
-        primary_term: u64,
-    ) -> QuorixResult<quorix_http::CommitOutcome> {
-        self.maybe_before_commit_fault()?;
-        self.flush_staged()?;
-        let outcome = self.inner.on_segments_flushed_for_epoch(
-            index,
-            key,
-            expected_epoch,
-            segs,
-            active_segments,
-            max_seq_no,
-            primary_term,
-        )?;
-        Ok(self.maybe_fsync_fault(outcome))
-    }
-
-    fn on_segments_replaced_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        expected_epoch: Option<u64>,
-        active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
-        max_seq_no: u64,
-        primary_term: u64,
-    ) -> QuorixResult<quorix_http::CommitOutcome> {
-        self.maybe_before_commit_fault()?;
-        self.flush_staged()?;
-        let outcome = self.inner.on_segments_replaced_for_epoch(
-            index,
-            key,
-            expected_epoch,
-            active_segments,
-            max_seq_no,
-            primary_term,
-        )?;
-        Ok(self.maybe_fsync_fault(outcome))
-    }
-
-    fn on_segments_merged_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        expected_epoch: Option<u64>,
-        active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
-        primary_term: u64,
-    ) -> QuorixResult<quorix_http::CommitOutcome> {
-        self.maybe_before_commit_fault()?;
-        self.flush_staged()?;
-        let outcome = self.inner.on_segments_merged_for_epoch(
-            index,
-            key,
-            expected_epoch,
-            active_segments,
-            primary_term,
-        )?;
-        Ok(self.maybe_fsync_fault(outcome))
-    }
-
-    fn on_merged_segment_flushed_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        expected_epoch: Option<u64>,
-        ulid: quorix_common::SegmentUlid,
-        doc_count: u32,
-        qseg_bytes: &[u8],
-        file_xxh3_128: u128,
-        active_segments: &[(quorix_common::SegmentUlid, u32, u64, u128)],
-        primary_term: u64,
-    ) -> QuorixResult<quorix_http::CommitOutcome> {
-        self.maybe_before_commit_fault()?;
-        self.flush_staged()?;
-        let outcome = self.inner.on_merged_segment_flushed_for_epoch(
-            index,
-            key,
-            expected_epoch,
-            ulid,
-            doc_count,
-            qseg_bytes,
-            file_xxh3_128,
-            active_segments,
-            primary_term,
-        )?;
-        Ok(self.maybe_fsync_fault(outcome))
-    }
-
-    fn persist_live_docs_for_epoch(
-        &self,
-        index: &str,
-        key: ShardKey,
-        expected_epoch: Option<u64>,
-        live_docs: &[Arc<quorix_index::LiveDocs>],
-    ) -> QuorixResult<()> {
-        if let Some(expected) = expected_epoch
-            && self.inner.shard_handle_epoch(key) != Some(expected)
-        {
-            return Err(quorix_common::QuorixError::ServiceUnavailable {
-                reason: format!(
-                    "shard [{index}][{}] persistence handle changed before staging live docs",
-                    key.shard
-                ),
-            });
-        }
-        self.persist_live_docs(index, key, live_docs)
-    }
-
     fn on_segments_retired(
         &self,
         index: &str,
         key: ShardKey,
+        expected_epoch: u64,
         ulids: &[quorix_common::SegmentUlid],
     ) -> QuorixResult<()> {
-        self.inner.on_segments_retired(index, key, ulids)
+        self.inner
+            .on_segments_retired(index, key, expected_epoch, ulids)
     }
 }
 
@@ -1443,13 +1361,15 @@ async fn two_copy_disk_persistence_crash_and_resync_model() {
     drop(store_a);
     drop(store_b);
 
+    let ea = pers_a.shard_handle_epoch(key).expect("epoch a");
+    let eb = pers_b.shard_handle_epoch(key).expect("epoch b");
     assert!(
         pers_a
-            .segment_file_store(INDEX_NAME, key)
+            .segment_file_store(INDEX_NAME, key, ea)
             .expect("fs a")
             .is_some()
             && pers_b
-                .segment_file_store(INDEX_NAME, key)
+                .segment_file_store(INDEX_NAME, key, eb)
                 .expect("fs b")
                 .is_some(),
         "seed={seed:#x}: both copies must run on_disk=true"

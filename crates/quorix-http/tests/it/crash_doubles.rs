@@ -230,7 +230,13 @@ impl NodePersistence for DiskDouble {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         let kind = match op.kind {
             WalOpKind::Index => OpKind::Index {
                 source: Bytes::copy_from_slice(op.source),
@@ -253,6 +259,7 @@ impl NodePersistence for DiskDouble {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         primary_term: u64,
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -297,6 +304,7 @@ impl NodePersistence for DiskDouble {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         ulid: SegmentUlid,
         _doc_count: u32,
         qseg_bytes: &[u8],
@@ -315,6 +323,7 @@ impl NodePersistence for DiskDouble {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
         primary_term: u64,
@@ -332,6 +341,7 @@ impl NodePersistence for DiskDouble {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         live_docs: &[Arc<LiveDocs>],
     ) -> QuorixResult<()> {
         let mut st = self.lock();

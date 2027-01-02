@@ -1173,12 +1173,18 @@ impl SingleNodeEngine {
     }
 
     /// Creates one empty local shard unit.
-    fn create_local_unit(&self, meta: &Arc<IndexMetadata>, unit: u32) -> QuorixResult<()> {
+    pub(crate) fn create_local_unit(
+        &self,
+        meta: &Arc<IndexMetadata>,
+        unit: u32,
+    ) -> QuorixResult<()> {
         let key = ShardKey::new(meta.uuid, unit);
-        let shard = Arc::new(self.build_shard_unit(&meta.name, key, Arc::clone(meta), &[])?);
+        // Open the persistence handle before building the shard so `build_shard_unit` always
+        // captures a non-zero handle epoch (matching `create_empty_primary_unit`).
         if let Some(p) = &self.persistence {
             p.on_index_created(&meta.name, key)?;
         }
+        let shard = Arc::new(self.build_shard_unit(&meta.name, key, Arc::clone(meta), &[])?);
         let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
         let units = indices.entry(meta.name.clone()).or_default();
         if units.iter().all(|existing| existing.key != key) {

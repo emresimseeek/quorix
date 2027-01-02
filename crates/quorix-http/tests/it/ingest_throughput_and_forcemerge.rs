@@ -105,7 +105,13 @@ impl NodePersistence for TestPersistence {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         Ok(())
     }
 
@@ -113,6 +119,7 @@ impl NodePersistence for TestPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _primary_term: u64,
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -126,6 +133,7 @@ impl NodePersistence for TestPersistence {
         &self,
         index: &str,
         key: ShardKey,
+        _expected_epoch: u64,
         ulid: SegmentUlid,
         _doc_count: u32,
         qseg_bytes: &[u8],
@@ -153,6 +161,7 @@ impl NodePersistence for TestPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,
@@ -167,6 +176,7 @@ impl NodePersistence for TestPersistence {
         &self,
         index: &str,
         key: ShardKey,
+        _expected_epoch: u64,
         ulids: &[SegmentUlid],
     ) -> QuorixResult<()> {
         let dir = self.shard_dir(index, key);

@@ -358,7 +358,7 @@ impl SingleNodeEngine {
                     drop(state);
                     let persisted =
                         Self::persist_dirty_live_docs(shard, &segments, p, durable_seq_floor)?;
-                    let outcome = p.on_segments_merged_for_epoch(
+                    let outcome = p.on_segments_merged_with_outcome(
                         &shard.name,
                         shard.key,
                         shard.persistence_epoch(),
@@ -705,7 +705,7 @@ impl SingleNodeEngine {
                     if p.persists_live_docs()
                         && let Some(ref live) = persisted_carried_live
                     {
-                        p.persist_live_docs_for_epoch(
+                        p.persist_live_docs(
                             &shard.name,
                             shard.key,
                             shard.persistence_epoch(),
@@ -713,7 +713,7 @@ impl SingleNodeEngine {
                         )?;
                         persisted.push((summary.segment_ulid, live.del_gen()));
                     }
-                    let outcome = p.on_merged_segment_flushed_for_epoch(
+                    let outcome = p.on_merged_segment_flushed_with_outcome(
                         &shard.name,
                         shard.key,
                         shard.persistence_epoch(),
@@ -816,7 +816,7 @@ impl SingleNodeEngine {
                         drop(state);
                         let persisted =
                             Self::persist_dirty_live_docs(shard, &segments, p, durable_seq_floor)?;
-                        let outcome = p.on_segments_merged_for_epoch(
+                        let outcome = p.on_segments_merged_with_outcome(
                             &shard.name,
                             shard.key,
                             shard.persistence_epoch(),

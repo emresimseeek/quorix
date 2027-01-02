@@ -164,10 +164,12 @@ async fn opens_legacy_whole_index_layout_at_shard_zero() {
     assert_eq!(rec.wal_records[0].version, 7);
 
     // Writing a new record uses the same `<uuid>/0` directory.
+    let epoch = persistence.shard_handle_epoch(key).expect("open epoch");
     persistence
         .on_wal_record(
             "logs",
             key,
+            epoch,
             &WalOp {
                 seq_no: 6,
                 primary_term: 2,

@@ -23,7 +23,13 @@ impl NodePersistence for FailingWalPersistence {
         Ok(())
     }
 
-    fn on_wal_record(&self, index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(QuorixError::Io {
                 reason: format!("simulated WAL failure for [{index}]"),
@@ -37,6 +43,7 @@ impl NodePersistence for FailingWalPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -116,7 +123,13 @@ impl NodePersistence for CoverageRecorder {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         Ok(())
     }
 
@@ -124,6 +137,7 @@ impl NodePersistence for CoverageRecorder {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -146,6 +160,7 @@ impl NodePersistence for CoverageRecorder {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
         _primary_term: u64,
@@ -165,6 +180,7 @@ impl NodePersistence for CoverageRecorder {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         live_docs: &[Arc<LiveDocs>],
     ) -> QuorixResult<()> {
         self.persisted
@@ -296,7 +312,13 @@ impl NodePersistence for FaultyPersistence {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         Ok(())
     }
 
@@ -304,6 +326,7 @@ impl NodePersistence for FaultyPersistence {
         &self,
         _index: &str,
         key: ShardKey,
+        _expected_epoch: u64,
     ) -> QuorixResult<Option<Arc<dyn SegmentFileStore>>> {
         if self.use_file_store {
             Ok(Some(Arc::new(FaultyFileStore {
@@ -319,6 +342,7 @@ impl NodePersistence for FaultyPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         ulid: SegmentUlid,
         _doc_count: u32,
         qseg_bytes: &[u8],
@@ -344,6 +368,7 @@ impl NodePersistence for FaultyPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         segs: &[(SegmentUlid, u32, &[u8], u128)],
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
@@ -377,6 +402,7 @@ impl NodePersistence for FaultyPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
         _primary_term: u64,
@@ -401,6 +427,7 @@ impl NodePersistence for FaultyPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         max_seq_no: u64,
         _primary_term: u64,
@@ -457,6 +484,7 @@ impl NodePersistence for FaultyPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         live_docs: &[Arc<LiveDocs>],
     ) -> QuorixResult<()> {
         let mut st = self.state();
@@ -599,7 +627,13 @@ impl NodePersistence for FailBulkWalPersistence {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         Ok(())
     }
 
@@ -607,6 +641,7 @@ impl NodePersistence for FailBulkWalPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _primary_term: u64,
         _records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -620,6 +655,7 @@ impl NodePersistence for FailBulkWalPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -636,6 +672,7 @@ impl NodePersistence for FailBulkWalPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,
@@ -693,7 +730,13 @@ impl NodePersistence for ReopenOnceWalPersistence {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         if self.fail_wal.swap(false, Ordering::AcqRel) {
             return Err(internal("transient WAL error"));
         }
@@ -704,6 +747,7 @@ impl NodePersistence for ReopenOnceWalPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _primary_term: u64,
         _records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -717,6 +761,7 @@ impl NodePersistence for ReopenOnceWalPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -732,6 +777,7 @@ impl NodePersistence for ReopenOnceWalPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,

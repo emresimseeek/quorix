@@ -125,6 +125,102 @@ impl SingleNodeEngine {
         WriteActivity { ops, busy }
     }
 
+    /// Flushes buffered `index.translog.durability: async` WAL batches whose index
+    /// `index.translog.sync_interval` (default 5 s) has elapsed.
+    pub fn flush_due_async_wal(&self) -> QuorixResult<usize> {
+        self.flush_due_async_wal_at(Instant::now())
+    }
+
+    pub(crate) fn fail_shard_for_async_wal(&self, key: ShardKey, err: &QuorixError) {
+        if let Ok(shard) = self.shard_by_key(key) {
+            if shard.mark_wal_failed(err) {
+                eprintln!(
+                    "level=error component=wal event=async_wal_flush_failed index={} shard={} error={err}",
+                    shard.name, shard.key.shard
+                );
+            }
+            if let Some(hook) = self.replication_hook.get() {
+                hook.fail_primary_shard(shard.key, &shard.name, err);
+            } else {
+                self.spawn_reopen_wal_failed(shard.key);
+            }
+        }
+    }
+
+    /// Drains any unreported async WAL persistence errors (e.g. from shards evicted when another
+    /// shard reached the queue limit) and marks each affected shard failed. Callers must not hold
+    /// any shard `wal_gate` lock.
+    pub(crate) fn drain_async_wal_errors(&self, p: &dyn NodePersistence) {
+        for (key, err) in p.take_async_wal_errors() {
+            self.fail_shard_for_async_wal(key, &err);
+        }
+    }
+
+    /// Flushes async WAL batches that are due as of `now`. Failed writes mark the shard
+    /// `wal_failed` and trigger reopen or primary failover like the synchronous WAL path.
+    pub fn flush_due_async_wal_at(&self, now: Instant) -> QuorixResult<usize> {
+        let Some(p) = self.persistence.clone() else {
+            return Ok(0);
+        };
+        let pending = p.pending_async_wal_shards(now);
+        if pending.is_empty() {
+            self.drain_async_wal_errors(p.as_ref());
+            return Ok(0);
+        }
+        let mut due_shards = Vec::new();
+        for (key, age, _bytes) in pending {
+            let Ok(shard) = self.shard_by_key(key) else {
+                continue;
+            };
+            if shard.is_detached() || shard.is_wal_failed() {
+                continue;
+            }
+            let interval_ms = {
+                let state = Self::lock(&shard);
+                state
+                    .metadata
+                    .settings
+                    .extra
+                    .get("index.translog.sync_interval")
+                    .and_then(|raw| parse_time_value_ms("index.translog.sync_interval", raw).ok())
+                    .unwrap_or(5_000)
+            };
+            if age >= Duration::from_millis(interval_ms) {
+                due_shards.push(shard);
+            }
+        }
+        if due_shards.is_empty() {
+            self.drain_async_wal_errors(p.as_ref());
+            return Ok(0);
+        }
+        due_shards.sort_by_key(|shard| shard.key);
+        let mut flushed = 0usize;
+        let mut errors: BTreeMap<ShardKey, QuorixError> = BTreeMap::new();
+        // Flush one shard at a time in key order so a slow disk never holds unrelated shard gates.
+        for shard in due_shards {
+            let guard = shard.wal_gate.read().unwrap_or_else(|e| e.into_inner());
+            if shard.is_detached() || shard.is_wal_failed() {
+                continue;
+            }
+            let shard_errs = p.flush_async_wal(&[shard.key]);
+            drop(guard);
+            if shard_errs.is_empty() {
+                flushed += 1;
+            } else {
+                for (k, err) in shard_errs {
+                    errors.entry(k).or_insert(err);
+                }
+            }
+        }
+        for (key, err) in p.take_async_wal_errors() {
+            errors.entry(key).or_insert(err);
+        }
+        for (key, err) in errors {
+            self.fail_shard_for_async_wal(key, &err);
+        }
+        Ok(flushed)
+    }
+
     /// Highest sequence number a commit of segments with `del_floors` may claim as covered, as the
     /// `max_seq_no` of [`NodePersistence::on_segments_flushed`], or [`NO_SEQ_NO_COVERAGE`].
     ///
@@ -172,12 +268,7 @@ impl SingleNodeEngine {
         if files.is_empty() {
             return Ok(Vec::new());
         }
-        persistence.persist_live_docs_for_epoch(
-            &shard.name,
-            shard.key,
-            shard.persistence_epoch(),
-            &files,
-        )?;
+        persistence.persist_live_docs(&shard.name, shard.key, shard.persistence_epoch(), &files)?;
         Ok(files
             .iter()
             .map(|live| (live.segment_ulid(), live.del_gen()))
@@ -781,7 +872,7 @@ impl SingleNodeEngine {
             let outcome = if newly_flushed.is_empty() {
                 // Segment files were written durably when they were flushed; only the manifest
                 // commit that references them (and the live docs written above) is left.
-                p.on_segments_replaced_for_epoch(
+                p.on_segments_replaced_with_outcome(
                     &shard.name,
                     shard.key,
                     expected_epoch,
@@ -796,7 +887,7 @@ impl SingleNodeEngine {
                         (*ulid, *doc_count, bytes.as_ref(), *xxh3)
                     })
                     .collect();
-                p.on_segments_flushed_for_epoch(
+                p.on_segments_flushed_with_outcome(
                     &shard.name,
                     shard.key,
                     expected_epoch,
@@ -1007,7 +1098,12 @@ impl SingleNodeEngine {
         if to_retire.is_empty() || shard.is_detached() || shard.is_wal_failed() {
             return Ok(());
         }
-        p.on_segments_retired(&shard.name, shard.key, &to_retire)
+        p.on_segments_retired(
+            &shard.name,
+            shard.key,
+            shard.persistence_epoch(),
+            &to_retire,
+        )
     }
 
     pub(super) fn apply_merge_commit_outcome(

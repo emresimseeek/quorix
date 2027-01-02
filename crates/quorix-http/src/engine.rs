@@ -122,8 +122,8 @@ pub use types::{
     DEFAULT_BOOL_MAX_CLAUSE_COUNT, DEFAULT_INDEXING_BUFFER_BYTES, DEFAULT_MAX_BUCKETS,
     DataStreamStats, DocSnapshot, EngineCountResult, EngineSearchResult, IndexStats, IndexSummary,
     MAX_BUCKETS_SETTING, NO_SEQ_NO_COVERAGE, NodeStats, RefreshPolicy, ResizeOwnerSpec,
-    RolloverOutcome, SegmentRow, ShardWalBatch, UpdateRequest, WalBatchEntry, WalOp, WalOpKind,
-    WriteOptions, WriteOutcome, WriteResult,
+    RolloverOutcome, SegmentRow, ShardWalBatch, TEST_PERSISTENCE_EPOCH, UpdateRequest,
+    WalBatchEntry, WalOp, WalOpKind, WriteOptions, WriteOutcome, WriteResult,
 };
 pub(crate) use types::{
     BatchAcks, FlushOutcome, QueryStepRun, TOO_MANY_BUCKETS_MARKER, WriteBatch, WriteMode,

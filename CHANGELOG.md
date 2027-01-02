@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Indices with `index.translog.durability: async` kept writes in memory until a refresh or flush instead of syncing
+  them after `index.translog.sync_interval` (default 5 s), so memory could grow without bound when
+  `index.refresh_interval` was `-1` and a crash could lose everything since the last commit. A node now syncs waiting
+  batches when the interval elapses (one shard at a time in key order so a slow disk does not block other shards),
+  bounds the queue to 64 MiB by flushing the oldest waiting batches and writing through when full, fails any shard whose
+  background or drained write fails while healthy shards continue, and refuses any late write, segment file, deletion,
+  or commit from a shard that was reopened or replaced (follow-up to
+  [#332](https://github.com/emresimseeek/quorix/issues/332))
+  ([#360](https://github.com/emresimseeek/quorix/issues/360)).
 - A standalone node growing into a cluster reported `/_quorix/ready` as `200` before adopting and opening its existing
   indices, could serve a stale green health report while opening a newly assigned primary from disk, made forwarded
   `GET`/`HEAD` requests wait for an initializing primary instead of answering `503` immediately like OpenSearch, and

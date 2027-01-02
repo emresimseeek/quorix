@@ -165,11 +165,18 @@ pub struct ShardWalBatch {
     pub index: String,
     /// Target shard key.
     pub key: ShardKey,
+    /// Monotonic epoch of the persistence handle that owns this shard instance.
+    pub expected_epoch: u64,
     /// Primary term for the batch.
     pub primary_term: u64,
     /// WAL entries sorted by ascending `seq_no`.
     pub records: Vec<WalBatchEntry>,
 }
+
+/// Fixed non-zero handle epoch returned by [`NodePersistence::shard_handle_epoch`] for test
+/// doubles that never replace shard handles. Real disk persistence overrides it with the handle's
+/// monotonic epoch.
+pub const TEST_PERSISTENCE_EPOCH: u64 = 1;
 
 /// `index.default_pipeline` and `index.final_pipeline` of the merged settings of a template.
 pub(super) fn template_pipelines(settings_json: &str) -> (Option<String>, Option<String>) {

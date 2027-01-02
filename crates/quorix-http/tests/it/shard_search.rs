@@ -248,7 +248,13 @@ impl NodePersistence for FailShardOneWal {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         if key.shard == 1 {
             return Err(QuorixError::Internal {
                 reason: "injected wal failure on shard 1".to_owned(),
@@ -262,6 +268,7 @@ impl NodePersistence for FailShardOneWal {
         &self,
         _index: &str,
         key: ShardKey,
+        _expected_epoch: u64,
         _primary_term: u64,
         _records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -278,6 +285,7 @@ impl NodePersistence for FailShardOneWal {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -842,7 +850,13 @@ impl NodePersistence for BarrierWalPersistence {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _expected_epoch: u64,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         Ok(())
     }
 
@@ -850,6 +864,7 @@ impl NodePersistence for BarrierWalPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _primary_term: u64,
         _records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -920,6 +935,7 @@ impl NodePersistence for BarrierWalPersistence {
         &self,
         _index: &str,
         _key: ShardKey,
+        _expected_epoch: u64,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],

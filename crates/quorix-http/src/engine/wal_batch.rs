@@ -324,16 +324,31 @@ impl SingleNodeEngine {
                                 wal_errors.insert(key, instance_err(&index, key.shard));
                             } else {
                                 let async_durability = shard.translog_async.load(Ordering::Relaxed);
+                                let epoch = shard.persistence_epoch();
                                 records.sort_unstable_by_key(|entry| entry.seq_no);
                                 let appended = if async_durability {
-                                    p.on_wal_records_batch_async(&index, key, primary_term, records)
+                                    p.on_wal_records_batch_async(
+                                        &index,
+                                        key,
+                                        epoch,
+                                        primary_term,
+                                        records,
+                                    )
                                 } else {
-                                    p.on_wal_records_batch(&index, key, primary_term, records)
+                                    p.on_wal_records_batch(
+                                        &index,
+                                        key,
+                                        epoch,
+                                        primary_term,
+                                        records,
+                                    )
                                 };
+                                drop(_wal_guard);
                                 if let Err(err) = appended {
                                     failed_instances.insert(key, shard.instance_id);
                                     wal_errors.insert(key, err);
                                 }
+                                self.drain_async_wal_errors(p.as_ref());
                             }
                         }
                         _ => {
@@ -370,6 +385,7 @@ impl SingleNodeEngine {
                         let target = ShardWalBatch {
                             index,
                             key,
+                            expected_epoch: shard.persistence_epoch(),
                             primary_term,
                             records,
                         };
@@ -397,9 +413,13 @@ impl SingleNodeEngine {
                 durable.retain(|b| !detached_keys.contains(&b.key));
                 for mut b in async_batches {
                     b.records.sort_unstable_by_key(|entry| entry.seq_no);
-                    if let Err(err) =
-                        p.on_wal_records_batch_async(&b.index, b.key, b.primary_term, b.records)
-                    {
+                    if let Err(err) = p.on_wal_records_batch_async(
+                        &b.index,
+                        b.key,
+                        b.expected_epoch,
+                        b.primary_term,
+                        b.records,
+                    ) {
                         if let Some(&id) = batch_instances.get(&b.key) {
                             failed_instances.insert(b.key, id);
                         }
@@ -411,9 +431,13 @@ impl SingleNodeEngine {
                 }
                 if durable.len() == 1 {
                     let b = durable.pop().expect("single durable batch");
-                    if let Err(err) =
-                        p.on_wal_records_batch(&b.index, b.key, b.primary_term, b.records)
-                    {
+                    if let Err(err) = p.on_wal_records_batch(
+                        &b.index,
+                        b.key,
+                        b.expected_epoch,
+                        b.primary_term,
+                        b.records,
+                    ) {
                         if let Some(&id) = batch_instances.get(&b.key) {
                             failed_instances.insert(b.key, id);
                         }
@@ -428,6 +452,7 @@ impl SingleNodeEngine {
                     }
                 }
                 drop(guards);
+                self.drain_async_wal_errors(p.as_ref());
             }
         }
         if !failed_instances.is_empty() {
@@ -1032,13 +1057,20 @@ mod tests {
         fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
             Ok(())
         }
-        fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+        fn on_wal_record(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _expected_epoch: u64,
+            _op: &WalOp<'_>,
+        ) -> QuorixResult<()> {
             Ok(())
         }
         fn on_wal_records_batch(
             &self,
             _index: &str,
             _key: ShardKey,
+            _expected_epoch: u64,
             _primary_term: u64,
             records: Vec<WalBatchEntry>,
         ) -> QuorixResult<()> {
@@ -1052,6 +1084,7 @@ mod tests {
             &self,
             _index: &str,
             _key: ShardKey,
+            _expected_epoch: u64,
             _ulid: SegmentUlid,
             _doc_count: u32,
             _qseg_bytes: &[u8],
@@ -1066,6 +1099,7 @@ mod tests {
             &self,
             _index: &str,
             _key: ShardKey,
+            _expected_epoch: u64,
             _active_segments: &[(SegmentUlid, u32, u64, u128)],
             _max_seq_no: u64,
             _primary_term: u64,
