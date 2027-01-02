@@ -75,17 +75,7 @@ fn index_body(settings: Option<&str>, mappings: Option<&str>) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Refuses analysis components that only an index or template of an earlier version may have.
-pub(crate) fn check_analysis(settings: &IndexSettings) -> QuorixResult<()> {
-    match settings
-        .extra
-        .get("__quorix_analysis")
-        .map(|raw| serde_json::from_str(raw))
-    {
-        Some(Ok(analysis)) => quorix_analysis::check_new_analysis(&analysis),
-        _ => Ok(()),
-    }
-}
+pub(crate) use crate::engine::check_analysis;
 
 impl SingleNodeEngine {
     pub(crate) fn check_component_template(

@@ -4,8 +4,8 @@
 //! All request bodies are parsed through the zero-DOM `parse_document_dedup` SAX parser and all
 //! responses are streamed via `json_out` writers without allocating a JSON DOM.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
@@ -164,117 +164,7 @@ pub fn match_cluster_extra_route(method: HttpMethod, path: &str) -> Option<Match
 // Cluster admin auxiliary state (decommission awareness, weighted routing)
 // ---------------------------------------------------------------------------------------------
 
-/// Result of a decommission awareness status query.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecommissionAwarenessStatus {
-    /// Awareness attribute name.
-    pub attribute_name: String,
-    /// Decommissioned values for this attribute.
-    pub decommissioned_values: Vec<String>,
-    /// `"COMPLETED"` when values are decommissioned, otherwise `"NOT_STARTED"`.
-    pub status: &'static str,
-}
-
-/// Thread-safe auxiliary cluster admin state shared by the HTTP handlers.
-#[derive(Debug, Default)]
-pub struct ClusterAdminState {
-    decommission: RwLock<BTreeMap<String, BTreeSet<String>>>,
-    weighted_routing: RwLock<BTreeMap<String, BTreeMap<String, f64>>>,
-}
-
-impl ClusterAdminState {
-    /// Creates empty auxiliary cluster admin state.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Marks an awareness attribute value as decommissioned.
-    pub fn decommission_awareness_attribute(
-        &self,
-        attribute: &str,
-        value: &str,
-    ) -> QuorixResult<()> {
-        if attribute.trim().is_empty() || value.trim().is_empty() {
-            return Err(QuorixError::IllegalArgument {
-                reason:
-                    "[awareness_attribute_name] and [awareness_attribute_value] must not be empty"
-                        .to_owned(),
-            });
-        }
-        let mut guard = self.decommission.write().unwrap_or_else(|e| e.into_inner());
-        guard
-            .entry(attribute.to_owned())
-            .or_default()
-            .insert(value.to_owned());
-        Ok(())
-    }
-
-    /// Returns decommission awareness status for `attribute`.
-    #[must_use]
-    pub fn decommission_status(&self, attribute: &str) -> DecommissionAwarenessStatus {
-        let guard = self.decommission.read().unwrap_or_else(|e| e.into_inner());
-        let values: Vec<String> = guard
-            .get(attribute)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default();
-        let status = if values.is_empty() {
-            "NOT_STARTED"
-        } else {
-            "COMPLETED"
-        };
-        DecommissionAwarenessStatus {
-            attribute_name: attribute.to_owned(),
-            decommissioned_values: values,
-            status,
-        }
-    }
-
-    /// Clears decommission awareness state for one attribute (or all when `None`).
-    pub fn clear_decommission_awareness(&self, attribute: Option<&str>) -> usize {
-        let mut guard = self.decommission.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(attr) = attribute {
-            return guard.remove(attr).map_or(0, |set| set.len());
-        }
-        let count = guard.len();
-        guard.clear();
-        count
-    }
-
-    /// Stores weighted routing weights for an awareness attribute.
-    pub fn set_weighted_routing(&self, attribute: &str, weights: BTreeMap<String, f64>) {
-        let mut guard = self
-            .weighted_routing
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.insert(attribute.to_owned(), weights);
-    }
-
-    /// Returns weighted routing weights for an awareness attribute.
-    #[must_use]
-    pub fn weighted_routing(&self, attribute: &str) -> BTreeMap<String, f64> {
-        self.weighted_routing
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(attribute)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Clears weighted routing weights for one attribute or all attributes.
-    pub fn clear_weighted_routing(&self, attribute: Option<&str>) -> usize {
-        let mut guard = self
-            .weighted_routing
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(attr) = attribute {
-            return usize::from(guard.remove(attr).is_some());
-        }
-        let count = guard.len();
-        guard.clear();
-        count
-    }
-}
+pub use crate::engine_state::{ClusterAdminState, DecommissionAwarenessStatus};
 
 // ---------------------------------------------------------------------------------------------
 // Dispatch

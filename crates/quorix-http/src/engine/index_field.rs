@@ -412,7 +412,12 @@ impl SingleNodeEngine {
             }
         };
         let found = if target == searched {
-            crate::access::check_expression(self, sec, &target, &[crate::access::SEARCH])?;
+            crate::engine::check_access_expression(
+                self,
+                sec,
+                &target,
+                &[crate::engine::ACCESS_SEARCH],
+            )?;
             self.get_doc_with_security(&target, &doc.id, true, false, sec)?
         } else {
             self.get_doc_for_read(&target, &doc.id, true, false, sec)?

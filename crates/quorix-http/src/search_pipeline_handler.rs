@@ -204,6 +204,16 @@ pub fn extract_search_pipeline_settings(body: &[u8], extra: &mut BTreeMap<String
     }
 }
 
+/// Default [`crate::engine_hooks::SearchPipelineSettingsHook`] delegating to
+/// [`extract_search_pipeline_settings`].
+pub(crate) struct DefaultSearchPipelineSettingsHook;
+
+impl crate::engine_hooks::SearchPipelineSettingsHook for DefaultSearchPipelineSettingsHook {
+    fn extract_settings(&self, body: &[u8], extra: &mut BTreeMap<String, String>) {
+        extract_search_pipeline_settings(body, extra);
+    }
+}
+
 /// Serializes search pipeline execution telemetry into `out` as an OpenSearch `ext` fragment:
 /// `"ext":{"search_pipeline":{"pipeline_id":...,"total_took_nanos":...,"processor_results":[...]}}`.
 pub fn write_pipeline_telemetry(out: &mut Vec<u8>, telemetry: &PipelineExecutionTelemetry) {

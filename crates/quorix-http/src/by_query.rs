@@ -43,6 +43,15 @@ pub(crate) fn register_local_node(node: &Arc<quorix_common::ClusterNode>) {
     }
 }
 
+/// Default [`crate::engine_hooks::LocalNodeHook`] forwarding node descriptors to task state.
+pub(crate) struct DefaultLocalNodeHook;
+
+impl crate::engine_hooks::LocalNodeHook for DefaultLocalNodeHook {
+    fn on_local_node(&self, node: &Arc<quorix_common::ClusterNode>) {
+        register_local_node(node);
+    }
+}
+
 fn local_node() -> Option<Arc<quorix_common::ClusterNode>> {
     LOCAL_NODE.read().unwrap_or_else(|p| p.into_inner()).clone()
 }

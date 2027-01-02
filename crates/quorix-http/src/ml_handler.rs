@@ -648,31 +648,7 @@ fn check_cluster_supports_encrypted_credentials(engine: &SingleNodeEngine) -> Qu
     Ok(())
 }
 
-fn is_anonymous_unrestricted(sec: &SecurityContext) -> bool {
-    sec.principal.username.is_empty()
-        && sec.principal.roles.is_empty()
-        && crate::field_rules::is_unrestricted(sec)
-}
-
-/// Validates and selects the caller identity for ML pipeline execution.
-///
-/// In a clustered node with enforced security, missing or anonymous unrestricted callers are
-/// refused so model-group access control cannot be bypassed on inter-node or forwarded paths.
-pub(crate) fn resolve_ml_caller_security<'a>(
-    engine: &SingleNodeEngine,
-    sec: Option<&'a SecurityContext>,
-) -> QuorixResult<Option<&'a SecurityContext>> {
-    let require_user = engine.cluster().is_clustered() && engine.is_security_enforced();
-    match sec {
-        Some(s) if !is_anonymous_unrestricted(s) => Ok(Some(s)),
-        Some(s) if !require_user => Ok(Some(s)),
-        None if !require_user => Ok(None),
-        _ => Err(QuorixError::Forbidden {
-            reason: "User doesn't have privilege to perform this operation on this model"
-                .to_owned(),
-        }),
-    }
-}
+pub(crate) use crate::engine::resolve_ml_caller_security;
 
 thread_local! {
     static ML_CALLER_SECURITY: std::cell::RefCell<Option<SecurityContext>> =
