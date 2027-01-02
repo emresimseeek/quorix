@@ -565,27 +565,7 @@ impl Plan {
 
 // ---- patterns ----
 
-pub(crate) fn simple_match(pattern: &str, text: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == text,
-        Some((head, rest)) => {
-            let Some(mut tail) = text.strip_prefix(head) else {
-                return false;
-            };
-            let mut parts = rest.split('*').peekable();
-            while let Some(part) = parts.next() {
-                if parts.peek().is_none() {
-                    return tail.ends_with(part);
-                }
-                match tail.find(part) {
-                    Some(at) => tail = &tail[at + part.len()..],
-                    None => return false,
-                }
-            }
-            true
-        }
-    }
-}
+pub(crate) use crate::field_rules::simple_match;
 
 // ---- source access ----
 

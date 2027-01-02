@@ -63,7 +63,6 @@ use quorix_search::{
     SnapshotContextRegistry, SnapshotRegistryConfig,
 };
 
-use crate::ingest_update::dropped_update_outcome;
 use crate::json_out::write_arena_value;
 use crate::recovery::{CommitPin, RecoveredIndexData, RecoveryStore};
 use crate::replication::{
@@ -85,6 +84,9 @@ mod replica_restart_tests;
 #[cfg(test)]
 mod replica_routing_tests;
 mod reroute;
+pub(crate) use reroute::{
+    index_has_semantic_fields, resolve_ml_caller_security, resolve_semantic_target_index,
+};
 mod snapshot_restore;
 mod stats;
 
@@ -4526,6 +4528,263 @@ fn text_field_options_with_subfields(
     options
 }
 
+/// The real field type of a derived field type.
+pub(crate) fn derived_indexed_type(ty: quorix_index::DerivedFieldType) -> FieldType {
+    match ty {
+        quorix_index::DerivedFieldType::Keyword => FieldType::Keyword,
+        quorix_index::DerivedFieldType::Text => FieldType::Text,
+        quorix_index::DerivedFieldType::Long => FieldType::Long,
+        quorix_index::DerivedFieldType::Float => FieldType::Float,
+        quorix_index::DerivedFieldType::Double => FieldType::Double,
+        quorix_index::DerivedFieldType::Boolean => FieldType::Boolean,
+        quorix_index::DerivedFieldType::Date => FieldType::Date,
+        quorix_index::DerivedFieldType::Ip => FieldType::Ip,
+        quorix_index::DerivedFieldType::GeoPoint => FieldType::GeoPoint,
+        quorix_index::DerivedFieldType::Object => FieldType::Object,
+    }
+}
+
+pub(crate) fn derived_typed_field(
+    name: &str,
+    spec: &quorix_index::DerivedFieldSpec,
+) -> FieldMapping {
+    derived_typed_field_with(name, spec, &BTreeMap::new())
+}
+
+/// The field of a derived field; `inferred` holds the sub-fields of an `object` that its
+/// `properties` do not declare.
+pub(crate) fn derived_typed_field_with(
+    name: &str,
+    spec: &quorix_index::DerivedFieldSpec,
+    inferred: &BTreeMap<String, quorix_index::DerivedFieldType>,
+) -> FieldMapping {
+    let mut field = FieldMapping::new(name, derived_indexed_type(spec.field_type));
+    if spec.field_type == quorix_index::DerivedFieldType::Object {
+        for (sub, ty) in inferred {
+            field.sub_fields.insert(
+                sub.clone(),
+                FieldMapping::new(sub, derived_indexed_type(*ty)),
+            );
+        }
+        for (sub, ty) in &spec.properties {
+            if let Ok(ty) = quorix_index::DerivedFieldType::parse(ty) {
+                field.sub_fields.insert(
+                    sub.clone(),
+                    FieldMapping::new(sub, derived_indexed_type(ty)),
+                );
+            }
+        }
+    }
+    field
+}
+
+/// `mapping` with its derived fields replaced by the real fields they are indexed as, so that
+/// queries are prepared for the type of the values.
+pub(crate) fn mapping_with_derived_types(
+    mapping: &IndexMapping,
+    derived: &BTreeMap<String, quorix_index::DerivedFieldSpec>,
+) -> IndexMapping {
+    let mut out = mapping.clone();
+    for (name, spec) in derived {
+        out.fields
+            .insert(name.clone(), derived_typed_field(name, spec));
+    }
+    out
+}
+
+/// Default and final pipeline of an index.
+pub(crate) type UpdatePipelines = (Option<String>, Option<String>);
+
+/// Outcome of an update whose document a pipeline dropped.
+pub(crate) fn dropped_update_outcome(index: &str, id: &str) -> WriteOutcome {
+    WriteOutcome {
+        index: index.to_owned(),
+        shard: 0,
+        id: id.to_owned(),
+        version: 0,
+        result: WriteResult::Noop,
+        seq_no: -1,
+        primary_term: 0,
+        forced_refresh: false,
+        shards: ShardAck::single(),
+    }
+}
+
+impl SingleNodeEngine {
+    /// The user ingest pipelines of `index`, `None` when it has none. Must be called before the
+    /// shard is locked.
+    pub(crate) fn update_pipelines(
+        &self,
+        index: &str,
+        requested: Option<&str>,
+    ) -> Option<UpdatePipelines> {
+        let (initial, final_p) = self.resolve_ingest_pipelines(index, requested);
+        (initial.is_some() || final_p.is_some()).then_some((initial, final_p))
+    }
+
+    /// Runs `pipelines` over `source` (without semantic fields). Returns `None` when a processor
+    /// dropped the document.
+    pub(crate) fn run_update_pipelines(
+        &self,
+        pipelines: &UpdatePipelines,
+        index: &str,
+        id: &str,
+        routing: Option<String>,
+        source: &[u8],
+        caller: Option<&SecurityContext>,
+    ) -> QuorixResult<Option<Vec<u8>>> {
+        let state = self.store.current_state();
+        let out = self.hooks.ingest_write().execute_single(
+            self,
+            crate::engine_hooks::SingleIngestInput {
+                state: &state,
+                index,
+                id: Some(id),
+                routing: routing.as_deref(),
+                source,
+                initial_pipeline: pipelines.0.as_deref(),
+                final_pipeline: pipelines.1.as_deref(),
+                seed_opts: None,
+                apply_semantic: false,
+                fixed_semantic_index: None,
+                caller,
+            },
+        )?;
+        Ok((!out.dropped).then_some(out.source))
+    }
+}
+
+/// Action of a search, needed for every index a search reads.
+pub(crate) const ACCESS_SEARCH: &str = "indices:data/read/search";
+/// Action of a document read, needed for lookups into another index.
+pub(crate) const ACCESS_GET: &str = "indices:data/read/get";
+
+/// Fails with `403` unless the user has all `actions` on every index of `expression`.
+pub(crate) fn check_access_expression(
+    engine: &SingleNodeEngine,
+    sec: &SecurityContext,
+    expression: &str,
+    actions: &[&str],
+) -> QuorixResult<()> {
+    if sec.access.is_none() {
+        return Ok(());
+    }
+    for names in engine.access_targets(Some(expression))? {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for action in actions {
+            sec.check_index(action, &names)?;
+        }
+    }
+    Ok(())
+}
+
+/// Engine-backed [`quorix_cluster::PullIngestionSink`] that canonicalizes NDJSON document
+/// payloads with the zero-DOM arena parser and indexes them through [`SingleNodeEngine`].
+#[derive(Debug)]
+struct EngineIngestSink {
+    engine: std::sync::Weak<SingleNodeEngine>,
+}
+
+impl EngineIngestSink {
+    fn new(engine: &Arc<SingleNodeEngine>) -> Self {
+        Self {
+            engine: Arc::downgrade(engine),
+        }
+    }
+}
+
+fn engine_ingest_sink(
+    engine: &Arc<SingleNodeEngine>,
+) -> Arc<dyn quorix_cluster::PullIngestionSink> {
+    Arc::new(EngineIngestSink::new(engine))
+}
+
+impl quorix_cluster::PullIngestionSink for EngineIngestSink {
+    fn ingest_document<'a>(
+        &'a self,
+        index_name: &'a str,
+        _shard_id: u32,
+        payload: &'a [u8],
+    ) -> BoxFuture<'a, QuorixResult<()>> {
+        Box::pin(async move {
+            let engine = self.engine.upgrade().ok_or_else(|| QuorixError::Internal {
+                reason: "pull ingestion engine has been dropped".to_owned(),
+                caused_by: None,
+            })?;
+            let mut pool = DocArenaPool::new();
+            let parsed = parse_document_dedup(payload, &mut pool)?;
+            let id = parsed
+                .root
+                .get("_id")
+                .or_else(|| parsed.root.get("id"))
+                .and_then(ArenaValue::as_str)
+                .map(str::to_owned);
+            let canonical = match parsed.codec_path {
+                SourceCodecPath::RawUtf8ZeroReencode { bytes, .. } => bytes.to_vec(),
+                SourceCodecPath::ReencodeRequired { .. } => {
+                    let mut out = Vec::with_capacity(payload.len());
+                    crate::json_out::write_dedup_object(&mut out, &parsed.root);
+                    out
+                }
+            };
+            let opts = WriteOptions::default();
+            engine.index_doc_canonical_by_name(index_name, id.as_deref(), &canonical, &opts)?;
+            Ok(())
+        })
+    }
+}
+
+/// Refuses analysis components that only an index or template of an earlier version may have.
+pub(crate) fn check_analysis(settings: &IndexSettings) -> QuorixResult<()> {
+    match settings
+        .extra
+        .get("__quorix_analysis")
+        .map(|raw| serde_json::from_str(raw))
+    {
+        Some(Ok(analysis)) => quorix_analysis::check_new_analysis(&analysis),
+        _ => Ok(()),
+    }
+}
+
+/// Collects all mapped 1-level `nested` field paths (including nested fields inside objects)
+/// for fallback projection on legacy segments without `_quorix_nested_path`.
+pub(crate) fn fallback_nested_paths(mapping: &IndexMapping) -> Arc<[Vec<String>]> {
+    fn walk(
+        prefix: &[String],
+        fields: &BTreeMap<String, FieldMapping>,
+        out: &mut Vec<Vec<String>>,
+    ) {
+        for (name, field) in fields {
+            let mut path = prefix.to_vec();
+            path.push(name.clone());
+            match field.field_type {
+                FieldType::Nested => out.push(path),
+                FieldType::Object => walk(&path, &field.sub_fields, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&[], &mapping.fields, &mut out);
+    Arc::from(out)
+}
+
+/// Applies the source filter of a request to a document of the engine, which holds only what the
+/// user may see.
+pub(crate) fn project(
+    filter: &quorix_search::SourceFilter,
+    source: &Bytes,
+) -> QuorixResult<Option<Bytes>> {
+    match filter {
+        quorix_search::SourceFilter::All => Ok(Some(source.clone())),
+        quorix_search::SourceFilter::None => Ok(None),
+        quorix_search::SourceFilter::Filtered { .. } => {
+            quorix_search::SourceProjector::compile(filter, &SecurityContext::unrestricted())?
+                .project(source)
+        }
+    }
+}
+
 /// Returns `true` when `mapping` contains at least one `completion` field (including multi-fields).
 fn mapping_has_completion_fields(mapping: &IndexMapping) -> bool {
     fn walk(fields: &BTreeMap<String, FieldMapping>) -> bool {
@@ -5550,18 +5809,18 @@ pub struct SingleNodeEngine {
     pub(crate) index_analyzers: RwLock<BTreeMap<String, Arc<AnalyzerRegistry>>>,
     pub(crate) knn_cache: Arc<quorix_index::KnnGraphCache>,
     pub(crate) hnsw_thread_budget: Arc<quorix_index::HnswThreadBudget>,
-    pub(crate) knn_models: RwLock<BTreeMap<String, crate::knn_handler::KnnModelRecord>>,
+    pub(crate) knn_models: RwLock<BTreeMap<String, crate::engine_state::KnnModelRecord>>,
     pub(crate) unreadable_knn_models: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) search_pipelines:
         RwLock<BTreeMap<String, Arc<quorix_search::SearchPipelineDefinition>>>,
     pub(crate) unreadable_search_pipelines: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) search_contexts: Arc<SnapshotContextRegistry>,
     pub(crate) script_cache: Arc<quorix_search::quorix_painless::ScriptCache>,
-    pub(crate) stored_scripts: RwLock<BTreeMap<String, crate::scripts_handler::StoredScriptRecord>>,
+    pub(crate) stored_scripts: RwLock<BTreeMap<String, crate::engine_state::StoredScriptRecord>>,
     pub(crate) unreadable_stored_scripts: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) unreadable_datasources: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) unreadable_snapshot_repos: RwLock<BTreeMap<String, (String, String)>>,
-    pub(crate) neural_stats: Arc<crate::neural_handler::NeuralStats>,
+    pub(crate) neural_stats: Arc<crate::engine_state::NeuralStats>,
     pub(crate) embedding_provider: RwLock<Option<Arc<dyn quorix_query::EmbeddingProvider>>>,
     pub(crate) neural_provider: RwLock<Option<Arc<dyn quorix_search::NeuralInferenceProvider>>>,
     pub(crate) dangling_indices: Arc<quorix_cluster::DanglingIndicesManager>,
@@ -5569,15 +5828,15 @@ pub struct SingleNodeEngine {
     /// that runs alone.
     pub(crate) replication_hook: std::sync::OnceLock<Arc<dyn ReplicationHook>>,
     /// Query steps of searches that another node received, waiting for their fetch step.
-    pub(crate) node_steps: crate::remote_search::Contexts<Box<crate::core_handler::HeldSearch>>,
+    pub(crate) node_steps: crate::engine_state::Contexts<Box<crate::core_handler::HeldSearch>>,
     /// Coordinator-held lookahead buffers for multi-cluster HTTP scroll searches.
-    pub(crate) remote_scroll_contexts: crate::remote_search::Contexts<
+    pub(crate) remote_scroll_contexts: crate::engine_state::Contexts<
         Arc<tokio::sync::Mutex<crate::remote_clusters::RemoteScrollState>>,
     >,
     pub(crate) remote_pit_contexts:
-        crate::remote_search::Contexts<crate::remote_clusters::RemotePitState>,
+        crate::engine_state::Contexts<crate::remote_clusters::RemotePitState>,
     /// Open point-in-time SQL/PPL remote scan contexts waiting for page or close steps.
-    pub(crate) sql_scan_steps: crate::remote_search::Contexts<crate::sql_remote::SqlScanContext>,
+    pub(crate) sql_scan_steps: crate::engine_state::Contexts<crate::sql_remote::SqlScanContext>,
     /// Time that the searches this node received spent in their phases.
     request_stats: crate::request_phases::RequestStats,
     /// Set on a node of a cluster, which answers the steps of a search.
@@ -5598,7 +5857,7 @@ pub struct SingleNodeEngine {
     pub(crate) wlm: Arc<WlmManager>,
     cluster: RwLock<Arc<dyn crate::cluster_service::ClusterService>>,
     pub(crate) follow: crate::state_follow::FollowState,
-    pub(crate) cluster_admin: Arc<crate::cluster_extra_handler::ClusterAdminState>,
+    pub(crate) cluster_admin: Arc<crate::engine_state::ClusterAdminState>,
     pub(crate) shard_allocator: Arc<quorix_cluster::BalancedShardAllocator>,
     pub(crate) watermark_monitor: Arc<quorix_cluster::WatermarkMonitor>,
     pub(crate) remote_store_restore: RwLock<Option<Arc<dyn RemoteStoreRestoreCoordinator>>>,
@@ -5619,13 +5878,15 @@ pub struct SingleNodeEngine {
     pub(crate) resize_tracker: Arc<crate::indices_ops::ResizeTracker>,
     pub(crate) clock: Arc<dyn QuorixClock>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
-    pub(crate) ism_clock: Arc<crate::ism_live_backend::SingleNodeIsmClock>,
+    pub(crate) ism_clock: Arc<crate::engine_state::SingleNodeIsmClock>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     pub(crate) ism_backend: Arc<crate::ism_live_backend::SingleNodeIsmBackend>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     pub(crate) ism_engine: Arc<quorix_plugins::IsmEngine>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     job_hooks: Arc<crate::alerting_jobs::JobHooks>,
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+    scheduled_jobs_hook: std::sync::OnceLock<Arc<dyn crate::engine_state::ScheduledJobsHook>>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
     pub(crate) ltr_engine: Arc<quorix_plugins::LtrEngine>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
@@ -5656,6 +5917,8 @@ pub struct SingleNodeEngine {
     closed_shards: RwLock<BTreeMap<(IndexUuid, u32), closed::ClosedShard>>,
     /// Held by a try to open a closed shard and by the removal of its files.
     closed_attempt: Mutex<()>,
+    /// Once-bound upward hooks for handler-owned behavior.
+    pub(crate) hooks: crate::engine_hooks::EngineHooks,
 }
 
 impl std::fmt::Debug for SingleNodeEngine {
@@ -5778,7 +6041,7 @@ impl SingleNodeEngine {
 
     /// Returns the auxiliary cluster admin state (voting exclusions, decommission awareness).
     #[must_use]
-    pub const fn cluster_admin(&self) -> &Arc<crate::cluster_extra_handler::ClusterAdminState> {
+    pub const fn cluster_admin(&self) -> &Arc<crate::engine_state::ClusterAdminState> {
         &self.cluster_admin
     }
 
@@ -5899,7 +6162,7 @@ impl SingleNodeEngine {
         config: PullIngestionConfig,
         source: Arc<dyn PullIngestionSource>,
     ) -> QuorixResult<Arc<ShardPullPoller<S>>> {
-        let sink = crate::ingestion_handler::engine_ingest_sink(self);
+        let sink = engine_ingest_sink(self);
         let poller = Arc::new(ShardPullPoller::open(io, shard_dir, config, source, sink).await?);
         self.register_pull_ingestion_shard(Arc::clone(&poller));
         Ok(poller)
@@ -6190,7 +6453,7 @@ impl SingleNodeEngine {
         let ltr_engine = Arc::new(quorix_plugins::LtrEngine::new_in_memory());
         #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
         let (ism_clock, clock, ism_backend, ism_engine, plugin_registry, job_hooks) = {
-            let ism_clock = Arc::new(crate::ism_live_backend::SingleNodeIsmClock::new());
+            let ism_clock = Arc::new(crate::engine_state::SingleNodeIsmClock::new());
             let clock: Arc<dyn QuorixClock> = Arc::clone(&ism_clock) as Arc<dyn QuorixClock>;
             let ism_backend = Arc::new(crate::ism_live_backend::SingleNodeIsmBackend::new(
                 Arc::clone(&clock),
@@ -6285,15 +6548,15 @@ impl SingleNodeEngine {
             unreadable_stored_scripts: RwLock::new(BTreeMap::new()),
             unreadable_datasources: RwLock::new(BTreeMap::new()),
             unreadable_snapshot_repos: RwLock::new(BTreeMap::new()),
-            neural_stats: Arc::new(crate::neural_handler::NeuralStats::default()),
+            neural_stats: Arc::new(crate::engine_state::NeuralStats::default()),
             embedding_provider: RwLock::new(None),
             neural_provider: RwLock::new(None),
             dangling_indices: Arc::new(quorix_cluster::DanglingIndicesManager::new()),
             replication_hook: std::sync::OnceLock::new(),
-            node_steps: crate::remote_search::Contexts::default(),
-            remote_scroll_contexts: crate::remote_search::Contexts::default(),
-            remote_pit_contexts: crate::remote_search::Contexts::default(),
-            sql_scan_steps: crate::remote_search::Contexts::default(),
+            node_steps: crate::engine_state::Contexts::default(),
+            remote_scroll_contexts: crate::engine_state::Contexts::default(),
+            remote_pit_contexts: crate::engine_state::Contexts::default(),
+            sql_scan_steps: crate::engine_state::Contexts::default(),
             request_stats: crate::request_phases::RequestStats::default(),
             node_steps_enabled: std::sync::atomic::AtomicBool::new(false),
             remote_writer: std::sync::OnceLock::new(),
@@ -6309,7 +6572,7 @@ impl SingleNodeEngine {
                 crate::cluster_service::StandaloneCluster::unnamed(),
             )),
             follow: crate::state_follow::FollowState::default(),
-            cluster_admin: Arc::new(crate::cluster_extra_handler::ClusterAdminState::new()),
+            cluster_admin: Arc::new(crate::engine_state::ClusterAdminState::new()),
             shard_allocator: Arc::new(quorix_cluster::BalancedShardAllocator::default()),
             watermark_monitor: Arc::new(quorix_cluster::WatermarkMonitor::default()),
             remote_store_restore: RwLock::new(None),
@@ -6344,6 +6607,8 @@ impl SingleNodeEngine {
             ism_engine,
             #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
             job_hooks: Arc::clone(&job_hooks),
+            #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+            scheduled_jobs_hook: std::sync::OnceLock::new(),
             #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
             ltr_engine,
             #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
@@ -6383,14 +6648,27 @@ impl SingleNodeEngine {
             #[cfg(test)]
             test_before_pressure_flush: Mutex::new(None),
             started: Instant::now(),
+            hooks: crate::engine_hooks::EngineHooks::default(),
         });
         #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
         {
             ism_backend.bind(&engine);
             job_hooks.bind(&engine);
+            engine
+                .bind_scheduled_jobs_hook(Arc::new(crate::alerting_jobs::DefaultScheduledJobsHook));
         }
+        engine.verify_required_hooks()?;
         engine.coordinator.set_breakers(engine.breaker_registry());
         engine.load_durable_state()?;
+        engine.bind_local_node_hook(Arc::new(crate::by_query::DefaultLocalNodeHook));
+        engine.bind_bulk_access_hook(Arc::new(crate::access::DefaultBulkAccessHook));
+        engine.bind_search_pipeline_settings_hook(Arc::new(
+            crate::search_pipeline_handler::DefaultSearchPipelineSettingsHook,
+        ));
+        engine.bind_knn_settings_hook(Arc::new(crate::knn_handler::DefaultKnnSettingsHook));
+        engine.bind_semantic_hook(Arc::new(crate::semantic::DefaultSemanticHook));
+        engine.bind_ingest_write_hook(Arc::new(crate::ingest_update::DefaultIngestWriteHook));
+        engine.hooks.verify_all()?;
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
         Ok(engine)
     }
@@ -6414,12 +6692,33 @@ impl SingleNodeEngine {
         &self.job_hooks
     }
 
+    /// Binds the scheduled jobs hook once at node startup.
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+    pub fn bind_scheduled_jobs_hook(&self, hook: Arc<dyn crate::engine_state::ScheduledJobsHook>) {
+        let _ = self.scheduled_jobs_hook.set(hook);
+    }
+
+    /// Fails node startup if any required upward hook was not bound.
+    pub fn verify_required_hooks(&self) -> QuorixResult<()> {
+        #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+        if self.scheduled_jobs_hook.get().is_none() {
+            return Err(QuorixError::Internal {
+                reason: "required ScheduledJobsHook was not bound at engine startup".to_owned(),
+                caused_by: None,
+            });
+        }
+        Ok(())
+    }
+
     /// Runs the monitors, workflows and anomaly detectors that are due at `now_ms`, and returns
     /// when the round is done. Does nothing on a node that is not the leader or has no jobs.
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     pub fn run_scheduled_jobs(self: &Arc<Self>, now_ms: u64) {
-        crate::alerting_jobs::run_due(self, now_ms);
-        crate::detector_jobs::run_due(self, now_ms);
+        let hook = self
+            .scheduled_jobs_hook
+            .get()
+            .expect("ScheduledJobsHook must be bound when the node starts");
+        hook.run_due(self, now_ms);
     }
 
     /// Returns the live ISM engine wired to this node's index/alias state.
@@ -6471,9 +6770,9 @@ impl SingleNodeEngine {
         &self.snapshot_engine
     }
 
-    /// Returns the shared atomic [`NeuralStats`](crate::neural_handler::NeuralStats) counters.
+    /// Returns the shared atomic [`NeuralStats`](crate::engine_state::NeuralStats) counters.
     #[must_use]
-    pub fn neural_stats(&self) -> &Arc<crate::neural_handler::NeuralStats> {
+    pub fn neural_stats(&self) -> &Arc<crate::engine_state::NeuralStats> {
         &self.neural_stats
     }
 
@@ -6598,7 +6897,10 @@ impl SingleNodeEngine {
         if !scope.snapshot.shards.is_empty()
             && scope.snapshot.shards.iter().all(|shard| {
                 let mapping = shard.unscoped_mapping.load();
-                !crate::semantic::query_needs_model_for_mapping(query, &mapping)
+                !self
+                    .hooks
+                    .semantic()
+                    .query_needs_model_for_mapping(query, &mapping)
             })
         {
             return Ok(());
@@ -6606,7 +6908,9 @@ impl SingleNodeEngine {
         if self.embedding_provider().is_some() {
             let needs_dense = scope.snapshot.shards.iter().any(|shard| {
                 let mapping = shard.unscoped_mapping.load();
-                crate::semantic::query_needs_dense_embedding_for_mapping(query, &mapping)
+                self.hooks
+                    .semantic()
+                    .query_needs_dense_embedding_for_mapping(query, &mapping)
             });
             if needs_dense || scope.snapshot.shards.is_empty() {
                 return Ok(());
@@ -6618,9 +6922,11 @@ impl SingleNodeEngine {
             .iter()
             .find_map(|shard| {
                 let mapping = shard.unscoped_mapping.load();
-                crate::semantic::first_neural_model_id(query, Some(&mapping))
+                self.hooks
+                    .semantic()
+                    .first_neural_model_id(query, Some(&mapping))
             })
-            .or_else(|| crate::semantic::first_neural_model_id(query, None));
+            .or_else(|| self.hooks.semantic().first_neural_model_id(query, None));
         Err(no_embedding_provider(model_id.as_deref()))
     }
 
@@ -6639,20 +6945,10 @@ impl SingleNodeEngine {
             && quorix_query::neural::contains_neural(&current)
             && quorix_index::mapping_has_semantic_fields(mapping)
         {
-            let dense = crate::semantic::as_embedding_provider(
-                self.embedding_provider(),
-                self.neural_provider(),
-            );
-            let sparse = self.neural_provider();
-            let mut cache = crate::semantic::SemanticQueryCache::default();
-            let (rewritten, text_embeddings) =
-                crate::semantic::rewrite_semantic_neural_for_mapping(
-                    &current,
-                    mapping,
-                    dense.as_deref(),
-                    sparse.as_deref(),
-                    &mut cache,
-                )?;
+            let (rewritten, text_embeddings) = self
+                .hooks
+                .semantic()
+                .rewrite_semantic_neural(self, &current, mapping)?;
             if record_stats && text_embeddings > 0 {
                 self.neural_stats
                     .text_embedding_requests
@@ -6668,7 +6964,7 @@ impl SingleNodeEngine {
                 let adapter = quorix_search::NeuralEmbeddingAdapter(neural);
                 quorix_query::rewrite_neural_queries(&current, &adapter)?
             } else {
-                let model_id = crate::semantic::first_neural_model_id(&current, None);
+                let model_id = self.hooks.semantic().first_neural_model_id(&current, None);
                 return Err(no_embedding_provider(model_id.as_deref()));
             };
             if record_stats {
@@ -6714,10 +7010,43 @@ impl SingleNodeEngine {
         Arc::clone(&self.cluster.read().unwrap_or_else(|p| p.into_inner()))
     }
 
+    /// Binds the local-node observer hook once at node startup.
+    pub fn bind_local_node_hook(&self, hook: Arc<dyn crate::engine_hooks::LocalNodeHook>) {
+        self.hooks.set_local_node(hook);
+    }
+
+    /// Binds the bulk reroute access hook once at node startup.
+    pub fn bind_bulk_access_hook(&self, hook: Arc<dyn crate::engine_hooks::BulkAccessHook>) {
+        self.hooks.set_bulk_access(hook);
+    }
+
+    /// Binds the search-pipeline settings extractor hook once at node startup.
+    pub fn bind_search_pipeline_settings_hook(
+        &self,
+        hook: Arc<dyn crate::engine_hooks::SearchPipelineSettingsHook>,
+    ) {
+        self.hooks.set_search_pipeline(hook);
+    }
+
+    /// Binds the k-NN index settings extractor/validator hook once at node startup.
+    pub fn bind_knn_settings_hook(&self, hook: Arc<dyn crate::engine_hooks::KnnSettingsHook>) {
+        self.hooks.set_knn_settings(hook);
+    }
+
+    /// Binds the semantic mapping and query rewrite hook once at node startup.
+    pub fn bind_semantic_hook(&self, hook: Arc<dyn crate::engine_hooks::SemanticHook>) {
+        self.hooks.set_semantic(hook);
+    }
+
+    /// Binds the ingest pipeline and semantic write hook once at node startup.
+    pub fn bind_ingest_write_hook(&self, hook: Arc<dyn crate::engine_hooks::IngestWriteHook>) {
+        self.hooks.set_ingest_write(hook);
+    }
+
     /// Connects the engine to its cluster. Called once at start, before the node serves requests.
     pub fn set_cluster(&self, cluster: Arc<dyn crate::cluster_service::ClusterService>) {
         *self.cluster.write().unwrap_or_else(|p| p.into_inner()) = cluster;
-        crate::by_query::register_local_node(&self.local_node());
+        self.hooks.local_node().on_local_node(&self.local_node());
     }
 
     /// This node as the cluster state describes it.
@@ -7253,7 +7582,7 @@ impl SingleNodeEngine {
         validate_index_name(name)?;
         // Only what the request itself brings: a template of an earlier version still works.
         if let Ok(own) = self.read_index_settings(body) {
-            crate::template_checks::check_analysis(&own)?;
+            check_analysis(&own)?;
         }
         self.create_index_routed(name, body, None)
     }
@@ -7312,10 +7641,10 @@ impl SingleNodeEngine {
         let transformed_body = if strict {
             let cs = self.cluster_settings();
             let state = self.store.current_state();
-            crate::semantic::transform_semantic_mapping(
+            self.hooks.semantic().transform_mapping(
+                self,
                 name,
                 &merged_body,
-                self.ml_state(),
                 &cs,
                 Some(&state),
                 true,
@@ -7356,12 +7685,15 @@ impl SingleNodeEngine {
         ) {
             settings.number_of_replicas = replicas;
         }
-        crate::ingest::extract_pipeline_settings(&merged_body, &mut settings.extra);
-        crate::search_pipeline_handler::extract_search_pipeline_settings(
-            &merged_body,
-            &mut settings.extra,
-        );
-        crate::knn_handler::extract_knn_index_settings(&merged_body, &mut settings.extra)?;
+        self.hooks
+            .ingest_write()
+            .extract_pipeline_settings(&merged_body, &mut settings.extra);
+        self.hooks
+            .search_pipeline()
+            .extract_settings(&merged_body, &mut settings.extra);
+        self.hooks
+            .knn_settings()
+            .extract_index_settings(&merged_body, &mut settings.extra)?;
         extract_translog_settings(&merged_body, &mut settings.extra)?;
         crate::plugin_index_settings::extract_plugin_index_settings(
             &merged_body,
@@ -8899,14 +9231,10 @@ impl SingleNodeEngine {
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let cs = self.cluster_settings();
         let state = self.store.current_state();
-        let transformed_body = crate::semantic::transform_semantic_mapping(
-            name,
-            body,
-            self.ml_state(),
-            &cs,
-            Some(&state),
-            false,
-        )?;
+        let transformed_body =
+            self.hooks
+                .semantic()
+                .transform_mapping(self, name, body, &cs, Some(&state), false)?;
         let effective_body = transformed_body.as_deref().unwrap_or(body);
         let mut delta = parse_put_mapping_delta_with_knn(
             name,
@@ -9061,7 +9389,7 @@ impl SingleNodeEngine {
                         format!("index.{key}")
                     };
                     crate::setting_values::validate_value_with_context(&full, raw, codec, false)?;
-                    crate::knn_handler::validate_knn_index_setting(key, raw)?;
+                    self.hooks.knn_settings().validate_index_setting(key, raw)?;
                 }
             }
         }
@@ -13779,43 +14107,35 @@ impl SingleNodeEngine {
                     )
                 };
 
-                let target_has_semantic = !opts.pipeline_done
-                    && crate::semantic::index_has_semantic_fields(&state_snapshot, name);
+                let target_has_semantic =
+                    !opts.pipeline_done && index_has_semantic_fields(&state_snapshot, name);
                 let (eff_index, eff_id, eff_bytes, patched_opts): (
                     String,
                     Option<String>,
                     Vec<u8>,
                     Option<WriteOptions>,
                 ) = if initial.is_some() || final_p.is_some() || target_has_semantic {
-                    let mut ingest_doc = crate::ingest::IngestDoc::from_json_source(
-                        name.clone(),
-                        id.map(str::to_owned),
-                        opts.routing.clone(),
-                        canonical,
+                    let out = self.hooks.ingest_write().execute_single(
+                        self,
+                        crate::engine_hooks::SingleIngestInput {
+                            state: &state_snapshot,
+                            index: name,
+                            id,
+                            routing: opts.routing.as_deref(),
+                            source: canonical,
+                            initial_pipeline: initial,
+                            final_pipeline: final_p,
+                            seed_opts: Some(opts),
+                            apply_semantic: !opts.pipeline_done,
+                            fixed_semantic_index: None,
+                            caller: opts.user.as_ref(),
+                        },
                     )?;
-                    ingest_doc.seed_write_options(opts);
-                    let neural = self.neural_provider();
-                    let dropped = if initial.is_some() || final_p.is_some() {
-                        crate::ml_handler::with_optional_ml_caller_security(
-                            opts.user.as_ref(),
-                            || {
-                                crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                                    &state_snapshot,
-                                    initial,
-                                    final_p,
-                                    &mut ingest_doc,
-                                    neural.as_deref(),
-                                )
-                            },
-                        )?
-                    } else {
-                        false
-                    };
-                    if dropped {
+                    if out.dropped {
                         return Ok(WriteOutcome {
-                            index: ingest_doc.index,
+                            index: out.index,
                             shard: 0,
-                            id: ingest_doc.id.unwrap_or_default(),
+                            id: out.id.unwrap_or_default(),
                             version: 0,
                             result: WriteResult::Noop,
                             seq_no: -1,
@@ -13824,50 +14144,8 @@ impl SingleNodeEngine {
                             shards: ShardAck::single(),
                         });
                     }
-                    if !opts.pipeline_done
-                        && let Some(resolved_target) =
-                            crate::semantic::resolve_semantic_target_index(
-                                &state_snapshot,
-                                &ingest_doc.index,
-                            )
-                        && let Some(meta) = state_snapshot.index_by_name(resolved_target)
-                        && quorix_index::mapping_has_semantic_fields(&meta.mapping)
-                    {
-                        let mut docs = [ingest_doc];
-                        let mut errs = [None];
-                        let unrestricted = SecurityContext::unrestricted();
-                        let caller_sec = opts.user.as_ref().unwrap_or(&unrestricted);
-                        let lookup = |keys: &[(String, Option<String>)]| {
-                            self.load_semantic_existing_docs(&meta.name, keys, caller_sec)
-                        };
-                        let caller_scoped = opts
-                            .user
-                            .as_ref()
-                            .map(|s| self.index_security(s, &meta.name));
-                        crate::ml_handler::with_optional_ml_caller_security(
-                            opts.user.as_ref(),
-                            || {
-                                crate::semantic::apply_semantic_fields_batch(
-                                    &meta.mapping,
-                                    self.ml_state(),
-                                    &mut docs,
-                                    &mut errs,
-                                    neural.as_deref(),
-                                    Some(&lookup),
-                                    caller_scoped.as_deref(),
-                                    Some(&self.breakers()),
-                                );
-                            },
-                        );
-                        if let Some(err) = errs[0].take() {
-                            return Err(err);
-                        }
-                        ingest_doc = docs.into_iter().next().expect("single semantic doc");
-                    }
-                    let new_bytes = ingest_doc.source_to_json_bytes();
-                    let resolved_index = crate::index_date_math::resolve_text(&ingest_doc.index)?;
-                    let patched = ingest_doc.write_options(opts);
-                    (resolved_index, ingest_doc.id, new_bytes, patched)
+                    let resolved_index = crate::index_date_math::resolve_text(&out.index)?;
+                    (resolved_index, out.id, out.source, out.patched_opts)
                 } else {
                     (name.clone(), id.map(str::to_owned), Vec::new(), None)
                 };
@@ -13878,13 +14156,12 @@ impl SingleNodeEngine {
                     concurrency
                 };
                 let (target_shard, chosen_auto) = if eff_index != *name {
-                    if let Some(user) = &opts.user {
-                        crate::access::check_bulk_item(
-                            self,
-                            user,
-                            &eff_index,
-                            crate::sax::BulkOp::Index,
-                        )?;
+                    if let Some(user) = &opts.user
+                        && user.access.is_some()
+                    {
+                        self.hooks
+                            .bulk_access()
+                            .check_bulk_index(self, user, &eff_index)?;
                     }
                     self.route_write_unit(
                         &eff_index,
@@ -14036,38 +14313,31 @@ impl SingleNodeEngine {
                         final_pipeline.as_deref().filter(|p| *p != "_none"),
                     )
                 };
-                let target_has_semantic = !opts.pipeline_done
-                    && crate::semantic::index_has_semantic_fields(&current_state, backing_index);
+                let target_has_semantic =
+                    !opts.pipeline_done && index_has_semantic_fields(&current_state, backing_index);
                 let (eff_id, eff_bytes): (Option<String>, Vec<u8>) =
                     if initial.is_some() || final_p.is_some() || target_has_semantic {
-                        let mut ingest_doc = crate::ingest::IngestDoc::from_json_source(
-                            backing_index.clone(),
-                            id.map(str::to_owned),
-                            opts.routing.clone(),
-                            canonical,
+                        let out = self.hooks.ingest_write().execute_single(
+                            self,
+                            crate::engine_hooks::SingleIngestInput {
+                                state: &current_state,
+                                index: backing_index,
+                                id,
+                                routing: opts.routing.as_deref(),
+                                source: canonical,
+                                initial_pipeline: initial,
+                                final_pipeline: final_p,
+                                seed_opts: None,
+                                apply_semantic: target_has_semantic,
+                                fixed_semantic_index: Some(backing_index),
+                                caller: opts.user.as_ref(),
+                            },
                         )?;
-                        let neural = self.neural_provider();
-                        let dropped = if initial.is_some() || final_p.is_some() {
-                            crate::ml_handler::with_optional_ml_caller_security(
-                                opts.user.as_ref(),
-                                || {
-                                    crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                                        &current_state,
-                                        initial,
-                                        final_p,
-                                        &mut ingest_doc,
-                                        neural.as_deref(),
-                                    )
-                                },
-                            )?
-                        } else {
-                            false
-                        };
-                        if dropped {
+                        if out.dropped {
                             return Ok(WriteOutcome {
                                 index: backing_index.clone(),
                                 shard: 0,
-                                id: ingest_doc.id.unwrap_or_default(),
+                                id: out.id.unwrap_or_default(),
                                 version: 0,
                                 result: WriteResult::Noop,
                                 seq_no: -1,
@@ -14076,43 +14346,7 @@ impl SingleNodeEngine {
                                 shards: ShardAck::single(),
                             });
                         }
-                        if target_has_semantic
-                            && let Some(meta) = current_state.index_by_name(backing_index)
-                            && quorix_index::mapping_has_semantic_fields(&meta.mapping)
-                        {
-                            let mut docs = [ingest_doc];
-                            let mut errs = [None];
-                            let unrestricted = SecurityContext::unrestricted();
-                            let caller_sec = opts.user.as_ref().unwrap_or(&unrestricted);
-                            let lookup = |keys: &[(String, Option<String>)]| {
-                                self.load_semantic_existing_docs(backing_index, keys, caller_sec)
-                            };
-                            let caller_scoped = opts
-                                .user
-                                .as_ref()
-                                .map(|s| self.index_security(s, backing_index));
-                            crate::ml_handler::with_optional_ml_caller_security(
-                                opts.user.as_ref(),
-                                || {
-                                    crate::semantic::apply_semantic_fields_batch(
-                                        &meta.mapping,
-                                        self.ml_state(),
-                                        &mut docs,
-                                        &mut errs,
-                                        neural.as_deref(),
-                                        Some(&lookup),
-                                        caller_scoped.as_deref(),
-                                        Some(&self.breakers()),
-                                    );
-                                },
-                            );
-                            if let Some(err) = errs[0].take() {
-                                return Err(err);
-                            }
-                            ingest_doc = docs.into_iter().next().expect("single semantic doc");
-                        }
-                        let new_bytes = ingest_doc.source_to_json_bytes();
-                        (ingest_doc.id, new_bytes)
+                        (out.id, out.source)
                     } else {
                         (id.map(str::to_owned), Vec::new())
                     };
@@ -14562,7 +14796,7 @@ impl SingleNodeEngine {
                     includes: m.source_includes.clone(),
                     excludes: m.source_excludes.clone(),
                 };
-                crate::core_handler::project(&filter, &Bytes::copy_from_slice(canonical))?
+                project(&filter, &Bytes::copy_from_slice(canonical))?
             }
         };
         let stored_source: &[u8] = stored_buf.as_deref().unwrap_or(canonical);
@@ -14990,10 +15224,7 @@ impl SingleNodeEngine {
         let mut local = WriteBatch::default();
         let own = shared.is_none();
         let batch = shared.unwrap_or(&mut local);
-        let result =
-            crate::ml_handler::with_optional_ml_caller_security(opts.user.as_ref(), || {
-                self.update_doc_into(index, id, request, opts, batch)
-            });
+        let result = self.update_doc_into(index, id, request, opts, batch);
         if !own {
             return result;
         }
@@ -15034,8 +15265,7 @@ impl SingleNodeEngine {
         )?;
         let user_concurrency = opts.concurrency()?;
         let pipes = self.update_pipelines(&shard.name, opts.pipeline.as_deref());
-        let pre_has_semantic =
-            crate::semantic::index_has_semantic_fields(&self.store.current_state(), &shard.name);
+        let pre_has_semantic = index_has_semantic_fields(&self.store.current_state(), &shard.name);
         if pre_has_semantic {
             return self.update_doc_semantic(
                 &shard,
@@ -15116,6 +15346,7 @@ impl SingleNodeEngine {
                                 id,
                                 update_routing.clone(),
                                 &seed,
+                                opts.user.as_ref(),
                             )? {
                                 Some(piped) => piped,
                                 None => return Ok((dropped_update_outcome(&shard.name, id), None)),
@@ -15164,6 +15395,7 @@ impl SingleNodeEngine {
                                 id,
                                 update_routing.clone(),
                                 &source,
+                                opts.user.as_ref(),
                             )? {
                                 Some(piped) => piped,
                                 None => return Ok((dropped_update_outcome(&shard.name, id), None)),
@@ -15183,6 +15415,7 @@ impl SingleNodeEngine {
                                         id,
                                         update_routing.clone(),
                                         &source,
+                                        opts.user.as_ref(),
                                     )? {
                                         Some(piped) => piped,
                                         None => {
@@ -15220,6 +15453,7 @@ impl SingleNodeEngine {
                             id,
                             update_routing.clone(),
                             &upsert_source,
+                            opts.user.as_ref(),
                         )? {
                             Some(piped) => piped,
                             None => return Ok((dropped_update_outcome(&shard.name, id), None)),
@@ -15310,6 +15544,7 @@ impl SingleNodeEngine {
                                         id,
                                         update_routing.clone(),
                                         &updated,
+                                        opts.user.as_ref(),
                                     )? {
                                         Some(piped) => piped,
                                         None => {
@@ -15350,6 +15585,7 @@ impl SingleNodeEngine {
                                 id,
                                 update_routing.clone(),
                                 patch,
+                                opts.user.as_ref(),
                             )? {
                                 Some(piped) => std::borrow::Cow::Owned(piped),
                                 None => return Ok((dropped_update_outcome(&shard.name, id), None)),
@@ -15397,6 +15633,7 @@ impl SingleNodeEngine {
                                     id,
                                     update_routing.clone(),
                                     &merged,
+                                    opts.user.as_ref(),
                                 )? {
                                     Some(piped) => piped,
                                     None => {
@@ -15473,7 +15710,7 @@ impl SingleNodeEngine {
         request: &UpdateRequest,
         opts: &WriteOptions,
         user_concurrency: ConcurrencyCheck,
-        pipes: &Option<crate::ingest_update::UpdatePipelines>,
+        pipes: &Option<UpdatePipelines>,
         batch: &mut WriteBatch,
     ) -> QuorixResult<(WriteOutcome, Option<DocSnapshot>)> {
         let max_retries = if user_concurrency.has_precondition() {
@@ -15524,7 +15761,6 @@ impl SingleNodeEngine {
             // Phase B: merge/script, run user pipelines, and generate embeddings without holding
             // the shard mutex.
             let mut arena = DocArenaPool::new();
-            let neural = self.neural_provider();
             let (is_create, expected, candidate_bytes, prev_source, run_user_pipes) = match existing
             {
                 None => {
@@ -15543,6 +15779,7 @@ impl SingleNodeEngine {
                                     id,
                                     update_routing.clone(),
                                     &raw_seed,
+                                    opts.user.as_ref(),
                                 )? {
                                     Some(piped) => piped,
                                     None => {
@@ -15810,42 +16047,9 @@ impl SingleNodeEngine {
                 }
             };
 
-            let mut candidate_doc = crate::ingest::IngestDoc::from_json_source(
-                shard.name.clone(),
-                Some(id.to_owned()),
-                update_routing.clone(),
-                &candidate_bytes,
-            )?;
-            let mut ran_user_pipeline = false;
-            if run_user_pipes && let Some(p) = pipes {
-                ran_user_pipeline = true;
-                let state_snap = self.store.current_state();
-                let dropped = crate::ml_handler::with_optional_ml_caller_security(
-                    opts.user.as_ref(),
-                    || {
-                        crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                            &state_snap,
-                            p.0.as_deref(),
-                            p.1.as_deref(),
-                            &mut candidate_doc,
-                            neural.as_deref(),
-                        )
-                    },
-                )?;
-                if dropped {
-                    if self.semantic_drop_matches(shard, id, expected) {
-                        return Ok((dropped_update_outcome(&shard.name, id), None));
-                    }
-                    if !user_concurrency.has_precondition() && retries < max_retries {
-                        retries += 1;
-                        continue;
-                    }
-                    return Err(self.semantic_conflict_err(shard, id));
-                }
-            }
             let has_skip_existing = quorix_index::mapping_has_semantic_skip_existing(&meta.mapping);
-            let prev_doc = if has_skip_existing {
-                match &prev_source {
+            let allowed_prev_bytes: Option<Bytes> = if has_skip_existing {
+                match prev_source {
                     Some(src) => {
                         let allowed_for_reuse = opts.user.as_ref().is_none_or(|sec| {
                             let names = self.access_names(&shard.name);
@@ -15854,15 +16058,10 @@ impl SingleNodeEngine {
                                 && sec.check_index("indices:data/read/get", &name_refs).is_ok()
                         });
                         if allowed_for_reuse {
-                            Some(crate::ingest::IngestDoc::from_json_source(
-                                shard.name.clone(),
-                                Some(id.to_owned()),
-                                update_routing.clone(),
-                                src,
-                            )?)
+                            Some(src)
                         } else if let Some(sec) = opts.user.as_ref() {
                             // Enforce caller DLS / read permissions when deciding reuse.
-                            self.load_semantic_existing_docs(
+                            self.load_semantic_existing_sources(
                                 &shard.name,
                                 &[(id.to_owned(), update_routing.clone())],
                                 sec,
@@ -15870,19 +16069,6 @@ impl SingleNodeEngine {
                             .into_iter()
                             .next()
                             .flatten()
-                            .map(|source| crate::ingest::IngestDoc {
-                                index: shard.name.clone(),
-                                id: Some(id.to_owned()),
-                                routing: update_routing.clone(),
-                                source,
-                                ingest_meta: BTreeMap::new(),
-                                dropped: false,
-                                version: None,
-                                version_type: None,
-                                if_seq_no: None,
-                                if_primary_term: None,
-                                executed: Vec::new(),
-                            })
                         } else {
                             None
                         }
@@ -15892,33 +16078,47 @@ impl SingleNodeEngine {
             } else {
                 None
             };
+            let state_snap =
+                (run_user_pipes && pipes.is_some()).then(|| self.store.current_state());
             let mut before_model = || -> QuorixResult<()> {
                 if !batch.permits.is_empty() {
                     self.flush_partial_batch(batch)?;
                 }
                 Ok(())
             };
-            let caller_scoped = opts
-                .user
-                .as_ref()
-                .map(|s| self.index_security(s, &shard.name));
-            let sem_modified =
-                crate::ml_handler::with_optional_ml_caller_security(opts.user.as_ref(), || {
-                    crate::semantic::apply_semantic_fields_update(
-                        &meta.mapping,
-                        self.ml_state(),
-                        &mut candidate_doc,
-                        prev_doc.as_ref().map(|d| &d.source),
-                        neural.as_deref(),
-                        caller_scoped.as_deref(),
-                        Some(&self.breakers()),
-                        Some(&mut before_model),
-                    )
-                })?;
-            let final_source = if ran_user_pipeline || sem_modified {
-                candidate_doc.source_to_json_bytes()
-            } else {
-                candidate_bytes
+            let update_out = self.hooks.ingest_write().apply_update(
+                self,
+                crate::engine_hooks::UpdateIngestInput {
+                    state: state_snap.as_deref(),
+                    mapping: &meta.mapping,
+                    index: &shard.name,
+                    id,
+                    routing: update_routing.as_deref(),
+                    source: &candidate_bytes,
+                    pipelines: if run_user_pipes {
+                        pipes.as_ref().map(|p| (p.0.as_deref(), p.1.as_deref()))
+                    } else {
+                        None
+                    },
+                    prev_source: allowed_prev_bytes.as_deref(),
+                    caller: opts.user.as_ref(),
+                },
+                &mut before_model,
+            )?;
+            let final_source = match update_out {
+                crate::engine_hooks::UpdateIngestOutput::Dropped => {
+                    if self.semantic_drop_matches(shard, id, expected) {
+                        return Ok((dropped_update_outcome(&shard.name, id), None));
+                    }
+                    if !user_concurrency.has_precondition() && retries < max_retries {
+                        retries += 1;
+                        continue;
+                    }
+                    return Err(self.semantic_conflict_err(shard, id));
+                }
+                crate::engine_hooks::UpdateIngestOutput::Applied { source } => {
+                    source.unwrap_or(candidate_bytes)
+                }
             };
 
             // Phase C: re-lock and commit with optimistic concurrency check.
@@ -16081,14 +16281,13 @@ impl SingleNodeEngine {
     /// Documents the caller cannot read (missing read permission, DLS filter, or `Forbidden`)
     /// or that are not held locally on this node are returned as `None` so callers cannot infer
     /// equality from errors or model call counts, and the text is embedded again.
-    pub(crate) fn load_semantic_existing_docs(
+    pub(crate) fn load_semantic_existing_sources(
         &self,
         index: &str,
         keys: &[(String, Option<String>)],
         sec: &SecurityContext,
-    ) -> QuorixResult<Vec<Option<BTreeMap<String, crate::ingest::IngestValue>>>> {
-        let mut out: Vec<Option<BTreeMap<String, crate::ingest::IngestValue>>> =
-            (0..keys.len()).map(|_| None).collect();
+    ) -> QuorixResult<Vec<Option<Bytes>>> {
+        let mut out: Vec<Option<Bytes>> = (0..keys.len()).map(|_| None).collect();
         if keys.is_empty() {
             return Ok(out);
         }
@@ -16104,15 +16303,7 @@ impl SingleNodeEngine {
         let scoped = scoped.as_ref();
         for (slot, (id, routing)) in keys.iter().enumerate() {
             match self.get_doc_with_routing(index, id, routing.as_deref(), true, false, scoped) {
-                Ok(Some(snap)) => {
-                    let doc = crate::ingest::IngestDoc::from_json_source(
-                        snap.index,
-                        Some(snap.id),
-                        snap.routing,
-                        &snap.source,
-                    )?;
-                    out[slot] = Some(doc.source);
-                }
+                Ok(Some(snap)) => out[slot] = Some(snap.source),
                 Ok(None)
                 | Err(
                     QuorixError::Forbidden { .. }
@@ -16146,7 +16337,7 @@ impl SingleNodeEngine {
         refresh: bool,
         sec: &SecurityContext,
     ) -> QuorixResult<Option<DocSnapshot>> {
-        crate::access::check_expression(self, sec, index, &[crate::access::GET])?;
+        check_access_expression(self, sec, index, &[ACCESS_GET])?;
         self.get_doc_with_security(index, id, realtime, refresh, sec)
     }
 
@@ -17244,9 +17435,7 @@ impl SingleNodeEngine {
         let mapping: Arc<IndexMapping> = if derived.is_empty() {
             Arc::clone(&loaded)
         } else {
-            Arc::new(crate::derived_overlay::mapping_with_derived_types(
-                &loaded, &derived,
-            ))
+            Arc::new(mapping_with_derived_types(&loaded, &derived))
         };
         req.query = self.resolve_terms_lookups(&req.query, sec)?;
         crate::search_after_dates::convert_date_search_after(&mut req, &mapping);
@@ -17842,7 +18031,7 @@ impl SingleNodeEngine {
     /// Returns the coordinator-held multi-cluster scroll context table.
     pub(crate) fn remote_scroll_contexts(
         &self,
-    ) -> &crate::remote_search::Contexts<
+    ) -> &crate::engine_state::Contexts<
         Arc<tokio::sync::Mutex<crate::remote_clusters::RemoteScrollState>>,
     > {
         &self.remote_scroll_contexts
@@ -17857,7 +18046,7 @@ impl SingleNodeEngine {
     /// Returns the coordinator-held remote PIT owner record table.
     pub(crate) fn remote_pit_contexts(
         &self,
-    ) -> &crate::remote_search::Contexts<crate::remote_clusters::RemotePitState> {
+    ) -> &crate::engine_state::Contexts<crate::remote_clusters::RemotePitState> {
         &self.remote_pit_contexts
     }
 
@@ -19002,7 +19191,7 @@ impl SingleNodeEngine {
             .snapshot
             .shards
             .iter()
-            .map(|shard| crate::user_scope::fallback_nested_paths(&shard.unscoped_mapping.load()))
+            .map(|shard| fallback_nested_paths(&shard.unscoped_mapping.load()))
             .collect();
         let capped_segments: Vec<Arc<dyn SegmentReader>> = readers
             .iter()
@@ -20995,7 +21184,7 @@ impl SingleNodeEngine {
     /// Registers a trained k-NN model record.
     pub fn register_knn_model(
         &self,
-        model: crate::knn_handler::KnnModelRecord,
+        model: crate::engine_state::KnnModelRecord,
     ) -> QuorixResult<()> {
         let state = self.store.current_state();
         if state
@@ -21020,7 +21209,7 @@ impl SingleNodeEngine {
     pub fn get_knn_model(
         &self,
         model_id: &str,
-    ) -> QuorixResult<crate::knn_handler::KnnModelRecord> {
+    ) -> QuorixResult<crate::engine_state::KnnModelRecord> {
         if let Some((_, err)) = self
             .unreadable_knn_models
             .read()
@@ -21061,7 +21250,7 @@ impl SingleNodeEngine {
 
     /// Lists all registered k-NN models in deterministic ID order.
     #[must_use]
-    pub fn list_knn_models(&self) -> Vec<crate::knn_handler::KnnModelRecord> {
+    pub fn list_knn_models(&self) -> Vec<crate::engine_state::KnnModelRecord> {
         self.knn_models
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -21083,7 +21272,7 @@ impl SingleNodeEngine {
     /// Durably stores and then inserts or replaces a stored script definition.
     pub fn put_stored_script(
         &self,
-        record: crate::scripts_handler::StoredScriptRecord,
+        record: crate::engine_state::StoredScriptRecord,
     ) -> QuorixResult<()> {
         let json = crate::durable_state::stored_script_to_json(&record);
         self.persist_custom(crate::durable_state::KIND_STORED_SCRIPT, &record.id, json)
@@ -21091,10 +21280,7 @@ impl SingleNodeEngine {
 
     /// Returns a stored script by ID, if present.
     #[must_use]
-    pub fn get_stored_script(
-        &self,
-        id: &str,
-    ) -> Option<crate::scripts_handler::StoredScriptRecord> {
+    pub fn get_stored_script(&self, id: &str) -> Option<crate::engine_state::StoredScriptRecord> {
         self.stored_scripts
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -21150,7 +21336,7 @@ impl SingleNodeEngine {
     pub fn try_get_stored_script(
         &self,
         id: &str,
-    ) -> QuorixResult<Option<crate::scripts_handler::StoredScriptRecord>> {
+    ) -> QuorixResult<Option<crate::engine_state::StoredScriptRecord>> {
         if let Some((_, err)) = self
             .unreadable_stored_scripts
             .read()

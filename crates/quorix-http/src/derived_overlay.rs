@@ -26,7 +26,10 @@ use quorix_index::{
 };
 use quorix_query::{AnalyzerRegistry, DerivedFieldEvaluator, ScriptValue};
 
-use crate::engine::block_on_ready;
+use crate::engine::{
+    block_on_ready, derived_typed_field as typed_field,
+    derived_typed_field_with as typed_field_with,
+};
 use crate::segment_sink::SearchSegmentSink;
 
 /// Field ids of the derived segment are shifted by this offset so that they never collide with
@@ -35,51 +38,6 @@ const FIELD_ID_OFFSET: u32 = 1 << 30;
 
 /// Documents of one segment above which derived fields are refused instead of materialized.
 const MAX_DERIVED_DOCS: u32 = 2_000_000;
-
-/// The real field type of a derived field type.
-fn indexed_type(ty: DerivedFieldType) -> FieldType {
-    match ty {
-        DerivedFieldType::Keyword => FieldType::Keyword,
-        DerivedFieldType::Text => FieldType::Text,
-        DerivedFieldType::Long => FieldType::Long,
-        DerivedFieldType::Float => FieldType::Float,
-        DerivedFieldType::Double => FieldType::Double,
-        DerivedFieldType::Boolean => FieldType::Boolean,
-        DerivedFieldType::Date => FieldType::Date,
-        DerivedFieldType::Ip => FieldType::Ip,
-        DerivedFieldType::GeoPoint => FieldType::GeoPoint,
-        DerivedFieldType::Object => FieldType::Object,
-    }
-}
-
-fn typed_field(name: &str, spec: &DerivedFieldSpec) -> FieldMapping {
-    typed_field_with(name, spec, &BTreeMap::new())
-}
-
-/// The field of a derived field; `inferred` holds the sub-fields of an `object` that its
-/// `properties` do not declare.
-fn typed_field_with(
-    name: &str,
-    spec: &DerivedFieldSpec,
-    inferred: &BTreeMap<String, DerivedFieldType>,
-) -> FieldMapping {
-    let mut field = FieldMapping::new(name, indexed_type(spec.field_type));
-    if spec.field_type == DerivedFieldType::Object {
-        for (sub, ty) in inferred {
-            field
-                .sub_fields
-                .insert(sub.clone(), FieldMapping::new(sub, indexed_type(*ty)));
-        }
-        for (sub, ty) in &spec.properties {
-            if let Ok(ty) = DerivedFieldType::parse(ty) {
-                field
-                    .sub_fields
-                    .insert(sub.clone(), FieldMapping::new(sub, indexed_type(ty)));
-            }
-        }
-    }
-    field
-}
 
 /// The type a value of an undeclared property gets, like dynamic mapping does.
 fn infer_type(value: &serde_json::Value) -> Option<DerivedFieldType> {
@@ -107,19 +65,6 @@ fn looks_like_date(s: &str) -> bool {
         && b[7] == b'-'
         && b[8..10].iter().all(u8::is_ascii_digit)
         && (b.len() == 10 || b[10] == b'T')
-}
-
-/// `mapping` with its derived fields replaced by the real fields they are indexed as, so that
-/// queries are prepared for the type of the values.
-pub(crate) fn mapping_with_derived_types(
-    mapping: &IndexMapping,
-    derived: &BTreeMap<String, DerivedFieldSpec>,
-) -> IndexMapping {
-    let mut out = mapping.clone();
-    for (name, spec) in derived {
-        out.fields.insert(name.clone(), typed_field(name, spec));
-    }
-    out
 }
 
 fn collect_names(prefix: &str, field: &FieldMapping, out: &mut BTreeSet<String>) {

@@ -52,7 +52,7 @@ impl<'a> FieldRules<'a> {
         };
         if (resolved.has_fls() || resolved.has_masking())
             && let Ok(meta) = engine.index_metadata_from_state(index)
-            && let Some(extra_fls) = crate::semantic::semantic_fls_policy(&meta.mapping, &resolved)
+            && let Some(extra_fls) = semantic_fls_policy(&meta.mapping, &resolved)
         {
             let mut combined = resolved.into_owned();
             combined.fls = combined.fls.and(&extra_fls);
@@ -259,12 +259,54 @@ fn fls_allows_object_or_descendant(policy: &FlsPolicy, path: &str) -> bool {
                     return true;
                 }
                 let pat_prefix: String = p.split('.').take(depth).collect::<Vec<_>>().join(".");
-                p.split('.').count() > depth && crate::fetch_fields::simple_match(&pat_prefix, path)
+                p.split('.').count() > depth && simple_match(&pat_prefix, path)
             })
         }
         FlsPolicy::AllOf(policies) => policies
             .iter()
             .all(|p| fls_allows_object_or_descendant(p, path)),
+    }
+}
+
+/// Returns `Some(FlsPolicy::Exclude(...))` hiding every `semantic` field and its generated
+/// `*_semantic_info` field whenever the source `semantic` field is disallowed or masked by `sec`.
+fn semantic_fls_policy(mapping: &IndexMapping, sec: &SecurityContext) -> Option<FlsPolicy> {
+    let rules = FieldRules::from_resolved(sec);
+    if (!rules.has_fls() && !rules.has_masking())
+        || !quorix_index::mapping_has_semantic_fields(mapping)
+    {
+        return None;
+    }
+    let mut excluded = Vec::new();
+    for (field_path, info_path) in quorix_index::collect_semantic_info_paths(mapping) {
+        if !rules.is_unmasked(&field_path) {
+            excluded.push(info_path);
+            excluded.push(field_path);
+        }
+    }
+    (!excluded.is_empty()).then_some(FlsPolicy::Exclude(excluded))
+}
+
+/// Wildcard matcher supporting `*` segments against a field path.
+pub(crate) fn simple_match(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((head, rest)) => {
+            let Some(mut tail) = text.strip_prefix(head) else {
+                return false;
+            };
+            let mut parts = rest.split('*').peekable();
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    return tail.ends_with(part);
+                }
+                match tail.find(part) {
+                    Some(at) => tail = &tail[at + part.len()..],
+                    None => return false,
+                }
+            }
+            true
+        }
     }
 }
 

@@ -10,18 +10,17 @@ use std::collections::{BTreeMap, HashMap};
 
 use quorix_common::{
     BreakerKind, COMPAT_SEMANTIC_OPTIONS_ATTR, CircuitBreakerRegistry, ClusterState, FieldMapping,
-    FieldType, FlsPolicy, IndexMapping, MemoryReservation, QuorixError, QuorixResult,
-    SecurityContext, node_supports_semantic_options,
+    FieldType, IndexMapping, MemoryReservation, QuorixError, QuorixResult, SecurityContext,
+    node_supports_semantic_options,
 };
 use quorix_index::mapping::{
     DEFAULT_FIXED_CHAR_LIMIT, DEFAULT_MAX_CHUNK_LIMIT, DEFAULT_SEMANTIC_INFO_SUFFIX,
     DISABLED_MAX_CHUNK_LIMIT, SUPPORTED_RAW_FIELD_TYPES,
 };
 use quorix_index::{
-    collect_semantic_info_paths, mapping_has_semantic_fields, parse_model_selection_value,
-    semantic_chunking_enabled, semantic_chunking_json, semantic_info_field_path, semantic_model_id,
-    semantic_search_analyzer, semantic_search_model_id, semantic_skip_existing,
-    semantic_sparse_config_json,
+    parse_model_selection_value, semantic_chunking_enabled, semantic_chunking_json,
+    semantic_info_field_path, semantic_model_id, semantic_search_analyzer,
+    semantic_search_model_id, semantic_skip_existing, semantic_sparse_config_json,
 };
 use quorix_query::{
     EmbeddingProvider, KnnQuery, NestedQuery, NestedScoreMode, NeuralQuery, NeuralSparseQuery,
@@ -168,58 +167,7 @@ fn resolve_model(model_id: &str, ml_state: &MlHttpState) -> QuorixResult<Resolve
     })
 }
 
-/// Resolves `index` through a write alias or data stream to the concrete index that receives
-/// writes. Returns `None` when `index` is an alias without an unambiguous write index.
-#[must_use]
-pub(crate) fn resolve_semantic_target_index<'a>(
-    state: &'a ClusterState,
-    index: &'a str,
-) -> Option<&'a str> {
-    let aliased = if state.alias(index).is_some() {
-        state.write_index_for_alias(index)?
-    } else {
-        index
-    };
-    Some(
-        state
-            .data_stream(aliased)
-            .and_then(|ds| ds.current_write_index())
-            .unwrap_or(aliased),
-    )
-}
-
-/// Returns `true` when `index` currently exists in `state` (directly, via a write alias, or via
-/// a data stream) and declares at least one semantic field.
-#[must_use]
-pub(crate) fn index_has_semantic_fields(state: &ClusterState, index: &str) -> bool {
-    let Some(target) = resolve_semantic_target_index(state, index) else {
-        return false;
-    };
-    state
-        .index_by_name(target)
-        .is_some_and(|meta| mapping_has_semantic_fields(&meta.mapping))
-}
-
-/// Returns `Some(FlsPolicy::Exclude(...))` hiding every `semantic` field and its generated
-/// `*_semantic_info` field whenever the source `semantic` field is disallowed or masked by `sec`.
-#[must_use]
-pub(crate) fn semantic_fls_policy(
-    mapping: &IndexMapping,
-    sec: &SecurityContext,
-) -> Option<FlsPolicy> {
-    let rules = crate::field_rules::FieldRules::from_resolved(sec);
-    if (!rules.has_fls() && !rules.has_masking()) || !mapping_has_semantic_fields(mapping) {
-        return None;
-    }
-    let mut excluded = Vec::new();
-    for (field_path, info_path) in collect_semantic_info_paths(mapping) {
-        if !rules.is_unmasked(&field_path) {
-            excluded.push(info_path);
-            excluded.push(field_path);
-        }
-    }
-    (!excluded.is_empty()).then_some(FlsPolicy::Exclude(excluded))
-}
+pub(crate) use crate::engine::{index_has_semantic_fields, resolve_semantic_target_index};
 
 // ---------------------------------------------------------------------------------------------
 // Mapping Transformer (`SemanticMappingTransformer` + `SemanticInfoConfigBuilder`)
@@ -1948,8 +1896,8 @@ enum EmbeddingResult {
 
 /// Batch lookup callback returning the current stored `_source` of each `(id, routing)` pair
 /// in order for `skip_existing_embedding: true` reuse checks.
-pub(crate) type ExistingDocLookup<'a> = dyn Fn(&[(String, Option<String>)]) -> QuorixResult<Vec<Option<BTreeMap<String, IngestValue>>>>
-    + 'a;
+pub(crate) type ExistingDocLookup<'a> =
+    dyn Fn(&[(String, Option<String>)]) -> QuorixResult<Vec<Option<hyper::body::Bytes>>> + 'a;
 
 /// Applies automatic semantic field chunking and embedding generation across a batch of documents.
 ///
@@ -2128,7 +2076,26 @@ fn run_semantic_sub_batch<'a>(
             }
         }
         if !keys_to_fetch.is_empty() {
-            match lookup(&keys_to_fetch) {
+            let decoded = lookup(&keys_to_fetch).and_then(|found| {
+                keys_to_fetch
+                    .iter()
+                    .zip(found)
+                    .map(|((id, routing), src_opt)| {
+                        src_opt
+                            .map(|src| {
+                                IngestDoc::from_json_source(
+                                    String::new(),
+                                    Some(id.clone()),
+                                    routing.clone(),
+                                    &src,
+                                )
+                                .map(|doc| doc.source)
+                            })
+                            .transpose()
+                    })
+                    .collect::<QuorixResult<Vec<_>>>()
+            });
+            match decoded {
                 Ok(found) => {
                     for (key, doc_opt) in keys_to_fetch.into_iter().zip(found) {
                         existing_cache.insert(key, doc_opt);
@@ -3278,6 +3245,68 @@ impl EmbeddingProvider for ArcEmbedding {
         image: Option<&str>,
     ) -> QuorixResult<Vec<f32>> {
         self.0.embed_multimodal(model_id, text, image)
+    }
+}
+
+/// Default [`crate::engine_hooks::SemanticHook`] implementation backed by this module.
+pub(crate) struct DefaultSemanticHook;
+
+impl crate::engine_hooks::SemanticHook for DefaultSemanticHook {
+    fn transform_mapping(
+        &self,
+        engine: &crate::engine::SingleNodeEngine,
+        index_name: &str,
+        body: &[u8],
+        cluster_settings: &crate::engine::ClusterSettings,
+        cluster_state: Option<&ClusterState>,
+        is_create_index: bool,
+    ) -> QuorixResult<Option<Vec<u8>>> {
+        transform_semantic_mapping(
+            index_name,
+            body,
+            engine.ml_state(),
+            cluster_settings,
+            cluster_state,
+            is_create_index,
+        )
+    }
+
+    fn query_needs_model_for_mapping(&self, query: &Query, mapping: &IndexMapping) -> bool {
+        query_needs_model_for_mapping(query, mapping)
+    }
+
+    fn query_needs_dense_embedding_for_mapping(
+        &self,
+        query: &Query,
+        mapping: &IndexMapping,
+    ) -> bool {
+        query_needs_dense_embedding_for_mapping(query, mapping)
+    }
+
+    fn first_neural_model_id(
+        &self,
+        query: &Query,
+        mapping: Option<&IndexMapping>,
+    ) -> Option<String> {
+        first_neural_model_id(query, mapping)
+    }
+
+    fn rewrite_semantic_neural(
+        &self,
+        engine: &crate::engine::SingleNodeEngine,
+        query: &Query,
+        mapping: &IndexMapping,
+    ) -> QuorixResult<(Query, usize)> {
+        let dense = as_embedding_provider(engine.embedding_provider(), engine.neural_provider());
+        let sparse = engine.neural_provider();
+        let mut cache = SemanticQueryCache::default();
+        rewrite_semantic_neural_for_mapping(
+            query,
+            mapping,
+            dense.as_deref(),
+            sparse.as_deref(),
+            &mut cache,
+        )
     }
 }
 

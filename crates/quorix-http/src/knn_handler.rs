@@ -40,32 +40,7 @@ static CLEAR_CACHE_ROUTE: RouteDef = RouteDef {
     param_names: &["index"],
 };
 
-/// Registered k-NN model metadata returned by `_plugins/_knn/models/*` endpoints.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KnnModelRecord {
-    /// Unique model identifier.
-    pub model_id: String,
-    /// Model lifecycle state (`"created"`, `"training"`, `"failed"`).
-    pub state: String,
-    /// Optional human-readable description.
-    pub description: String,
-    /// Distance space type (`"l2"`, `"cosinesimil"`, `"innerproduct"`, etc.).
-    pub space_type: String,
-    /// Vector dimension.
-    pub dimension: u32,
-    /// Method / encoder algorithm (`"ivf"`, `"pq"`, `"rabitq"`, `"hnsw"`).
-    pub method_name: String,
-    /// Underlying engine (`"quorix"`, `"faiss"`, `"lucene"`, `"nmslib"`).
-    pub engine: String,
-    /// Training index name.
-    pub training_index: String,
-    /// Training vector field name.
-    pub training_field: String,
-    /// Creation timestamp (epoch milliseconds).
-    pub timestamp_ms: u64,
-    /// Optional serialized model size in bytes.
-    pub model_blob_size_in_bytes: u64,
-}
+pub use crate::engine_state::KnnModelRecord;
 
 fn now_epoch_millis() -> u64 {
     SystemTime::now()
@@ -209,6 +184,24 @@ fn collect_knn_settings(
         }
     }
     Ok(())
+}
+
+/// Default [`crate::engine_hooks::KnnSettingsHook`] delegating to
+/// [`extract_knn_index_settings`] and [`validate_knn_index_setting`].
+pub(crate) struct DefaultKnnSettingsHook;
+
+impl crate::engine_hooks::KnnSettingsHook for DefaultKnnSettingsHook {
+    fn extract_index_settings(
+        &self,
+        body: &[u8],
+        extra: &mut BTreeMap<String, String>,
+    ) -> QuorixResult<()> {
+        extract_knn_index_settings(body, extra)
+    }
+
+    fn validate_index_setting(&self, short_key: &str, value: &str) -> QuorixResult<()> {
+        validate_knn_index_setting(short_key, value)
+    }
 }
 
 /// Dispatches all 14 OpenAPI `knn.*` operations plus `POST /_plugins/_knn/clear_cache/{index}`.

@@ -3,10 +3,9 @@
 #![deny(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use quorix_common::{AliasAction, IndexSettingsUpdate, QuorixClock, SecurityContext, SystemClock};
+use quorix_common::{AliasAction, IndexSettingsUpdate, QuorixClock, SecurityContext};
 use quorix_index::RolloverConditions;
 use quorix_plugins::scheduler::InMemoryJobLockStore;
 use quorix_plugins::{
@@ -20,58 +19,7 @@ use crate::job_user::check_index;
 
 const SETTINGS_UPDATE: &str = "indices:admin/settings/update";
 
-/// Adjustable clock used by the live ISM engine so tests can deterministically advance time.
-#[derive(Debug)]
-pub struct SingleNodeIsmClock {
-    base: SystemClock,
-    offset_ms: AtomicU64,
-}
-
-impl SingleNodeIsmClock {
-    /// Creates a real-time clock with zero simulated offset.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            base: SystemClock::new(),
-            offset_ms: AtomicU64::new(0),
-        }
-    }
-
-    /// Advances the simulated clock by `delta_ms` milliseconds.
-    pub fn advance_ms(&self, delta_ms: u64) {
-        let _ = self
-            .offset_ms
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                Some(current.saturating_add(delta_ms))
-            });
-    }
-}
-
-impl Default for SingleNodeIsmClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl QuorixClock for SingleNodeIsmClock {
-    fn now_unix_ms(&self) -> u64 {
-        self.base
-            .now_unix_ms()
-            .saturating_add(self.offset_ms.load(Ordering::SeqCst))
-    }
-
-    fn now_unix_nanos(&self) -> u128 {
-        u128::from(self.now_unix_ms()).saturating_mul(1_000_000)
-    }
-
-    fn monotonic_nanos(&self) -> u64 {
-        self.base.monotonic_nanos().saturating_add(
-            self.offset_ms
-                .load(Ordering::SeqCst)
-                .saturating_mul(1_000_000),
-        )
-    }
-}
+pub use crate::engine_state::SingleNodeIsmClock;
 
 /// [`IsmClusterBackend`] operating directly on a live [`SingleNodeEngine`].
 pub struct SingleNodeIsmBackend {
