@@ -270,16 +270,18 @@ impl AdaptiveTransport {
         self.clear_selection(&peer);
     }
 
-    /// Closes the data connections to a peer that restarted. TCP learns that from the system,
-    /// so only QUIC has to be told.
+    /// Closes the data connections to a peer that restarted on both QUIC and TCP.
     pub async fn drop_data_connections(&self, peer: &NodeId) {
         if let Some(quic) = &self.quic {
             quic.drop_data_connections(peer).await;
         }
+        if let Some(tcp) = &self.tcp {
+            tcp.drop_data_connections(peer).await;
+        }
     }
 
-    /// Closes QUIC data connections to `peer` unless a probe on the existing bulk connection
-    /// confirms it already speaks to the expected process.
+    /// Closes data connections to `peer` on both QUIC and TCP unless a probe on the existing
+    /// bulk connection confirms it already speaks to the expected process.
     pub async fn drop_data_connections_unless(
         &self,
         peer: &NodeId,
@@ -288,13 +290,17 @@ impl AdaptiveTransport {
         keep: impl Fn(&[u8]) -> bool + Send + Sync,
     ) {
         if let Some(quic) = &self.quic {
-            quic.drop_data_connections_unless(peer, method, timeout, keep)
+            quic.drop_data_connections_unless(peer, method, timeout, &keep)
+                .await;
+        }
+        if let Some(tcp) = &self.tcp {
+            tcp.drop_data_connections_unless(peer, method, timeout, &keep)
                 .await;
         }
     }
 
-    /// Closes QUIC search connections and probes both control and bulk connections to `peer`,
-    /// closing any that are dead or do not match the expected process.
+    /// Closes search connections and probes both control and bulk connections to `peer` on both
+    /// QUIC and TCP, closing any that are dead or do not match the expected process.
     pub async fn drop_connections_unless(
         &self,
         peer: &NodeId,
@@ -303,7 +309,11 @@ impl AdaptiveTransport {
         keep: impl Fn(&[u8]) -> bool + Send + Sync,
     ) {
         if let Some(quic) = &self.quic {
-            quic.drop_connections_unless(peer, method, timeout, keep)
+            quic.drop_connections_unless(peer, method, timeout, &keep)
+                .await;
+        }
+        if let Some(tcp) = &self.tcp {
+            tcp.drop_connections_unless(peer, method, timeout, &keep)
                 .await;
         }
     }

@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -473,6 +473,7 @@ struct SessionCore {
     /// Encoded bytes queued for the TLS writer and not yet encrypted. Data senders wait while
     /// this is above [`MAX_OUTBOUND_QUEUE_BYTES`], which bounds the queue.
     out_pending: AtomicUsize,
+    rx_bytes: AtomicU64,
     out_space: Notify,
     incoming_tx: mpsc::UnboundedSender<MuxStream>,
     shutdown_tx: watch::Sender<bool>,
@@ -821,6 +822,7 @@ impl MuxConnection {
             }),
             out_tx,
             out_pending: AtomicUsize::new(0),
+            rx_bytes: AtomicU64::new(0),
             out_space: Notify::new(),
             incoming_tx,
             shutdown_tx,
@@ -837,6 +839,12 @@ impl MuxConnection {
         });
         tokio::spawn(run_mux_actor(tls, core, out_rx, shutdown_rx));
         connection
+    }
+
+    /// Total plaintext bytes received on this connection since the handshake completed.
+    #[must_use]
+    pub fn bytes_received(&self) -> u64 {
+        self.core.rx_bytes.load(Ordering::Acquire)
     }
 
     /// Returns the remote peer socket address.
@@ -1393,6 +1401,7 @@ async fn run_mux_actor(
         };
         progressed |= read_state.read_any;
 
+        let in_len_before = in_buf.len();
         let drain = match tls.drain_plaintext(&mut in_buf) {
             Ok(state) => state,
             Err(err) => {
@@ -1400,6 +1409,11 @@ async fn run_mux_actor(
                 break;
             }
         };
+        let drained_bytes = in_buf.len().saturating_sub(in_len_before);
+        if drained_bytes > 0 {
+            core.rx_bytes
+                .fetch_add(drained_bytes as u64, Ordering::Release);
+        }
         progressed |= drain.wrote;
 
         let flush_after = match tls.flush_nonblocking() {

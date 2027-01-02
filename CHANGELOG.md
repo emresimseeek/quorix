@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Over TCP, calls to a node that vanished without closing its connection, for example behind a firewall, timed out with
+  `408` until the system gave the connection up after about 15 minutes. A connection that received nothing during such a
+  call is now closed, and the connections to a node that restarted or left are dropped, as QUIC does
+  ([#339](https://github.com/emresimseeek/quorix/issues/339)).
 - A shard that was opened again after a failed write to its WAL, or replaced by a recovery, did not wait for a commit of
   the former instance that was still running. That commit could overwrite the manifest of the new one or delete its
   segment files. Single document writes that waited meanwhile could be acknowledged and lost. Every replacement now waits
