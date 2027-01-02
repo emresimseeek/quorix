@@ -291,10 +291,15 @@ async fn flood_stage_block_returns_429_and_clears_cleanly() {
         StatusCode::OK
     );
 
-    // Apply flood-stage read_only_allow_delete block.
-    node.engine
-        .set_flood_stage_block("events", true)
-        .expect("set flood block");
+    // The block that the disk monitor sets at the flood stage.
+    let set = node
+        .send(
+            Method::PUT,
+            "/events/_settings",
+            r#"{"index.blocks.read_only_allow_delete":true}"#,
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK);
 
     let blocked = node
         .send(Method::PUT, "/events/_doc/1", r#"{"msg":"hi"}"#)
@@ -304,10 +309,14 @@ async fn flood_stage_block_returns_429_and_clears_cleanly() {
     assert_eq!(bj["status"], 429);
     assert_eq!(bj["error"]["type"], "cluster_block_exception");
 
-    // Delete index is still allowed under read_only_allow_delete, and clearing block restores writes.
-    node.engine
-        .set_flood_stage_block("events", false)
-        .expect("clear flood block");
+    let cleared = node
+        .send(
+            Method::PUT,
+            "/events/_settings",
+            r#"{"index.blocks.read_only_allow_delete":null}"#,
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK);
 
     let ok_write = node
         .send(Method::PUT, "/events/_doc/1", r#"{"msg":"hi"}"#)

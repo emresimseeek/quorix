@@ -691,7 +691,7 @@ fn canonical_extra_setting_key(short: &str) -> String {
     if short.starts_with("index.") {
         short.to_owned()
     } else if short.starts_with("blocks.")
-        || short == "state"
+        || matches!(short, "state" | "default_pipeline" | "final_pipeline")
         || crate::index_settings::is_stored(short)
     {
         format!("index.{short}")

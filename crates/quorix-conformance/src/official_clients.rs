@@ -34,7 +34,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use quorix_cli::{NodeConfig, QuorixNode};
-use quorix_common::{CircuitBreakerRegistry, MemoryBudget, QuorixError};
+use quorix_common::{CircuitBreakerRegistry, IndexSettingsUpdate, MemoryBudget, QuorixError};
 use quorix_http::NodeHandshakeInfo;
 use quorix_http::UnifiedHttpHandler;
 use quorix_http::compression::{ContentEncoding, compress_response_body, decompress_request_body};
@@ -1866,7 +1866,16 @@ async fn start_rbac_and_flood_server(
         .create_index(flood_index, b"{}")
         .map_err(|e| e.to_string())?;
     engine
-        .set_flood_stage_block(flood_index, true)
+        .update_settings(
+            flood_index,
+            IndexSettingsUpdate {
+                extra: std::collections::BTreeMap::from([(
+                    "index.blocks.read_only_allow_delete".to_owned(),
+                    Some("true".to_owned()),
+                )]),
+                ..Default::default()
+            },
+        )
         .map_err(|e| e.to_string())?;
 
     let handshake = NodeHandshakeInfo::default()

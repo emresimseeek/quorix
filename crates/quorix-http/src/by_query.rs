@@ -1941,6 +1941,7 @@ impl TypedBulkAction {
             if_seq_no: self.if_seq_no,
             if_primary_term: self.if_primary_term,
             version: self.version,
+            version_negative: None,
             version_type: self.version_type.map(std::borrow::Cow::Borrowed),
             retry_on_conflict: None,
             pipeline: self.pipeline.as_deref().map(std::borrow::Cow::Borrowed),
