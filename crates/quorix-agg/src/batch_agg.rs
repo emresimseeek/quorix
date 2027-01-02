@@ -4189,7 +4189,7 @@ fn finalize_node(
                 ));
             }
             let res = if spec.keyed {
-                let mut map = BTreeMap::new();
+                let mut map = indexmap::IndexMap::new();
                 for (k, b) in out {
                     map.insert(k, b);
                 }
@@ -4234,7 +4234,7 @@ fn finalize_node(
                 ));
             }
             let res = if spec.keyed {
-                let mut map = BTreeMap::new();
+                let mut map = indexmap::IndexMap::new();
                 for (k, b) in out {
                     map.insert(k, b);
                 }
@@ -4270,7 +4270,7 @@ fn finalize_node(
             };
             let res = match &spec.filters {
                 FiltersInput::Keyed(_) => {
-                    let mut buckets = BTreeMap::new();
+                    let mut buckets = indexmap::IndexMap::new();
                     for (i, k_opt) in keys.iter().enumerate() {
                         let cord_opt = parent_ord.and_then(|po| ord_map.get(&(po, i)).copied());
                         let doc_count = cord_opt.map_or(0, |o| doc_counts[o as usize]);

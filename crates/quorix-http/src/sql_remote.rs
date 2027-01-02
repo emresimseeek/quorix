@@ -621,7 +621,7 @@ fn discover_unit_schema(
         return seg_schema;
     };
     let visible = engine.visible_mapping(rules.as_security_context(), meta);
-    let mut fields: BTreeMap<String, (DataType, Option<String>)> = BTreeMap::new();
+    let mut fields: BTreeMap<String, (DataType, Option<String>, Option<String>)> = BTreeMap::new();
     for field in seg_schema.fields() {
         if field.name() == SCORE_COLUMN_NAME
             || !rules.is_visible_in_mapping(&meta.mapping, field.name())
@@ -633,6 +633,7 @@ fn discover_unit_schema(
             (
                 field.data_type().clone(),
                 field.metadata().get("quorix.field_type").cloned(),
+                field.metadata().get("quorix.multi_valued").cloned(),
             ),
         );
     }
@@ -653,7 +654,7 @@ fn collect_mapping_fields(
     full_mapping: &quorix_common::metadata::IndexMapping,
     rules: &crate::field_rules::FieldRules<'_>,
     multi_value_fields: &BTreeSet<String>,
-    out: &mut BTreeMap<String, (DataType, Option<String>)>,
+    out: &mut BTreeMap<String, (DataType, Option<String>, Option<String>)>,
 ) {
     for (name, mapping) in map {
         let path = if parent.is_empty() {
@@ -689,24 +690,29 @@ fn collect_mapping_fields(
         if multi_value_fields.contains(&path) {
             dt = DataType::List(Arc::new(Field::new("item", dt, true)));
         }
-        out.insert(path, (dt, Some(ft)));
+        out.insert(path, (dt, Some(ft), None));
     }
 }
 
 fn build_ordered_schema(
-    mut fields: BTreeMap<String, (DataType, Option<String>)>,
+    mut fields: BTreeMap<String, (DataType, Option<String>, Option<String>)>,
     expose_index_col: bool,
 ) -> SchemaRef {
     let names: Vec<String> = fields.keys().cloned().collect();
     let mut arrow_fields = Vec::with_capacity(names.len() + 1 + usize::from(expose_index_col));
     for name in field_order::tree_order(&names) {
-        let Some((dt, orig_type)) = fields.remove(&name) else {
+        let Some((dt, orig_type, multi_valued)) = fields.remove(&name) else {
             continue;
         };
         let mut field = Field::new(name, dt, true);
+        let mut meta = std::collections::HashMap::with_capacity(2);
         if let Some(ft) = orig_type {
-            let mut meta = std::collections::HashMap::with_capacity(1);
             meta.insert("quorix.field_type".to_owned(), ft);
+        }
+        if let Some(mv) = multi_valued {
+            meta.insert("quorix.multi_valued".to_owned(), mv);
+        }
+        if !meta.is_empty() {
             field = field.with_metadata(meta);
         }
         arrow_fields.push(field);

@@ -34,8 +34,8 @@ use datafusion::physical_plan::{
 use quorix_common::{InternalSystemPrivilege, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, SegmentReader};
 use quorix_query::{
-    AnalyzerRegistry, BoolQuery, Query, QueryExecOptions, RangeBound, RangeQuery, RangeValue,
-    TermQuery, TermValue, TermsQuery, execute_query_on_segment,
+    AnalyzerRegistry, BoolQuery, ExistsQuery, Query, QueryExecOptions, RangeBound, RangeQuery,
+    RangeValue, TermQuery, TermValue, TermsQuery, execute_query_on_segment,
 };
 
 /// Virtual relevance score column exposed on every `QuorixTableProvider` schema.
@@ -56,6 +56,10 @@ pub const FIELD_MIXED_METADATA_KEY: &str = "quorix.field_mixed";
 /// (e.g., `geo_point` or `List` vs a scalar). Kept in the schema so `SHOW`/`DESCRIBE` and queries
 /// that do not project or filter the column succeed, and raised lazily when the column is used.
 pub const FIELD_CONFLICT_METADATA_KEY: &str = "quorix.field_conflict";
+
+/// Arrow field metadata key set to `"0"` when every discovered segment records the field as
+/// single-valued, or `"1"` when any segment records it as multi-valued (or lacks field info).
+pub const FIELD_MULTI_VALUED_METADATA_KEY: &str = "quorix.multi_valued";
 
 /// Internal marker field attached to root documents in nested Block-Join segments.
 const QUORIX_ROOT_FIELD: &str = "_quorix_root";
@@ -136,7 +140,7 @@ pub fn discover_schema(
     security: &SecurityContext,
     multi_value_fields: &BTreeSet<String>,
 ) -> SchemaRef {
-    let mut fields_map: BTreeMap<String, (DataType, Option<String>)> = BTreeMap::new();
+    let mut fields_map: BTreeMap<String, (DataType, Option<String>, bool)> = BTreeMap::new();
 
     for seg in segments {
         for name in seg.scoped_field_names(security) {
@@ -147,13 +151,16 @@ pub fn discover_schema(
             {
                 continue;
             }
-            if fields_map.contains_key(&name) {
-                continue;
-            }
             let Some(fid) = seg.field_id_by_name(&name, security) else {
                 continue;
             };
-            let (base_type, orig_type) = if let Some(info) = seg.field_info(fid, security) {
+            let info = seg.field_info(fid, security);
+            let seg_multi = info.as_ref().is_none_or(|i| i.multi_valued);
+            if let Some((_, _, multi)) = fields_map.get_mut(&name) {
+                *multi = *multi || seg_multi;
+                continue;
+            }
+            let (base_type, orig_type) = if let Some(info) = info {
                 (
                     field_type_to_arrow(&info.field_type),
                     Some(info.field_type.clone()),
@@ -164,22 +171,25 @@ pub fn discover_schema(
                 (keyword_dictionary_type(), None)
             };
             let dt = maybe_wrap_list(&name, base_type, multi_value_fields);
-            fields_map.insert(name, (dt, orig_type));
+            fields_map.insert(name, (dt, orig_type, seg_multi));
         }
     }
 
     let names: Vec<String> = fields_map.keys().cloned().collect();
     let mut arrow_fields: Vec<Field> = Vec::with_capacity(names.len() + 1);
     for name in crate::field_order::tree_order(&names) {
-        let Some((dt, orig_type)) = fields_map.remove(&name) else {
+        let Some((dt, orig_type, multi_valued)) = fields_map.remove(&name) else {
             continue;
         };
-        let mut field = Field::new(name, dt, true);
+        let mut meta = std::collections::HashMap::with_capacity(2);
         if let Some(ft) = orig_type {
-            let mut meta = std::collections::HashMap::with_capacity(1);
-            meta.insert("quorix.field_type".to_owned(), ft);
-            field = field.with_metadata(meta);
+            meta.insert(FIELD_TYPE_METADATA_KEY.to_owned(), ft);
         }
+        meta.insert(
+            FIELD_MULTI_VALUED_METADATA_KEY.to_owned(),
+            if multi_valued { "1" } else { "0" }.to_owned(),
+        );
+        let field = Field::new(name, dt, true).with_metadata(meta);
         arrow_fields.push(field);
     }
     arrow_fields.push(Field::new(SCORE_COLUMN_NAME, DataType::Float32, true));
@@ -256,6 +266,15 @@ pub fn merge_field_types(
     }
 
     let mixed_in = is_field_mixed(left) || is_field_mixed(right);
+    let merged_mv = match (
+        left.metadata().get(FIELD_MULTI_VALUED_METADATA_KEY),
+        right.metadata().get(FIELD_MULTI_VALUED_METADATA_KEY),
+    ) {
+        (Some(a), Some(b)) if a == "0" && b == "0" => Some("0"),
+        (Some(a), _) if a == "1" => Some("1"),
+        (_, Some(b)) if b == "1" => Some("1"),
+        _ => None,
+    };
 
     if let (DataType::List(li), DataType::List(ri)) = (left.data_type(), right.data_type()) {
         let merged_item = merge_field_types(
@@ -277,6 +296,9 @@ pub fn merge_field_types(
         }
         if mixed_in || is_field_mixed(&merged_item) || left.data_type() != right.data_type() {
             meta.insert(FIELD_MIXED_METADATA_KEY.to_owned(), "1".to_owned());
+        }
+        if let Some(mv) = merged_mv {
+            meta.insert(FIELD_MULTI_VALUED_METADATA_KEY.to_owned(), mv.to_owned());
         }
         return Ok(
             Field::new(field_name, DataType::List(Arc::new(merged_item)), nullable)
@@ -402,6 +424,9 @@ pub fn merge_field_types(
     }
     if mixed_in || newly_mixed {
         meta.insert(FIELD_MIXED_METADATA_KEY.to_owned(), "1".to_owned());
+    }
+    if let Some(mv) = merged_mv {
+        meta.insert(FIELD_MULTI_VALUED_METADATA_KEY.to_owned(), mv.to_owned());
     }
     Ok(Field::new(field_name, merged_dt, nullable).with_metadata(meta))
 }
@@ -561,6 +586,58 @@ fn is_field_mixed(field: &Field) -> bool {
         .metadata()
         .get(FIELD_MIXED_METADATA_KEY)
         .is_some_and(|v| v == "1")
+}
+
+fn is_field_single_valued(field: &Field) -> bool {
+    field
+        .metadata()
+        .get(FIELD_MULTI_VALUED_METADATA_KEY)
+        .is_some_and(|v| v == "0")
+}
+
+/// Allow-list of mapping types whose indexed postings/doc values match OpenSearch 3.10.1 SQL
+/// predicate semantics directly.
+fn is_exact_pushdown_field_type(field_type: &str) -> bool {
+    matches!(
+        field_type,
+        "long"
+            | "i64"
+            | "integer"
+            | "int"
+            | "short"
+            | "byte"
+            | "double"
+            | "f64"
+            | "boolean"
+            | "bool"
+            | "date"
+            | "timestamp"
+            | "keyword"
+            | "constant_keyword"
+            | "text"
+    )
+}
+
+/// Returns the index field name to query for term/terms equality predicates.
+///
+/// Matches OpenSearch 3.10.1 SQL: `=`/`!=`/`IN`/`NOT IN` on a `text` field with a `.keyword`
+/// subfield queries `<field>.keyword`, while ranges and `text` fields without `.keyword` query
+/// `<field>` directly.
+fn resolve_term_field(schema: Option<&Schema>, field_name: &str, is_term_op: bool) -> String {
+    if is_term_op
+        && let Some(s) = schema
+        && let Ok(field) = s.field_with_name(field_name)
+        && field
+            .metadata()
+            .get(FIELD_TYPE_METADATA_KEY)
+            .is_some_and(|ft| ft == "text")
+    {
+        let kw_name = format!("{field_name}.keyword");
+        if s.field_with_name(&kw_name).is_ok() {
+            return kw_name;
+        }
+    }
+    field_name.to_owned()
 }
 
 fn field_type_label(field: &Field) -> String {
@@ -954,20 +1031,8 @@ impl QuorixTableProvider {
         &self.multi_value_fields
     }
 
-    /// Returns whether `expr` may be handed to the index as a query.
-    ///
-    /// A literal compared with a `float`, `half_float`, `scaled_float`, or mixed-type column
-    /// (whose members disagree on type/mapping) is evaluated by DataFusion after casting rather
-    /// than pushed into individual indices.
-    fn is_pushable(&self, expr: &Expr) -> bool {
-        expr.column_refs().iter().all(|col| {
-            self.schema.field_with_name(&col.name).ok().is_none_or(|f| {
-                !is_field_mixed(f)
-                    && f.metadata().get(FIELD_TYPE_METADATA_KEY).is_none_or(|t| {
-                        !matches!(t.as_str(), "float" | "half_float" | "scaled_float")
-                    })
-            })
-        })
+    fn translate_filter(&self, expr: &Expr) -> Option<(Query, bool)> {
+        translate_expr_with_schema(expr, self.schema.as_ref(), false)
     }
 
     fn compute_source_fields(&self, projected_schema: &SchemaRef) -> BTreeSet<String> {
@@ -1019,10 +1084,7 @@ impl QuorixTableProvider {
         }
         let mut pushed_filters = Vec::new();
         for expr in filters {
-            if !self.is_pushable(expr) {
-                continue;
-            }
-            if let Some(q) = translate_expr_to_query(expr) {
+            if let Some((q, _exact)) = self.translate_filter(expr) {
                 pushed_filters.push(q);
             }
         }
@@ -1139,14 +1201,10 @@ impl TableProvider for QuorixTableProvider {
     ) -> DfResult<Vec<TableProviderFilterPushDown>> {
         Ok(filters
             .iter()
-            .map(|expr| {
-                if self.is_pushable(expr) && translate_expr_to_query(expr).is_some() {
-                    // Return `Inexact` so DataFusion still applies a residual filter on top
-                    // for exact SQL NULL / type-coercion semantics while Quorix prunes rows.
-                    TableProviderFilterPushDown::Inexact
-                } else {
-                    TableProviderFilterPushDown::Unsupported
-                }
+            .map(|expr| match self.translate_filter(expr) {
+                Some((_, true)) => TableProviderFilterPushDown::Exact,
+                Some((_, false)) => TableProviderFilterPushDown::Inexact,
+                None => TableProviderFilterPushDown::Unsupported,
             })
             .collect())
     }
@@ -1252,6 +1310,7 @@ impl QuorixScanExec {
             || !self.security.fls.is_unrestricted()
             || self.security.has_masking()
             || self.pushed_query.is_some()
+            || self.limit.is_some()
     }
 
     /// Computes statistics for this plan, returning `Statistics::new_unknown` (`Precision::Absent`)
@@ -1523,6 +1582,7 @@ impl MultiIndexScanExec {
     fn statistics_disabled(&self) -> bool {
         self.base_query.is_some()
             || !self.pushed_filters.is_empty()
+            || self.limit.is_some()
             || self.members.iter().any(|m| {
                 m.security.has_dls()
                     || !m.security.fls.is_unrestricted()
@@ -1641,12 +1701,17 @@ fn query_matches_schema(
                     && mf.data_type() == tf.data_type()
                     && mf.metadata().get(FIELD_TYPE_METADATA_KEY)
                         == tf.metadata().get(FIELD_TYPE_METADATA_KEY)
+                    && mf
+                        .metadata()
+                        .get(FIELD_TYPE_METADATA_KEY)
+                        .is_some_and(|ft| is_exact_pushdown_field_type(ft))
         )
     };
     match query {
         Query::Term(t) => field_ok(&t.field),
         Query::Terms(t) => field_ok(&t.field),
         Query::Range(r) => field_ok(&r.field),
+        Query::Exists(e) => field_ok(&e.field),
         Query::Bool(b) => {
             b.must
                 .iter()
@@ -2598,26 +2663,53 @@ fn combine_queries(base_query: Option<&Query>, filters: &[Query]) -> Option<Quer
 
 /// Translates a supported DataFusion [`Expr`] predicate into a `quorix_query::Query`.
 ///
-/// Supported forms: `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `IN`, `NOT`.
+/// Does not strip `Cast` or `TryCast` nodes. When a table schema is available, prefer
+/// `translate_expr_with_schema`, which enforces the OpenSearch 3.10.1 allow-list and selects
+/// `Exact` pushdown for multi-valued and `text` fields.
 #[must_use]
 pub fn translate_expr_to_query(expr: &Expr) -> Option<Query> {
+    translate_expr_inner(expr, None, false).map(|(q, _)| q)
+}
+
+/// Translates `expr` using the OpenSearch 3.10.1 pushdown allow-list.
+///
+/// Returns `(query, requires_exact)`: `requires_exact` is `true` whenever a multi-valued or
+/// `text` field participates, so DataFusion keeps the index answer instead of re-filtering over
+/// a single scalar element or verbatim `_source` string.
+fn translate_expr_with_schema(
+    expr: &Expr,
+    schema: &Schema,
+    forbid_exists_negation: bool,
+) -> Option<(Query, bool)> {
+    translate_expr_inner(expr, Some(schema), forbid_exists_negation)
+}
+
+fn translate_expr_inner(
+    expr: &Expr,
+    schema: Option<&Schema>,
+    forbid_exists_negation: bool,
+) -> Option<(Query, bool)> {
     match expr {
         Expr::BinaryExpr(bin) => match bin.op {
             Operator::And => {
-                let left = translate_expr_to_query(&bin.left)?;
-                let right = translate_expr_to_query(&bin.right)?;
+                let (left, l_exact) =
+                    translate_expr_inner(&bin.left, schema, forbid_exists_negation)?;
+                let (right, r_exact) =
+                    translate_expr_inner(&bin.right, schema, forbid_exists_negation)?;
                 let mut b = BoolQuery::default();
                 b.filter.push(left);
                 b.filter.push(right);
-                Some(Query::Bool(b))
+                Some((Query::Bool(b), l_exact || r_exact))
             }
             Operator::Or => {
-                let left = translate_expr_to_query(&bin.left)?;
-                let right = translate_expr_to_query(&bin.right)?;
+                let (left, l_exact) =
+                    translate_expr_inner(&bin.left, schema, forbid_exists_negation)?;
+                let (right, r_exact) =
+                    translate_expr_inner(&bin.right, schema, forbid_exists_negation)?;
                 let mut b = BoolQuery::default();
                 b.should.push(left);
                 b.should.push(right);
-                Some(Query::Bool(b))
+                Some((Query::Bool(b), l_exact || r_exact))
             }
             Operator::Eq
             | Operator::NotEq
@@ -2625,98 +2717,235 @@ pub fn translate_expr_to_query(expr: &Expr) -> Option<Query> {
             | Operator::LtEq
             | Operator::Gt
             | Operator::GtEq => {
-                let (field, value, op) = extract_col_lit_pair(&bin.left, &bin.right, bin.op)?;
+                let (field, value, op) =
+                    extract_col_lit_pair(&bin.left, &bin.right, bin.op, schema)?;
                 if field == SCORE_COLUMN_NAME || field == INDEX_COLUMN_NAME {
                     return None;
                 }
-                match op {
-                    Operator::Eq => Some(Query::Term(TermQuery {
+                if op == Operator::NotEq && forbid_exists_negation {
+                    return None;
+                }
+                let requires_exact = if let Some(s) = schema {
+                    binary_pushdown_requires_exact(s, &field, op, value)?
+                } else {
+                    false
+                };
+                let is_eq = matches!(op, Operator::Eq | Operator::NotEq);
+                let target_field = resolve_term_field(schema, &field, is_eq);
+                let query = match op {
+                    Operator::Eq => Query::Term(TermQuery {
                         doc_freq: None,
-                        field,
+                        field: target_field,
                         value: scalar_to_term_value(value)?,
                         boost: 1.0,
-                    })),
+                    }),
                     Operator::NotEq => {
+                        // SQL `!=` excludes NULL/missing/empty values, matching OpenSearch 3.10.1.
                         let mut b = BoolQuery::default();
+                        b.filter.push(Query::Exists(ExistsQuery {
+                            field: target_field.clone(),
+                            boost: 1.0,
+                            is_leaf: true,
+                        }));
                         b.must_not.push(Query::Term(TermQuery {
                             doc_freq: None,
-                            field,
+                            field: target_field,
                             value: scalar_to_term_value(value)?,
                             boost: 1.0,
                         }));
-                        Some(Query::Bool(b))
+                        Query::Bool(b)
                     }
-                    Operator::Lt => Some(Query::Range(RangeQuery {
+                    Operator::Lt => Query::Range(RangeQuery {
                         relation: quorix_query::RangeRelation::Intersects,
-                        field,
+                        field: target_field,
                         lower: RangeBound::Unbounded,
                         upper: RangeBound::Excluded(scalar_to_range_value(value)?),
                         boost: 1.0,
-                    })),
-                    Operator::LtEq => Some(Query::Range(RangeQuery {
+                    }),
+                    Operator::LtEq => Query::Range(RangeQuery {
                         relation: quorix_query::RangeRelation::Intersects,
-                        field,
+                        field: target_field,
                         lower: RangeBound::Unbounded,
                         upper: RangeBound::Included(scalar_to_range_value(value)?),
                         boost: 1.0,
-                    })),
-                    Operator::Gt => Some(Query::Range(RangeQuery {
+                    }),
+                    Operator::Gt => Query::Range(RangeQuery {
                         relation: quorix_query::RangeRelation::Intersects,
-                        field,
+                        field: target_field,
                         lower: RangeBound::Excluded(scalar_to_range_value(value)?),
                         upper: RangeBound::Unbounded,
                         boost: 1.0,
-                    })),
-                    Operator::GtEq => Some(Query::Range(RangeQuery {
+                    }),
+                    Operator::GtEq => Query::Range(RangeQuery {
                         relation: quorix_query::RangeRelation::Intersects,
-                        field,
+                        field: target_field,
                         lower: RangeBound::Included(scalar_to_range_value(value)?),
                         upper: RangeBound::Unbounded,
                         boost: 1.0,
-                    })),
-                    _ => None,
-                }
+                    }),
+                    _ => return None,
+                };
+                Some((query, requires_exact))
             }
             _ => None,
         },
         Expr::InList(in_list) => {
-            let field = unwrap_column_name(&in_list.expr)?;
+            if in_list.negated && forbid_exists_negation {
+                return None;
+            }
+            let field = unwrap_column_name(&in_list.expr, schema)?;
             if field == SCORE_COLUMN_NAME || field == INDEX_COLUMN_NAME {
                 return None;
             }
+            let requires_exact = if let Some(s) = schema {
+                let f = s.field_with_name(&field).ok()?;
+                field_in_list_requires_exact(f)?
+            } else {
+                false
+            };
             let mut values = Vec::with_capacity(in_list.list.len());
             for item in &in_list.list {
                 let lit = unwrap_literal(item)?;
+                if let Some(s) = schema {
+                    let f = s.field_with_name(&field).ok()?;
+                    if !literal_matches_field_type(f, lit, true) {
+                        return None;
+                    }
+                }
                 values.push(scalar_to_term_value(lit)?);
             }
+            let target_field = resolve_term_field(schema, &field, true);
             let terms = Query::Terms(TermsQuery {
-                field,
+                field: target_field,
                 values,
                 boost: 1.0,
             });
-            if in_list.negated {
+            let query = if in_list.negated {
                 let mut b = BoolQuery::default();
                 b.must_not.push(terms);
-                Some(Query::Bool(b))
+                Query::Bool(b)
             } else {
-                Some(terms)
-            }
+                terms
+            };
+            // OpenSearch 3.10.1 SQL `NOT IN` pushes `bool.must_not`, keeping NULL/missing rows
+            // that DataFusion's 3-valued residual filter would drop.
+            Some((query, requires_exact || in_list.negated))
         }
         Expr::Not(inner) => {
-            let q = translate_expr_to_query(inner)?;
+            if forbid_exists_negation {
+                return None;
+            }
+            let (q, _exact) = translate_expr_inner(inner, schema, true)?;
             let mut b = BoolQuery::default();
             b.must_not.push(q);
-            Some(Query::Bool(b))
+            // OpenSearch 3.10.1 SQL `NOT (...)` pushes `bool.must_not`, keeping NULL/missing rows.
+            Some((Query::Bool(b), true))
         }
         _ => None,
     }
 }
 
-fn unwrap_column_name(expr: &Expr) -> Option<String> {
+/// Validates a binary predicate against the allow-list and returns whether `Exact` pushdown is
+/// required (multi-valued fields, unknown cardinality, or `text` fields).
+fn binary_pushdown_requires_exact(
+    schema: &Schema,
+    field_name: &str,
+    op: Operator,
+    value: &ScalarValue,
+) -> Option<bool> {
+    let field = schema.field_with_name(field_name).ok()?;
+    if is_field_mixed(field) {
+        return None;
+    }
+    let ft = field.metadata().get(FIELD_TYPE_METADATA_KEY)?;
+    if !is_exact_pushdown_field_type(ft) {
+        return None;
+    }
+    let is_eq = matches!(op, Operator::Eq | Operator::NotEq);
+    if matches!(ft.as_str(), "boolean" | "bool") && !is_eq {
+        return None;
+    }
+    if !literal_matches_field_type(field, value, is_eq) {
+        return None;
+    }
+    Some(ft == "text" || !is_field_single_valued(field))
+}
+
+fn field_in_list_requires_exact(field: &Field) -> Option<bool> {
+    if is_field_mixed(field) {
+        return None;
+    }
+    let ft = field.metadata().get(FIELD_TYPE_METADATA_KEY)?;
+    if !is_exact_pushdown_field_type(ft) {
+        return None;
+    }
+    Some(ft == "text" || !is_field_single_valued(field))
+}
+
+fn literal_matches_field_type(field: &Field, value: &ScalarValue, is_eq: bool) -> bool {
+    if let ScalarValue::Dictionary(_, inner) = value {
+        return literal_matches_field_type(field, inner, is_eq);
+    }
+    let Some(ft) = field.metadata().get(FIELD_TYPE_METADATA_KEY) else {
+        return false;
+    };
+    match ft.as_str() {
+        "long" | "i64" | "integer" | "int" | "short" | "byte" => matches!(
+            value,
+            ScalarValue::Int64(Some(_))
+                | ScalarValue::Int32(Some(_))
+                | ScalarValue::Int16(Some(_))
+                | ScalarValue::Int8(Some(_))
+        ),
+        "double" | "f64" => match value {
+            ScalarValue::Float64(Some(v)) => v.is_finite(),
+            ScalarValue::Float32(Some(v)) => v.is_finite(),
+            _ => false,
+        },
+        "boolean" | "bool" => is_eq && matches!(value, ScalarValue::Boolean(Some(_))),
+        "date" | "timestamp" => {
+            !is_eq && matches!(value, ScalarValue::TimestampMillisecond(Some(_), _))
+        }
+        "keyword" | "constant_keyword" | "text" => matches!(
+            value,
+            ScalarValue::Utf8(Some(_))
+                | ScalarValue::LargeUtf8(Some(_))
+                | ScalarValue::Utf8View(Some(_))
+        ),
+        _ => false,
+    }
+}
+
+fn is_string_arrow_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+/// Returns `true` only for lossless string/dictionary representation casts inserted by DataFusion
+/// during type coercion (for example `Dictionary<UInt32, Utf8> -> Utf8`). Never matches narrowing
+/// numeric casts or int/string conversions.
+fn is_identity_string_cast(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::Dictionary(_, inner), target) => {
+            is_string_arrow_type(inner.as_ref()) && is_string_arrow_type(target)
+        }
+        (src, DataType::Dictionary(_, inner)) => {
+            is_string_arrow_type(src) && is_string_arrow_type(inner.as_ref())
+        }
+        (src, target) => is_string_arrow_type(src) && is_string_arrow_type(target),
+    }
+}
+
+fn unwrap_column_name(expr: &Expr, schema: Option<&Schema>) -> Option<String> {
     match expr {
         Expr::Column(col) => Some(col.name.clone()),
-        Expr::Cast(cast) => unwrap_column_name(&cast.expr),
-        Expr::TryCast(cast) => unwrap_column_name(&cast.expr),
+        Expr::Cast(cast) => {
+            let col_name = unwrap_column_name(&cast.expr, schema)?;
+            let field = schema?.field_with_name(&col_name).ok()?;
+            is_identity_string_cast(field.data_type(), cast.field.data_type()).then_some(col_name)
+        }
         _ => None,
     }
 }
@@ -2724,8 +2953,11 @@ fn unwrap_column_name(expr: &Expr) -> Option<String> {
 fn unwrap_literal(expr: &Expr) -> Option<&ScalarValue> {
     match expr {
         Expr::Literal(val, _) => Some(val),
-        Expr::Cast(cast) => unwrap_literal(&cast.expr),
-        Expr::TryCast(cast) => unwrap_literal(&cast.expr),
+        Expr::Cast(cast) => {
+            let val = unwrap_literal(&cast.expr)?;
+            let src_dt = val.data_type();
+            is_identity_string_cast(&src_dt, cast.field.data_type()).then_some(val)
+        }
         _ => None,
     }
 }
@@ -2744,10 +2976,12 @@ fn extract_col_lit_pair<'a>(
     left: &'a Expr,
     right: &'a Expr,
     op: Operator,
+    schema: Option<&Schema>,
 ) -> Option<(String, &'a ScalarValue, Operator)> {
-    if let (Some(col), Some(lit)) = (unwrap_column_name(left), unwrap_literal(right)) {
+    if let (Some(col), Some(lit)) = (unwrap_column_name(left, schema), unwrap_literal(right)) {
         Some((col, lit, op))
-    } else if let (Some(lit), Some(col)) = (unwrap_literal(left), unwrap_column_name(right)) {
+    } else if let (Some(lit), Some(col)) = (unwrap_literal(left), unwrap_column_name(right, schema))
+    {
         Some((col, lit, flip_comparison(op)))
     } else {
         None
@@ -2756,9 +2990,9 @@ fn extract_col_lit_pair<'a>(
 
 fn scalar_to_term_value(val: &ScalarValue) -> Option<TermValue> {
     match val {
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
-            Some(TermValue::String(s.clone()))
-        }
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(TermValue::String(s.clone())),
         ScalarValue::Dictionary(_, inner) => scalar_to_term_value(inner),
         ScalarValue::Int64(Some(v)) => Some(TermValue::Int(*v)),
         ScalarValue::Int32(Some(v)) => Some(TermValue::Int(i64::from(*v))),
@@ -2766,8 +3000,8 @@ fn scalar_to_term_value(val: &ScalarValue) -> Option<TermValue> {
         ScalarValue::Int8(Some(v)) => Some(TermValue::Int(i64::from(*v))),
         ScalarValue::UInt64(Some(v)) => Some(TermValue::Uint(*v)),
         ScalarValue::UInt32(Some(v)) => Some(TermValue::Uint(u64::from(*v))),
-        ScalarValue::Float64(Some(v)) => Some(TermValue::Float(*v)),
-        ScalarValue::Float32(Some(v)) => Some(TermValue::Float(f64::from(*v))),
+        ScalarValue::Float64(Some(v)) if v.is_finite() => Some(TermValue::Float(*v)),
+        ScalarValue::Float32(Some(v)) if v.is_finite() => Some(TermValue::Float(f64::from(*v))),
         ScalarValue::Boolean(Some(b)) => Some(TermValue::Bool(*b)),
         _ => None,
     }
@@ -2775,9 +3009,9 @@ fn scalar_to_term_value(val: &ScalarValue) -> Option<TermValue> {
 
 fn scalar_to_range_value(val: &ScalarValue) -> Option<RangeValue> {
     match val {
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
-            Some(RangeValue::Keyword(s.clone()))
-        }
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(RangeValue::Keyword(s.clone())),
         ScalarValue::Dictionary(_, inner) => scalar_to_range_value(inner),
         ScalarValue::Int64(Some(v)) => Some(RangeValue::Int(*v)),
         ScalarValue::Int32(Some(v)) => Some(RangeValue::Int(i64::from(*v))),
@@ -2785,8 +3019,8 @@ fn scalar_to_range_value(val: &ScalarValue) -> Option<RangeValue> {
         ScalarValue::Int8(Some(v)) => Some(RangeValue::Int(i64::from(*v))),
         ScalarValue::UInt64(Some(v)) => Some(RangeValue::Uint(*v)),
         ScalarValue::UInt32(Some(v)) => Some(RangeValue::Uint(u64::from(*v))),
-        ScalarValue::Float64(Some(v)) => Some(RangeValue::Float(*v)),
-        ScalarValue::Float32(Some(v)) => Some(RangeValue::Float(f64::from(*v))),
+        ScalarValue::Float64(Some(v)) if v.is_finite() => Some(RangeValue::Float(*v)),
+        ScalarValue::Float32(Some(v)) if v.is_finite() => Some(RangeValue::Float(f64::from(*v))),
         ScalarValue::TimestampMillisecond(Some(ms), _) => Some(RangeValue::DateMillis(*ms)),
         _ => None,
     }

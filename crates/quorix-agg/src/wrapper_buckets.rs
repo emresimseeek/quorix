@@ -321,7 +321,7 @@ where
 
     match &spec.filters {
         FiltersInput::Keyed(_) => {
-            let mut buckets = BTreeMap::new();
+            let mut buckets = indexmap::IndexMap::new();
             for ((key_opt, docs), count) in
                 keys.into_iter().zip(per_filter_docs).zip(per_filter_counts)
             {

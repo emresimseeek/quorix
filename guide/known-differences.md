@@ -30,6 +30,8 @@ Quorix answers are compared with OpenSearch 3.10.1 before each release. This pag
 
 - PPL rejects unknown or subsystem-specific functions (such as scalar `match`, `match_phrase`, `multi_match`, `json_append`, `json_delete`, `json_extend`, and `json_set`) with HTTP `400` `SemanticCheckException` instead of returning `null`.
 - PPL keeps some extensions (such as `len`, `char_length`, `initcap`, `startswith`, `endswith`, `contains`, `case(...)`, `stddev`) that OpenSearch 3.10.1 with Calcite rejects.
+- SQL `NOT (field = value)` and a `NOT IN` list of up to three strings leave out rows where the field is null or missing; OpenSearch keeps them. Integer lists and longer string lists keep them in both. Add `OR field IS NULL` to keep them always.
+- SQL `!=` on a numeric field with several values matches when no value is equal; OpenSearch matches when any value differs.
 - Painless omits rarely used Java classes (`Bidi`, `BreakIterator`, `Collator`, `Normalizer`, `AttributedString`, `ChoiceFormat`, `MessageFormat`, `Currency`, `Formatter`, `DateTimeFormatterBuilder`, `ZoneRules`, `Spliterator`, `Character.UnicodeBlock`, `Character.UnicodeScript`, `StackTraceElement`, and non-ISO calendars).
 
 ## Security, errors, and smaller differences
