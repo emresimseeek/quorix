@@ -361,6 +361,79 @@ impl ConnectionPool {
         }
     }
 
+    /// Closes the pooled connection to `peer` unless a probe call sent over that exact
+    /// connection answers within `timeout` and satisfies `keep`.
+    async fn drop_peer_unless(
+        &self,
+        peer: &NodeId,
+        identity: &HelloIdentity,
+        class: CallClass,
+        method: &str,
+        timeout: Duration,
+        keep: &(dyn Fn(&[u8]) -> bool + Send + Sync),
+    ) {
+        let Some(entry) = self.entries.lock().await.get(peer).cloned() else {
+            return;
+        };
+        entry.in_flight.fetch_add(1, Ordering::AcqRel);
+        entry.touch();
+        let existing = entry.slot.lock().await.clone();
+        let Some(connection) = existing else {
+            entry.touch();
+            entry.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return;
+        };
+        let lease = ConnectionLease {
+            entry: Arc::clone(&entry),
+            connection: Arc::clone(&connection),
+        };
+        let keep_open = if !connection.is_closed() {
+            let deadline = tokio::time::Instant::now() + timeout;
+            match connection.open_stream() {
+                Ok(stream) => {
+                    let stream = Arc::new(stream);
+                    let request = NodeCallRequest::new(class, method, Vec::new(), timeout);
+                    match run_client_call(
+                        CallRead::Mux(Arc::clone(&stream)),
+                        CallWrite::Mux(stream),
+                        identity,
+                        peer,
+                        request,
+                        deadline,
+                        Box::new(lease),
+                    )
+                    .await
+                    {
+                        Ok(response) => match response.collect(64 * 1024).await {
+                            Ok(bytes) => keep(&bytes),
+                            Err(_) => false,
+                        },
+                        Err(_) => false,
+                    }
+                }
+                Err(_) => {
+                    drop(lease);
+                    false
+                }
+            }
+        } else {
+            drop(lease);
+            false
+        };
+        if keep_open {
+            return;
+        }
+        let mut slot = entry.slot.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &connection))
+        {
+            slot.take();
+            connection.close();
+            decrement_active(&self.metrics.active_connections);
+        }
+    }
+
     /// Time until the next connect attempt to `peer` is allowed.
     async fn retry_in(&self, peer: &NodeId) -> Duration {
         let entry = self.entries.lock().await.get(peer).cloned();
@@ -816,6 +889,67 @@ impl TcpTransport {
         }
     }
 
+    /// Closes the search and bulk connections to `peer`.
+    pub async fn drop_data_connections(&self, peer: &NodeId) {
+        self.search_pool.drop_peer(peer).await;
+        self.bulk_pool.drop_peer(peer).await;
+    }
+
+    /// Closes the search connection to `peer` and probes its existing bulk connection with
+    /// `method`, closing it unless it answers and satisfies `keep`.
+    pub async fn drop_data_connections_unless(
+        &self,
+        peer: &NodeId,
+        method: &str,
+        timeout: Duration,
+        keep: impl Fn(&[u8]) -> bool + Send + Sync,
+    ) {
+        self.search_pool.drop_peer(peer).await;
+        self.bulk_pool
+            .drop_peer_unless(
+                peer,
+                &self.identity,
+                CallClass::Bulk,
+                method,
+                timeout,
+                &keep,
+            )
+            .await;
+    }
+
+    /// Closes the search connection to `peer` and probes its existing control and bulk
+    /// connections with `method` (control first), closing any that are dead or do not satisfy
+    /// `keep`.
+    pub async fn drop_connections_unless(
+        &self,
+        peer: &NodeId,
+        method: &str,
+        timeout: Duration,
+        keep: impl Fn(&[u8]) -> bool + Send + Sync,
+    ) {
+        self.search_pool.drop_peer(peer).await;
+        self.control_pool
+            .drop_peer_unless(
+                peer,
+                &self.identity,
+                CallClass::Control,
+                method,
+                timeout,
+                &keep,
+            )
+            .await;
+        self.bulk_pool
+            .drop_peer_unless(
+                peer,
+                &self.identity,
+                CallClass::Bulk,
+                method,
+                timeout,
+                &keep,
+            )
+            .await;
+    }
+
     /// Forgets a peer: closes its connections and fails calls that wait for it.
     pub fn remove_peer(&self, peer: &NodeId) {
         self.peers
@@ -1204,7 +1338,9 @@ impl TcpTransport {
                 return Err(unsent(NodeCallError::unreachable(reason), request));
             }
         };
-        run_client_call(
+        let connection = Arc::clone(lease.connection());
+        let received = connection.bytes_received();
+        let result = run_client_call(
             CallRead::Mux(Arc::clone(&stream)),
             CallWrite::Mux(stream),
             &self.identity,
@@ -1213,8 +1349,17 @@ impl TcpTransport {
             deadline,
             Box::new((permit, lease)),
         )
-        .await
-        .map_err(|error| CallAttemptError {
+        .await;
+        if let Err(error) = &result
+            && error.status == 408
+            && connection.bytes_received() == received
+        {
+            // No plaintext bytes arrived during the entire call: the peer may have vanished or
+            // restarted without sending RST, leaving a half-open socket. Closing here forces the
+            // next call to reconnect instead of waiting for OS TCP timeouts.
+            connection.close();
+        }
+        result.map_err(|error| CallAttemptError {
             error,
             request: None,
         })

@@ -1298,3 +1298,191 @@ async fn adaptive_shutdown_refuses_outbound_node_calls_without_tcp_fallback() {
 
     b.shutdown().await;
 }
+
+/// Spawns a raw TLS 1.3 TCP server accepting `alpn` that completes the handshake, drains client
+/// bytes, and never sends a single byte back. Returns `(addr, accepted_count, eof_rx)`.
+fn spawn_silent_tls_peer(
+    certs: &LoopbackCertificates,
+    alpn: &[u8],
+) -> (
+    std::net::SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::io::Read;
+
+    let cert_chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(certs.server_cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .expect("parse cert");
+    let key = PrivateKeyDer::from_pem_slice(certs.server_key_pem.as_bytes()).expect("parse key");
+    #[allow(deprecated)]
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("tls13")
+    .with_no_client_auth()
+    .with_single_cert(cert_chain, key)
+    .expect("server config");
+    cfg.alpn_protocols = vec![alpn.to_vec()];
+    let cfg = Arc::new(cfg);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent tcp peer");
+    let addr = listener.local_addr().expect("local addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+    let accepted_bg = Arc::clone(&accepted);
+    let closed_bg = Arc::clone(&closed);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            accepted_bg.fetch_add(1, Ordering::AcqRel);
+            let cfg = Arc::clone(&cfg);
+            let closed_conn = Arc::clone(&closed_bg);
+            let eof_tx = eof_tx.clone();
+            std::thread::spawn(move || {
+                let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                    return;
+                };
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 4096];
+                loop {
+                    match tls.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                closed_conn.fetch_add(1, Ordering::AcqRel);
+                let _ = eof_tx.send(());
+            });
+        }
+    });
+
+    (addr, accepted, closed, eof_rx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_408_without_rx_closes_control_and_bulk_connections() {
+    use quorix_transport::{CallClass, NodeCallRequest};
+    let certs = generate_loopback_certificates().expect("ephemeral loopback certs");
+    let (_id_client, cfg_client) = node_config("silent-client", Duration::from_secs(3600), 0);
+    let client = TcpTransport::bind(
+        cfg_client,
+        node_tls(&certs),
+        Arc::new(TestHandler::new(Vec::new())),
+    )
+    .await
+    .expect("bind tcp client");
+
+    let (ctrl_addr, ctrl_accepted, _ctrl_closed, ctrl_eof) =
+        spawn_silent_tls_peer(&certs, CONTROL_ALPN);
+    let (bulk_addr, bulk_accepted, _bulk_closed, bulk_eof) =
+        spawn_silent_tls_peer(&certs, BULK_ALPN);
+    let peer = NodeId::new("silent-peer").expect("peer id");
+    client.register_peer(peer.clone(), ctrl_addr, bulk_addr);
+
+    for (class, accepted, eof_rx, label) in [
+        (CallClass::Control, &ctrl_accepted, &ctrl_eof, "control"),
+        (CallClass::Bulk, &bulk_accepted, &bulk_eof, "bulk"),
+    ] {
+        let req1 = NodeCallRequest::new(class, "test.hang", Vec::new(), Duration::from_millis(250));
+        let err1 = client
+            .node_call_attempt(peer.clone(), req1)
+            .await
+            .expect_err("first call must time out");
+        assert_eq!(
+            err1.error.status, 408,
+            "{label}: expected 408, got {:?}",
+            err1.error
+        );
+        assert_eq!(accepted.load(Ordering::Acquire), 1, "{label}: first conn");
+        eof_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|_| panic!("{label}: silent connection was not closed after 408"));
+
+        let req2 = NodeCallRequest::new(class, "test.hang", Vec::new(), Duration::from_millis(250));
+        let err2 = client
+            .node_call_attempt(peer.clone(), req2)
+            .await
+            .expect_err("second call must also time out on silent peer");
+        assert_eq!(err2.error.status, 408, "{label}: expected 408 on retry");
+        assert_eq!(
+            accepted.load(Ordering::Acquire),
+            2,
+            "{label}: next call must open a new TCP connection after 408 close"
+        );
+    }
+
+    client.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_tcp_only_drop_connections_unless_drops_control_and_bulk() {
+    let certs = generate_loopback_certificates().expect("ephemeral loopback certs");
+    let (id_a, config_a) = node_config("drop-tcp-a", Duration::from_secs(3600), 0);
+    let (id_b, config_b) = node_config("drop-tcp-b", Duration::from_secs(3600), 0);
+    let a = AdaptiveTransport::bind(
+        config_a,
+        node_tls(&certs),
+        Arc::new(TestHandler::new(Vec::new())),
+        TransportMode::TcpOnly,
+    )
+    .await
+    .expect("bind A");
+    let b = AdaptiveTransport::bind(
+        config_b,
+        node_tls(&certs),
+        Arc::new(TestHandler::new(Vec::new())),
+        TransportMode::TcpOnly,
+    )
+    .await
+    .expect("bind B");
+    a.register_peer(id_b.clone(), b.control_addr(), b.data_addr());
+    b.register_peer(id_a.clone(), a.control_addr(), a.data_addr());
+
+    let tcp_a = a.tcp().expect("tcp");
+    let _ = tcp_a
+        .send_control(
+            id_b.clone(),
+            TransportFrame::new(RpcOpcode::Ping, b"p".to_vec()),
+        )
+        .await
+        .expect("control ping");
+    let _ = tcp_a
+        .send_bulk_wal(
+            id_b.clone(),
+            BulkWalBatch {
+                index: "logs".to_owned(),
+                shard_id: 0,
+                primary_term: 1,
+                seq_no_start: 0,
+                operations: vec![BulkWalOp {
+                    seq_no: 0,
+                    primary_term: 1,
+                    kind: BulkWalOpKind::Index,
+                    doc_id: "1".to_owned(),
+                    routing: None,
+                    source: b"{}".to_vec(),
+                }],
+            },
+        )
+        .await;
+    assert!(tcp_a.stats().control.active_connections >= 1);
+    assert!(tcp_a.stats().bulk.active_connections >= 1);
+
+    // Rejecting the probe closes both control and bulk TCP connections immediately.
+    a.drop_connections_unless(&id_b, "probe", Duration::from_millis(250), |_| false)
+        .await;
+    assert_eq!(tcp_a.stats().control.active_connections, 0);
+    assert_eq!(tcp_a.stats().bulk.active_connections, 0);
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
