@@ -1696,6 +1696,7 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
     let mut mapping = IndexMapping::new();
     if let Some(dynamic) = raw.dynamic {
         mapping.dynamic = dynamic;
+        mapping.dynamic_explicit = true;
     }
     if let Some(date_detection) = raw.date_detection {
         mapping.date_detection = date_detection;
@@ -1825,6 +1826,7 @@ fn parse_create_index_mapping_mode(
     let mut mapping = IndexMapping::new();
     if let Some(dynamic) = body.dynamic {
         mapping.dynamic = dynamic;
+        mapping.dynamic_explicit = true;
     }
     if let Some(date_detection) = body.date_detection {
         mapping.date_detection = date_detection;
@@ -2008,6 +2010,7 @@ pub fn parse_put_mapping_delta_with_knn(
         dynamic_date_formats: raw.dynamic_date_formats,
         dynamic_templates,
         dynamic_templates_explicit,
+        dynamic_explicit: raw.dynamic.map(|_| true),
         source_includes: None,
         source_excludes: None,
         field_names_enabled,
@@ -2292,7 +2295,8 @@ fn build_rendered_mapping_body(
         .as_deref()
         .and_then(|raw| serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok());
     RenderedMappingBody {
-        dynamic: (mapping.dynamic != DynamicMappingMode::True).then_some(mapping.dynamic.as_str()),
+        dynamic: (mapping.dynamic != DynamicMappingMode::True || mapping.dynamic_explicit)
+            .then_some(mapping.dynamic.as_str()),
         date_detection: (!mapping.date_detection).then_some(false),
         dynamic_date_formats: mapping.dynamic_date_formats.as_deref(),
         numeric_detection: mapping.numeric_detection.then_some(true),
@@ -2575,7 +2579,9 @@ fn render_field_def(
         analyzer: rendered_analyzer,
         normalizer: field_normalizer(field),
         term_vector: field_term_vector(field),
-        date_format: field_date_format(field),
+        date_format: field_date_format(field).filter(|fmt| {
+            !(eff_type == FieldType::Date && *fmt == "strict_date_optional_time||epoch_millis")
+        }),
         locale: matches!(
             eff_type,
             FieldType::Date | FieldType::DateNanos | FieldType::DateRange

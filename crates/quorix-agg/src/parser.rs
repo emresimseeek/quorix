@@ -6613,11 +6613,18 @@ impl<'a> AggParser<'a> {
             });
         }
         if let Some(after) = &after_key {
-            for k in after.keys() {
-                if !seen.contains(k.as_str()) {
+            for (k, v) in after {
+                let Some(src) = sources.iter().find(|s| s.name == *k) else {
                     return Err(QuorixError::IllegalArgument {
                         reason: format!(
                             "after_key contains field [{k}] which does not match any source"
+                        ),
+                    });
+                };
+                if matches!(v, CompositeKeyValue::Null) && !src.spec.missing_bucket() {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Invalid value for [after.{k}], expected comparable, got [null]"
                         ),
                     });
                 }
@@ -7318,6 +7325,14 @@ mod validation_tests {
             ),
             (
                 r#"{"c":{"composite":{"sources":[{"a":{"terms":{"field":"k"}}}],"after":{"a":"x"}}}}"#,
+                true,
+            ),
+            (
+                r#"{"c":{"composite":{"sources":[{"a":{"terms":{"field":"k"}}}],"after":{"a":null}}}}"#,
+                false,
+            ),
+            (
+                r#"{"c":{"composite":{"sources":[{"a":{"terms":{"field":"k","missing_bucket":true}}}],"after":{"a":null}}}}"#,
                 true,
             ),
             (

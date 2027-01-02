@@ -1061,3 +1061,104 @@ async fn top_hits_sort_on_unmapped_field_fails_on_empty_index() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn script_ctx_op_create_noop_bulk_forced_refresh_and_ingest_drop_response() {
+    let node = start_full_node().await;
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/_ingest/pipeline/drop_all",
+        Some(json!({"processors": [{"drop": {}}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &node,
+        Method::PUT,
+        "/w4x",
+        Some(json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // scripted_upsert with ctx.op='create' twice in _bulk?refresh=true: first creates (v1),
+    // second is a noop (v1, forced_refresh: true).
+    let bulk_body = concat!(
+        r#"{"update":{"_index":"w4x","_id":"new_3"}}"#,
+        "\n",
+        r#"{"script":{"source":"ctx._source.v = 77; ctx.op = 'create'"},"scripted_upsert":true,"upsert":{}}"#,
+        "\n",
+        r#"{"update":{"_index":"w4x","_id":"new_3"}}"#,
+        "\n",
+        r#"{"script":{"source":"ctx._source.v = 77; ctx.op = 'create'"},"scripted_upsert":true,"upsert":{}}"#,
+        "\n",
+    );
+    let (st, body) = send_raw(
+        &node,
+        Method::POST,
+        "/_bulk?refresh=true",
+        "application/x-ndjson",
+        bulk_body,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["update"]["result"], json!("created"));
+    assert_eq!(body["items"][0]["update"]["_version"], json!(1));
+    assert_eq!(body["items"][1]["update"]["result"], json!("noop"));
+    assert_eq!(body["items"][1]["update"]["_version"], json!(1));
+    assert_eq!(body["items"][1]["update"]["forced_refresh"], json!(true));
+
+    // Single _update with ctx.op='create' mutating ctx._source still returns noop and leaves doc unchanged.
+    let (st, upd) = send(
+        &node,
+        Method::POST,
+        "/w4x/_update/new_3?refresh=true",
+        Some(json!({"script": {"source": "ctx._source.v = 88; ctx.op = 'create'"}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{upd}");
+    assert_eq!(upd["result"], json!("noop"));
+    assert_eq!(upd["_version"], json!(1));
+    let (_, doc) = send(&node, Method::GET, "/w4x/_doc/new_3", None).await;
+    assert_eq!(doc["_source"]["v"], json!(77));
+
+    // Ingest drop on single PUT and _bulk returns _version: -3, zero shards, no _seq_no/_primary_term.
+    let (st, single_drop) = send(
+        &node,
+        Method::PUT,
+        "/w4x/_doc/dropped1?pipeline=drop_all&refresh=true",
+        Some(json!({"v": 1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{single_drop}");
+    assert_eq!(single_drop["_version"], json!(-3));
+    assert_eq!(single_drop["result"], json!("noop"));
+    assert_eq!(
+        single_drop["_shards"],
+        json!({"total": 0, "successful": 0, "failed": 0})
+    );
+    assert!(single_drop.get("_seq_no").is_none());
+    assert!(single_drop.get("_primary_term").is_none());
+
+    let drop_bulk = "{\"index\":{\"_index\":\"w4x\",\"_id\":\"dropped2\",\"pipeline\":\"drop_all\"}}\n{\"v\":1}\n";
+    let (st, bulk_drop) = send_raw(
+        &node,
+        Method::POST,
+        "/_bulk?refresh=true",
+        "application/x-ndjson",
+        drop_bulk,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bulk_drop}");
+    let item = &bulk_drop["items"][0]["index"];
+    assert_eq!(item["_version"], json!(-3));
+    assert_eq!(item["result"], json!("noop"));
+    assert_eq!(
+        item["_shards"],
+        json!({"total": 0, "successful": 0, "failed": 0})
+    );
+    assert!(item.get("_seq_no").is_none());
+    assert!(item.get("_primary_term").is_none());
+    assert!(item.get("forced_refresh").is_none());
+}

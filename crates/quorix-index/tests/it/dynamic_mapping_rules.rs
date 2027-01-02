@@ -111,9 +111,24 @@ fn logstash_ecs_dynamic_templates_first_match_and_placeholders() {
     assert_eq!(env.field_type, FieldType::Keyword);
     assert_eq!(env.ignore_above, Some(128));
     assert_eq!(env.copy_to, vec!["env_all".to_owned()]);
-    assert!(prep.fields.iter().any(
-        |f| f.field_name == "env_all" && f.value == MappedValue::Keyword(Cow::Borrowed("prod"))
-    ));
+    // Unmapped `env_all` is dynamically registered through `strings_as_text_with_raw`,
+    // matching OpenSearch 3.10.1.
+    let env_all = by_name("env_all").expect("env_all");
+    assert_eq!(env_all.field_type, FieldType::Text);
+    assert_eq!(
+        env_all.sub_fields.get("raw").map(|f| f.field_type),
+        Some(FieldType::Keyword)
+    );
+    assert!(
+        prep.fields
+            .iter()
+            .any(|f| f.field_name == "env_all"
+                && f.value == MappedValue::Text(Cow::Borrowed("prod")))
+    );
+    assert!(
+        prep.fields.iter().any(|f| f.field_name == "env_all.raw"
+            && f.value == MappedValue::Keyword(Cow::Borrowed("prod")))
+    );
 
     // `labels.note` excluded by `path_unmatch`, falls through to `strings_as_text_with_raw`
     let note = labels.sub_fields.get("note").expect("labels.note");
@@ -629,4 +644,148 @@ fn analyzer_search_analyzer_and_quote_readback_rules() {
         pd["g_sa_def"],
         serde_json::json!({"type": "text", "search_analyzer": "default"})
     );
+}
+
+#[test]
+fn copy_to_validates_target_type_and_respects_dynamic_mode() {
+    for mode in ["true", "false", "strict"] {
+        let body = format!(
+            r#"{{"dynamic":{},"properties":{{"kw_num":{{"type":"keyword","copy_to":"num_dst"}},"num_dst":{{"type":"long"}}}}}}"#,
+            if mode == "strict" {
+                "\"strict\"".to_owned()
+            } else {
+                mode.to_owned()
+            }
+        );
+        let mapping = parse_mapping_body("idx", body.as_bytes()).expect("parse");
+        let bad = MappingEngine::new().prepare_document(
+            "idx",
+            &mapping,
+            0,
+            br#"{"kw_num":"not_a_number"}"#,
+        );
+        assert!(
+            matches!(bad, Err(QuorixError::MapperParsing { .. })),
+            "mode={mode}: expected mapper_parsing_exception, got {bad:?}"
+        );
+        let ok = MappingEngine::new()
+            .prepare_document("idx", &mapping, 0, br#"{"kw_num":"123"}"#)
+            .expect("coerce numeric copy_to");
+        assert!(
+            ok.fields
+                .iter()
+                .any(|f| f.field_name == "num_dst" && f.value == MappedValue::Long(123)),
+            "mode={mode}: expected coerced long 123 in {:?}",
+            ok.fields
+        );
+    }
+
+    // Unmapped target under dynamic: true -> registered as text + .keyword.
+    let dyn_true = parse_mapping_body(
+        "idx",
+        br#"{"dynamic":true,"properties":{"src":{"type":"keyword","copy_to":"unmapped_dst"}}}"#,
+    )
+    .expect("parse");
+    let prep = MappingEngine::new()
+        .prepare_document("idx", &dyn_true, 0, br#"{"src":"hello"}"#)
+        .expect("dynamic true copy_to");
+    let added = prep
+        .discovered_delta
+        .expect("delta")
+        .fields
+        .into_iter()
+        .find(|f| f.name == "unmapped_dst")
+        .expect("unmapped_dst registered");
+    assert_eq!(added.field_type, FieldType::Text);
+    assert_eq!(
+        added.sub_fields.get("keyword").map(|f| f.field_type),
+        Some(FieldType::Keyword)
+    );
+    assert!(
+        prep.fields.iter().any(|f| f.field_name == "unmapped_dst"
+            && f.value == MappedValue::Text(Cow::Borrowed("hello")))
+    );
+    assert!(
+        prep.fields
+            .iter()
+            .any(|f| f.field_name == "unmapped_dst.keyword"
+                && f.value == MappedValue::Keyword(Cow::Borrowed("hello")))
+    );
+
+    // Unmapped target under dynamic: false -> ignored, not registered.
+    let dyn_false = parse_mapping_body(
+        "idx",
+        br#"{"dynamic":false,"properties":{"src":{"type":"keyword","copy_to":"unmapped_dst"}}}"#,
+    )
+    .expect("parse");
+    let prep = MappingEngine::new()
+        .prepare_document("idx", &dyn_false, 0, br#"{"src":"hello"}"#)
+        .expect("dynamic false copy_to");
+    assert!(prep.discovered_delta.is_none());
+    assert!(!prep.fields.iter().any(|f| f.field_name == "unmapped_dst"));
+
+    // Unmapped target under dynamic: strict -> strict_dynamic_mapping_exception.
+    let dyn_strict = parse_mapping_body(
+        "idx",
+        br#"{"dynamic":"strict","properties":{"src":{"type":"keyword","copy_to":"unmapped_dst"}}}"#,
+    )
+    .expect("parse");
+    let err = MappingEngine::new().prepare_document("idx", &dyn_strict, 0, br#"{"src":"hello"}"#);
+    assert!(
+        matches!(err, Err(QuorixError::StrictDynamicMapping { .. })),
+        "expected strict_dynamic_mapping_exception, got {err:?}"
+    );
+}
+
+#[test]
+fn render_mapping_echoes_explicit_dynamic_true_and_omits_default_date_format() {
+    let implicit = parse_mapping_body(
+        "idx",
+        br#"{"properties":{"dt":{"type":"date"},"dt_def":{"type":"date","format":"strict_date_optional_time||epoch_millis"},"dt_custom":{"type":"date","format":"yyyy-MM-dd"}}}"#,
+    )
+    .expect("parse implicit");
+    let v: serde_json::Value =
+        serde_json::from_str(&quorix_index::render_mapping_json(&implicit).unwrap()).unwrap();
+    assert!(v.get("dynamic").is_none(), "implicit dynamic: {v}");
+    assert_eq!(v["properties"]["dt"], serde_json::json!({"type": "date"}));
+    assert_eq!(
+        v["properties"]["dt_def"],
+        serde_json::json!({"type": "date"})
+    );
+    assert_eq!(
+        v["properties"]["dt_custom"],
+        serde_json::json!({"type": "date", "format": "yyyy-MM-dd"})
+    );
+
+    let explicit = parse_mapping_body(
+        "idx",
+        br#"{"dynamic":true,"properties":{"dt":{"type":"date"}}}"#,
+    )
+    .expect("parse explicit");
+    let ve: serde_json::Value =
+        serde_json::from_str(&quorix_index::render_mapping_json(&explicit).unwrap()).unwrap();
+    assert_eq!(ve["dynamic"], serde_json::json!("true"));
+
+    let created_explicit = quorix_index::parse_create_index_mapping(
+        "idx",
+        br#"{"mappings":{"dynamic":true,"properties":{"dt":{"type":"date"}}}}"#,
+    )
+    .expect("parse create index explicit");
+    let vc: serde_json::Value =
+        serde_json::from_str(&quorix_index::render_mapping_json(&created_explicit).unwrap())
+            .unwrap();
+    assert_eq!(vc["dynamic"], serde_json::json!("true"));
+
+    // Updating dynamic from false to true via PUT /_mapping keeps dynamic: "true".
+    let base = parse_mapping_body("idx", br#"{"dynamic":false}"#).expect("parse base");
+    let delta = quorix_index::parse_put_mapping_delta(
+        "idx",
+        IndexUuid::from_bytes([1; 16]),
+        &base,
+        br#"{"dynamic":true}"#,
+    )
+    .expect("delta");
+    let root = delta.root.expect("root update");
+    assert_eq!(root.dynamic, Some(quorix_common::DynamicMappingMode::True));
+    assert_eq!(root.dynamic_explicit, Some(true));
 }

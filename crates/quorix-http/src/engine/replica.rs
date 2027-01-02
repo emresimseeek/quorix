@@ -1424,7 +1424,7 @@ impl SingleNodeEngine {
         let sequential = mapping_has_join_or_nested_fields(&mapping);
         let completion_analyzers =
             mapping_has_completion_fields(&mapping).then(|| self.analyzers_for_index(&shard.name));
-        let engine = MappingEngine::new().with_validate_percolator(false);
+        let engine = MappingEngine::new().with_strict_validation(false);
         let mut scratch = MappingScratch::new();
         let mut items = Vec::with_capacity(ops.len());
         for op in ops {
