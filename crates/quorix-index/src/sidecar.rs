@@ -622,6 +622,66 @@ fn stream_zstd_to_writer(
     Ok(Ok(()))
 }
 
+/// Above this declared length, Zstd decoding streams instead of pre-allocating `expected_len` so
+/// a corrupted or crafted header (for example `u32::MAX`) cannot OOM-abort the node while normal
+/// blocks stay on the fast `zstd::bulk::decompress` path.
+pub(crate) const ZSTD_BULK_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Decodes a Zstd payload whose declared uncompressed size is `expected_len`.
+///
+/// Uses `zstd::bulk::decompress` up to [`ZSTD_BULK_LIMIT_BYTES`] so hot-path blocks keep their
+/// existing performance, and streams above that limit without pre-allocating an untrusted header
+/// length. Rejects payloads whose decoded length exceeds or does not match `expected_len`.
+pub(crate) fn decompress_zstd_exact(
+    compressed: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
+    if expected_len <= ZSTD_BULK_LIMIT_BYTES {
+        let decoded = zstd::bulk::decompress(compressed, expected_len)
+            .map_err(|err| format!("Zstd decompression failed: {err}"))?;
+        if decoded.len() != expected_len {
+            return Err(format!(
+                "Zstd decoded length mismatch: expected {expected_len}, got {}",
+                decoded.len()
+            ));
+        }
+        return Ok(decoded);
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
+        .map_err(|err| format!("failed to initialize Zstd stream decoder: {err}"))?;
+    let initial_cap = compressed
+        .len()
+        .saturating_mul(4)
+        .clamp(1024, STREAM_BUF_BYTES);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|err| format!("Zstd stream decompression failed: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        let next_len = out
+            .len()
+            .checked_add(n)
+            .ok_or_else(|| "Zstd decoded length overflow".to_owned())?;
+        if next_len > expected_len {
+            return Err(format!(
+                "Zstd stream exceeded declared length {expected_len}"
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    if out.len() != expected_len {
+        return Err(format!(
+            "Zstd decoded length mismatch: expected {expected_len}, got {}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
 fn decompress_bounded_heap(
     compressed: &[u8],
     raw_len: usize,
@@ -632,21 +692,12 @@ fn decompress_bounded_heap(
     } else {
         None
     };
-    let decoded = zstd::bulk::decompress(compressed, raw_len).map_err(|err| {
+    let decoded = decompress_zstd_exact(compressed, raw_len).map_err(|err| {
         QuorixError::StorageCorruption {
             reason: format!("legacy Zstd section decompression failed: {err}"),
             caused_by: None,
         }
     })?;
-    if decoded.len() != raw_len {
-        return Err(QuorixError::StorageCorruption {
-            reason: format!(
-                "legacy Zstd section length mismatch: expected {raw_len}, got {}",
-                decoded.len()
-            ),
-            caused_by: None,
-        });
-    }
     Ok((decoded, reservation))
 }
 
@@ -788,22 +839,12 @@ pub(crate) fn open_section_for_merge<'a>(
     } else {
         None
     };
-    let decoded = zstd::bulk::decompress(compressed, info.raw_len).map_err(|err| {
+    let decoded = decompress_zstd_exact(compressed, info.raw_len).map_err(|err| {
         QuorixError::StorageCorruption {
             reason: format!("legacy Zstd section decompression failed during merge: {err}"),
             caused_by: None,
         }
     })?;
-    if decoded.len() != info.raw_len {
-        return Err(QuorixError::StorageCorruption {
-            reason: format!(
-                "legacy Zstd section length mismatch during merge: expected {}, got {}",
-                info.raw_len,
-                decoded.len()
-            ),
-            caused_by: None,
-        });
-    }
     Ok(SectionBytes::Heap {
         bytes: decoded,
         _reservation: reservation,
@@ -1051,5 +1092,19 @@ mod tests {
         assert!(matches!(err, QuorixError::CircuitBreaking { .. }));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompress_zstd_exact_rejects_forged_and_oversized_lengths() {
+        let payload = b"hello-quorix-abort-paths";
+        let compressed = zstd::bulk::compress(payload, 1).expect("compress");
+        assert_eq!(
+            decompress_zstd_exact(&compressed, payload.len()).expect("round trip"),
+            payload
+        );
+        // Forged huge header length must fail cleanly without allocating u32::MAX.
+        assert!(decompress_zstd_exact(&compressed, u32::MAX as usize).is_err());
+        // Stream larger than declared expected_len must stop and error.
+        assert!(decompress_zstd_exact(&compressed, payload.len() - 1).is_err());
     }
 }

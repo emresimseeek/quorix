@@ -61,6 +61,15 @@ thread_local! {
 }
 
 fn decompress_qtd2_zstd(comp: &[u8], raw_len: usize) -> Result<Vec<u8>, TermDictError> {
+    // Keep the thread-local bulk decompressor for normal chunks up to 64 MiB; stream above that
+    // so a forged or corrupted chunk header cannot pre-allocate multi-GB buffers.
+    if raw_len > crate::sidecar::ZSTD_BULK_LIMIT_BYTES {
+        return crate::sidecar::decompress_zstd_exact(comp, raw_len).map_err(|_| {
+            TermDictError::CorruptBlock {
+                reason: "QTD2 Zstd chunk decompression failed",
+            }
+        });
+    }
     QTD2_ZSTD_DECOMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {

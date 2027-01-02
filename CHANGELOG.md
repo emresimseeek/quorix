@@ -19,6 +19,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `geo_polygon` and `geo_shape` queries with polygon holes excluded points lying on the closing edge of a hole while
   including points on all other hole edges
   ([#377](https://github.com/emresimseeek/quorix/issues/377)).
+- Reading corrupted Zstd-compressed segment sections (`QDV2`, `QNRZ`, `QSF2`, `QPOZ`, `QTD2`) with a forged header
+  length above 64 MiB could pre-allocate up to 4 GiB and abort the node with OOM; decoding above 64 MiB now streams
+  without trusting the declared length upfront, while blocks up to 64 MiB keep the fast bulk path
+  ([#370](https://github.com/emresimseeek/quorix/issues/370)).
+- `range` and `query_string` range queries using date math (`now`, `now-10m`, `||`) on numeric fields such as `long` now
+  return `400` (`For input string: ...`) like OpenSearch (`query_string` honors `lenient: true`)
+  ([#373](https://github.com/emresimseeek/quorix/issues/373)).
+- Compaction returned a panic instead of `StorageCorruption` when a segment had `TERM_DICT_FST` without `POSTINGS`
+  ([#371](https://github.com/emresimseeek/quorix/issues/371)).
+- Background compaction now catches unwinding panics and backs off exponentially (1 s to 60 s) after repeated errors
+  instead of retrying immediately; `refresh_all` and `flush_all` now continue past per-index failures so one broken
+  shard does not skip flushing healthy indices during shutdown
+  ([#372](https://github.com/emresimseeek/quorix/issues/372)).
 - In the `star_tree` library (`quorix-index`), encoding a header whose CRC32C varint length flipped across a boundary
   (for example 4 vs 5 bytes at `2^28`) could recurse without bound; header encoding now converges iteratively with a
   bounded loop. Star trees cannot be created over REST yet, so released nodes could not reach this path

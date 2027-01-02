@@ -196,6 +196,29 @@ pub(crate) fn check(visible: &VisibleMapping<'_>, checks: &[RangeCheck]) -> Quor
         let Some(mapping) = lookup_mapping(mapping_root, &check.field) else {
             continue;
         };
+        if !check.from_term
+            && matches!(
+                mapping.field_type,
+                FieldType::Byte
+                    | FieldType::Short
+                    | FieldType::Integer
+                    | FieldType::Long
+                    | FieldType::UnsignedLong
+                    | FieldType::HalfFloat
+                    | FieldType::Float
+                    | FieldType::Double
+                    | FieldType::ScaledFloat
+            )
+        {
+            for bound in &check.bounds {
+                if is_date_math_text(bound) {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("For input string: \"{bound}\""),
+                    });
+                }
+            }
+            continue;
+        }
         if !matches!(
             mapping.field_type,
             FieldType::Date | FieldType::DateNanos | FieldType::DateRange
@@ -328,6 +351,14 @@ fn lookup_mapping<'a>(
     Some(current)
 }
 
+fn is_date_math_text(text: &str) -> bool {
+    text == "now"
+        || text.starts_with("now+")
+        || text.starts_with("now-")
+        || text.starts_with("now/")
+        || text.contains("||")
+}
+
 fn bound_fits(bound: &str, format: &str) -> bool {
     let (anchor, math) = match bound.split_once("||") {
         Some((anchor, math)) => (Some(anchor), math),
@@ -424,5 +455,29 @@ mod nanos_tests {
         );
         assert_eq!(nanos_range("2021-03-07", "strict_date_optional_time"), None);
         assert_eq!(nanos_range("now-1d", "strict_date_optional_time"), None);
+    }
+
+    #[test]
+    fn numeric_range_refuses_date_math_bounds() {
+        let mut mapping = quorix_common::IndexMapping::default();
+        mapping.fields.insert(
+            "ts".to_owned(),
+            quorix_common::FieldMapping::new("ts", quorix_common::FieldType::Long),
+        );
+        mapping.fields.insert(
+            "d".to_owned(),
+            quorix_common::FieldMapping::new("d", quorix_common::FieldType::Date),
+        );
+        let sec = quorix_common::SecurityContext::unrestricted();
+        let visible = crate::field_rules::FieldRules::from_resolved(&sec).visible_mapping(&mapping);
+        let bad = super::collect(br#"{"range":{"ts":{"gte":"now-10m","lte":"now"}}}"#);
+        let err = super::check(&visible, &bad).expect_err("date math on long must fail");
+        assert!(err.to_string().contains("For input string: \"now-10m\""));
+
+        let ok_num = super::collect(br#"{"range":{"ts":{"gte":100,"lte":200}}}"#);
+        super::check(&visible, &ok_num).expect("numeric bounds allowed");
+
+        let ok_date = super::collect(br#"{"range":{"d":{"gte":"now-10m","lte":"now"}}}"#);
+        super::check(&visible, &ok_date).expect("date math allowed on date field");
     }
 }

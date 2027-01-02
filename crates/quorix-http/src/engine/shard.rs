@@ -167,7 +167,13 @@ impl IndexShard {
     }
 
     pub(crate) fn try_lock_refresh(&self) -> Option<RefreshGuard<'_>> {
-        self.refresh_lock.try_lock().ok().map(RefreshGuard)
+        match self.refresh_lock.try_lock() {
+            Ok(guard) => Some(RefreshGuard(guard)),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                Some(RefreshGuard(poisoned.into_inner()))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 }
 
@@ -249,6 +255,10 @@ pub(crate) struct IndexShard {
     /// `delete_total` when the last refresh ran: deletes after it are not published yet.
     pub(crate) deletes_at_last_refresh: AtomicU64,
     pub(crate) compaction_in_progress: AtomicBool,
+    /// Consecutive background compaction errors or panics on this shard; reset when a merge applies.
+    pub(crate) compaction_failures: std::sync::atomic::AtomicU32,
+    /// Earliest [`monotonic_ms`] time when another background compaction may spawn after a failure.
+    pub(crate) compaction_retry_after_ms: AtomicU64,
     /// Cancel flag of the background merge that runs now, if any.
     pub(crate) running_merge_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// Force merges waiting for the merge slot: no background merge starts while it is non-zero.

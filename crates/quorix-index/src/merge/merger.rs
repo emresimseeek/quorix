@@ -2345,9 +2345,15 @@ fn merge_inverted_sections(
             sorted_runs.reset(index_options);
 
             for &(seg_idx, term_meta) in &popped {
-                let postings_reader = postings_readers[seg_idx]
-                    .as_ref()
-                    .expect("term dict segment has postings section");
+                let postings_reader = postings_readers[seg_idx].as_ref().ok_or_else(|| {
+                    QuorixError::StorageCorruption {
+                        reason: format!(
+                            "segment {} has TERM_DICT_FST without POSTINGS section",
+                            inputs[seg_idx].qseg.segment_ulid()
+                        ),
+                        caused_by: None,
+                    }
+                })?;
                 let remap = &per_seg_remaps[seg_idx];
                 let seg_rebase = rebase[seg_idx];
 
